@@ -13,6 +13,7 @@ import type {
   GitHubRepoStarState,
 } from "../../../shared/types/git";
 import {
+  checkGithubCooldownBeforeSend,
   GithubCooledWhileQueuedError,
   githubCredentialCooldown,
   githubCredentialRepositoryAccess,
@@ -135,10 +136,12 @@ export async function requestGithubRawWithCredentialFallback(args: GithubRawRequ
     };
     let response: Response;
     try {
-      response = await args.fetchImpl(args.url, init, { tokenSource: candidate.source }, () => {
-        const cooling = githubCredentialCooldown(candidate, Date.now(), { resource: rateLimitResource });
-        if (cooling) throw new GithubCooledWhileQueuedError(cooling);
-      });
+      response = await args.fetchImpl(
+        args.url,
+        init,
+        { tokenSource: candidate.source },
+        () => checkGithubCooldownBeforeSend(candidate, rateLimitResource),
+      );
     } catch (error) {
       if (!(error instanceof GithubCooledWhileQueuedError)) throw error;
       firstUnavailable ??= error.cooldown;

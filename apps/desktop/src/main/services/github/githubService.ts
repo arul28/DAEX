@@ -106,7 +106,7 @@ import {
 } from "../../../shared/fetchTransportFailure";
 import {
   clearGithubCredentialHealth,
-  checkGithubRateLimitBeforeSend,
+  checkGithubCooldownBeforeSend,
   GithubCooledWhileQueuedError,
   type GithubCooldown,
   githubBackgroundRequestPauseUntilMs,
@@ -1130,7 +1130,7 @@ export function createGithubService(host: GithubServiceHost) {
           },
         },
         { tokenSource: candidate.source },
-        () => checkGithubRateLimitBeforeSend(candidate, "core"),
+        () => checkGithubCooldownBeforeSend(candidate, "core", { rateLimitOnly: forceRefresh }),
       );
       if (response.ok) {
         recordGithubCredentialRepositoryAccess(candidate, repo, true);
@@ -1195,7 +1195,7 @@ export function createGithubService(host: GithubServiceHost) {
   ): Promise<SharedGithubStatusProbeResult> => {
     try {
       const validated = await validateToken(candidate.token, candidate.source,
-        () => checkGithubRateLimitBeforeSend(candidate, "core"));
+        () => checkGithubCooldownBeforeSend(candidate, "core", { rateLimitOnly: forceRefresh }));
       let repoAccessOk: boolean | null = null;
       let repoAccessError: string | null = null;
       if (repo && (candidate.source === "app" || candidate.source === "account_app" || validated.tokenType === "fine-grained")) {
@@ -1449,10 +1449,7 @@ export function createGithubService(host: GithubServiceHost) {
           { tokenSource: candidate.source },
           // Checked again after the wait for a slot: requests queued behind
           // ones GitHub refused must not be sent with the same credential.
-          args.token ? undefined : () => {
-            const cooling = githubCredentialCooldown(candidate, Date.now(), { resource: rateLimitResource });
-            if (cooling) throw new GithubCooledWhileQueuedError(cooling);
-          },
+          args.token ? undefined : () => checkGithubCooldownBeforeSend(candidate, rateLimitResource),
         );
       } catch (error) {
         releaseConditionalRequest?.();

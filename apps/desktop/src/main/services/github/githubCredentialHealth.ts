@@ -237,20 +237,51 @@ export function recordGithubCredentialProbeSuccess(
   const key = `bucket:${resource}` as const;
   const current = resources.get(key);
   const nowMs = Date.now();
+  const resolvedLogin = normalizedLogin(userLogin ?? candidate.userLogin ?? existing?.userLogin);
+  const resolvedUserId = existing?.userId ?? null;
   resources.delete(`invalid:${resource}`);
+  const quota = reconcileQuota(current?.rateLimit, rateLimit, nowMs);
   // A request already in flight can answer after a newer quota refusal.
-  if (current?.failure?.kind !== "rate_limited" || current.cooldownUntilMs <= nowMs) {
-    resources.set(key, {
-      failure: null,
-      rateLimit: reconcileQuota(current?.rateLimit, rateLimit, nowMs),
-      cooldownUntilMs: 0,
-      failureAtMs: 0,
-    });
+  if (current?.failure?.kind === "rate_limited" && current.cooldownUntilMs > nowMs) {
+    resources.set(key, { ...current, rateLimit: quota });
+    healthByTokenDigest.set(digest, { resources, userLogin: resolvedLogin, userId: resolvedUserId });
+    return;
   }
+  const secondaryActive = (resources.get("secondary")?.cooldownUntilMs ?? 0) > nowMs;
+  const resetAtMs = githubRateLimitResetAtMs(quota);
+  if (secondaryActive && quota?.remaining === 0 && resetAtMs != null && resetAtMs > nowMs) {
+    // An in-flight success spent the last request after a secondary refusal
+    // had already arrived: park the spent bucket like the reverse arrival order.
+    const cooldownUntilMs = Math.max(nowMs + SECONDARY_RATE_LIMIT_COOLDOWN_MS, resetAtMs);
+    const failure: GitHubAuthFailure = {
+      kind: "rate_limited",
+      message: "API rate limit exceeded",
+      retryAt: new Date(cooldownUntilMs).toISOString(),
+    };
+    resources.set(key, { failure, rateLimit: quota, cooldownUntilMs, failureAtMs: nowMs });
+    healthByTokenDigest.set(digest, { resources, userLogin: resolvedLogin, userId: resolvedUserId });
+    propagateSpentUserQuota({
+      digest,
+      userLogin: resolvedLogin,
+      userId: resolvedUserId,
+      key,
+      failure,
+      cooldownUntilMs,
+      nowMs,
+      rateLimit: quota,
+    });
+    return;
+  }
+  resources.set(key, {
+    failure: null,
+    rateLimit: quota,
+    cooldownUntilMs: 0,
+    failureAtMs: 0,
+  });
   healthByTokenDigest.set(digest, {
     resources,
-    userLogin: normalizedLogin(userLogin ?? candidate.userLogin ?? existing?.userLogin),
-    userId: existing?.userId ?? null,
+    userLogin: resolvedLogin,
+    userId: resolvedUserId,
   });
 }
 
@@ -264,12 +295,13 @@ function reconcileCooldown(
   nowMs: number,
   rateLimit: GitHubRateLimitState | null,
 ): CredentialResourceHealth {
+  const reconciledQuota = reconcileQuota(current?.rateLimit, rateLimit, nowMs);
   if (current?.failure && current.cooldownUntilMs > nowMs && current.cooldownUntilMs > cooldownUntilMs) {
-    return current;
+    return { ...current, rateLimit: reconciledQuota };
   }
   return {
     failure,
-    rateLimit: reconcileQuota(current?.rateLimit, rateLimit, nowMs),
+    rateLimit: reconciledQuota,
     cooldownUntilMs,
     failureAtMs: nowMs,
   };
@@ -290,7 +322,56 @@ function reconcileQuota(
   if (reset != null && reset !== previousReset) return reset > previousReset ? reported : previous;
   if (reported.remaining == null
     || (previous.remaining != null && previous.remaining < reported.remaining)) return previous;
-  return reported.resetAt ? reported : { ...reported, resetAt: previous.resetAt };
+  return {
+    ...reported,
+    limit: reported.limit ?? previous.limit,
+    resetAt: reported.resetAt ?? previous.resetAt,
+  };
+}
+
+/**
+ * GitHub App user tokens, OAuth tokens, and PATs used on behalf of the same
+ * account share the user's primary quota. Once GitHub reports that quota as
+ * exhausted, stop every credential already known to represent that account.
+ * A refusal that names the user ("for user ID <n>") is the primary quota
+ * too, even when the response carried no `x-ratelimit-remaining: 0`.
+ */
+function propagateSpentUserQuota(args: {
+  digest: string;
+  userLogin: string | null;
+  userId: string | null;
+  key: HealthKey;
+  failure: GitHubAuthFailure;
+  cooldownUntilMs: number;
+  nowMs: number;
+  rateLimit: GitHubRateLimitState | null;
+}): void {
+  const spentUserQuota = args.rateLimit?.remaining === 0
+    || githubUserIdFromMessage(args.failure.message) != null;
+  if ((!args.userLogin && !args.userId) || !spentUserQuota) return;
+  for (const [candidateDigest, candidateHealth] of healthByTokenDigest) {
+    if (candidateDigest === args.digest) continue;
+    const sameLogin = Boolean(args.userLogin) && candidateHealth.userLogin === args.userLogin;
+    const sameId = Boolean(args.userId) && candidateHealth.userId === args.userId;
+    if (!sameLogin && !sameId) continue;
+    const other = candidateHealth.resources;
+    const otherCurrent = other.get(args.key);
+    if (
+      otherCurrent?.failure?.kind === "rate_limited"
+      && otherCurrent.cooldownUntilMs > args.nowMs
+      && otherCurrent.cooldownUntilMs >= args.cooldownUntilMs
+    ) {
+      other.set(args.key, {
+        ...otherCurrent,
+        rateLimit: reconcileQuota(otherCurrent.rateLimit, args.rateLimit, args.nowMs),
+      });
+    } else {
+      other.set(
+        args.key,
+        reconcileCooldown(otherCurrent, args.failure, args.cooldownUntilMs, args.nowMs, args.rateLimit),
+      );
+    }
+  }
 }
 
 function recordGithubFailure(
@@ -327,6 +408,7 @@ function recordGithubFailure(
   const floor = nowMs + SECONDARY_RATE_LIMIT_COOLDOWN_MS;
   const retryAt = githubRateLimitRetryAtMs(failure, rateLimit);
   const secondary = !isGithubPrimaryRateLimit(failure.message, rateLimit);
+  let existingPrimary: { entry: CredentialResourceHealth; failure: GitHubAuthFailure } | null = null;
   if (secondary) {
     // REST and GraphQL wait together. Only the bucket that answered owns
     // its remaining quota and hourly reset, even during the shared wait.
@@ -336,39 +418,51 @@ function recordGithubFailure(
     if (!rateLimit) return;
     const quota = reconcileQuota(current?.rateLimit, rateLimit, nowMs);
     if (quota?.remaining !== 0) {
-      if ((current?.cooldownUntilMs ?? 0) <= nowMs) {
-        resources.set(key, { failure: null, failureAtMs: 0, cooldownUntilMs: 0, rateLimit: quota });
-      }
+      resources.set(key, {
+        failure: current?.failure ?? null,
+        failureAtMs: current?.failureAtMs ?? 0,
+        cooldownUntilMs: current?.cooldownUntilMs ?? 0,
+        rateLimit: quota,
+      });
       return;
     }
-    // Do not restamp a primary refusal when only the shared wait changed.
-    if (current?.failure?.kind === "rate_limited" && current.cooldownUntilMs > nowMs
-      && (githubRateLimitResetAtMs(quota) ?? 0) <= current.cooldownUntilMs) return;
     // After the shared wait, callers may fall back to the other API.
     rateLimit = quota;
-    failure = { ...failure, message: "API rate limit exceeded" };
+    if (
+      current?.failure?.kind === "rate_limited"
+      && current.cooldownUntilMs > nowMs
+      && (githubRateLimitResetAtMs(quota) ?? 0) <= current.cooldownUntilMs
+    ) {
+      existingPrimary = { entry: current, failure: current.failure };
+    } else {
+      failure = { ...failure, message: "API rate limit exceeded" };
+    }
   } else if (rateLimit?.remaining === 0 && !rateLimit.resetAt) {
     rateLimit = reconcileQuota(current?.rateLimit, rateLimit, nowMs);
   }
-  const cooldownUntilMs = Math.max(floor, githubRateLimitResetAtMs(rateLimit) ?? 0, secondary ? 0 : retryAt ?? 0);
-  failure = { ...failure, retryAt: new Date(cooldownUntilMs).toISOString() };
-  resources.set(key, reconcileCooldown(current, failure, cooldownUntilMs, nowMs, rateLimit));
-
-  // GitHub App user tokens, OAuth tokens, and PATs used on behalf of the same
-  // account share the user's primary quota. Once GitHub reports that quota as
-  // exhausted, stop every credential already known to represent that account.
-  // A refusal that names the user ("for user ID <n>") is the primary quota
-  // too, even when the response carried no `x-ratelimit-remaining: 0`.
-  const spentUserQuota = rateLimit?.remaining === 0 || githubUserIdFromMessage(failure.message) != null;
-  if ((!userLogin && !userId) || !spentUserQuota) return;
-  for (const [candidateDigest, candidateHealth] of healthByTokenDigest) {
-    if (candidateDigest === digest) continue;
-    const sameLogin = Boolean(userLogin) && candidateHealth.userLogin === userLogin;
-    const sameId = Boolean(userId) && candidateHealth.userId === userId;
-    if (!sameLogin && !sameId) continue;
-    const other = candidateHealth.resources;
-    other.set(key, reconcileCooldown(other.get(key), failure, cooldownUntilMs, nowMs, rateLimit));
+  const cooldownUntilMs = existingPrimary
+    ? existingPrimary.entry.cooldownUntilMs
+    : Math.max(floor, githubRateLimitResetAtMs(rateLimit) ?? 0, secondary ? 0 : retryAt ?? 0);
+  if (existingPrimary) {
+    // Do not restamp an existing primary refusal when only the shared wait
+    // changed, but still update its reconciled quota and propagate to peers.
+    failure = existingPrimary.failure;
+    resources.set(key, { ...existingPrimary.entry, rateLimit });
+  } else {
+    failure = { ...failure, retryAt: new Date(cooldownUntilMs).toISOString() };
+    resources.set(key, reconcileCooldown(current, failure, cooldownUntilMs, nowMs, rateLimit));
   }
+
+  propagateSpentUserQuota({
+    digest,
+    userLogin,
+    userId,
+    key,
+    failure,
+    cooldownUntilMs,
+    nowMs,
+    rateLimit,
+  });
 }
 
 export function recordGithubCredentialFailure(
@@ -398,8 +492,14 @@ export class GithubCooledWhileQueuedError extends Error {
   }
 }
 
-export function checkGithubRateLimitBeforeSend(candidate: GithubCredentialCandidate, resource: string): void {
-  const cooldown = githubCredentialRateLimitCooldown(candidate, Date.now(), { resource });
+export function checkGithubCooldownBeforeSend(
+  candidate: GithubCredentialCandidate,
+  resource: string,
+  options?: { rateLimitOnly?: boolean },
+): void {
+  const cooldown = options?.rateLimitOnly
+    ? githubCredentialRateLimitCooldown(candidate, Date.now(), { resource })
+    : githubCredentialCooldown(candidate, Date.now(), { resource });
   if (cooldown) throw new GithubCooledWhileQueuedError(cooldown);
 }
 

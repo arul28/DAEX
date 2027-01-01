@@ -290,6 +290,62 @@ describe("githubCredentialHealth", () => {
       expect(githubRequestBudget(now + 59_999).failureKind).toBe("rate_limited");
       expect(githubRequestBudget(now + 60_000).failureKind).toBeNull();
     });
+
+    it("preserves quotas, outages, peer propagation, and late exhausted successes across overlaps", () => {
+      // 1) Active permission_denied cooldown still records lower quota from secondary or shorter primary refusals.
+      const twoMin = now + 120_000;
+      recordGithubCredentialFailure(appCandidate, {
+        kind: "permission_denied", message: "Forbidden", retryAt: null,
+      }, { limit: 5000, remaining: 4000, used: 1000, resetAt: new Date(twoMin).toISOString(), resource: "core" });
+      refuse(100, 60, twoMin);
+      expect(githubCredentialNonRateLimitCooldown(appCandidate, now + 61_000, { resource: "core" })
+        ?.failure.kind).toBe("permission_denied");
+      expect(githubBackgroundRequestPauseUntilMs(now + 61_000)).toBe(twoMin);
+      // Shorter primary refusal with remaining=0 also updates quota without shortening permission_denied.
+      recordGithubOperationFailure(appCandidate, {
+        kind: "rate_limited", message: "API rate limit exceeded", retryAt: new Date(twoMin).toISOString(),
+      }, { limit: 5000, remaining: 0, used: 5000, resetAt: new Date(twoMin).toISOString(), resource: "core" });
+      expect(githubBackgroundRequestPauseUntilMs(now + 61_000)).toBe(twoMin);
+
+      // 2) Secondary refusal with quota remaining does not wipe a fresh zero-cooldown outage.
+      clearGithubCredentialHealth();
+      recordGithubOperationFailure(appCandidate, {
+        kind: "service_unavailable", message: "Bad gateway", retryAt: null,
+      }, { limit: 5000, remaining: 4300, used: 700, resetAt: new Date(reset).toISOString(), resource: "core" });
+      refuse(4200, 60);
+      expect(githubRequestBudget(now + 60_000).failureKind).toBe("service_unavailable");
+
+      // 3) Secondary refusal with remaining=0 propagates to a peer identified after the first primary refusal,
+      //    without restamping the original credential's failure timestamp.
+      clearGithubCredentialHealth();
+      recordGithubOperationFailure(appCandidate, {
+        kind: "rate_limited", message: "API rate limit exceeded", retryAt: new Date(reset).toISOString(),
+      }, { limit: 5000, remaining: 0, used: 5000, resetAt: new Date(reset).toISOString(), resource: "core" });
+      registerGithubCredentialIdentity(ghCandidate, "alice");
+      vi.setSystemTime(now + 100_000);
+      refuse(0, 60);
+      expect(cooldown("core", 100_000, ghCandidate)?.rateLimit?.remaining).toBe(0);
+      // After secondary expires, appCandidate's original failureAtMs is >90s old (not restamped).
+      expect(githubRequestBudget(now + 160_000, [appCandidate]).failureKind).toBeNull();
+
+      // 4) Secondary refusal with remaining>0 followed by in-flight success reporting remaining=0
+      //    parks the spent bucket across same-user tokens while GraphQL resumes after secondary.
+      clearGithubCredentialHealth();
+      vi.setSystemTime(now);
+      registerGithubCredentialIdentity(ghCandidate, "alice");
+      refuse(1, 60);
+      recordGithubCredentialSuccess(appCandidate, new Headers({
+        "x-ratelimit-resource": "core",
+        "x-ratelimit-limit": "5000",
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": String(reset / 1000),
+      }));
+      expect(cooldown("graphql", 60_000)).toBeNull();
+      for (const candidate of [appCandidate, ghCandidate]) {
+        expect(cooldown("core", 60_000, candidate)?.rateLimit?.remaining).toBe(0);
+        expect(cooldown("core", reset - now, candidate)).toBeNull();
+      }
+    });
   });
 
   it("keeps permission-denied cooldowns resource-scoped", () => {
