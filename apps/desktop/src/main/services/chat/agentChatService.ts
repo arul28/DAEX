@@ -610,7 +610,7 @@ import { issueRefKey, type IssueRef } from "../../../shared/issueRefs";
 import { createIssueTrackerService } from "../issueTrackers/issueTrackerService";
 import { IssueTrackerError } from "../issueTrackers/issueTrackerError";
 import type { IssueTrackerService } from "../../../shared/types/issueTrackers";
-import { resolveLaneLaunchContext, type LaneLaunchContext } from "../lanes/laneLaunchContext";
+import { resolveLaneLaunchContext, resolveLaneWorktreeRoot, type LaneLaunchContext } from "../lanes/laneLaunchContext";
 import { createChatLaunchDefaultsStore } from "./chatLaunchDefaults";
 import { accountSettingsCacheValue, readAccountSettingsCacheRows } from "../account/accountSettingsCacheFile";
 import {
@@ -8053,9 +8053,16 @@ type ManagedChatSession = {
    * turn holding open work is waiting, not stalled. Created on first use.
    */
   turnOpenWork?: Set<string>;
-  turnBeforeSha: string | null;
-  /** The dirty tree at turn start; scopes an uncommitted turn's diff summary. */
-  turnBeforeTree: Promise<WorkingTreeFingerprint | null> | null;
+  headEndRequest?: symbol;
+  /** Keep the turn identity until its summary lands, even after consuming the baseline. */
+  turnDiff?: {
+    baseline?: {
+      laneId: string;
+      cwd: string;
+      head: Promise<string | null>;
+      tree: Promise<WorkingTreeFingerprint | null>;
+    };
+  };
   claudeBackgroundJobShort: string | null;
   claudeBackgroundResumeSessionId: string | null;
   claudeBackgroundLogText: string;
@@ -18455,6 +18462,8 @@ export function createAgentChatService(args: {
   };
 
   const managedSessions = new Map<string, ManagedChatSession>();
+  // A creation lookup can outlive an ordinary close, but not a replacement of the same chat.
+  const pendingHeadStarts = new Map<string, { owner: ManagedChatSession; laneId: string }>();
   if (db?.all && laneService.projectId) {
     void sweepAntigravityChatHomes(resolveMachineAdeDir(), laneService.projectId, () => [
       ...managedSessions.keys(),
@@ -19254,10 +19263,6 @@ export function createAgentChatService(args: {
         }));
       }
     }
-  };
-  /** Runs after a turn's `done`: a throw here would fail a turn that has ended. */
-  const saveHeadShaEnd = (managed: ManagedChatSession, sha: string): void => {
-    storageOwed.run(() => sessionService.setHeadShaEnd(managed.session.id, sha));
   };
   /** What the transcript says about each dispatch's turn, for `emitManagedSendFailure`. */
   const turnEnds = createChatTurnEndTrace();
@@ -28008,12 +28013,7 @@ export function createAgentChatService(args: {
   const computeHeadShaBestEffort = async (laneId: string): Promise<string | null> => {
     let cwd: string;
     try {
-      ({ laneWorktreePath: cwd } = resolveLaneLaunchContext({
-        laneService,
-        projectRoot,
-        laneId,
-        purpose: "inspect lane git state",
-      }));
+      cwd = await resolveLaneWorktreeRoot({ laneService, laneId, purpose: "inspect lane git state" });
     } catch (error) {
       logger.warn("agent_chat.head_sha_skipped_invalid_worktree", {
         laneId,
@@ -28148,20 +28148,50 @@ export function createAgentChatService(args: {
   };
 
   const refreshHeadShaStartForManagedExecutionLane = async (managed: ManagedChatSession): Promise<void> => {
-    const headStart = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
-    if (headStart) {
-      sessionService.setHeadShaStart(managed.session.id, headStart);
+    const sessionId = managed.session.id;
+    if (managed.deleted || managedSessions.get(sessionId) !== managed) return;
+    const laneId = resolveManagedExecutionLaneId(managed);
+    const request = { owner: managed, laneId };
+    pendingHeadStarts.set(sessionId, request);
+    const headStart = await computeHeadShaBestEffort(laneId).catch(() => null);
+    if (pendingHeadStarts.get(sessionId) !== request) return;
+    pendingHeadStarts.delete(sessionId);
+    const current = managedSessions.get(sessionId);
+    const { owner } = request;
+    if (headStart && !managed.deleted && !owner.deleted && (current === owner || (!current && owner.closed))
+      && resolveManagedExecutionLaneId(owner) === laneId) {
+      sessionService.setHeadShaStart(sessionId, headStart);
     }
+  };
+
+  const saveHeadShaEnd = async (managed: ManagedChatSession, closing = false): Promise<void> => {
+    // A provider may complete while finishSession is awaiting its final read.
+    if (!closing && (managed.closing || managed.closed || managed.endedNotified)) return;
+    const laneId = resolveManagedExecutionLaneId(managed);
+    const request = Symbol();
+    managed.headEndRequest = request;
+    const sha = await computeHeadShaBestEffort(laneId).catch(() => null);
+    const isCurrent = () => !managed.deleted && managed.headEndRequest === request && resolveManagedExecutionLaneId(managed) === laneId;
+    const sessionId = managed.session.id;
+    if (!sha || !isCurrent() || managedSessions.get(sessionId) !== managed) return;
+    storageOwed.run(() => {
+      // A normal close removes the chat before a queued write retries. A replacement owns its own HEAD.
+      const current = managedSessions.get(sessionId);
+      if (isCurrent() && (!current || current === managed)) sessionService.setHeadShaEnd(sessionId, sha);
+    });
   };
 
   const captureTurnBeforeSha = (managed: ManagedChatSession): void => {
     const laneId = resolveManagedExecutionLaneId(managed);
-    void computeHeadShaBestEffort(laneId).then((sha) => {
-      if (sha) managed.turnBeforeSha = sha;
-    }).catch(() => {});
-    // The dirty tree as of now, so an uncommitted turn is reported by what it
-    // touched rather than by everything the lane already had dirty.
-    managed.turnBeforeTree = captureWorkingTreeFingerprint(managed.laneWorktreePath).catch(() => null);
+    const cwd = managed.laneWorktreePath;
+    managed.turnDiff = {
+      baseline: {
+        laneId,
+        cwd,
+        head: computeHeadShaBestEffort(laneId).catch(() => null),
+        tree: captureWorkingTreeFingerprint(cwd).catch(() => null),
+      },
+    };
   };
 
   /**
@@ -28169,7 +28199,7 @@ export function createAgentChatService(args: {
    * ended. The line lands after `done`, so the cloud busy list counts them
    * (`listBusyFacts`): a stop's chat save waits for it.
    */
-  const turnDiffSummariesInFlight = new Map<string, number>();
+  const turnDiffSummariesInFlight = new Map<string, { count: number; owner: ManagedChatSession }>();
 
   /**
    * `onlyPaths`: the files this turn's agent is known to have written (a
@@ -28177,31 +28207,36 @@ export function createAgentChatService(args: {
    * made during the turn (the person's, another agent's) are not its. Null
    * keeps the whole lane diff.
    */
-  const emitTurnDiffSummaryIfChanged = async (managed: ManagedChatSession, turnId: string, onlyPaths?: ReadonlySet<string> | null): Promise<void> => {
+  const emitTurnDiffSummaryIfChanged = async (
+    managed: ManagedChatSession,
+    turnId: string,
+    onlyPaths?: ReadonlySet<string> | null,
+    beforeRead?: () => Promise<unknown>,
+  ): Promise<void> => {
     const sessionId = managed.session.id;
-    turnDiffSummariesInFlight.set(sessionId, (turnDiffSummariesInFlight.get(sessionId) ?? 0) + 1);
+    const turn = managed.turnDiff;
+    const baseline = turn?.baseline;
+    if (turn) delete turn.baseline;
+    const pending = turnDiffSummariesInFlight.get(sessionId) ?? { count: 0, owner: managed };
+    pending.count++;
+    turnDiffSummariesInFlight.set(sessionId, pending);
     try {
-      await emitTurnDiffSummary(managed, turnId, onlyPaths ?? null);
-    } finally {
-      const left = (turnDiffSummariesInFlight.get(sessionId) ?? 1) - 1;
-      if (left > 0) turnDiffSummariesInFlight.set(sessionId, left);
-      else turnDiffSummariesInFlight.delete(sessionId);
-    }
-  };
+      if (beforeRead) await beforeRead();
+      if (!baseline) return;
+      const { laneId, cwd } = baseline;
+      const isCurrent = () => turnDiffSummariesInFlight.get(sessionId) === pending
+        && !managed.deleted && !pending.owner.deleted
+        && managed.laneWorktreePath === cwd && resolveManagedExecutionLaneId(managed) === laneId
+        && resolveManagedExecutionLaneId(pending.owner) === laneId
+        && (!managedSessions.has(sessionId) || managedSessions.get(sessionId) === pending.owner);
+      if (!isCurrent()) return;
+      const [beforeSha, beforeTree, afterSha] = await Promise.all([
+        baseline.head,
+        baseline.tree,
+        computeHeadShaBestEffort(laneId),
+      ]);
+      if (!beforeSha || !afterSha || !isCurrent()) return;
 
-  const emitTurnDiffSummary = async (managed: ManagedChatSession, turnId: string, onlyPaths: ReadonlySet<string> | null): Promise<void> => {
-    const beforeSha = managed.turnBeforeSha;
-    const beforeTreePromise = managed.turnBeforeTree;
-    managed.turnBeforeSha = null;
-    managed.turnBeforeTree = null;
-    if (!beforeSha) return;
-
-    const laneId = resolveManagedExecutionLaneId(managed);
-    const afterSha = await computeHeadShaBestEffort(laneId).catch(() => null);
-    if (!afterSha) return;
-    const beforeTree = await beforeTreePromise?.catch(() => null) ?? null;
-
-    try {
       // Same rule as the Codex rewind: a `managed` in hand names the directory
       // the session actually runs in, so take it rather than re-resolving from
       // the lane id.
@@ -28212,15 +28247,24 @@ export function createAgentChatService(args: {
       // turn, edit-and-wait-for-review, showed no files-changed row at all.
       // `collectTurnDiffSummary` compares against the working tree in that case.
       const collected = await collectTurnDiffSummary({
-        cwd: managed.laneWorktreePath,
+        cwd,
         beforeSha,
         afterSha,
         beforeTree,
       });
-      const summary = collected && onlyPaths ? turnDiffSummaryForPaths(collected, onlyPaths, managed.laneWorktreePath) : collected;
+      if (!isCurrent()) return;
+      const summary = collected && onlyPaths ? turnDiffSummaryForPaths(collected, onlyPaths, cwd) : collected;
       if (!summary || summary.files.length === 0) return;
 
-      emitChatEvent(managed, {
+      // A hydrated chat may still name the junction or symlink that launch
+      // resolved. Only attach the paths to a chat in the same directory.
+      const ownerPath = pending.owner.laneWorktreePath;
+      if (!pathsEqual(ownerPath, cwd)) {
+        const [root, ownerRoot] = await Promise.all([safeRealpathAsync(cwd), safeRealpathAsync(ownerPath)]);
+        if (!pathsEqual(root, ownerRoot) || !isCurrent()
+          || !(pathsEqual(pending.owner.laneWorktreePath, ownerPath) || pathsEqual(pending.owner.laneWorktreePath, cwd))) return;
+      }
+      emitChatEvent(pending.owner, {
         type: "turn_diff_summary",
         turnId,
         beforeSha,
@@ -28228,14 +28272,22 @@ export function createAgentChatService(args: {
         files: summary.files,
         totalAdditions: summary.totalAdditions,
         totalDeletions: summary.totalDeletions,
-        // What a later file rewind must leave alone. No snapshot means the
-        // start state is unknown, which the rewind treats as unsafe.
-        ...(beforeTree
-          ? { dirtyAtStart: summary.files.map((file) => file.path).filter((filePath) => beforeTree.has(filePath)) }
-          : {}),
+        // Rewind uses transcript order. Keep late paths as evidence for other
+        // chats, but never let this chat restore them as the next turn's work.
+        // Omitting the start state also makes older readers skip the restore.
+        ...(pending.owner.turnDiff !== turn
+          ? { lateForRewind: true as const }
+          : beforeTree
+            ? { dirtyAtStart: summary.files.map((file) => file.path).filter((filePath) => beforeTree.has(filePath)) }
+            : {}),
       });
     } catch {
       // Silently ignore diff computation failures
+    } finally {
+      pending.count--;
+      if (!pending.count && turnDiffSummariesInFlight.get(sessionId) === pending) {
+        turnDiffSummariesInFlight.delete(sessionId);
+      }
     }
   };
 
@@ -36080,6 +36132,7 @@ export function createAgentChatService(args: {
             : !activeTurnId && !managed.turnStartContinuations)
         );
         if (isNewOpening) {
+          if (!managed.turnDiff?.baseline) delete managed.turnDiff;
           if (managed.quietReport && (!msgTurnId || managed.quietReport.turnId !== msgTurnId)) {
             delete managed.quietReport;
           }
@@ -36100,6 +36153,7 @@ export function createAgentChatService(args: {
       }
     } else if (event.type === "status" && !options.historicalReceipt) {
       if (event.turnStatus === "started") {
+        if (!managed.turnDiff?.baseline) delete managed.turnDiff;
         const startedTurnId = event.turnId?.trim();
         if (startedTurnId) {
           if (managed.alertParent && managed.alertParent.turnId !== startedTurnId) {
@@ -41747,6 +41801,10 @@ export function createAgentChatService(args: {
           ...resolveClaudeTurnModelPayload(managed.session, []),
         });
         markSessionIdleWithFreshCache(managed);
+      } else if (!managed.deleted && runtime.activeTurnId && managed.turnDiff?.baseline) {
+        // Closing the query detaches its stream. Claim any remaining diff while
+        // this runtime still owns the turn, before a peer can rewind its edits.
+        void emitTurnDiffSummaryIfChanged(managed, runtime.activeTurnId);
       }
       if (openCodeReason === "model_switch") {
         // The old runtime owns these staged rows. A model switch cannot safely
@@ -42089,10 +42147,7 @@ export function createAgentChatService(args: {
       status
     });
 
-    const endSha = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
-    if (endSha) {
-      saveHeadShaEnd(managed, endSha);
-    }
+    await saveHeadShaEnd(managed, true);
 
     setSessionEnded(managed);
     managed.closed = true;
@@ -42390,8 +42445,6 @@ export function createAgentChatService(args: {
       eventSequence: 0,
       lastActivityTimestamp: Date.now(),
       ...(persisted?.lastActivityAt ? { preservedImportedActivityAt: persisted.lastActivityAt } : {}),
-      turnBeforeSha: null,
-      turnBeforeTree: null,
       claudeBackgroundJobShort: persisted?.claudeBackgroundJobShort ?? null,
       claudeBackgroundResumeSessionId: persisted?.claudeBackgroundResumeSessionId ?? persisted?.sdkSessionId ?? null,
       claudeBackgroundLogText: persisted?.claudeBackgroundLogText ?? "",
@@ -42510,6 +42563,21 @@ export function createAgentChatService(args: {
     const heldAtLoad = hydratePersistedPendingSteers(persisted?.usageLimitHeldSteers, managed);
     if (heldAtLoad.length) managed.usageLimitHeldSteers = heldAtLoad;
     managed.announcedModelKey = sessionModelKey(managed.session);
+    // Reopening is neither a new session nor a new turn. Hand outstanding
+    // reads to the reloaded chat, even if it closes again before they finish.
+    const pendingStart = pendingHeadStarts.get(sessionId);
+    if (pendingStart) {
+      if (pendingStart.laneId === resolveManagedExecutionLaneId(managed) && !pendingStart.owner.deleted) {
+        pendingStart.owner = managed;
+      } else {
+        pendingHeadStarts.delete(sessionId);
+      }
+    }
+    const pendingDiffs = turnDiffSummariesInFlight.get(sessionId);
+    if (pendingDiffs) {
+      if (!pendingDiffs.owner.turnDiff?.baseline) managed.turnDiff = pendingDiffs.owner.turnDiff;
+      pendingDiffs.owner = managed;
+    }
     managedSessions.set(sessionId, managed);
     restoreSavedQueueAtLoad(managed, persisted, transcriptHydration.transcriptEvents);
     if (fastModeClampedOnLoad) persistChatState(managed);
@@ -44487,10 +44555,7 @@ export function createAgentChatService(args: {
       ...(state.queuedTurnCount != null ? { queuedTurnCount: state.queuedTurnCount } : {}),
       ...(terminalReason ? { terminalReason, terminalReasonSource: "sdk" as const } : {}),
     });
-    const endSha = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
-    if (endSha) {
-      saveHeadShaEnd(managed, endSha);
-    }
+    void saveHeadShaEnd(managed).catch(() => {});
     persistChatState(managed);
     maybeClearClaudeCompactionUnavailable(runtime, turnId, status);
     const compactionIssued = await maybeIssueClaudeBoundaryCompaction(managed, runtime, {
@@ -46443,6 +46508,7 @@ export function createAgentChatService(args: {
     // This turn carries the context that a stopped one took and never sent.
     runtime.latestTurn?.returnUnsentContext();
     runtime.latestTurn = thisTurn;
+    const ownsTurn = () => managed.runtime === runtime && runtime.latestTurn === thisTurn;
     /** A Stop ended this turn, and a newer one may run: Claude and the runtime are then that one's. */
     const turnStopped = (): boolean => runtime.interrupted || runtime.latestTurn !== thisTurn;
     /** After each wait before the send: a turn that a Stop ended must not start, reset or reach Claude. */
@@ -48637,6 +48703,8 @@ export function createAgentChatService(args: {
       flushClaudeStructuredActivities(finalStatus);
       // Note: query is NOT closed here — it stays alive for the next turn.
       const runtimeStillCurrent = managed.runtime === runtime;
+      // Claim the baseline before cleanup can yield to a replacement turn.
+      if (ownsTurn()) void emitTurnDiffSummaryIfChanged(managed, turnId);
       runtime.busy = false;
       runtime.activeTurnId = null;
       if (runtimeStillCurrent) {
@@ -48674,7 +48742,6 @@ export function createAgentChatService(args: {
       // once per-task stop exists.
       if (!runtime.interruptEventsEmitted) {
         emitChatEvent(managed, { type: "status", turnStatus: finalStatus, turnId });
-        void emitTurnDiffSummaryIfChanged(managed, turnId);
         const doneUsage = withClaudeTurnRequestUsage(usage, claudeRequestTally, resultContextWindow);
         emitChatEvent(managed, {
           type: "done",
@@ -48700,8 +48767,6 @@ export function createAgentChatService(args: {
             ? { terminalReason: resultTerminalReason, terminalReasonSource: "sdk" as const }
             : {}),
         }, { claudeSignInRetry: args.claudeSignInRetry });
-      } else {
-        void emitTurnDiffSummaryIfChanged(managed, turnId);
       }
 
       // Adopt the SDK-generated session title (once) when the turn settles and
@@ -48709,10 +48774,7 @@ export function createAgentChatService(args: {
       // It reads the row: a throw here would cancel the queue of a turn that ended well.
       if (runtimeStillCurrent) storageOwed.run(() => maybeAdoptClaudeSdkSessionTitle(managed, runtime));
 
-      const endSha = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
-      if (endSha) {
-        saveHeadShaEnd(managed, endSha);
-      }
+      if (ownsTurn()) void saveHeadShaEnd(managed).catch(() => {});
 
       persistChatState(managed);
       if (runtimeStillCurrent) {
@@ -48808,6 +48870,8 @@ export function createAgentChatService(args: {
       clearClaudeTurnTimers();
       runtime.pauseIdleWatchdog = null;
       runtime.resumeIdleWatchdog = null;
+      // Claim the baseline before cleanup can yield to a replacement turn.
+      if (ownsTurn()) void emitTurnDiffSummaryIfChanged(managed, turnId);
       runtime.busy = false;
       runtime.activeTurnId = null;
       const effectiveError = timeoutError ?? error;
@@ -48857,7 +48921,6 @@ export function createAgentChatService(args: {
         );
       }
       const doneModel = buildDoneModelPayload();
-      void emitTurnDiffSummaryIfChanged(managed, turnId);
 
       if (runtime.interrupted) {
         if (managed.runtime === runtime) markSessionIdleWithFreshCache(managed);
@@ -51376,11 +51439,11 @@ export function createAgentChatService(args: {
         }
         // The work landed on the VM and was pushed to the lane branch. Pull it
         // into the lane's mirror so Files, Git and the turn diff show it.
-        void syncCloudLaneMirror({
+        void emitTurnDiffSummaryIfChanged(managed, turnId, null, () => syncCloudLaneMirror({
           worktreePath: managed.laneWorktreePath,
           branch: devinCloudTurn.branch,
           logger,
-        }).finally(() => emitTurnDiffSummaryIfChanged(managed, turnId));
+        }));
       } else {
         void emitTurnDiffSummaryIfChanged(managed, turnId);
       }
@@ -53911,11 +53974,7 @@ export function createAgentChatService(args: {
           served?.modelID || turn.requestedModel.modelID,
         ),
       });
-      void computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed))
-        .then((endSha) => {
-          if (endSha) saveHeadShaEnd(managed, endSha);
-        })
-        .catch(() => {});
+      void saveHeadShaEnd(managed).catch(() => {});
       persistChatState(managed);
       turn.settle();
       return;
@@ -61199,10 +61258,7 @@ export function createAgentChatService(args: {
       ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
       ...(usage ? { usage } : {}),
     });
-    const endSha = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
-    if (endSha) {
-      saveHeadShaEnd(managed, endSha);
-    }
+    await saveHeadShaEnd(managed);
     persistChatState(managed);
     settleCodexTurnSideEffects(managed, runtime, turnId, status);
     if (runtime.pendingSteers.length && managed.runtime === runtime) {
@@ -61853,10 +61909,7 @@ export function createAgentChatService(args: {
         account: turnUsageAccounts.codex(managed, runtime.authMode, runtime.accountPlanType),
       });
 
-      const endSha = await computeHeadShaBestEffort(resolveManagedExecutionLaneId(managed)).catch(() => null);
-      if (endSha) {
-        saveHeadShaEnd(managed, endSha);
-      }
+      await saveHeadShaEnd(managed);
 
       persistChatState(managed);
       settleCodexTurnSideEffects(managed, runtime, turnId, status);
@@ -67593,8 +67646,6 @@ export function createAgentChatService(args: {
       activeBashControllers: new Set(),
       eventSequence: 0,
       lastActivityTimestamp: Date.now(),
-      turnBeforeSha: null,
-      turnBeforeTree: null,
       claudeBackgroundJobShort: null,
       claudeBackgroundResumeSessionId: null,
       claudeBackgroundLogText: "",
@@ -73617,8 +73668,6 @@ export function createAgentChatService(args: {
       ...(typeof preservedImportedActivityAt === "string" && preservedImportedActivityAt.trim().length
         ? { preservedImportedActivityAt: preservedImportedActivityAt.trim() }
         : {}),
-      turnBeforeSha: null,
-      turnBeforeTree: null,
       claudeBackgroundJobShort: null,
       claudeBackgroundResumeSessionId: null,
       claudeBackgroundLogText: "",
@@ -73662,6 +73711,8 @@ export function createAgentChatService(args: {
     if (direct && !directLaunches.get(managed)?.pending) directLaunches.set(managed, { presetId: trimmedPresetId });
     managed.announcedModelKey = sessionModelKey(managed.session);
     if (confirmedConnection.connectionKeyVersion) managed.openingKeyVersion = confirmedConnection.connectionKeyVersion;
+    pendingHeadStarts.delete(sessionId);
+    turnDiffSummariesInFlight.delete(sessionId);
     managedSessions.set(sessionId, managed);
     if (managed.runtime?.kind === "claude" && managed.runtime.warmQuery) {
       // The warmup finished while it was a draft, so its notice was held.
@@ -73683,11 +73734,7 @@ export function createAgentChatService(args: {
     // the first user message) on a git subprocess that can take seconds on a
     // remote or busy worktree. The first turn captures its own before-SHA when
     // it starts; this session-level baseline can land independently.
-    void computeHeadShaBestEffort(laneId)
-      .then((headStart) => {
-        if (headStart) sessionService.setHeadShaStart(sessionId, headStart);
-      })
-      .catch(() => {});
+    void refreshHeadShaStartForManagedExecutionLane(managed).catch(() => {});
 
     if (effectiveProvider === "claude" && !deferProviderWarmup) {
       ensureClaudeSessionRuntime(managed);
@@ -93605,50 +93652,62 @@ export function createAgentChatService(args: {
       stopRunning: !stopModeStopsBackground(mode),
     });
     const interruptedTurnId = runtime.activeTurnId;
-    if (runtime.busy && interruptedTurnId) {
-      runtime.interruptEventsEmitted = true;
-      runtime.busy = false;
-      runtime.activeTurnId = null;
-      emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId: interruptedTurnId });
-      emitChatEvent(managed, {
-        type: "done",
-        turnId: interruptedTurnId,
-        status: "interrupted",
-      });
-    }
-    cancelClaudeWarmup(managed, runtime, "interrupt");
-    settleClaudeInitialInputDispatch(runtime, markExpected(new Error("Claude turn was interrupted before its input was dispatched."), "user"));
-    if (stopModeStopsBackground(mode)) {
-      await stopActiveClaudeSubagents(managed, runtime, interruptedTurnId ?? undefined, "Interrupted by user");
-    }
-    if (!internalOptions.requireClaudeProviderInterrupt) {
-      try {
-        if (claudeControl.interrupt || claudeControl.interruptWithOptions) {
-          interruptResponse = await requestClaudeInterrupt();
-          emitClaudeInterruptReceipt(managed, runtime, interruptResponse, mode);
+    // Reserve the baseline now, but sample the tree only once the interrupt
+    // and any query reset have settled. A write may finish during Stop.
+    let releaseDiff!: () => void;
+    const stopped = new Promise<void>((resolve) => { releaseDiff = resolve; });
+    let providerCancelledUuids: string[];
+    try {
+      if (runtime.busy && interruptedTurnId) {
+        runtime.interruptEventsEmitted = true;
+        runtime.busy = false;
+        runtime.activeTurnId = null;
+        emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId: interruptedTurnId });
+        if (managed.runtime === runtime) {
+          void emitTurnDiffSummaryIfChanged(managed, interruptedTurnId, null, () => stopped);
         }
-      } catch (error) {
-        logger.warn("agent_chat.claude_interrupt_failed", {
-          sessionId,
-          error: error instanceof Error ? error.message : String(error),
+        emitChatEvent(managed, {
+          type: "done",
+          turnId: interruptedTurnId,
+          status: "interrupted",
         });
       }
-    }
-    const normalizedInterrupt = normalizeClaudeInterruptReceipt(interruptResponse);
-    const preserveQueryForQueuedMessages = normalizedInterrupt.stillQueuedUuids.length > 0;
-    // Claude runs these next: the Stop did not end them.
-    for (const messageId of normalizedInterrupt.stillQueuedUuids) {
-      if (runtime.stoppedMessageIds.delete(messageId)) runtime.openMessageIds.add(messageId);
-    }
-    const providerCancelledUuids = normalizedInterrupt.cancelledUuids;
-    // Resetting the query reaps the Claude process and orphans every still-open
-    // task. That is correct for background-killing Stop; it is the opposite of
-    // `perTaskStopAffordance` for Turn-only / Turn+queue.
-    if (!preserveQueryForQueuedMessages && stopModeStopsBackground(mode)) {
-      // Invalidate the idle reader and any already-issued `next()` promise as
-      // part of the same reset. Clearing only query/inputPump lets that stale
-      // promise consume the next turn after an interrupt.
-      await resetClaudeQuerySession(managed, runtime, "interrupt");
+      cancelClaudeWarmup(managed, runtime, "interrupt");
+      settleClaudeInitialInputDispatch(runtime, markExpected(new Error("Claude turn was interrupted before its input was dispatched."), "user"));
+      if (stopModeStopsBackground(mode)) {
+        await stopActiveClaudeSubagents(managed, runtime, interruptedTurnId ?? undefined, "Interrupted by user");
+      }
+      if (!internalOptions.requireClaudeProviderInterrupt) {
+        try {
+          if (claudeControl.interrupt || claudeControl.interruptWithOptions) {
+            interruptResponse = await requestClaudeInterrupt();
+            emitClaudeInterruptReceipt(managed, runtime, interruptResponse, mode);
+          }
+        } catch (error) {
+          logger.warn("agent_chat.claude_interrupt_failed", {
+            sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+      const normalizedInterrupt = normalizeClaudeInterruptReceipt(interruptResponse);
+      const preserveQueryForQueuedMessages = normalizedInterrupt.stillQueuedUuids.length > 0;
+      // Claude runs these next: the Stop did not end them.
+      for (const messageId of normalizedInterrupt.stillQueuedUuids) {
+        if (runtime.stoppedMessageIds.delete(messageId)) runtime.openMessageIds.add(messageId);
+      }
+      providerCancelledUuids = normalizedInterrupt.cancelledUuids;
+      // Resetting the query reaps the Claude process and orphans every still-open
+      // task. That is correct for background-killing Stop; it is the opposite of
+      // `perTaskStopAffordance` for Turn-only / Turn+queue.
+      if (!preserveQueryForQueuedMessages && stopModeStopsBackground(mode)) {
+        // Invalidate the idle reader and any already-issued `next()` promise as
+        // part of the same reset. Clearing only query/inputPump lets that stale
+        // promise consume the next turn after an interrupt.
+        await resetClaudeQuerySession(managed, runtime, "interrupt");
+      }
+    } finally {
+      releaseDiff();
     }
     if (stopModeClearsQueue(mode)) {
       const localQueuedCount = localQueuedForRecovery.length;
@@ -104785,6 +104844,8 @@ export function createAgentChatService(args: {
     // persistence (auto-title, summary, chat state writes) bails instead of
     // recreating files. We do NOT set endedNotified here — dispose() still
     // needs to run finishSession so sessionService.end fires.
+    pendingHeadStarts.delete(trimmedSessionId);
+    turnDiffSummariesInFlight.delete(trimmedSessionId);
     if (tombstoned) {
       // Its last progress, for a kept copy: a deleted chat saves nothing more.
       progressSaves.flush(tombstoned);
@@ -110539,7 +110600,9 @@ export function createAgentChatService(args: {
       messageId,
       peers: () => listWorktreePeerChats(managed).map((peer) => ({
         title: peer.title,
-        active: peer.active,
+        // The synchronous reader below cannot see a pending or buffered summary.
+        active: peer.active || turnDiffSummariesInFlight.has(peer.id)
+          || !transcriptWritesSettled(path.join(chatTranscriptsDir, `${peer.id}.jsonl`)),
         envelopes: () => readFullTranscriptEnvelopesForSessionId(peer.id),
       })),
     });
