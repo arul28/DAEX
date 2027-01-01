@@ -1160,9 +1160,13 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
   const ruleId = decodedSegment(segments[0] ?? "");
   const userId = decodedSegment(segments[2] ?? "");
   const hookId = request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.hookId)?.trim() ?? "";
-  const timestamp = Number(request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.timestamp) ?? NaN);
+  const rawTimestamp = request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.timestamp)?.trim() ?? "";
+  const timestamp = rawTimestamp ? Number(rawTimestamp) : NaN;
   const signature = request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.signature)?.trim().toLowerCase() ?? "";
   if (!ruleId || !RULE_ID.test(ruleId) || !userId || userId.length > 200 || !HOOK_ID.test(hookId) || !/^[0-9a-f]{64}$/.test(signature) || !Number.isFinite(timestamp)) return refused();
+  const { now } = deps;
+  // Reject stale timestamps before buffering up to 2 MB or querying D1.
+  if (Math.abs(now - timestamp) > HOOK_MAX_SKEW_MS) return fail("stale_signature", "This delivery's signature is too old. Send it again.", 401);
   const read = await readBoundedBody(request, 2_000_000);
   if (!read.ok) return fail("payload_too_large", "That delivery is too large.", 413);
   const text = read.text;
@@ -1177,8 +1181,6 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
     logCloud("cloud.automation_delivery_refused", { ruleId });
     return refused();
   }
-  const { now } = deps;
-  if (Math.abs(now - timestamp) > HOOK_MAX_SKEW_MS) return fail("stale_signature", "This delivery's signature is too old. Send it again.", 401);
   if (await isCloudBlocked(env, rule.user_id)) return fail("gone", "This webhook doesn't run on DAEX Cloud any more.", 410);
   let delivery: Record<string, unknown>;
   try {

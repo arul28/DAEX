@@ -95,6 +95,7 @@ async function verifyActivePostHogSurvey(
     const response = await fetch(`${host}/api/surveys/?token=${encodeURIComponent(token)}`, {
       method: "GET",
       headers: { accept: "application/json" },
+      redirect: "manual",
       signal: controller.signal,
     });
     if (!response.ok) return "unavailable";

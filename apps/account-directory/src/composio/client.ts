@@ -61,6 +61,7 @@ async function composioFetch(
         ...(init.headers ?? {}),
       },
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      redirect: "manual",
       signal: init.signal ?? controller.signal,
     });
   } finally {
@@ -469,6 +470,10 @@ export async function callComposioMcp(
     timeoutMs: 40_000,
     signal: discoverySignal,
   });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => {});
+    return { status: 502, payload: { error: "upstream_redirect" } };
+  }
   const text = await response.text();
   if (!response.ok) {
     return { status: response.status, payload: text };
