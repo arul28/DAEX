@@ -43,7 +43,7 @@ enum CloudRefusalCode {
     // A cancel that went through while its computer's delete waits: the
     // server deletes it later (`CLOUD_LAUNCH_DELETE_OWED`).
     "computer_delete_owed",
-    "mac_unsupported", "mac_busy", "computer_unavailable",
+    "mac_unsupported", "mac_busy", "computer_unavailable", "cloud_wake_thrash_guard",
   ]
 
   /// A delete that waited on the computer's saved work (`onlyIfRestedAt`)
@@ -1441,8 +1441,11 @@ struct CloudServerClient {
 
   /// Wakes (or starts) a computer. Answers its status: `running` once up (or `updating` when updating on wake).
   @discardableResult
-  func start(instanceId: String) async throws -> String {
-    status(of: try await send("POST", "cloud/instances/\(segment(instanceId))/start", body: Data("{}".utf8), timeout: 180), or: "running")
+  func start(instanceId: String, wakeReason: String? = nil) async throws -> String {
+    var payload: [String: String] = ["clientSurface": "ios"]
+    if let wakeReason, !wakeReason.isEmpty { payload["wakeReason"] = wakeReason }
+    let body = try JSONSerialization.data(withJSONObject: payload)
+    return status(of: try await send("POST", "cloud/instances/\(segment(instanceId))/start", body: body, timeout: 180), or: "running")
   }
 
   /// A person's update (`POST /cloud/instances/:id/update`): the computer

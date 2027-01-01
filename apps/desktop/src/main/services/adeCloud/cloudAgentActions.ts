@@ -1324,9 +1324,17 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         }, beforeWake);
       }
       // An outside agent's wake says so, and the server refuses it on the free plan.
+      // A verified interactive terminal caller (`viaCli`) is a person running `daex cloud wake`.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
+      const viaCli = approval.by === "agent" && !viaAdeMcp && !approval.automation && !approval.chatSessionId && approval.viaCli === true;
       beforeWake();
-      return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) }, beforeWake);
+      return await runAction(box, {
+        instanceId: box.instanceId,
+        action: "wake",
+        ...(viaAdeMcp ? { origin: "mcp" as const } : {}),
+        ...(approval.by === "agent" ? { who: "agent" } : {}),
+        ...(viaCli ? { viaCli: true } : {}),
+      }, beforeWake);
     }),
 
     /**

@@ -367,4 +367,12 @@ export type CloudProvider = {
 export type CloudWakeAdProof = { chatId: string; messageId: string };
 
 /** How a start is asked (`CloudProvider.startInstance`). */
-export type CloudStartOptions = { origin?: "mcp"; adProof?: CloudWakeAdProof; cause?: "machine_call"; beforeSend?: () => void };
+export type CloudStartOptions = {
+  origin?: "mcp";
+  adProof?: CloudWakeAdProof;
+  cause?: "machine_call";
+  wakeReason?: string;
+  wakeAction?: string;
+  clientSurface?: "desktop" | "web" | "cli";
+  beforeSend?: () => void;
+};

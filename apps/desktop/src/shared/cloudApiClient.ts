@@ -710,8 +710,19 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     backup: (instanceId: string) =>
       request<{ id?: string | null; created?: number | null; sizeBytes?: number | null }>("POST", `${instancePath(instanceId)}/backups`, { body: {}, timeoutMs: BACKUP_TIMEOUT_MS }),
     /** Every wake is use: it bills hours, and none is allowed at 0 hours. `origin: "mcp"`: an outside agent asked (refused on the free plan). */
-    wake: (instanceId: string, origin?: "mcp") =>
-      request<{ status: string }>("POST", `${instancePath(instanceId)}/start`, { body: origin ? { origin } : {}, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
+    wake: (
+      instanceId: string,
+      originOrOptions?: "mcp" | { origin?: "mcp"; wakeReason?: string; wakeAction?: string; clientSurface?: "desktop" | "web" | "cli" },
+    ) => {
+      const opts = typeof originOrOptions === "string" ? { origin: originOrOptions } : (originOrOptions ?? {});
+      const body = {
+        ...(opts.origin ? { origin: opts.origin } : {}),
+        ...(opts.wakeReason ? { wakeReason: opts.wakeReason } : {}),
+        ...(opts.wakeAction ? { wakeAction: opts.wakeAction } : {}),
+        ...(opts.clientSurface ? { clientSurface: opts.clientSurface } : {}),
+      };
+      return request<{ status: string }>("POST", `${instancePath(instanceId)}/start`, { body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
+    },
     /** One step of signing a computer that lost its DAEX sign-in in again: ask again until `done` (`signInCloudComputer`). */
     signInComputer: (instanceId: string, ask: CloudSignInAsk) =>
       request<CloudComputerSignInAnswer>("POST", `${instancePath(instanceId)}/sign-in`, { body: ask, timeoutMs: LIFECYCLE_TIMEOUT_MS }),

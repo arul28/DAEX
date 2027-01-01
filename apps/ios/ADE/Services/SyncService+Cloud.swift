@@ -2079,7 +2079,7 @@ extension SyncService {
       let startsUntil = Date().addingTimeInterval(justSlept ? 15 : 0)
       while true {
         do {
-          try await client.start(instanceId: box.id)
+          try await client.start(instanceId: box.id, wakeReason: reason.rawValue)
           break
         } catch let startFailure as CloudServerClient.Failure {
           // Reconcile lost/timed-out wake answers (e.g. a slow wake-update) against the computer's live state.

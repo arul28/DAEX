@@ -575,6 +575,9 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       const body = {
         ...(options?.origin === "mcp" ? { origin: "mcp" } : options?.adProof ? { adProof: options.adProof } : {}),
         ...(options?.cause ? { cause: options.cause } : {}),
+        ...(options?.wakeReason ? { wakeReason: options.wakeReason } : {}),
+        ...(options?.wakeAction ? { wakeAction: options.wakeAction } : {}),
+        ...(options?.clientSurface ? { clientSurface: options.clientSurface } : {}),
       };
       return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS, beforeSend: options?.beforeSend }), "running");
     },

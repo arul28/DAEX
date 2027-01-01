@@ -743,6 +743,8 @@ export function registerCloudIpc(args: {
       beforeWake,
       logger,
       reason: use.reason,
+      ...(use.action ? { action: use.action } : {}),
+      clientSurface: "desktop",
       adProof: use.adProof ?? null,
       ...(use.cause ? { cause: use.cause } : {}),
       ...(use.onStarting ? { onStarting: use.onStarting } : {}),
@@ -1210,7 +1212,7 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!client) return { state: "not_cloud" };
-    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_command", notConnected: true, beforeWake });
+    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_button", clientSurface: "desktop", notConnected: true, beforeWake });
     if (result.state === "woken") sendToAllWindows(IPC.cloudStatusChanged);
     return result.state === "refused" ? { state: "refused", message: result.message } : { state: result.state };
   });

@@ -75,6 +75,13 @@ describe("createCloudActivityReporter resources telemetry", () => {
     await flush();
     expect(sent).toHaveLength(2);
     expect(sent[1]?.openTerminals).toBe(2);
+
+    // 10 minutes later with unchanged state, an unconditional liveness heartbeat refreshes `reportedAt`.
+    clock += 10 * 60_000;
+    reporter.noteIdle({ busy: true, idleSince: null, sleepsAt: null, awakeSince });
+    await flush();
+    expect(sent).toHaveLength(3);
+    expect(sent[2]?.reportedAt).toBe(clock);
   });
 
   it("rate-limits quantized CPU/RAM updates on Cloud Mac and uses darwin memorystatus level when available", async () => {

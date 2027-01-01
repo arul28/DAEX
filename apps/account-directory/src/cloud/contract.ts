@@ -1010,6 +1010,13 @@ export type CloudComputerActivityReport = {
   idleSince: number | null;
   sleepsAt: number | null;
   runningAgents: number;
+  /**
+   * True when the brain sees genuine work running (agents, active shell command
+   * producing output, dev server, git/setup/backup), as opposed to idle or
+   * passive holds (`in_use`, `schedule`, `waiting_on_person`, `unknown`).
+   * An older brain leaves it out.
+   */
+  activeWork?: boolean;
   reportedAt: number;
   /**
    * Pricing v3: the kinds of full-price work running on the computer now
@@ -2829,6 +2836,8 @@ export const CLOUD_REFUSAL_CODES = {
   mac_unsupported: 409,
   /** No DAEX Cloud Mac can start right now (the provider's line is full, or it refused). Try again later. */
   mac_busy: 503,
+  /** Repeated automatic wakes with zero active work between idle sleeps; explicit user Start or message bypasses. */
+  cloud_wake_thrash_guard: 429,
   /**
    * The computer exists but DAEX can't wake or use it now (a kind of computer
    * the account can no longer use). Its lane, work and chats are kept; nothing
