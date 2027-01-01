@@ -5,11 +5,14 @@ import {
   createService,
   fs,
   installClaudeResponseFixture,
+  installRealTranscriptParser,
   mapPermissionToCodex,
   path,
   readPersistedChatState,
   tmpRoot,
   waitFor,
+  writePersistedChatState,
+  writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
 import { expect, it, test, vi } from "vitest";
 import * as harnessLaunch from "./harnessPresetLaunch";
@@ -369,5 +372,105 @@ it("replays the existing Claude conversation when Cloud recovery moves from an a
     launch.mockRestore();
     vi.unstubAllEnvs();
     service.forceDisposeAll();
+  }
+});
+
+it("allows connection and account switches on a resting chat after a clean stop while still refusing disposed, archived, and awaiting-input chats", async () => {
+  const home = fs.mkdtempSync(path.join(tmpRoot, "resting-connection-switch-"));
+  const codexHome = path.join(home, "codex-default");
+  const claudeHome = path.join(home, "claude-default");
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.mkdirSync(claudeHome, { recursive: true });
+  const claims = Buffer.from(JSON.stringify({ email: "default@example.com" })).toString("base64url");
+  fs.writeFileSync(path.join(codexHome, "auth.json"), JSON.stringify({ tokens: { id_token: `h.${claims}.s` } }));
+  fs.writeFileSync(path.join(claudeHome, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "claude@example.com" } }));
+  vi.stubEnv("ADE_HOME", home);
+  vi.stubEnv("CODEX_HOME", codexHome);
+  vi.stubEnv("CLAUDE_CONFIG_DIR", claudeHome);
+  const accounts = await import("../../../../../ade-cli/src/services/providerInstances/providerInstanceStore");
+  accounts.resetSharedProviderInstanceStoresForTests();
+  const brain = { pid: 41_234, startedAt: "2026-12-31T20:00:00.000Z", isProcessIdentityLive: () => true };
+  const first = createService({ processRegistry: brain });
+  const { sessionService, laneService } = first;
+  const store = accounts.getMachineProviderInstanceStore();
+  const secondary = store.create({ provider: "codex", label: "Work" }).instance;
+  fs.mkdirSync(secondary.configHome, { recursive: true });
+  const workClaims = Buffer.from(JSON.stringify({ email: "work@example.com" })).toString("base64url");
+  fs.writeFileSync(path.join(secondary.configHome, "auth.json"), JSON.stringify({ tokens: { id_token: `h.${workClaims}.s` } }));
+  await store.refreshAccounts("codex");
+  await store.refreshAccounts("claude");
+  let restarted: ReturnType<typeof createService>["service"] | null = null;
+  try {
+    const resting = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+    const disposed = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+    const disposedAfterRestart = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+    const archived = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+    const awaiting = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
+    await first.service.dispose({ sessionId: disposed.id });
+    await first.service.archiveSession({ sessionId: archived.id });
+    // Clean brain stop marks resting chats `completed` in SQLite.
+    first.service.forceDisposeAll();
+    expect(sessionService.get(resting.id)?.status).toBe("completed");
+    expect(sessionService.get(disposed.id)?.status).toBe("disposed");
+    expect(sessionService.get(disposedAfterRestart.id)?.status).toBe("completed");
+    installRealTranscriptParser();
+    writeTestTranscriptEnvelopes(awaiting.id, [{
+      sessionId: awaiting.id,
+      timestamp: new Date().toISOString(),
+      event: {
+        type: "approval_request",
+        itemId: "item-awaiting",
+        kind: "tool_call",
+        description: "Pick one",
+        requestKind: "question",
+      },
+    }]);
+    writePersistedChatState(awaiting.id, { ...readPersistedChatState(awaiting.id), awaitingInput: true });
+
+    restarted = createService({ sessionService, laneService }).service;
+    // Disposing a resting chat after restart must transition its row to `disposed` and evict it.
+    await restarted.dispose({ sessionId: disposedAfterRestart.id });
+    expect(sessionService.get(disposedAfterRestart.id)?.status).toBe("disposed");
+
+    const toAntigravity = await restarted.updateSession({
+      sessionId: resting.id,
+      modelId: "antigravity/gemini-4-neon",
+      connection: { id: "account:google" },
+    });
+    expect(toAntigravity).toMatchObject({ provider: "antigravity", modelId: "antigravity/gemini-4-neon", antigravityGoogle: true });
+    expect((await restarted.getSessionSummary(resting.id))?.antigravityGoogle).toBe(true);
+
+    // Switching to Claude on a still-resting chat must not spawn an unreapable prewarmed runtime.
+    const claudeCallsBefore = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.length;
+    const toClaude = await restarted.updateSession({
+      sessionId: resting.id,
+      modelId: "anthropic/claude-sonnet-5",
+      connection: { id: "account:claude" },
+    });
+    expect(toClaude).toMatchObject({ provider: "claude", modelId: "anthropic/claude-sonnet-5", instanceId: "claude" });
+    expect(vi.mocked(claudeSdkCreateSessionCompat).mock.calls.length).toBe(claudeCallsBefore);
+
+    // Switching back to Codex and switching accounts on the resting chat both succeed.
+    const backToCodex = await restarted.updateSession({
+      sessionId: resting.id,
+      modelId: "openai/gpt-5.4",
+      connection: { id: "account:codex" },
+    });
+    expect(backToCodex).toMatchObject({ provider: "codex", modelId: "openai/gpt-5.4", instanceId: "codex" });
+    await expect(restarted.switchAccount({ sessionId: resting.id, instanceId: secondary.id }))
+      .resolves.toEqual({ ok: true, instanceId: secondary.id });
+
+    // Explicitly disposed (before or after restart), archived, and awaiting-input chats remain refused.
+    for (const blockedId of [disposed.id, disposedAfterRestart.id, archived.id, awaiting.id]) {
+      await expect(restarted.updateSession({
+        sessionId: blockedId,
+        modelId: "antigravity/gemini-4-neon",
+        connection: { id: "account:google" },
+      })).rejects.toThrow(/Choose one connection and model for an idle chat/);
+    }
+  } finally {
+    restarted?.forceDisposeAll();
+    accounts.resetSharedProviderInstanceStoresForTests();
+    vi.unstubAllEnvs();
   }
 });

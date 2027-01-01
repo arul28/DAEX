@@ -228,53 +228,108 @@ export function sessionRunsOnConnection(
   return !session.presetId?.trim() && isProviderInstanceProvider(session.provider) && id === `account:${session.provider}`;
 }
 
+function connectionAppliedMatches(
+  update: Pick<AgentChatUpdateSessionArgs, "connection" | "presetId" | "modelId" | "openCodeSelection" | "connectionKeyVersion" | "cloudApiKey" | "cloudKeyVersion">,
+  applied: (SessionPayer & Pick<AgentChatSession, "antigravityGoogle">) | null | undefined,
+  target?: string,
+): boolean {
+  const route = decodeConnectionRoute(update.presetId);
+  const choice = update.connection;
+  const openCode = openCodeConnectionModel(update.modelId);
+  const model = route?.model ?? update.modelId;
+  const provider = route?.harness ?? update.cloudApiKey ?? target;
+  if (update.openCodeSelection !== undefined) {
+    const expected = parseOpenCodeSelection(update.openCodeSelection);
+    const current = applied && chatConnection(applied, []);
+    return Boolean(expected && update.modelId && !choice && update.presetId == null && update.cloudApiKey === undefined
+      && update.cloudKeyVersion === undefined && (!target || target === "opencode")
+      && update.connectionKeyVersion === expected.keyVersion && applied?.openCodeSelection
+      && applied.provider === "opencode" && applied.modelId === update.modelId && !applied.presetId && !applied.antigravityGoogle
+      && current && current.source === expected.source && current.id === expected.id && current.keyVersion === expected.keyVersion);
+  }
+  if (!choice && !isConnectionRoute(update.presetId) && !update.cloudApiKey && !openCode
+    && update.connectionKeyVersion === undefined) return true;
+  if (!applied || applied.openCodeSelection !== undefined || (provider && applied.provider !== provider) || (model && applied.modelId !== model)) return false;
+  // Never infer a successful switch from the machine's default login. Older
+  // hosts can echo the new model while ignoring a connection they don't know.
+  if (choice) {
+    const current = chatConnection(applied, []);
+    return Boolean(current && current.id === choice.id && current.keyVersion === choice.keyVersion
+      && !(choice.id.startsWith("key:") && (!choice.keyVersion || applied.instanceId))
+      && !(choice.id === "account:google" && applied.antigravityGoogle !== true)
+      && !(choice.id !== "account:google" && applied.antigravityGoogle)
+      && !((choice.id === "account:google" || choice.id === "account:github") && applied.instanceId)
+      && !(choice.id.startsWith("account:") && (applied.credentialId || applied.connectionKeyVersion)));
+  }
+  if (isConnectionRoute(update.presetId)) {
+    return Boolean(route && applied.presetId === update.presetId && !applied.credentialId && !applied.instanceId
+      && !applied.connectionKeyVersion && !applied.openCodeSelection && !applied.antigravityGoogle);
+  }
+  if (update.cloudApiKey) {
+    return Boolean(update.cloudKeyVersion && applied.credentialId === "default" && !applied.presetId && !applied.instanceId
+      && applied.connectionKeyVersion === update.cloudKeyVersion);
+  }
+  const current = chatConnection(applied, []);
+  return Boolean(openCode && applied.provider === "opencode" && current && current.id === `api:${openCode.connectionId}`
+    && !applied.credentialId && !applied.instanceId && !applied.antigravityGoogle && !applied.presetId && current.keyVersion
+    && (update.connectionKeyVersion === undefined || current.keyVersion === update.connectionKeyVersion));
+}
+
 /** Stops a send when the host did not move the chat to the exact choice. */
 export function assertConnectionApplied(
   update: Pick<AgentChatUpdateSessionArgs, "connection" | "presetId" | "modelId" | "openCodeSelection" | "connectionKeyVersion" | "cloudApiKey" | "cloudKeyVersion">,
   applied: (SessionPayer & Pick<AgentChatSession, "antigravityGoogle">) | null | undefined,
   target?: string,
 ): void {
-  const route = decodeConnectionRoute(update.presetId);
-  const choice = update.connection;
-  const openCode = openCodeConnectionModel(update.modelId);
-  const model = route?.model ?? update.modelId;
-  const provider = route?.harness ?? update.cloudApiKey ?? target;
-  const unconfirmed = () => new Error(`This computer couldn’t confirm the account or key you chose. Your message is not sent. Update ${BRAND.NAME} there, or choose another one.`);
-  if (update.openCodeSelection !== undefined) {
-    const expected = parseOpenCodeSelection(update.openCodeSelection);
-    const current = applied && chatConnection(applied, []);
-    if (!expected || !update.modelId || choice || update.presetId != null || update.cloudApiKey !== undefined
-      || update.cloudKeyVersion !== undefined || (target && target !== "opencode")
-      || update.connectionKeyVersion !== expected.keyVersion || !applied?.openCodeSelection
-      || applied.provider !== "opencode" || applied.modelId !== update.modelId || applied.presetId || applied.antigravityGoogle
-      || !current || current.source !== expected.source || current.id !== expected.id || current.keyVersion !== expected.keyVersion) throw unconfirmed();
-    return;
+  if (!connectionAppliedMatches(update, applied, target)) {
+    throw new Error(`This computer couldn’t confirm the account or key you chose. Your message is not sent. Update ${BRAND.NAME} there, or choose another one.`);
   }
-  if (!choice && !isConnectionRoute(update.presetId) && !update.cloudApiKey && !openCode
-    && update.connectionKeyVersion === undefined) return;
-  if (!applied || applied.openCodeSelection !== undefined || (provider && applied.provider !== provider) || (model && applied.modelId !== model)) throw unconfirmed();
-  // Never infer a successful switch from the machine's default login. Older
-  // hosts can echo the new model while ignoring a connection they don't know.
-  if (choice) {
-    const current = chatConnection(applied, []);
-    if (!current || current.id !== choice.id || current.keyVersion !== choice.keyVersion
-      || (choice.id.startsWith("key:") && (!choice.keyVersion || applied.instanceId))
-      || (choice.id === "account:google" && applied.antigravityGoogle !== true)
-      || (choice.id !== "account:google" && applied.antigravityGoogle)
-      || ((choice.id === "account:google" || choice.id === "account:github") && applied.instanceId)
-      || (choice.id.startsWith("account:") && (applied.credentialId || applied.connectionKeyVersion))) throw unconfirmed();
-  } else if (isConnectionRoute(update.presetId)) {
-    if (!route || applied.presetId !== update.presetId || applied.credentialId || applied.instanceId
-      || applied.connectionKeyVersion || applied.openCodeSelection || applied.antigravityGoogle) throw unconfirmed();
-  } else if (update.cloudApiKey) {
-    if (!update.cloudKeyVersion || applied.credentialId !== "default" || applied.presetId || applied.instanceId
-      || applied.connectionKeyVersion !== update.cloudKeyVersion) throw unconfirmed();
-  } else {
-    const current = chatConnection(applied, []);
-    if (!openCode || applied.provider !== "opencode" || !current || current.id !== `api:${openCode.connectionId}`
-      || applied.credentialId || applied.instanceId || applied.antigravityGoogle || applied.presetId || !current.keyVersion
-      || (update.connectionKeyVersion !== undefined && current.keyVersion !== update.connectionKeyVersion)) throw unconfirmed();
+}
+
+/**
+ * Whether an open chat is already running on the exact model, preset and
+ * connection a user just picked back in the model picker — so returning to
+ * the chat's current route clears any pending switch instead of sending a
+ * redundant payer-change `updateSession`.
+ */
+export function sessionMatchesConnectionPick(
+  session: (SessionPayer & Pick<AgentChatSession, "antigravityGoogle" | "githubUserId" | "openCodeRecovery">) | null | undefined,
+  pick: {
+    modelId: string;
+    presetId?: string | null;
+    connection?: LaunchConnection;
+    cloudApiKey?: "claude" | "codex";
+    cloudKeyVersion?: string;
+  },
+): boolean {
+  if (!session || !pick.modelId) return false;
+  if (session.openCodeRecovery?.state === "reconnect" || session.openCodeRecovery?.state === "fork") return false;
+  const presetId = pick.presetId ?? null;
+  if ((session.presetId ?? null) !== presetId) return false;
+  if (session.modelId !== pick.modelId) return false;
+  const { connection } = pick;
+  if (!connection && !pick.cloudApiKey && !isConnectionRoute(presetId) && !openCodeConnectionModel(pick.modelId)) {
+    return !session.credentialId && session.openCodeSelection === undefined;
   }
+  if (connection?.id === "account:github" && session.githubUserId == null) return false;
+  const openCode = connection?.harness === "opencode" ? openCodePayerFields(connection, pick.modelId) : null;
+  if (connection?.harness === "opencode" && !openCode) return false;
+  const nativeSwitch = connection && !openCode && !connection.id.startsWith("api:")
+    ? { id: connection.id, ...(connection.keyVersion ? { keyVersion: connection.keyVersion } : {}) }
+    : undefined;
+  return connectionAppliedMatches(
+    {
+      modelId: pick.modelId,
+      ...(presetId != null ? { presetId } : {}),
+      ...(nativeSwitch ? { connection: nativeSwitch } : {}),
+      ...openCode,
+      ...(!nativeSwitch && pick.cloudApiKey
+        ? { cloudApiKey: pick.cloudApiKey, cloudKeyVersion: pick.cloudKeyVersion }
+        : {}),
+    },
+    session,
+    connection?.harness,
+  );
 }
 
 /**
