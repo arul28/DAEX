@@ -130,6 +130,7 @@ jobs:
           src/serviceManager/processAncestry.test.ts
           src/services/builtInBrowser/desktopBridgeClient.test.ts
           src/services/credentials/credentialStore.test.ts
+          src/services/credentials/windowsDpapiMaterial.test.ts
           src/services/machineDesktop/machineDesktopFileSend.test.ts
           src/services/projects/machineLayout.test.ts
           src/services/projects/projectHome.test.ts

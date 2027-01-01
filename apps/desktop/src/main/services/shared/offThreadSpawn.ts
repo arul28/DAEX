@@ -45,12 +45,14 @@ type SpawnRequest = {
   windowsVerbatimArguments?: boolean;
   detached?: boolean;
   killFlags?: Int32Array;
+  requireStdin?: boolean;
   /** Text to write as the child starts, and whether stdin closes after it. */
   stdin: { text: string; end: boolean };
 };
 
 type WorkerMessage =
   | { type: "spawned"; id: number; pid: number }
+  | { type: "stdinError"; id: number }
   | { type: "stdout" | "stderr"; id: number; chunk: Uint8Array }
   | { type: "error"; id: number; code: string | null; message: string }
   | { type: "exit"; id: number; code: number | null; signal: NodeJS.Signals | null }
@@ -79,6 +81,12 @@ export type OffThreadSpawnOptions = {
    * text written before then.
    */
   keepStdinOpen?: boolean;
+  /**
+   * For helpers that require the complete input. Report pipe failures to
+   * stdin's error listener and check for SIGKILL before delivering input,
+   * even if process creation was still blocking the worker during the kill.
+   */
+  requireStdin?: boolean;
   /**
    * Place the child in its own POSIX process group (`detached: true`) so
    * tree-kill signals `-pid` reach all descendants. Ignored on Windows.
@@ -171,6 +179,9 @@ export class OffThreadChild extends EventEmitter {
       case "spawned":
         this.pid = message.pid;
         this.emit("spawn");
+        return;
+      case "stdinError":
+        this.stdin.emit("error", new Error("Child process input failed."));
         return;
       case "stdout":
         if (!this.stdout.destroyed && !this.stdout.writableEnded) {
@@ -321,7 +332,9 @@ const WORKER_SOURCE = String.raw`
       if (typeof child.pid === "number") {
         post({ type: "spawned", id: message.id, pid: child.pid });
       }
-      child.stdin.on("error", () => {});
+      child.stdin.on("error", () => {
+        if (message.requireStdin) post({ type: "stdinError", id: message.id });
+      });
       // Output is sent in batches, a few ms apart (or every 64 KB): Windows
       // console tools write in tiny pieces (tasklist: ~7,000 writes for
       // 18 KB), and one message per piece cost the caller's loop ~55 ms a run.
@@ -370,6 +383,7 @@ const WORKER_SOURCE = String.raw`
         post({ type: "close", id: message.id, code, signal });
       });
       if (!killIfCancelled(entry)) writeStdin(child, message.stdin.text, message.stdin.end);
+      message.stdin.text = "";
       return;
     }
     const entry = children.get(message.id);
@@ -406,7 +420,8 @@ class OffThreadSpawner {
     let pendingEnd = !options.keepStdinOpen;
     // SIGKILL requests are visible even while the worker is in spawn.
     // Bit 1 kills the child, bit 2 its group. Never downgrade a group kill.
-    const killFlags = options.detached && process.platform === "linux"
+    const trackGroupExit = options.detached && process.platform === "linux";
+    const killFlags = trackGroupExit || options.requireStdin
       ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
     let requested = false;
     let cancelledSignal: NodeJS.Signals | null = null;
@@ -419,8 +434,10 @@ class OffThreadSpawner {
         if (killFlags && signal === "SIGKILL") {
           Atomics.or(killFlags, 0, tree ? 2 : 1);
           // Git clears its last timeout while waiting for confirmation.
-          this.pendingKills.add(id);
-          this.worker?.ref();
+          if (trackGroupExit) {
+            this.pendingKills.add(id);
+            this.worker?.ref();
+          }
         }
         return this.post({ type: "kill", id, signal, tree });
       },
@@ -455,9 +472,11 @@ class OffThreadSpawner {
         envPatch: options.envPatch,
         windowsVerbatimArguments: options.windowsVerbatimArguments,
         detached: options.detached,
+        requireStdin: options.requireStdin,
         killFlags,
         stdin: { text: pendingStdin, end: pendingEnd },
       });
+      pendingStdin = "";
       if (!sent) this.fail(id, "The off-thread spawner is unavailable.");
     });
     return child;

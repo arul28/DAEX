@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { offThreadSpawnEnabled, spawnOffThread } from "../../../../desktop/src/main/services/shared/offThreadSpawn";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 const WINDOWS_DPAPI_KEY_FILE = ".credential-key.dpapi";
@@ -176,11 +177,13 @@ function runDpapiSync(operation: "protect" | "unprotect", value: Buffer): Buffer
 
 function runDpapiAsync(operation: "protect" | "unprotect", value: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = spawn(resolveWindowsDpapiPowerShellPath(), dpapiArguments(), {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: dpapiChildEnv(operation),
-      windowsHide: true,
-    });
+    // Even async spawn blocks the calling thread inside Windows CreateProcess.
+    const offThread = offThreadSpawnEnabled();
+    const command = resolveWindowsDpapiPowerShellPath();
+    const env = dpapiChildEnv(operation);
+    const child = offThread
+      ? spawnOffThread(command, dpapiArguments(), { env, requireStdin: true })
+      : spawn(command, dpapiArguments(), { stdio: ["pipe", "pipe", "pipe"], env, windowsHide: true });
     const stdout: Buffer[] = [];
     let stdoutBytes = 0;
     let settled = false;
@@ -191,20 +194,25 @@ function runDpapiAsync(operation: "protect" | "unprotect", value: Buffer): Promi
       if (error) reject(error);
       else resolve(output ?? Buffer.alloc(0));
     };
+    const stop = (error: Error) => {
+      if (settled) return;
+      finish(error);
+      child.kill(offThread ? "SIGKILL" : "SIGTERM");
+    };
     const timeout = setTimeout(() => {
-      child.kill();
-      finish(new Error("Windows DPAPI credential protection timed out."));
+      stop(new Error("Windows DPAPI credential protection timed out."));
     }, WINDOWS_DPAPI_TIMEOUT_MS);
-    timeout.unref?.();
+    // The shared worker is unref'd. Keep an otherwise idle CLI alive until completion.
+    if (!offThread) timeout.unref?.();
     child.once("error", () => {
       finish(new Error("Windows DPAPI credential protection is unavailable."));
     });
     child.stdout.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
       const next = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       stdoutBytes += next.length;
       if (stdoutBytes > WINDOWS_DPAPI_MAX_OUTPUT_BYTES) {
-        child.kill();
-        finish(new Error("Windows DPAPI credential protection returned too much data."));
+        stop(new Error("Windows DPAPI credential protection returned too much data."));
         return;
       }
       stdout.push(next);
@@ -212,10 +220,10 @@ function runDpapiAsync(operation: "protect" | "unprotect", value: Buffer): Promi
     // Drain stderr without retaining it. PowerShell errors can contain host
     // details, and diagnostics never need the protected key or credential input.
     child.stderr.resume();
-    child.stdin.once("error", () => {
-      finish(new Error("Windows DPAPI credential protection input failed."));
+    child.stdin.on("error", () => {
+      stop(new Error("Windows DPAPI credential protection input failed."));
     });
-    child.once("close", (code) => {
+    child.once("close", (code: number | null) => {
       if (settled) return;
       if (code !== 0) {
         finish(new Error("Windows DPAPI credential protection failed."));
