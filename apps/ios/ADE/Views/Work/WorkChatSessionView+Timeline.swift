@@ -872,11 +872,12 @@ extension WorkChatSessionView {
     } else if card.kind == "error" {
       WorkTurnErrorBlockView(
         card: card,
+        provider: chatSummaryContext.provider,
         fallbackModelLabel: nil,
         detailsExpanded: cardIsExpanded(card.id, entryId: entryId),
         onToggleDetails: { toggleCard(card.id, entryId: entryId) },
-        retryDisabled: !canSend || isStreamingTurn || sendingSnapshot,
-        onRetry: hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil,
+        retryDisabled: isRetiredCursorChat || !canSend || isStreamingTurn || sendingSnapshot,
+        onRetry: !isRetiredCursorChat && hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil,
         onSwitchModel: openModelPicker == nil ? nil : {
           if card.freeModelRefusal == .modelDayOver {
             modelPickerRequest = ModelPickerRequest(preferNonFreeDefault: true)
@@ -891,7 +892,7 @@ extension WorkChatSessionView {
           ?? (providerSignInHost as? SyncService).flatMap { sync in
             sync.workspaceMachineKey.flatMap { sync.hostAppVersionByMachineKey[$0] }
           },
-        onSelectFreeModel: sponsoredChatFreeModels == nil ? nil : { id in
+        onSelectFreeModel: isRetiredCursorChat || sponsoredChatFreeModels == nil ? nil : { id in
           guard !modelUpdateInFlight else { return }
           modelUpdateInFlight = true
           Task { @MainActor in
@@ -899,7 +900,7 @@ extension WorkChatSessionView {
             _ = await onSelectModel(id, "opencode")
           }
         },
-        onTurnAdsOn: !freeModelAdsNeedYes ? nil : {
+        onTurnAdsOn: isRetiredCursorChat || !freeModelAdsNeedYes ? nil : {
           turnFreeModelAdsOn(then: hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil)
         },
         onUseZen: openModelPicker == nil || !freeModelAdsNeedYes ? nil : { useOpenCodeZen() },
@@ -911,7 +912,7 @@ extension WorkChatSessionView {
         card: card,
         onOpenFile: { path in Task { await onOpenFile(path) } },
         onOpenPr: { number in Task { await onOpenPr(number) } },
-        onCompact: { Task {
+        onCompact: isRetiredCursorChat ? nil : { Task {
           if await onSend("/compact", [], .queue) {
             errorMessage = nil
           } else if errorMessage == nil {

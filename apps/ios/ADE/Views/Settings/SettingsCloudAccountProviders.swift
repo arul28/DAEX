@@ -918,16 +918,18 @@ struct SettingsCloudProviderAccess: View {
   var body: some View {
     let keys = signIns ?? launches.accountSignIns
     // Codex and Antigravity keep their sign-ins under Cloud computers, so this
-    // section holds only the key.
+    // section holds only the key. Grok Build manages its account-scoped xAI API
+    // key in its own API key section; this row describes DAEX Cloud device sign-in.
     let native = NativeApiKeyProvider(settingsProviderId: provider.provider)
+    let showsCloudKeyHeader = native != nil && provider.provider != "grok"
     let signIn = keys?.signIns.first { $0.providers.contains(provider.provider) }
     // OpenCode's providers take their keys on the API keys page. The older
     // OpenRouter key, which Pi shares, shows only while one is saved.
     let isOpenCode = provider.provider == "opencode"
     ADESettingsSection(
-      isOpenCode ? "Other providers" : native == nil ? "\(Brand.cloudName) access" : SettingsCloudNativeApiKeySection.title(for: provider.provider),
-      hint: native == nil ? nil : SettingsCloudNativeApiKeySection.hint(for: provider.provider),
-      symbol: native == nil ? nil : "key.fill",
+      isOpenCode ? "Other providers" : !showsCloudKeyHeader ? "\(Brand.cloudName) access" : SettingsCloudNativeApiKeySection.title(for: provider.provider),
+      hint: !showsCloudKeyHeader ? nil : SettingsCloudNativeApiKeySection.hint(for: provider.provider),
+      symbol: !showsCloudKeyHeader ? nil : "key.fill",
       tint: .amber
     ) {
       if let signInsError {

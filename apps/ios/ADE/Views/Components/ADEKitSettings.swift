@@ -937,7 +937,6 @@ struct ADEBrand: Equatable {
     // Codex's mark is a gradient cloud on its own white plate, so the tile is
     // white too: any other colour shows the plate as a box inside the tile.
     case "codex": return make([0xFFFFFF, 0xFFFFFF], "ProviderCodex", ink: nil, scale: 0.84, edge: Color.black.opacity(0.08))
-    case "cursor": return make([0x26262B, 0x0B0B0D], "ProviderCursor", ink: 0xF4F4F5)
     case "droid": return make([0x1C1C1C, 0x000000], "ProviderDroid", ink: nil, scale: 0.66)
     case "copilot": return make([0x7448FF, 0x2A00B8], "ProviderGitHub", ink: 0xFFFFFF)
     case "muse": return make([0xFFFFFF, 0xE9EEF5], "ProviderMuse", ink: nil, scale: 0.62)
@@ -945,7 +944,7 @@ struct ADEBrand: Equatable {
     case "opencode": return make([0x2A2626, 0x131010], "ProviderOpenCode", ink: 0xF1ECEC)
     case "qwen": return make([0x7A4FE8, 0x615CED, 0x3F38D6], "ProviderQwen", ink: 0xFFFFFF)
     case "kimi": return make([0x1D4F94, 0x111214, 0x050506], "ProviderKimi", ink: 0xFFFFFF)
-    case "grok": return make([0x3A3A3E, 0x0A0A0A, 0x000000], "ProviderXAI", ink: 0xFFFFFF)
+    case "grok": return make([0x3A3A3E, 0x0A0A0A, 0x000000], "ProviderGrokBuild", ink: 0xFFFFFF)
     case "devin": return make([0x2A2A2C, 0x050505], "ProviderDevin", ink: 0xF2F2F2, scale: 0.66)
     // The ribbon carries Google's colors: an ink would paint over them.
     case "antigravity": return make([0x1B1C20, 0x0E0F12], "ProviderAntigravity", ink: nil, scale: 0.68)

@@ -783,8 +783,6 @@ struct CloudSavedModelsCompact: Codable, Equatable {
     var seen = Set<String>()
     for group in groups {
       for model in group.providers.flatMap(\.subsections).flatMap(\.models) {
-        // A chat can't run a model that only Cursor's CLI has.
-        guard model.cursorAvailability?.sdk != false, seen.insert(model.id).inserted else { continue }
         let own = group.key == "opencode" ? openCodeRegistryParts(model.id) : nil
         let efforts = (model.reasoningEfforts ?? []).map(\.effort).joined(separator: ",")
         providers[group.key, default: [:]][own?.source ?? "", default: []]

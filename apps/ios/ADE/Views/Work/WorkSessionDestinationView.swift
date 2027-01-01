@@ -15,6 +15,25 @@ enum WorkSessionNavigationChrome {
 
 extension WorkSessionNavigationChrome: Equatable {}
 
+/// True for archived legacy Cursor chats (`provider == "cursor"` or `toolType == "cursor"`).
+/// These chats are strictly read-only: no live sends or in-place mutations, only
+/// reading history and continuing in Grok Build via `chat.handoff`.
+func workIsRetiredCursorChat(provider: String?, toolType: String?) -> Bool {
+  provider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "cursor"
+    || toolType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "cursor"
+}
+
+/// Resolves the Grok Build target model when continuing an archived Cursor chat,
+/// matching desktop (`AgentChatPane.tsx`): prefer the default Grok Build model
+/// when available on that computer, otherwise the first available `xai/` model.
+func workRetiredCursorGrokTargetModelId(from availableModelIds: [String]) -> String? {
+  let defaultGrok = workDefaultCatalogModelId(provider: "grok")
+  if let defaultGrok, availableModelIds.contains(where: { workModelIdsEquivalent($0, defaultGrok) }) {
+    return defaultGrok
+  }
+  return availableModelIds.first(where: { $0.hasPrefix("xai/") })
+}
+
 func workChatCanSendMessages(
   isLive: Bool,
   hostReachable: Bool,
@@ -66,10 +85,6 @@ func workChatBlocksManualCompactSend(
 /// on this session. Read off `WorkActiveSendCapability` — the hand mirror of
 /// the desktop's `ACTIVE_TURN_DISPATCH_MODES` — rather than restated here, so
 /// the staged strip and the composer's split send button can never disagree.
-/// Claude and Cursor (local and Cloud) can both fold a staged row into the live
-/// turn or interrupt with it, so the staged strip matches the composer's split
-/// send button. Everything else has nothing to promote into and keeps the
-/// plain staged row.
 func workChatManualSteerDispatchModes(
   session: TerminalSessionSummary?,
   summary: AgentChatSessionSummary?,
@@ -78,14 +93,9 @@ func workChatManualSteerDispatchModes(
 ) -> [WorkActiveSendMode] {
   let provider = summary?.provider ?? workChatProviderFamilyFromToolType(session?.toolType)
   guard let provider else { return [] }
-  let runsInCloud = workChatCursorSessionRunsInCloud(
-    provider: provider,
-    cursorRuntime: summary?.cursorRuntime ?? session?.cursorRuntime,
-    cursorCloudAgentId: summary?.cursorCloudAgentId ?? session?.cursorCloudAgentId
-  )
   return WorkActiveSendCapability.forSession(
     provider: provider,
-    runsInCloud: runsInCloud,
+    runsInCloud: false,
     hostSupportsOpenCodeSteer: hostSupportsOpenCodeSteer,
     hostHasProviderProfiles: hostHasProviderProfiles
   ).atomicDispatchModes
@@ -104,20 +114,6 @@ func workChatQueuedSteersCanReorder(
   return provider != "codex" && provider != "opencode" && provider != "muse"
 }
 
-/// iOS half of desktop `cursorSessionRunsInCloud`.
-///
-/// `cursorRuntime` wins when the host sent it, including `"local"` over a
-/// leftover cloud agent id. Absent runtime plus a non-empty agent id is still
-/// cloud, because sessions promoted before that field existed carry only the id.
-func workChatCursorSessionRunsInCloud(
-  provider: String?,
-  cursorRuntime: String? = nil,
-  cursorCloudAgentId: String?
-) -> Bool {
-  guard providerFamilyKey(provider ?? "") == "cursor" else { return false }
-  if let runtime = cursorRuntime { return runtime == "cloud" }
-  return cursorCloudAgentId?.isEmpty == false
-}
 
 /// The `dispatchMode` that rides `chat.steer` itself, so a busy host dispatches
 /// the message in the same round-trip instead of staging it and waiting for a
@@ -197,7 +193,7 @@ func workChatErrorIndicatesActiveTurn(_ error: Error) -> Bool {
 /// True when the host refused the requested `dispatchMode` outright.
 ///
 /// A paired host older than this client advertises `chat.dispatchSteer` but
-/// still rejects Cursor's `"inline"`, because the accepted modes come from its
+/// can still reject `"inline"`, because the accepted modes come from its
 /// own copy of `ACTIVE_TURN_DISPATCH_MODES`. The capability gate cannot see
 /// that — it only knows whether the ACTION exists — so the send throws before
 /// anything is queued and the two-step fallback, which only runs on a queued
@@ -2038,12 +2034,6 @@ struct WorkSessionDestinationContent: View {
     return summary
   }
 
-  var cursorCloudMirrorWatchKey: String {
-    let agentId = composerChatSummary?.cursorCloudAgentId?
-      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let active = scenePhase == .active ? "active" : "inactive"
-    return "\(sessionId)|\(agentId)|\(active)"
-  }
 
   var subagentProvider: String? {
     chatSummary?.provider ?? workChatProviderFamilyFromToolType((session ?? initialSession)?.toolType)
@@ -2090,8 +2080,18 @@ struct WorkSessionDestinationContent: View {
     "\(sessionId)|\(isLiveAndReachable)|\(syncService.supportsThreadComments(sessionId: sessionId))|\(syncService.connectionGeneration)"
   }
 
+  /// Archived legacy Cursor chats are read-only; the only forward path is
+  /// "Continue in Grok Build" (`onForkChatInLane` / local handoff).
+  var isRetiredCursorChat: Bool {
+    workIsRetiredCursorChat(
+      provider: composerChatSummary?.provider,
+      toolType: (session ?? initialSession)?.toolType
+    )
+  }
+
   var canComposeChatMessages: Bool {
-    session != nil || initialSession != nil
+    guard !isRetiredCursorChat else { return false }
+    return session != nil || initialSession != nil
   }
 
   /// Why a send to this cloud chat is blocked right now (account refused work,
@@ -2153,7 +2153,7 @@ struct WorkSessionDestinationContent: View {
       }
       return nil
     }
-    guard summary.provider == "codex" || summary.provider == "claude" || (onKey && summary.provider == "antigravity") else { return nil }
+    guard summary.provider == "codex" || summary.provider == "claude" || (onKey && (summary.provider == "antigravity" || summary.provider == "grok")) else { return nil }
     let store = AccountCloudLaunchStore.shared
     let failure = WorkCloudBillingHold.latest(in: transcript, sessionId: sessionId, provider: summary.provider, onKey: onKey)
     if onKey, store.hasCurrentAccountSignIns, let state = store.accountSignIns?.keyState(summary.provider) {
@@ -2202,7 +2202,7 @@ struct WorkSessionDestinationContent: View {
   }
 
   var canSendChatMessages: Bool {
-    if cloudNewComputerBlockedReason != nil || importedCopyBlockedReason != nil || cloudBillingHold != nil { return false }
+    if isRetiredCursorChat || cloudNewComputerBlockedReason != nil || importedCopyBlockedReason != nil || cloudBillingHold != nil { return false }
     // A chat on a sleeping ADE Cloud computer: the account holds the send and
     // wakes the computer, so there is no live link to require.
     if !personalChat, syncService.chatSendsThroughCloudAccount(sessionId: sessionId) { return true }
@@ -2950,7 +2950,8 @@ struct WorkSessionDestinationContent: View {
   /// brain picks the engine: Codex's goal API, a `/goal` turn, Muse's MSP), and
   /// no goal is in force; a live goal has the composer chip instead.
   private var chatInfoSetGoalAction: ((String) -> Void)? {
-    guard let summary = composerChatSummary,
+    guard !isRetiredCursorChat,
+          let summary = composerChatSummary,
           WorkChatGoalControls.forProvider(summary.provider) != nil,
           syncService.supportsChatRemoteAction("chat.setGoal", sessionId: sessionId)
     else { return nil }
@@ -3520,11 +3521,10 @@ struct WorkSessionDestinationContent: View {
       showsPinAction: !personalChat,
       accountPinId: personalChat ? accountChatPinId(sessionId: session.id) : nil,
       showsSessionLink: !personalChat,
-      showsRename: !CursorCloudNaming.ownsName(
-        composerChatSummary?.cursorCloudAgentId ?? session.cursorCloudAgentId
-      ),
+      showsRename: true,
       // Optional on mobile: an older host has no restart, and the item hides.
-      showsRestartAgent: (isChatSession(session) || terminalIsAgentCli(session))
+      showsRestartAgent: !isRetiredCursorChat
+        && (isChatSession(session) || terminalIsAgentCli(session))
         && syncService.supportsChatRemoteAction("chat.restartSession", sessionId: session.id),
       terminalDeleteLabel: isChatSession(session) ? nil : (isStoppableRuntimeSession(session) ? "Stop & delete" : "Delete session"),
       tools: personalChat ? [] : chatToolMenuItems,
@@ -3536,7 +3536,7 @@ struct WorkSessionDestinationContent: View {
       canCreatePullRequest: showsLaneActions && !personalChat && !duoHasPullRequest
         && canCreatePullRequestForHeaderLane,
       actionsKey: chatActionsKey(session),
-      sideChatStatus: isChatSession(session) && offersSideChat
+      sideChatStatus: !isRetiredCursorChat && isChatSession(session) && offersSideChat
         ? workSideChatMenuStatus(
           exists: currentSideChatSessionId != nil,
           answering: currentSideChatStatus.answering,
@@ -3545,7 +3545,7 @@ struct WorkSessionDestinationContent: View {
         : nil,
       isLead: chatLead != nil,
       place: syncService.place(ofSession: sessionId),
-      offersCall: isChatSession(session) && VoicePreferencesStore.shared.value.enabled && syncService.offersVoiceCall(sessionId: session.id)
+      offersCall: !isRetiredCursorChat && isChatSession(session) && VoicePreferencesStore.shared.value.enabled && syncService.offersVoiceCall(sessionId: session.id)
     )
   }
 
@@ -4088,7 +4088,6 @@ struct WorkSessionDestinationContent: View {
       proofOwnerKey: column.wrappedValue.syncInputs.proofOwnerKey,
       artifactDrawerPresented: column.wrappedValue.artifactDrawerPresented,
       threadCommentsRefreshKey: column.wrappedValue.threadCommentsRefreshKey,
-      cursorCloudMirrorWatchKey: column.wrappedValue.cursorCloudMirrorWatchKey,
       chatSummary: column.wrappedValue.chatSummary,
       hostPendingInputItemId: column.wrappedValue.hostPendingInputItemId,
       chatInfoPresented: column.wrappedValue.chatInfoPresented,
@@ -4175,7 +4174,6 @@ struct WorkSessionDestinationContent: View {
         column.wrappedValue.syncService.flushPendingThreadCommentSync(sessionId: column.wrappedValue.sessionId)
         try? await column.wrappedValue.syncService.refreshThreadComments(sessionId: column.wrappedValue.sessionId)
       },
-      onCursorCloudMirrorWatch: { await column.wrappedValue.watchCursorCloudMirror() },
       onChatSummaryChanged: { newValue in
         if let newValue {
           column.wrappedValue.lastKnownChatSummary = newValue
@@ -4290,27 +4288,6 @@ struct WorkSessionDestinationContent: View {
     rememberLanePr()
   }
 
-  private func watchCursorCloudMirror() async {
-    let watchId = sessionId
-    let syncService = self.syncService
-    let agentId = composerChatSummary?.cursorCloudAgentId?
-      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    guard scenePhase == .active, !agentId.isEmpty else { return }
-    await syncService.watchCursorCloudMirror(sessionId: watchId, watching: true)
-    await withTaskCancellationHandler {
-      while !Task.isCancelled {
-        do {
-          try await Task.sleep(nanoseconds: 3_600_000_000_000)
-        } catch {
-          break
-        }
-      }
-    } onCancel: {
-      Task {
-        await syncService.watchCursorCloudMirror(sessionId: watchId, watching: false)
-      }
-    }
-  }
 
   private func hydrateSettledSubagents() async {
     let activeRow = session ?? initialSession
@@ -5092,8 +5069,26 @@ struct WorkSessionDestinationContent: View {
     actions.onLoadOlderTranscript = loadOlderTranscriptAction
     actions.onOpenChatInfo = { showChatInfo(origin: .bottomLeading) }
     actions.onForkChatInLane = {
-      let modelId = (composerChatSummary?.modelId ?? composerChatSummary?.model ?? "")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let retired = isRetiredCursorChat
+      let modelId: String
+      if retired {
+        let choices: [String]?
+        if let loader = modelUpgradeCandidatesLoader {
+          choices = await loader()
+        } else if let host = providerSignInHost {
+          choices = (try? await workReadModelCatalog(on: host, mode: "cached")).map { workAvailableCatalogModelIds($0) }
+        } else {
+          choices = nil
+        }
+        guard let target = workRetiredCursorGrokTargetModelId(from: choices ?? []) else {
+          errorMessage = "Connect Grok Build on this computer before continuing."
+          return
+        }
+        modelId = target
+      } else {
+        modelId = (composerChatSummary?.modelId ?? composerChatSummary?.model ?? "")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+      }
       guard !modelId.isEmpty else {
         errorMessage = "Choose a model before forking this chat."
         return
@@ -5103,7 +5098,7 @@ struct WorkSessionDestinationContent: View {
           sourceSessionId: session.id,
           targetModelId: modelId,
           mode: "fork",
-          handoffNote: "Continuing after Claude session limit"
+          handoffNote: retired ? "Continuing in Grok Build" : "Continuing after Claude session limit"
         )
       } catch {
         errorMessage = error.localizedDescription
@@ -5118,29 +5113,29 @@ struct WorkSessionDestinationContent: View {
     actions.onEditChatGoal = editChatGoalAction
     actions.onSetChatGoalPaused = setChatGoalPausedAction
     actions.onClearChatGoal = clearChatGoalAction
-    actions.onRecoverCodexTurn = workChatCodexRecoveryAvailable(hostSupportsRecovery: supportsRecovery)
+    actions.onRecoverCodexTurn = !isRetiredCursorChat && workChatCodexRecoveryAvailable(hostSupportsRecovery: supportsRecovery)
       ? recoverCodexTurn
       : nil
-    actions.onRunUnprocessedMessage = supportsUnprocessedResolution
+    actions.onRunUnprocessedMessage = !isRetiredCursorChat && supportsUnprocessedResolution
       ? runUnprocessedMessage
       : nil
     actions.onEditUnprocessedMessage = editUnprocessedMessage
-    actions.onDismissUnprocessedMessage = supportsUnprocessedResolution
+    actions.onDismissUnprocessedMessage = !isRetiredCursorChat && supportsUnprocessedResolution
       ? dismissUnprocessedMessage
       : nil
     actions.onRetryTranscript = {
       registerChatCommandScope()
       thread.retry()
     }
-    actions.onTakeOverSubagent = canWriteSpawnKind ? takeOverSubagent : nil
-    actions.onKeepReportingSubagent = canWriteSpawnKind ? keepReportingSubagent : nil
+    actions.onTakeOverSubagent = !isRetiredCursorChat && canWriteSpawnKind ? takeOverSubagent : nil
+    actions.onKeepReportingSubagent = !isRetiredCursorChat && canWriteSpawnKind ? keepReportingSubagent : nil
     actions.onUpdateThreadComment = updateThreadCommentAction
     actions.onDeleteThreadComment = deleteThreadCommentAction
     actions.onCreateThreadComment = createThreadCommentAction
-    actions.crossMachineHandoffActions = crossMachineHandoffActions
+    actions.crossMachineHandoffActions = isRetiredCursorChat ? nil : crossMachineHandoffActions
     actions.openCodeKey = openCodeKeyActions
-    actions.crossMachineBatchMoveApprovalActions = crossMachineBatchMoveApprovalActions
-    actions.onAttachIssue = personalChat || isCrossProject || isRemoteMachineChat
+    actions.crossMachineBatchMoveApprovalActions = isRetiredCursorChat ? nil : crossMachineBatchMoveApprovalActions
+    actions.onAttachIssue = isRetiredCursorChat || personalChat || isCrossProject || isRemoteMachineChat
       || !showsLaneActions || sideChatParentSessionId != nil
       || !syncService.canInvokeChatRemoteAction("lanes.attachLinearIssueToSession", sessionId: session.id)
       ? nil
@@ -5149,7 +5144,7 @@ struct WorkSessionDestinationContent: View {
         syncService.linearPaneAttachSessionId = session.id
         syncService.linearPanePresented = true
       }
-    actions.onAttachGitHubIssue = personalChat || isCrossProject || isRemoteMachineChat
+    actions.onAttachGitHubIssue = isRetiredCursorChat || personalChat || isCrossProject || isRemoteMachineChat
       || !showsLaneActions || sideChatParentSessionId != nil
       || !syncService.canInvokeChatRemoteAction("lanes.attachGitHubIssueToSession", sessionId: session.id)
       || !syncService.supportsGitHubIssuesPane
@@ -5158,10 +5153,10 @@ struct WorkSessionDestinationContent: View {
         ADEHaptics.light()
         githubIssueAttachPresented = true
       }
-    actions.onOpenSideChat = openSideChatAction
+    actions.onOpenSideChat = isRetiredCursorChat ? nil : openSideChatAction
     actions.onReactToAssistantMessage = assistantReactionAction
     actions.onWakeCloudComputer = sessionCloudWakeAction
-    actions.onMakeLead = makeLead
+    actions.onMakeLead = isRetiredCursorChat ? nil : makeLead
 
     let billingHold = cloudBillingHold
     // A model held for the next Cloud send carries no payer. Even after wake,
@@ -5538,8 +5533,6 @@ struct WorkSessionDestinationContent: View {
   /// `chatSummary` so the composer's model/permission pill reflects the change
   /// without a refetch. Runs on the chat-event revision bump the meta event
   /// already triggers. `mergeModeFields` mirrors the cache's cursor fields
-  /// wholesale (the cache is authoritative), so an explicit `cursorModeId` /
-  /// `cursorConfigValues` clear folded into the cache reaches the live composer
   /// here; the assignment is gated on a real change to avoid needless
   /// re-renders. When `chatSummary` is nil the composer already reads the
   /// patched cache via `composerChatSummary`, so nothing to do here.
@@ -7663,7 +7656,6 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let proofOwnerKey: WorkChatProofOwnerKey?
   let artifactDrawerPresented: Bool
   let threadCommentsRefreshKey: String
-  let cursorCloudMirrorWatchKey: String
   let chatSummary: AgentChatSessionSummary?
   let hostPendingInputItemId: String?
   let chatInfoPresented: Bool
@@ -7694,7 +7686,6 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
   let onPollIfNeeded: () async -> Void
   let onRunEmptyThreadProbe: () async -> Void
   let onRefreshThreadComments: () async -> Void
-  let onCursorCloudMirrorWatch: () async -> Void
   let onChatSummaryChanged: (AgentChatSessionSummary?) -> Void
   let onPendingInputChanged: () -> Void
   let onChatInfoPresentationChanged: (Bool) -> Void
@@ -7820,7 +7811,6 @@ private struct WorkSessionDestinationLifecycleModifier: ViewModifier {
       .task(id: pollingKey) { await onPollIfNeeded() }
       .task(id: sessionId) { await onRunEmptyThreadProbe() }
       .task(id: threadCommentsRefreshKey) { await onRefreshThreadComments() }
-      .task(id: cursorCloudMirrorWatchKey) { await onCursorCloudMirrorWatch() }
       .onChange(of: chatSummary) { _, newValue in onChatSummaryChanged(newValue) }
       .onChange(of: hostPendingInputItemId) { _, _ in onPendingInputChanged() }
       .onChange(of: chatInfoPresented) { _, presented in onChatInfoPresentationChanged(presented) }

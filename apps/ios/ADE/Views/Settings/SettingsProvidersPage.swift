@@ -596,6 +596,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
     for item in catalog where !entries.contains(where: { $0.id == item.provider }) {
       entries.append((id: item.provider, label: item.label))
     }
+    entries.removeAll { $0.id == "cursor" }
     return entries.map { entry in
       var provider = one(id: entry.id, label: entry.label, computers: computers, model: model, cloudStatus: cloudStatus)
       if let item = catalog.first(where: { $0.provider == entry.id }) {
@@ -1521,8 +1522,12 @@ struct SettingsProviderDetailPage: View {
   /// The page is about one chosen computer: Claude and Codex, Antigravity with
   /// its one sign-in on each computer, and OpenCode's model provider accounts.
   private var machineFirst: Bool { provider.isPerComputer }
+  private var nativeAccountKeyProvider: NativeApiKeyProvider? { NativeApiKeyProvider(settingsProviderId: provider.id) }
   private var isOpenCode: Bool { provider.isOpenCode }
   private var offForProject: Bool { model.disabled.contains(provider.id) }
+  /// Optional override host for DEBUG fixture previews of the native API key section.
+  var previewAccountKeyHost: ProviderAccountsHost? = nil
+  var previewMachineOptions: [IntegrationMachineOption]? = nil
 
   var body: some View {
     // The banner carries the name, so the bar shows none: no second, plain
@@ -1535,8 +1540,38 @@ struct SettingsProviderDetailPage: View {
           machineDetails(multiAccount)
         } else {
           hero
+          if let nativeKey = nativeAccountKeyProvider {
+            let keyTarget = settingsAccountKeyHostAndPlace(
+              choices,
+              syncService: syncService,
+              fleet: fleet,
+              projectLink: projectLink,
+              cloudOffered: cloudOffered,
+              fallbackName: workspaceOwnerName,
+              previewHost: previewAccountKeyHost
+            )
+            SettingsProviderNativeApiKeySection(
+              provider: nativeKey,
+              host: keyTarget.host,
+              place: keyTarget.place,
+              machineOptions: apiKeyMachineOptions,
+              store: accountKeys,
+              onToast: { toast = $0 },
+              onChanged: keysChanged
+            )
+          }
           if cloudOffered, let item = provider.catalog {
+            #if DEBUG
+            SettingsCloudProviderAccess(
+              syncService: syncService,
+              provider: item,
+              fixtureSignIns: previewAccountKeyHost != nil
+                ? (try? JSONDecoder().decode(CloudAccountSignIns.self, from: Data(#"{"signIns":[],"unknown":false,"carried":{}}"#.utf8)))
+                : nil
+            )
+            #else
             SettingsCloudProviderAccess(syncService: syncService, provider: item)
+            #endif
           }
           computerStatus
           projectSection
@@ -1565,7 +1600,7 @@ struct SettingsProviderDetailPage: View {
       if projectLink != nil && !machineFirst { await loadUsage() }
     }
     .task(id: accountKeysToken) {
-      guard machineFirst else { return }
+      guard machineFirst || nativeAccountKeyProvider != nil else { return }
       await accountKeys.load(using: accountApiKeyHost)
     }
     .sheet(isPresented: $signingIn) {
@@ -2078,7 +2113,7 @@ struct SettingsProviderDetailPage: View {
   private var selectedId: String? { selectedComputer?.id }
 
   private var accountApiKeyHost: ProviderAccountsHost? {
-    settingsAccountKeyHost(choices, syncService: syncService, fleet: fleet)
+    previewAccountKeyHost ?? settingsAccountKeyHost(choices, syncService: syncService, fleet: fleet)
   }
 
   private var accountKeysToken: String {
@@ -2092,7 +2127,7 @@ struct SettingsProviderDetailPage: View {
   }
 
   private var apiKeyMachineOptions: [IntegrationMachineOption] {
-    integrationMachineOptions(account: AccountService.shared, syncService: syncService)
+    previewMachineOptions ?? integrationMachineOptions(account: AccountService.shared, syncService: syncService)
   }
 
   private func accountHost(for computer: SettingsProviderComputer) -> ProviderAccountsHost? {
@@ -2442,6 +2477,175 @@ struct SettingsProviderDetailPage: View {
   }
 }
 
+/// Account-scoped native API key section for non-machine-first providers
+/// (Grok Build's xAI API key), mirroring desktop `ProviderApiKeysPanel` for `xai`.
+private struct SettingsProviderNativeApiKeySection: View {
+  let provider: NativeApiKeyProvider
+  let host: ProviderAccountsHost?
+  let place: AccountProviderApiKeySheet.Place
+  let machineOptions: [IntegrationMachineOption]
+  @ObservedObject var store: AccountProviderKeysStore
+  let onToast: (ADEToastMessage) -> Void
+  let onChanged: () -> Void
+
+  @State private var keySheetMode: KeySheetMode?
+
+  private enum KeySheetMode: Identifiable {
+    case add
+    case manage(AccountProviderKeySummary)
+    var id: String {
+      switch self {
+      case .add: return "add"
+      case .manage(let summary): return "manage:\(summary.id)"
+      }
+    }
+  }
+
+  private var summary: AccountProviderKeySummary? {
+    store.summary(for: provider)?.keyInUse(isCloud: place.isCloud)
+  }
+
+  private var dismissTargetId: String {
+    place.scopeKey ?? place.name
+  }
+
+  var body: some View {
+    ADESettingsSection("API key", hint: provider.billingNote, symbol: "key.fill", tint: .amber) {
+      if let host, !store.unsupported {
+        if let error = store.keyReadError(for: provider) {
+          ProviderKeyReadNotice(store: store, provider: provider, host: host, message: error)
+        }
+        ADESettingsRows {
+          if store.loading && summary == nil {
+            ADESettingsLoadingRow(title: "Checking saved \(provider.keyName)…")
+          } else if let summary {
+            let whereLabel = summary.whereScope.providerKeyWhereSummary(machines: machineOptions)
+            let availableHere = place.isCloud ? summary.availableOnCloud : summary.availableHere
+            if availableHere {
+              AccountProviderApiKeyCard(
+                summary: summary,
+                whereLabel: whereLabel,
+                activeBadge: place.isCloud && summary.startsCloudChats ? "New Cloud chats" : nil,
+                statusNote: summary.isRejected
+                  ? nil
+                  : place.isCloud
+                    ? (summary.startsCloudChats ? "Used for new Cloud chats. Bills API credit, not the Grok or Grok Build plan." : "Off for new Cloud chats. Explicit choices still work.")
+                    : (summary.useWhenSignedOut ? "Used when signed out on your computers." : "Manual use only."),
+                canSelect: false,
+                busy: store.busy,
+                canManage: host.canChangeProviderAccounts,
+                showsManualOnly: !place.isCloud,
+                onTestConnection: host.supportsProviderAccountsAction("ai.testProviderApiKey") ? {
+                  Task {
+                    if let result = await store.testProviderApiKey(provider: provider, using: host) {
+                      onToast(ADEToastMessage(text: result.displayMessage))
+                      if result.kind == .ok {
+                        ADEHaptics.success()
+                        onChanged()
+                      }
+                    } else if let error = store.errorMessage {
+                      onToast(ADEToastMessage(text: error))
+                    }
+                  }
+                } : nil,
+                onManage: { openSheet() }
+              )
+            } else if !store.isMutedDismissed(provider: provider, targetId: dismissTargetId) {
+              AccountProviderApiKeyMutedCard(
+                summary: summary,
+                whereLabel: whereLabel,
+                placeName: place.name,
+                needsExplicitName: summary.whereScope.needsExplicitName(for: place.scopeKey, in: machineOptions),
+                busy: store.busy,
+                canUseHere: host.canChangeProviderAccounts && place.scopeKey != nil,
+                canManage: host.canChangeProviderAccounts,
+                onUseHere: { useHere(summary, host: host) },
+                onManage: { openSheet() },
+                onDismiss: { store.dismissMuted(provider: provider, targetId: dismissTargetId) }
+              )
+            } else {
+              ADESettingsRow(
+                title: summary.label,
+                hint: "Off on \(place.name) · \(whereLabel)",
+                symbol: "key.fill",
+                tint: .slate,
+                symbolSize: 32
+              ) {
+                Button("Manage") { openSheet() }
+                  .buttonStyle(ADEKitButtonStyle())
+                  .disabled(store.busy || !host.canChangeProviderAccounts)
+              }
+            }
+          } else if store.canAddKey(provider, using: host), host.canChangeProviderAccounts {
+            ADESettingsRow(
+              title: provider.keyName,
+              hint: "Use when signed out on your computers, or choose it for Cloud chats.",
+              symbol: "key.fill",
+              tint: .amber,
+              symbolSize: 32
+            ) {
+              Button("Add key") { keySheetMode = .add }
+                .buttonStyle(ADEKitButtonStyle())
+                .disabled(store.busy)
+                .accessibilityLabel("Add \(provider.keyNameWithArticle)")
+            }
+          }
+        }
+      } else {
+        ADESettingsNotice(
+          message: "Connect a computer with the latest \(Brand.name) to manage your \(provider.keyName).",
+          tone: .neutral
+        )
+      }
+    }
+    .sheet(item: $keySheetMode) { mode in
+      if let host {
+        AccountProviderApiKeySheet(
+          provider: provider,
+          host: host,
+          place: place,
+          machineOptions: machineOptions,
+          store: store,
+          existing: {
+            if case .manage(let existing) = mode { return existing }
+            return nil
+          }(),
+          onSaved: { _ in
+            onToast(ADEToastMessage(text: "\(provider.keyName) saved"))
+            onChanged()
+          },
+          onRemoved: {
+            onToast(ADEToastMessage(text: "\(provider.keyName) removed"))
+            onChanged()
+          }
+        )
+      }
+    }
+  }
+
+  private func openSheet() {
+    if let raw = store.summary(for: provider) {
+      keySheetMode = .manage(raw)
+    } else if store.canAddKey(provider, using: host) {
+      keySheetMode = .add
+    }
+  }
+
+  private func useHere(_ summary: AccountProviderKeySummary, host: ProviderAccountsHost) {
+    guard let scopeKey = place.scopeKey else { return }
+    Task {
+      let nextWhere = summary.whereScope.addingMachine(scopeKey)
+      if await store.setWhere(provider: provider, whereScope: nextWhere, using: host) != nil {
+        ADEHaptics.success()
+        onToast(ADEToastMessage(text: "\(provider.keyName) enabled on \(place.name)"))
+        onChanged()
+      } else if let error = store.errorMessage {
+        onToast(ADEToastMessage(text: error))
+      }
+    }
+  }
+}
+
 /// A computer's live connection, for its accounts and keys.
 @MainActor
 func settingsAccountHost(
@@ -2458,8 +2662,82 @@ func settingsAccountHost(
   return link
 }
 
-/// A live computer that can read the account's Claude Code, Codex and
-/// Antigravity keys. The one this phone drives answers first.
+/// Resolves the exact target `Place` (`name`, `scopeKey`, `isCloud`) matching the
+/// answering `ProviderAccountsHost`, so `AccountProviderApiKeySheet` always scopes
+/// `availableHere`, `localDiffers`, and default Cloud settings to the same target.
+@MainActor
+func settingsProviderKeyPlace(
+  for host: ProviderAccountsHost?,
+  machineName: String,
+  syncService: SyncService? = nil
+) -> AccountProviderApiKeySheet.Place {
+  let sync = syncService ?? SyncMenuSafePublisher.shared.service
+  if let hostSync = host as? SyncService {
+    let fleetKey = hostSync.workspaceMachineKey
+    let isCloud = hostSync.isCloudFleetKey(fleetKey) || hostSync.isADECloudMachineKey(fleetKey)
+    let scopeKey = isCloud
+      ? IntegrationWhereScope.cloudKey
+      : fleetKey.map { AccountService.shared.accountMachineKey(forFleetKey: $0) ?? $0 }
+    return .init(name: isCloud ? Brand.cloudName : machineName, scopeKey: scopeKey, isCloud: isCloud)
+  }
+  if let conn = host as? MachineConnection {
+    let isCloud = sync.isCloudFleetKey(conn.machineKey) || sync.isADECloudMachineKey(conn.machineKey)
+    let scopeKey = isCloud
+      ? IntegrationWhereScope.cloudKey
+      : (AccountService.shared.accountMachineKey(forFleetKey: conn.machineKey) ?? conn.machineKey)
+    return .init(name: isCloud ? Brand.cloudName : machineName, scopeKey: scopeKey, isCloud: isCloud)
+  }
+  return .init(name: machineName, scopeKey: nil, isCloud: false)
+}
+
+@MainActor
+func settingsAccountKeyHostAndPlace(
+  _ computers: [SettingsProviderComputer],
+  syncService: SyncService,
+  fleet: MachineFleet,
+  projectLink: SettingsProviderComputer?,
+  cloudOffered: Bool,
+  fallbackName: String,
+  previewHost: ProviderAccountsHost? = nil
+) -> (host: ProviderAccountsHost?, place: AccountProviderApiKeySheet.Place) {
+  if let previewHost {
+    let isCloud = projectLink == nil && cloudOffered
+    let place = AccountProviderApiKeySheet.Place(
+      name: projectLink?.name ?? (cloudOffered ? Brand.cloudName : fallbackName),
+      scopeKey: projectLink?.colorKey ?? (cloudOffered ? IntegrationWhereScope.cloudKey : nil),
+      isCloud: isCloud
+    )
+    return (previewHost, place)
+  }
+  if syncService.providerAccountsConnected, syncService.supportsRemoteAction("ai.listAccountProviderApiKeys") {
+    let place = settingsProviderKeyPlace(
+      for: syncService,
+      machineName: projectLink?.name ?? fallbackName,
+      syncService: syncService
+    )
+    return (syncService, place)
+  }
+  for computer in computers where computer.kind != .cloud {
+    if let host = settingsAccountHost(computer, syncService: syncService, fleet: fleet),
+       host.supportsProviderAccountsAction("ai.listAccountProviderApiKeys") {
+      let place = settingsProviderKeyPlace(for: host, machineName: computer.name, syncService: syncService)
+      let resolvedScope = place.isCloud ? IntegrationWhereScope.cloudKey : (computer.colorKey ?? place.scopeKey)
+      return (host, .init(name: place.name, scopeKey: resolvedScope, isCloud: place.isCloud))
+    }
+  }
+  let isCloud = projectLink == nil && cloudOffered
+  return (
+    nil,
+    .init(
+      name: projectLink?.name ?? (cloudOffered ? Brand.cloudName : fallbackName),
+      scopeKey: isCloud ? IntegrationWhereScope.cloudKey : projectLink?.colorKey,
+      isCloud: isCloud
+    )
+  )
+}
+
+/// A live computer that can read the account's Claude Code, Codex,
+/// Antigravity and Grok Build keys. The one this phone drives answers first.
 @MainActor
 func settingsAccountKeyHost(
   _ computers: [SettingsProviderComputer], syncService: SyncService, fleet: MachineFleet
@@ -2947,9 +3225,6 @@ struct SettingsProviderBrand {
       return .init(accentHex: 0x4B8DF8, stops: [0x1B1C20, 0x0E0F12],
                    glows: [glow(0x4285F4, 0.50, 0.7, 0, reach: 0.6), glow(0x9B72CB, 0.42, 0.88, 1, reach: 0.55),
                            glow(0x34A853, 0.24, 0.52, 1.1, reach: 0.5)], side: 0x22242C)
-    case "cursor":
-      return .init(accentHex: 0x9A9AA4, neutral: true, stops: [0x1B1B1F, 0x0B0B0D, 0x26262B],
-                   glows: [white(0.16, 0.85, 0.1)], side: 0x3A3A42)
     case "droid":
       return .init(accentHex: 0xF98A07, stops: [0xF98A07, 0xFFB300],
                    glows: [white(0.28, 0.85, 0)], lightBanner: true, side: 0x7A4300)
@@ -3409,7 +3684,6 @@ struct SettingsProviderRow: Identifiable, Equatable {
   private static let catalogue: [(id: String, label: String, kind: Kind)] = [
     ("claude", "Claude Code", .claude),
     ("codex", "Codex CLI", .cli),
-    ("cursor", "Cursor", .cli),
     ("droid", "Droid", .cli),
     ("copilot", "GitHub Copilot", .cli),
     ("muse", "Muse Code", .muse),
@@ -3424,9 +3698,7 @@ struct SettingsProviderRow: Identifiable, Equatable {
 
   /// Every provider's id and name, in the desktop's order.
   static var catalogueEntries: [(id: String, label: String)] {
-    catalogue.compactMap { entry in
-      return (id: entry.id, label: entry.label)
-    }
+    catalogue.map { (id: $0.id, label: $0.label) }
   }
 
   /// One provider's row from one computer's status, or nil for an id the

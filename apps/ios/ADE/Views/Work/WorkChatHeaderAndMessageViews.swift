@@ -34,7 +34,6 @@ struct WorkChatHeaderMenuModel: Equatable {
   /// state from `BotsStore`; nil, it is the per-machine "Pin to front".
   var accountPinId: String?
   var showsSessionLink: Bool = true
-  /// False for Cursor Cloud chats — Cursor owns the agent name.
   var showsRename: Bool = true
   /// The host has `chat.restartSession`.
   var showsRestartAgent: Bool = false
@@ -779,7 +778,7 @@ struct WorkChatMessageBubble: View, Equatable {
         ? workMixColors(accent, workViolet, 0.44)
         : workMixColors(accent, workViolet, 0.36)
     } else if ADEColor.isDeepChatAccent(accent) {
-      // Near-black accents (Cursor, Pi) lift toward white instead — mixing them
+      // Near-black accents (Pi) lift toward white instead — mixing them
       // toward violet turned two different runtimes into the same purple, and
       // deepening them would sink the bubble into the transcript background.
       base = workMixColors(accent, Color.white, 0.14)
@@ -1747,8 +1746,7 @@ private struct WorkRefreshChatButton: View {
             return
           } catch {
             let message = error.localizedDescription
-            if !message.contains("Wait for this chat to finish its work")
-                && !message.contains("Cursor Cloud keeps the integrations it started with") {
+            if !message.contains("Wait for this chat to finish its work") {
               CrashReporting.capture(error, context: ["area": "chat.refresh_integrations"], withText: false)
             }
             failure = message
@@ -2466,8 +2464,6 @@ struct WorkChatGoalControls: Equatable {
       return WorkChatGoalControls(edit: true, pauseResume: false, clear: true, betweenTurns: true)
     case "codex", "muse", "opencode":
       return WorkChatGoalControls(edit: true, pauseResume: true, clear: true, betweenTurns: false)
-    case "cursor":
-      return WorkChatGoalControls(edit: true, pauseResume: true, clear: true, betweenTurns: true)
     case "qwen":
       return WorkChatGoalControls(edit: true, pauseResume: true, clear: true, betweenTurns: true, controlsDuringTurn: true)
     case "grok":
@@ -2607,7 +2603,6 @@ private func workChatGoalProviderLabel(_ provider: String) -> String {
   switch providerFamilyKey(provider) {
   case "claude": return "Claude"
   case "codex": return "Codex"
-  case "cursor": return "Cursor"
   case "opencode": return "OpenCode"
   case "muse": return "Muse"
   case "qwen": return "Qwen"

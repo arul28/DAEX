@@ -183,7 +183,7 @@ struct WhatsNewPage: Identifiable, Equatable {
     WhatsNewPage(
       id: "bring-your-own", title: "Bring your own subscriptions", symbol: "person.crop.circle.fill", place: "Providers",
       headline: "Bring *your own subscriptions*.",
-      sentence: "13 coding agents on the plans you already pay for. Add every account you have, and see where each one is signed in.",
+      sentence: "12 coding agents on the plans you already pay for. Add every account you have, and see where each one is signed in.",
       art: .phone("WhatsNewBringYourOwn", label: "Your accounts for each coding agent"),
       callouts: [
         Callout(symbol: "arrow.left.arrow.right", tint: WhatsNewTint.sky, title: "Any model, any agent", detail: "GPT in Claude Code too"),

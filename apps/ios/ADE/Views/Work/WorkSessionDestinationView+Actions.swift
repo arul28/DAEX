@@ -69,6 +69,7 @@ extension WorkSessionDestinationContent {
   /// chat. It carries no pending comments and writes no held model pick.
   @MainActor
   func steerPlainText(_ text: String) async -> Bool {
+    guard !isRetiredCursorChat else { return false }
     do {
       let delivery = try await syncService.steerChatSession(sessionId: sessionId, text: text)
       if case .dropped = delivery { throw CancellationError() }
@@ -655,7 +656,7 @@ extension WorkSessionDestinationContent {
   }
 
   /// The sign-in card may run here.
-  var providerSignInAllowed: Bool { !isReadOnlyQuickLook }
+  var providerSignInAllowed: Bool { !isReadOnlyQuickLook && !isRetiredCursorChat }
 
   /// The chat machine's connection, where a signed-out agent signs in again;
   /// nil for a chat on a machine the phone has no connection to, which must
@@ -715,7 +716,7 @@ extension WorkSessionDestinationContent {
 
   /// The account row's switch, when this device may move the chat.
   var chatAccountSwitchAction: (@MainActor (String) async -> String?)? {
-    if isReadOnlyQuickLook { return nil }
+    if isReadOnlyQuickLook || isRetiredCursorChat { return nil }
     guard syncService.canInvokeChatRemoteAction("chat.switchAccount", sessionId: sessionId) else { return nil }
     return { instanceId in await switchChatAccount(to: instanceId) }
   }
@@ -1026,6 +1027,7 @@ extension WorkSessionDestinationContent {
   @MainActor
   @discardableResult
   func selectModel(_ modelId: String, provider pickedProvider: String? = nil, payer picked: WorkPayerChange = .model) async -> Bool {
+    guard !isRetiredCursorChat else { return false }
     // A chat that reports to its parent never runs an ADE Free Model (the
     // brain refuses the switch too): say why instead of holding a dead pick.
     if workIsAdeFreeModel(modelId),
@@ -1182,6 +1184,7 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func selectReasoningEffort(_ effort: String) async {
+    guard !isRetiredCursorChat else { return }
     let trimmed = effort.trimmingCharacters(in: .whitespacesAndNewlines)
     if holdPick({ $0.reasoningEffort = trimmed }) {
       ADEHaptics.light()
@@ -1216,6 +1219,7 @@ extension WorkSessionDestinationContent {
   /// answers a profile change as pending until the next message; the chat state
   /// refresh shows that through `copilotAutoTierPending`.
   func selectCopilotTiers(_ contextTier: String, _ autoTier: String?) async -> Bool {
+    guard !isRetiredCursorChat else { return false }
     do {
       _ = try await syncService.updateChatSession(
         sessionId: sessionId,
@@ -1234,6 +1238,7 @@ extension WorkSessionDestinationContent {
   }
 
   func selectCodexFastMode(_ enabled: Bool) async -> Bool {
+    guard !isRetiredCursorChat else { return false }
     if holdPick({ $0.fastMode = enabled }) {
       ADEHaptics.light()
       return true
@@ -1265,7 +1270,7 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func selectRuntimeMode(_ modeId: String) async -> Bool {
-    guard let summary = chatSummary else { return false }
+    guard !isRetiredCursorChat, let summary = chatSummary else { return false }
     let wire = workRuntimeWireFields(provider: summary.provider, mode: modeId)
     guard wire.permissionMode != nil
       || wire.interactionMode != nil
@@ -1280,7 +1285,6 @@ extension WorkSessionDestinationContent {
       || wire.devinPermissionMode != nil
       || wire.copilotContextTier != nil
       || wire.copilotAutoTier != nil
-      || wire.cursorModeId != nil
     else { return false }
 
     do {
@@ -1299,7 +1303,6 @@ extension WorkSessionDestinationContent {
         copilotContextTier: wire.copilotContextTier,
         copilotAutoTier: wire.copilotAutoTier,
         devinPermissionMode: wire.devinPermissionMode,
-        cursorModeId: wire.cursorModeId
       )
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
@@ -1938,14 +1941,6 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func presentSessionRename() {
-    if CursorCloudNaming.ownsName(composerChatSummary?.cursorCloudAgentId)
-      || CursorCloudNaming.ownsName(session?.cursorCloudAgentId)
-      || CursorCloudNaming.ownsName(initialSession?.cursorCloudAgentId)
-    {
-      ADEHaptics.error()
-      errorMessage = CursorCloudNaming.renameBlockedMessage
-      return
-    }
     sessionActionRenameText = (chatSummary?.title ?? session?.title ?? initialSession?.title ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines)
     sessionActionRenamePresented = true
@@ -1957,14 +1952,6 @@ extension WorkSessionDestinationContent {
     guard !trimmedTitle.isEmpty else {
       ADEHaptics.error()
       errorMessage = "Session title cannot be empty."
-      return
-    }
-    if CursorCloudNaming.ownsName(composerChatSummary?.cursorCloudAgentId)
-      || CursorCloudNaming.ownsName(session?.cursorCloudAgentId)
-      || CursorCloudNaming.ownsName(initialSession?.cursorCloudAgentId)
-    {
-      ADEHaptics.error()
-      errorMessage = CursorCloudNaming.renameBlockedMessage
       return
     }
     do {
@@ -2673,6 +2660,7 @@ extension WorkSessionDestinationContent {
   /// and the user confirms before the retry with `stopFirst`.
   @MainActor
   func restartAgentSession(stopFirst: Bool) async {
+    guard !isRetiredCursorChat else { return }
     do {
       _ = try await syncService.restartChatSession(sessionId: sessionId, stopFirst: stopFirst)
       if isTerminalSession {

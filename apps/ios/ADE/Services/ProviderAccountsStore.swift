@@ -281,7 +281,7 @@ enum NativeApiKeyProvider: String, CaseIterable, Codable, Equatable, Hashable, I
     case .openai: return "Billed to your OpenAI API account."
     case .antigravityGemini: return "Billed to your Gemini API account."
     case .copilot: return "Fine-grained GitHub token (Copilot Requests permission only). Uses your GitHub Copilot plan."
-    case .xai: return "Bills xAI API credit, not the Grok or Grok Build plan."
+    case .xai: return "Grok Build chats and terminals using this key bill your xAI API account."
     }
   }
 

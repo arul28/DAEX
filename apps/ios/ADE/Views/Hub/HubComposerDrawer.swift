@@ -50,7 +50,7 @@ struct HubCreatedChat: Equatable {
     if isCli, !opensLaunchPage { return "cli" }
     let normalized = provider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     if normalized.isEmpty { return "claude-chat" }
-    return normalized == "cursor" ? "cursor" : "\(normalized)-chat"
+    return "\(normalized)-chat"
   }
 }
 
@@ -163,6 +163,7 @@ struct HubInlineComposer: View {
   @State var errorMessage: String?
   @State var errorIsGitHubHold: Bool = false
   @State private var modelPickerPresented = false
+  @State private var grokCloudDraftPayer: WorkGrokCloudDraftPayer? = nil
   @State private var placePresented = false
   /// The picked project's icon, as the place sheet shows it: a copy on a
   /// computer can have one where DAEX Cloud has none.
@@ -218,6 +219,7 @@ struct HubInlineComposer: View {
       _modelPickedByPerson = State(initialValue: live.modelPickedByPerson)
       _launchIssues = State(initialValue: live.launchIssues)
       _adsOffModelId = State(initialValue: live.adsOffModelId)
+      _grokCloudDraftPayer = State(initialValue: live.grokCloudDraftPayer)
       _composerFocused = State(initialValue: live.isFocused)
       _resumedFreeModelsQuestion = State(initialValue: live.freeModelsQuestion)
       // DAEX Cloud's free default is never saved as the model: it comes from here.
@@ -447,7 +449,7 @@ struct HubInlineComposer: View {
         currentProvider: provider,
         currentReasoningEffort: reasoningEffort,
         currentCodexFastMode: codexFastMode,
-        cursorAvailabilityMode: sessionMode == .cli ? .cli : .chat,
+        launchAvailabilityMode: sessionMode == .cli ? .cli : .chat,
         onSwitchToChat: { pickStart(.chat) },
         lanes: lanesForPickedProject.map { $0.asLaneSummary() },
         // The Hub can have no open project: the models come from the picked one.
@@ -574,7 +576,15 @@ struct HubInlineComposer: View {
         WorkPayerNote(
           problem: problem,
           onPick: { modelPickerPresented = true },
-          onRetry: { Task { await payers.refresh(payerPlace, host: payerHost, using: syncService, force: true) } },
+          onRetry: {
+            if usesGrokCloudDraftPayer {
+              grokCloudDraftPayer = nil
+              rememberLiveSelection()
+              cloudLaunches.signInsMayHaveChanged()
+              Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+            }
+            Task { await payers.refresh(payerPlace, host: payerHost, using: syncService, force: true) }
+          },
           onSettings: { syncService.settingsPresented = true }
         )
         .padding(.horizontal, 6)
@@ -704,10 +714,21 @@ struct HubInlineComposer: View {
     .onChange(of: modelPickedByPerson) { _, _ in rememberLiveSelection() }
     .onChange(of: adsOffModelId) { _, _ in rememberLiveSelection() }
     .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
-    .task(id: [provider, payerPlace.machineKey ?? ""]) {
-      if pickedMachineIsCloud, ["claude", "codex", "antigravity"].contains(provider) {
+    .onChange(of: grokCloudDraftPayer) { _, _ in rememberLiveSelection() }
+    .task(id: [provider, payerPlace.machineKey ?? "", pickedAccountCloud ? "cloud" : "machine", sessionMode == .cli ? "cli" : "chat"]) {
+      if !usesGrokCloudDraftPayer { grokCloudDraftPayer = nil }
+      captureAutomaticGrokCloudKeyIfNeeded()
+      if pickedMachineIsCloud, ["claude", "codex", "antigravity", "grok"].contains(provider) {
         await cloudLaunches.loadCatalogIfNeeded(using: syncService)
+        captureAutomaticGrokCloudKeyIfNeeded()
       }
+    }
+    .onChange(of: grokAutomaticKeyCaptureKey, initial: true) { _, _ in
+      captureAutomaticGrokCloudKeyIfNeeded()
+    }
+    .onChange(of: [provider, payerPlace.machineKey ?? "", pickedAccountCloud ? "cloud" : "machine", sessionMode == .cli ? "cli" : "chat"]) { _, _ in
+      grokCloudDraftPayer = nil
+      captureAutomaticGrokCloudKeyIfNeeded()
     }
     .onChange(of: sessionMode) { _, mode in
       // A CLI start records Linear links only (Work's rule).
@@ -1679,7 +1700,7 @@ struct HubInlineComposer: View {
       errorMessage = cloudRoute.issue ?? "Switch to CLI or pick another model to use Chat on \(Brand.cloudName)."
       return false
     }
-    let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
+    let availabilityMode: WorkLaunchAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard draftPayer?.isApi == true || workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
         ? "This model is available for chat only. Choose a CLI-capable model."
@@ -2011,9 +2032,21 @@ struct HubInlineComposer: View {
   /// The account or key the draft names.
   var draftPayer: WorkDraftPayer? { payers.current(provider: provider, modelId: modelId) }
 
+  private var usesGrokCloudDraftPayer: Bool {
+    pickedMachineIsCloud && sessionMode == .chat && draftPayer?.isApi != true && provider == "grok"
+  }
+
   /// Why the draft can't start on its account or key, or nil.
   var payerProblem: WorkPayerProblem? {
-    payers.problem(
+    if usesGrokCloudDraftPayer,
+       let problem = WorkGrokCloudDraftPayer.staleProblem(
+         selected: grokCloudDraftPayer,
+         liveState: cloudKeyState,
+         liveVersion: cloudLaunches.launchKeyVersion("grok")
+       ) {
+      return problem
+    }
+    return payers.problem(
       provider: provider, modelId: modelId, cli: sessionMode == .cli,
       automaticKey: pickedMachineIsCloud && cloudCredentialId == "default"
     )
@@ -2028,7 +2061,14 @@ struct HubInlineComposer: View {
 
   /// What the next start sends for its account or key.
   var payerFields: WorkPayerFields {
-    payers.fields(
+    if usesGrokCloudDraftPayer {
+      return WorkGrokCloudDraftPayer.fields(
+        selected: grokCloudDraftPayer,
+        liveState: cloudKeyState,
+        liveVersion: cloudLaunches.launchKeyVersion("grok")
+      )
+    }
+    return payers.fields(
       provider: provider, modelId: modelId, presetId: nil, credentialId: cloudCredentialId,
       cloudKeyVersion: selectedCloudKeyVersion, disableAutomaticApiKey: googleSignInForCloudChat
     )
@@ -2042,6 +2082,9 @@ struct HubInlineComposer: View {
   }
 
   var cloudCredentialId: String? {
+    if usesGrokCloudDraftPayer {
+      return WorkGrokCloudDraftPayer.credentialId(selected: grokCloudDraftPayer, liveState: cloudKeyState)
+    }
     let entry = pickedAccountCloud ? cloudLaunches.catalog?.providers.first { $0.provider == provider } : nil
     return payers.credentialId(
       provider: provider, modelId: modelId, cli: sessionMode == .cli, onCloud: pickedMachineIsCloud,
@@ -2051,6 +2094,16 @@ struct HubInlineComposer: View {
   }
 
   private func useCloudKeyOnce() {
+    if provider == "grok" {
+      guard let version = cloudLaunches.launchKeyVersion("grok") else {
+        cloudLaunches.signInsMayHaveChanged()
+        Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+        errorMessage = "Couldn’t confirm your xAI API key version. Try again."
+        return
+      }
+      grokCloudDraftPayer = .explicitKey(version)
+      return
+    }
     payers.pickNativeKey(provider: provider, modelId: modelId, cli: sessionMode == .cli)
   }
 
@@ -2077,27 +2130,49 @@ struct HubInlineComposer: View {
 
   var selectedCloudKeyVersion: CloudKeyVersion? {
     guard pickedMachineIsCloud, sessionMode == .chat, cloudCredentialId == "default" else { return nil }
+    if usesGrokCloudDraftPayer {
+      return WorkGrokCloudDraftPayer.pinnedCloudKeyVersion(
+        selected: grokCloudDraftPayer,
+        liveState: cloudKeyState,
+        liveVersion: cloudLaunches.launchKeyVersion("grok")
+      )
+    }
     return cloudLaunches.launchKeyVersion(provider)
   }
 
+  private var grokAutomaticKeyCaptureKey: String {
+    "\(usesGrokCloudDraftPayer)|\(cloudKeyState)|\(cloudLaunches.launchKeyVersion("grok")?.value ?? "")"
+  }
+
+  private func captureAutomaticGrokCloudKeyIfNeeded() {
+    guard usesGrokCloudDraftPayer else {
+      if grokCloudDraftPayer != nil { grokCloudDraftPayer = nil }
+      return
+    }
+    if grokCloudDraftPayer == nil, cloudKeyState == .automatic, let version = cloudLaunches.launchKeyVersion("grok") {
+      grokCloudDraftPayer = .automaticKey(version)
+    }
+  }
+
   // Capture the chosen sign-in on this request. A later change to the
-  // account default must never bill a draft shown as using Google.
+  // account default must never bill a draft shown as using Google or Grok Build.
   var googleSignInForCloudChat: Bool {
-    pickedMachineIsCloud && sessionMode == .chat && provider == "antigravity" && cloudCredentialId == nil
+    pickedMachineIsCloud && sessionMode == .chat && (provider == "antigravity" || provider == "grok") && cloudCredentialId == nil
   }
 
   private var cloudBillingNote: WorkCloudChatBillingNote? {
     guard pickedMachineIsCloud, sessionMode == .chat, draftPayer?.isApi != true,
-          ["claude", "codex", "antigravity"].contains(provider) else { return nil }
-    let google = provider == "antigravity"
+          ["claude", "codex", "antigravity", "grok"].contains(provider) else { return nil }
+    let subscriptionChat = provider == "antigravity" || provider == "grok"
     let usingKey = cloudCredentialId == "default"
-    guard usingKey || (google && (cloudKeyState == .explicit || cloudKeyState == .automatic)) else { return nil }
+    guard usingKey || (subscriptionChat && (cloudKeyState == .explicit || cloudKeyState == .automatic)) else { return nil }
     return WorkCloudChatBillingNote(
       provider: provider,
       keyPicked: usingKey,
       onUseKey: useCloudKeyOnce,
       onUsePlan: {
-        if google { payers.pickAccount("google", provider: provider, modelId: modelId) }
+        if provider == "antigravity" { payers.pickAccount("google", provider: provider, modelId: modelId) }
+        else if provider == "grok" { grokCloudDraftPayer = .account }
         else { switchToCloudCli() }
       }
     )
@@ -2531,6 +2606,7 @@ struct HubInlineComposer: View {
     live.payer = payers.payer
     live.payerModelId = modelId
     live.leftDefaultPayer = payers.leftDefault
+    live.grokCloudDraftPayer = grokCloudDraftPayer
     live.launchIssues = launchIssues
   }
 
@@ -2649,6 +2725,8 @@ final class HubComposerLiveSelection: WorkPendingSubmissionStore {
   var payer: WorkDraftPayer?
   var payerModelId = ""
   var leftDefaultPayer = false
+  /// Frozen Cloud Grok billing state across Hub layout pose changes.
+  var grokCloudDraftPayer: WorkGrokCloudDraftPayer?
   var launchIssues: [WorkLaunchIssue] = []
   /// The keyboard is up for the composer: the next pose keeps it up. Off when
   /// the Hub goes away.

@@ -84,7 +84,6 @@ private struct RootSyncInputs: Equatable {
   let settingsPresented: Bool
   let attentionDrawerPresented: Bool
   let linearPanePresented: Bool
-  let cursorCloudPanePresented: Bool
   let cloudPanePresented: Bool
   let githubIssuesPanePresented: Bool
   let machineWakePresented: Bool
@@ -109,7 +108,6 @@ private struct RootSyncInputs: Equatable {
     settingsPresented = sync.settingsPresented
     attentionDrawerPresented = sync.attentionDrawerPresented
     linearPanePresented = sync.linearPanePresented
-    cursorCloudPanePresented = sync.cursorCloudPanePresented
     cloudPanePresented = sync.cloudPanePresented
     githubIssuesPanePresented = sync.githubIssuesPanePresented
     machineWakePresented = sync.pendingMachineWake != nil
@@ -527,12 +525,6 @@ private struct RootContentView: View, Equatable {
       // A share link or invite opened as a guest, the open shared lane, and
       // "<Owner> let you in"; reads the sharing directory on sign-in and foreground.
       .laneShareGuestHost()
-      .sheet(isPresented: Brand.grokBuildCloudVisible ? syncService.bindings.cursorCloudPanePresented : .constant(false), onDismiss: { Self.rootSheetDismissed("cursor-cloud") }) {
-        CursorCloudPaneSheet(syncService: syncService)
-          .environmentObject(syncService)
-          .voiceCallPillOnTop()
-          .laneShareRootSheet("cursor-cloud")
-      }
       .sheet(isPresented: syncService.bindings.cloudPanePresented, onDismiss: { Self.rootSheetDismissed("cloud") }) {
         // Its cards read the service (an invite link opened while it shows,
         // a requested section, what the computer allows) without observing it.

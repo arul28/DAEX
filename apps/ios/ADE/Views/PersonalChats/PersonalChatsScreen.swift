@@ -931,7 +931,7 @@ struct PersonalChatModelPicker: View {
           currentProvider: draft.provider,
           currentReasoningEffort: draft.reasoningEffort,
           currentCodexFastMode: draft.codexFastMode,
-          cursorAvailabilityMode: .chat,
+          launchAvailabilityMode: .chat,
           lanes: [],
           commandScope: .personal,
           personalMachineKey: draft.pickerMachineKey,
@@ -1228,7 +1228,6 @@ struct PersonalChatNewScreen: View {
         copilotContextTier: wire.copilotContextTier,
         copilotAutoTier: wire.copilotAutoTier,
         devinPermissionMode: wire.devinPermissionMode,
-        cursorModeId: wire.cursorModeId,
         machineKey: targetMachineKey
       )
       ADEHaptics.success()

@@ -230,7 +230,6 @@ enum WorkSettingsCatalog {
     "agents.accounts": Setting(id: "agents.accounts", path: "Providers › AI accounts", page: "agents", locked: true),
     "agents.provider.claude": Setting(id: "agents.provider.claude", path: "Providers › Claude Code", page: "agents", locked: true),
     "agents.provider.codex": Setting(id: "agents.provider.codex", path: "Providers › Codex CLI", page: "agents", locked: true),
-    "agents.provider.cursor": Setting(id: "agents.provider.cursor", path: "Providers › Cursor", page: "agents", locked: true),
     "agents.provider.droid": Setting(id: "agents.provider.droid", path: "Providers › Droid", page: "agents", locked: true),
     "agents.provider.muse": Setting(id: "agents.provider.muse", path: "Providers › Muse Code", page: "agents", locked: true),
     "agents.provider.pi": Setting(id: "agents.provider.pi", path: "Providers › Pi", page: "agents", locked: true),

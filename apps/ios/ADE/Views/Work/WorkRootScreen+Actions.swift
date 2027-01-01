@@ -1034,13 +1034,6 @@ extension WorkRootListScreen {
       errorMessage = "Session title cannot be empty."
       return
     }
-    if CursorCloudNaming.ownsName(
-      chatSummaries[renameTarget.id]?.cursorCloudAgentId ?? renameTarget.cursorCloudAgentId
-    ) {
-      ADEHaptics.error()
-      errorMessage = CursorCloudNaming.renameBlockedMessage
-      return
-    }
     do {
       try await syncService.updateSessionMeta(
         sessionId: renameTarget.id,
@@ -1846,9 +1839,7 @@ extension WorkRootListScreen {
       runtimeState: normalizedRuntimeState(for: summary),
       resumeCommand: nil,
       resumeMetadata: nil,
-      chatIdleSinceAt: summary.idleSinceAt,
-      cursorCloudAgentId: summary.cursorCloudAgentId,
-      cursorRuntime: summary.cursorRuntime
+      chatIdleSinceAt: summary.idleSinceAt
     )
   }
 

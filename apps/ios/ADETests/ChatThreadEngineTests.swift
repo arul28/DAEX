@@ -1152,7 +1152,7 @@ final class ChatThreadEngineTests: XCTestCase {
   }
 
   func testRefusedSteerHidesItsEarlierBubbleExactly() async {
-    // A Cursor/OpenCode steer shows as `accepted` while the live turn decides
+    // An OpenCode steer shows as `accepted` while the live turn decides
     // and comes back `queued` when it refuses; the newest row hides the
     // earlier bubble. The accepted row is below the checkpoint, so the message
     // fold cannot adopt the new hidden set and refolds.

@@ -407,8 +407,6 @@ func workSessionRuntimeLabel(session: TerminalSessionSummary) -> String {
     return "Muse"
   case "opencode-chat":
     return "OpenCode"
-  case "cursor":
-    return "Cursor"
   default:
     return raw
       .split(whereSeparator: { $0 == "-" || $0 == "_" || $0 == "/" })

@@ -678,11 +678,6 @@ struct WorkChatSummaryRenderContext: Equatable {
   let runtimeMode: String
   /// False while the summary is a roster stand-in: its access mode is unknown.
   let accessModeKnown: Bool
-  /// Set once a Cursor chat has been promoted to a cloud agent. A cloud run
-  /// refuses every inline steer, so the send capability withholds that mode.
-  let cursorCloudAgentId: String?
-  /// Host pin for local vs cloud. When present it wins over a leftover agent id.
-  let cursorRuntime: String?
   let fastModeSupported: Bool
   let idleSinceAt: String?
   let endedAt: String?
@@ -765,8 +760,6 @@ struct WorkChatSummaryRenderContext: Equatable {
       self.fastModeAllowed = true
       self.accessModeKnown = false
       self.runtimeMode = ""
-      self.cursorCloudAgentId = nil
-      self.cursorRuntime = nil
       self.fastModeSupported = false
       self.idleSinceAt = nil
       self.endedAt = nil
@@ -812,8 +805,6 @@ struct WorkChatSummaryRenderContext: Equatable {
     self.fastModeAllowed = summary.effectiveFastModeAllowed
     self.accessModeKnown = summary.rosterDerived != true
     self.runtimeMode = workInitialRuntimeMode(summary)
-    self.cursorCloudAgentId = summary.cursorCloudAgentId
-    self.cursorRuntime = summary.cursorRuntime
     self.fastModeSupported = workChatComposerSupportsFastMode(summary)
     self.idleSinceAt = summary.idleSinceAt
     self.endedAt = summary.endedAt
@@ -2325,10 +2316,16 @@ struct WorkChatSessionView: View, Equatable {
   /// The CTO greeting's starters need a prompt box on screen to land in.
   var ctoStartersEnabled: Bool { canComposeMessages && shownProviderSignIn == nil }
 
+  /// Archived legacy Cursor chats stay read-only across the composer,
+  /// error cards, sign-in cards, and model picker.
+  var isRetiredCursorChat: Bool {
+    workIsRetiredCursorChat(provider: chatSummaryContext.provider, toolType: session.providerFallback)
+  }
+
   // CLI login status cannot resolve an API-key failure or unlock a native
   // Cloud subscription in Chat. Keep device and approval actions independent.
   private var canOfferProviderLogin: Bool {
-    guard providerSignInAllowed, !isPersonalChat, cloudBillingFailure == nil else { return false }
+    guard !isRetiredCursorChat, providerSignInAllowed, !isPersonalChat, cloudBillingFailure == nil else { return false }
     guard providerSignInIsAdeCloud else { return true }
     switch chatSummaryContext.provider {
     case "claude", "codex": return false
@@ -2627,11 +2624,7 @@ struct WorkChatSessionView: View, Equatable {
     workChatActiveSendCapability(
       provider: chatSummaryContext.provider,
       liveRedirectOnly: liveRedirectOnlySends,
-      runsInCloud: workChatCursorSessionRunsInCloud(
-        provider: chatSummaryContext.provider,
-        cursorRuntime: chatSummaryContext.cursorRuntime,
-        cursorCloudAgentId: chatSummaryContext.cursorCloudAgentId
-      ),
+      runsInCloud: false,
       hostSupportsOpenCodeSteer: syncServiceReference.service?.supportsOpenCodeInboxSteer ?? false,
       hostHasProviderProfiles: hostHasProviderProfiles
     )
@@ -2915,11 +2908,19 @@ struct WorkChatSessionView: View, Equatable {
       // A successful switch followed by a failed setting only needs that setting.
       change = fresh
     } else {
-      guard pick.chat == payers.openChat, payers.change(to: nil, modelId: option.id) == pick.change else {
+      guard let fresh = payers.change(to: nil, modelId: option.id),
+            workCanRetryBareModelPick(
+              pickedChat: pick.chat,
+              currentChat: payers.openChat,
+              pickedChange: pick.change,
+              freshChange: fresh,
+              targetModelId: option.id,
+              targetProvider: pick.provider
+            ) else {
         pickFailure = "Chat changed. Choose the model again."
         return
       }
-      change = pick.change
+      change = fresh
     }
     pickFailure = nil
     modelUpdateInFlight = true
@@ -3317,7 +3318,8 @@ struct WorkChatSessionView: View, Equatable {
 
   /// Opens the chat's model picker, or nil where its model can't change.
   var openModelPicker: (() -> Void)? {
-    !chatSummaryContext.isAvailable
+    isRetiredCursorChat
+      || !chatSummaryContext.isAvailable
       || chatSummaryContext.sideChatModelFixed
       || (isPersonalChat && (!personalModelCatalogAvailable || !personalSessionUpdatesAvailable))
       ? nil
@@ -4265,7 +4267,7 @@ struct WorkChatSessionView: View, Equatable {
     // The CTO never offers: its brain moves it to a fresh thread on its own.
     guard ctoLive == nil,
           chatSummaryContext.compactFirstSupported, chatSummaryContext.compactionIdleMode != "never",
-          // OpenCode only offers `/compact` when its server lists the command, Cursor only on local chats.
+          // OpenCode only offers `/compact` when its server lists the command.
           !workManualCompactDependsOnChat(chatSummaryContext.provider) || chatSummaryContext.manualCompactAvailable,
           !hasPendingInputGate, !isStreamingTurn, sessionStatus != "active",
           // A queued message is about to send on its own; the offer would only flash.
@@ -4634,6 +4636,11 @@ struct WorkChatSessionView: View, Equatable {
             host: providerSignInHost,
             instanceId: providerSignInInstanceId,
             cloudInstanceId: providerSignInCloudInstanceId,
+            keyPlace: .init(
+              name: providerSignInMachineName,
+              scopeKey: providerSignInIsAdeCloud ? IntegrationWhereScope.cloudKey : pickerHostKey,
+              isCloud: providerSignInIsAdeCloud
+            ),
             reason: signIn.reason,
             onSignedIn: {
               dismissedSignInFailureId = signIn.key
@@ -4740,7 +4747,24 @@ struct WorkChatSessionView: View, Equatable {
     }
   }
 
+  @ViewBuilder
   var composerInset: some View {
+    if isRetiredCursorChat {
+      VStack(spacing: 8) {
+        Text("This chat is read-only.").font(.subheadline).foregroundStyle(.secondary)
+        if let fork = onForkChatInLane {
+          Button("Continue in Grok Build") { Task { await fork() } }
+            .buttonStyle(.bordered)
+        }
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 12)
+    } else {
+      activeComposerInset
+    }
+  }
+
+  private var activeComposerInset: some View {
     composerStack
     .padding(.horizontal, compactComposer ? 12 : 16)
     // CTO thread only (no-op elsewhere): keeps "Waiting on you" fresh.
@@ -6615,15 +6639,11 @@ private struct WorkChatComposerDraftInput: View {
     workChatActiveSendCapability(
       provider: chatSummary.provider,
       liveRedirectOnly: liveRedirectOnlySends,
-      runsInCloud: workChatCursorSessionRunsInCloud(
-        provider: chatSummary.provider,
-        cursorRuntime: chatSummary.cursorRuntime,
-        cursorCloudAgentId: chatSummary.cursorCloudAgentId
-      ),
+      runsInCloud: false,
       hostSupportsOpenCodeSteer: sync.hostSupportsOpenCodeSteer,
       hostHasProviderProfiles: hostHasProviderProfiles
     )
-    // A draft the live turn cannot carry (Cursor with attachments) is not
+    // A draft the live turn cannot carry is not
     // offered "Send during turn"; the default falls to "Send after turn".
     .withholdingInline(forAttachmentTypes: inputAttachmentTypes)
   }
@@ -6650,7 +6670,7 @@ private struct WorkChatComposerDraftInput: View {
   /// A single mode is not a choice: queue-only providers get the plain send
   /// button, matching the desktop composer.
   private var activeSendModePickerVisible: Bool {
-    // A CTO Cursor draft with attachments is left with interrupt alone. It
+    // A CTO draft with attachments can be left with interrupt alone. It
     // still needs the split button: the plain button stages, which the CTO
     // turns into the inline send its attachments cannot take.
     activeSendModesAvailable

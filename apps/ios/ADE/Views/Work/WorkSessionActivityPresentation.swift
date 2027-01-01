@@ -1,9 +1,3 @@
-private func workCursorPlanningModeId(_ snapshot: RemoteJSONValue?) -> String? {
-  guard case .object(let object)? = snapshot,
-        case .string(let currentModeId)? = object["currentModeId"]
-  else { return nil }
-  return currentModeId
-}
 
 /// Extract ACP's current mode using the same currentModeId → `mode` option
 /// fallback as desktop. Non-string option values are not mode identifiers.
@@ -39,11 +33,6 @@ func workSessionIsPlanning(summary: AgentChatSessionSummary?) -> Bool {
     return summary.interactionMode == "plan"
   case "codex":
     return summary.codexEffectiveCollaborationMode == "plan"
-  case "cursor":
-    if summary.cursorModeIdWasCleared == true || summary.cursorModeId != nil {
-      return summary.cursorModeId == "plan"
-    }
-    return workCursorPlanningModeId(summary.cursorModeSnapshot) == "plan"
   case "droid", "muse":
     return summary.interactionMode == "plan"
   case "opencode":

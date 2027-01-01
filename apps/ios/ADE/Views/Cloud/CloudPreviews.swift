@@ -760,7 +760,7 @@ enum CloudPreviews {
         "origin":{"label":"MacBook","platform":"darwin","thisComputer":false},
         "account":{"email":"arul@x.ai","id":null},"capturedAt":"2026-11-09T12:00:00Z",
         "renewedAt":null,"renewedBy":null,"onForCloud":true,"inUseOnCloud":true},
-       {"key":"cursor/mac-studio.default","provider":"cursor","slot":"default","class":"fixed",
+       {"key":"grok/mac-studio.default","provider":"grok","slot":"default","class":"fixed",
         "origin":{"label":"Mac Studio","platform":"darwin","thisComputer":true},
         "account":null,"capturedAt":"2026-11-08T09:00:00Z",
         "renewedAt":null,"renewedBy":null,"onForCloud":true,"inUseOnCloud":true}
@@ -768,7 +768,7 @@ enum CloudPreviews {
      "providers":[
        {"provider":"codex","carry":"never","message":"","local":{"state":"not_checked","key":null}},
        {"provider":"grok","carry":"carried","message":"","local":{"state":"not_signed_in","key":null}},
-       {"provider":"cursor","carry":"carried","message":"","local":{"state":"captured","key":"cursor/mac-studio.default"}},
+       {"provider":"grok","carry":"carried","message":"","local":{"state":"captured","key":"grok/mac-studio.default"}},
        {"provider":"muse","carry":"fallback","message":"","local":{"state":"not_checked","key":null}},
        {"provider":"claude","carry":"never","message":"","local":{"state":"not_checked","key":null}}
      ],

@@ -1023,7 +1023,7 @@ struct WorkQueuedSteerStrip: View {
             await onCancel(steer.id)
           },
           onSave: { text in await onSaveEdit(steer.id, text) },
-          // A row the live turn cannot take (Cursor with attachments) is not
+          // A row the live turn cannot take is not
           // offered "Send now": pressing it could only re-queue the message.
           onDispatchInline: capability.inlineAttachmentBlockReason(
             attachmentTypes: (steer.attachments ?? []).map(\.type)

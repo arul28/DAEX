@@ -25,8 +25,8 @@ enum WorkCloudChatRoute: Equatable {
   ) -> String? {
     // A catalog credential is never a request to select the Copilot token.
     if provider == "copilot" { return nil }
-    guard onCloud, ["claude", "codex", "antigravity"].contains(provider) else { return modelCredential }
-    if cli || accountId != nil || (provider == "antigravity" && choseGoogle) {
+    guard onCloud, ["claude", "codex", "antigravity", "grok"].contains(provider) else { return modelCredential }
+    if cli || accountId != nil || ((provider == "antigravity" || provider == "grok") && choseGoogle) {
       return modelCredential == "default" ? nil : modelCredential
     }
     // A catalog row cannot grant one-chat billing consent.
@@ -39,8 +39,8 @@ enum WorkCloudChatRoute: Equatable {
     keyState: CloudSignInKeyState, cli: Bool = false, accountId: String? = nil
   ) -> Self {
     guard onCloud, presetId == nil else { return .ready }
-    // A Google sign-in remains available independently of any saved Gemini key.
-    if provider == "antigravity" {
+    // Google and Grok Build sign-ins remain available independently of any saved API key.
+    if provider == "antigravity" || provider == "grok" {
       guard credentialId == "default" else { return .ready }
       return picked(keyState)
     }
@@ -181,6 +181,134 @@ struct WorkCloudCliNoteView: View {
   }
 }
 
+/// Reviewed DAEX Cloud billing choice for a Grok Build chat draft.
+/// Freezes the xAI key version when shown or chosen so a later rotation,
+/// removal, rejection, or default toggle fails closed before Send.
+enum WorkGrokCloudDraftPayer: Equatable {
+  /// User explicitly chose the saved xAI API key; carries the version reviewed at tap time.
+  case explicitKey(CloudKeyVersion)
+  /// Draft displayed automatic xAI API key billing (`useForCloudChats`); carries the version shown.
+  case automaticKey(CloudKeyVersion)
+  /// User explicitly chose Grok Build sign-in (`disableAutomaticApiKey: true`).
+  case account
+
+  /// Credential id shown in the Cloud billing bar (`"default"` when an xAI key
+  /// will bill this chat, `nil` when Grok Build sign-in will).
+  static func credentialId(
+    selected: Self?,
+    liveState: CloudSignInKeyState
+  ) -> String? {
+    switch selected {
+    case .explicitKey, .automaticKey: return "default"
+    case .account: return nil
+    case nil: return liveState == .automatic ? "default" : nil
+    }
+  }
+
+  /// Pinned xAI key version to send on the wire. Always returns the reviewed
+  /// frozen version once captured — never silently re-reads a newer live key.
+  static func pinnedCloudKeyVersion(
+    selected: Self?,
+    liveState: CloudSignInKeyState,
+    liveVersion: CloudKeyVersion?
+  ) -> CloudKeyVersion? {
+    switch selected {
+    case .explicitKey(let version), .automaticKey(let version): return version
+    case .account: return nil
+    case nil: return liveState == .automatic ? liveVersion : nil
+    }
+  }
+
+  /// Wire fields for a Cloud Grok chat start from this reviewed billing state.
+  static func fields(
+    selected: Self?,
+    liveState: CloudSignInKeyState,
+    liveVersion: CloudKeyVersion?
+  ) -> WorkPayerFields {
+    switch selected {
+    case .explicitKey(let version):
+      return WorkPayerFields(credentialId: "default", cloudKeyVersion: version, disableAutomaticApiKey: false)
+    case .automaticKey(let version):
+      return WorkPayerFields(credentialId: nil, cloudKeyVersion: version, disableAutomaticApiKey: false)
+    case .account:
+      return WorkPayerFields(credentialId: nil, cloudKeyVersion: nil, disableAutomaticApiKey: true)
+    case nil:
+      if liveState == .automatic, let liveVersion {
+        return WorkPayerFields(credentialId: nil, cloudKeyVersion: liveVersion, disableAutomaticApiKey: false)
+      }
+      return WorkPayerFields(credentialId: nil, cloudKeyVersion: nil, disableAutomaticApiKey: true)
+    }
+  }
+
+  /// Fail-closed stale check against live account sign-in state. Returns a
+  /// blocking problem whenever the reviewed xAI key rotated, was rejected or
+  /// removed, or its automatic default turned off before Send.
+  static func staleProblem(
+    selected: Self?,
+    liveState: CloudSignInKeyState,
+    liveVersion: CloudKeyVersion?
+  ) -> WorkPayerProblem? {
+    switch selected {
+    case .explicitKey(let pinned):
+      if liveState == .rejected {
+        return WorkPayerProblem(
+          message: "Your xAI API key was rejected. Check or replace it in Settings, or check again to use Grok Build sign-in.",
+          fix: .retry
+        )
+      }
+      if liveState == .absent {
+        return WorkPayerProblem(
+          message: "Your xAI API key is no longer available on \(Brand.cloudName). Check again before starting.",
+          fix: .retry
+        )
+      }
+      if liveVersion != pinned {
+        return WorkPayerProblem(
+          message: "Your xAI API key changed after you chose it. Check again to review the new key before starting.",
+          fix: .retry
+        )
+      }
+      return nil
+    case .automaticKey(let pinned):
+      if liveState == .rejected {
+        return WorkPayerProblem(
+          message: "Your xAI API key was rejected. Check or replace it in Settings, or check again before starting.",
+          fix: .retry
+        )
+      }
+      if liveState == .absent {
+        return WorkPayerProblem(
+          message: "Your xAI API key is no longer available on \(Brand.cloudName). Check again before starting.",
+          fix: .retry
+        )
+      }
+      if liveState != .automatic {
+        return WorkPayerProblem(
+          message: "Your xAI API key billing setting changed. Check again before starting.",
+          fix: .retry
+        )
+      }
+      if liveVersion != pinned {
+        return WorkPayerProblem(
+          message: "Your xAI API key changed after this draft opened. Check again to review the new key before starting.",
+          fix: .retry
+        )
+      }
+      return nil
+    case .account:
+      return nil
+    case nil:
+      if liveState == .automatic, liveVersion == nil {
+        return WorkPayerProblem(
+          message: "Couldn’t confirm your xAI API key version for \(Brand.cloudName). Check again before starting.",
+          fix: .retry
+        )
+      }
+      return nil
+    }
+  }
+}
+
 /// Keep billing visible for a one-time choice and for a provider default.
 struct WorkCloudChatBillingNote: View {
   let provider: String
@@ -188,7 +316,14 @@ struct WorkCloudChatBillingNote: View {
   var onUseKey: (() -> Void)? = nil
   var onUsePlan: (() -> Void)? = nil
 
-  private var vendor: String { provider == "antigravity" ? "Gemini" : provider == "claude" ? "Anthropic" : "OpenAI" }
+  private var vendor: String {
+    switch provider {
+    case "antigravity": return "Gemini"
+    case "claude": return "Anthropic"
+    case "grok": return "xAI"
+    default: return "OpenAI"
+    }
+  }
   private var tint: Color { providerTint(provider) }
 
   var body: some View {
@@ -196,15 +331,20 @@ struct WorkCloudChatBillingNote: View {
       WorkProviderBareLogo(provider: provider, fallbackSymbol: "key", tint: tint, size: 13)
       Text(keyPicked
         ? "\(vendor) API key · Billed separately"
-        : "Chat uses Google sign-in on \(Brand.cloudName)")
+        : provider == "grok"
+          ? "Chat uses Grok Build sign-in on \(Brand.cloudName)"
+          : "Chat uses Google sign-in on \(Brand.cloudName)")
         .font(.caption.weight(.medium))
         .foregroundStyle(ADEColor.textPrimary)
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 4)
       if keyPicked, let onUsePlan {
-        actionButton(provider == "antigravity" ? "Use Google sign-in" : "Switch to CLI", action: onUsePlan)
+        actionButton(
+          provider == "antigravity" ? "Use Google sign-in" : provider == "grok" ? "Use Grok Build sign-in" : "Switch to CLI",
+          action: onUsePlan
+        )
       } else if !keyPicked, let onUseKey {
-        actionButton("Use Gemini API key · Billed separately", action: onUseKey)
+        actionButton("Use \(vendor) API key · Billed separately", action: onUseKey)
       }
     }
     .padding(.horizontal, 8).padding(.vertical, 6)
@@ -1428,7 +1568,7 @@ final class WorkPayerModel: ObservableObject {
       accountId: payer?.accountId, choseKey: payer?.isKey == true, choseGoogle: payer?.isAccount == true
     )
     guard named == nil, payer == nil, onCloud, !cli, keyState == .automatic,
-          ConnectionHarness(rawValue: provider)?.nativeKeyProvider != nil else { return named }
+          ConnectionHarness(rawValue: provider)?.nativeKeyProvider != nil || provider == "grok" else { return named }
     return "default"
   }
 
@@ -1459,13 +1599,18 @@ final class WorkPayerModel: ObservableObject {
       }
       return WorkPayerFields(instanceId: payer.accountId, disableAutomaticApiKey: true, connectionChoice: choice(payer.selection))
     }
-    if credentialId == "default", let cloudKeyVersion, let native = harness?.nativeKeyProvider {
-      // The bare Cloud start pins the key shown at Send. Only a deliberate
-      // picker choice above can send the one-chat credential override.
-      return WorkPayerFields(
-        cloudKeyVersion: cloudKeyVersion, disableAutomaticApiKey: disableAutomaticApiKey,
-        connectionChoice: choice(.key(native, keyVersion: cloudKeyVersion.value))
-      )
+    if credentialId == "default", let cloudKeyVersion {
+      if let native = harness?.nativeKeyProvider {
+        // The bare Cloud start pins the key shown at Send. Only a deliberate
+        // picker choice above can send the one-chat credential override.
+        return WorkPayerFields(
+          cloudKeyVersion: cloudKeyVersion, disableAutomaticApiKey: disableAutomaticApiKey,
+          connectionChoice: choice(.key(native, keyVersion: cloudKeyVersion.value))
+        )
+      }
+      if provider == "grok" {
+        return WorkPayerFields(cloudKeyVersion: cloudKeyVersion, disableAutomaticApiKey: disableAutomaticApiKey)
+      }
     }
     return WorkPayerFields(credentialId: credentialId, cloudKeyVersion: cloudKeyVersion, disableAutomaticApiKey: disableAutomaticApiKey)
   }
@@ -1484,9 +1629,36 @@ extension WorkPayerModel {
     return fields(
       provider: provider, modelId: modelId, presetId: nil, credentialId: credential,
       cloudKeyVersion: onCloud && !cli && credential == "default" ? cloud.launchKeyVersion(provider) : nil,
-      disableAutomaticApiKey: onCloud && !cli && provider == "antigravity" && credential == nil
+      disableAutomaticApiKey: onCloud && !cli && (provider == "antigravity" || provider == "grok") && credential == nil
     )
   }
+}
+
+/// Validates an open-chat bare model pick (`option.payer == nil`, e.g. Grok Build)
+/// on initial tap and on inline Retry. Mirrors the paid-payer branch: if the
+/// model update already succeeded and moved `currentChat` onto `targetModelId`
+/// (with no preset/payer drift), a Retry can still finish applying a failed
+/// effort/tier setting instead of failing with "Chat changed."
+func workCanRetryBareModelPick(
+  pickedChat: WorkOpenChatPayer?,
+  currentChat: WorkOpenChatPayer?,
+  pickedChange: WorkPayerChange,
+  freshChange: WorkPayerChange,
+  targetModelId: String,
+  targetProvider: String
+) -> Bool {
+  if pickedChat == currentChat, freshChange == pickedChange {
+    return true
+  }
+  guard freshChange == .model,
+        let currentChat,
+        currentChat.provider == targetProvider,
+        currentChat.presetId == nil,
+        currentChat.selection == nil,
+        workModelIdsEquivalent(currentChat.modelId, targetModelId) else {
+    return false
+  }
+  return true
 }
 
 /// Gives an open chat's model picker the accounts and keys of that chat's computer.
@@ -1848,7 +2020,6 @@ struct WorkChatStartCalls {
       copilotContextTier: wire.copilotContextTier,
       copilotAutoTier: wire.copilotAutoTier,
       devinPermissionMode: wire.devinPermissionMode,
-      cursorModeId: wire.cursorModeId,
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.projectRootPath,
       pendingDisplayName: request.opener,

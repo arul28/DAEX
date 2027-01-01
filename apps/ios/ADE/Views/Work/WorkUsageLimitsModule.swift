@@ -102,7 +102,7 @@ struct WorkUsageQuotaCompact: View {
 /// `SIGNED_OUT_GRACE_MS` and its extra providers (`usageLimitModel.ts`);
 /// Antigravity shows its read-elsewhere line there instead.
 private let adeUsageSignedOutGrace: TimeInterval = 7 * 24 * 60 * 60
-private let adeUsageSignedOutGraceProviders: Set<String> = ["cursor", "copilot", "grok", "opencode"]
+private let adeUsageSignedOutGraceProviders: Set<String> = ["copilot", "grok", "opencode"]
 
 /// Claude and Codex always show (they are the two ADE drives); anything else
 /// the host reports is appended rather than dropped. A provider whose sign-in
@@ -366,7 +366,7 @@ struct ADEUsageLimitsProviderSection: View {
   private func header(accountCount: Int) -> some View {
     HStack(spacing: 7) {
       if let assetName = providerAssetName(provider) {
-        // Tints the one-colour marks (Cursor, Grok, OpenCode…) so they read
+        // Tints the one-colour marks (Grok Build, OpenCode…) so they read
         // in light mode too.
         ADEProviderMark(assetName: assetName, size: 16)
           .accessibilityHidden(true)

@@ -185,7 +185,7 @@ struct BotGeneralPage: View {
         currentProvider: workNormalizedChatProvider(provider),
         currentReasoningEffort: savedEffort ?? "",
         currentCodexFastMode: false,
-        cursorAvailabilityMode: .chat,
+        launchAvailabilityMode: .chat,
         lanes: [],
         commandScope: .personal,
         personalMachineKey: cloudAtRest || home.fleetKey == syncService.workspaceMachineKey ? nil : home.fleetKey,

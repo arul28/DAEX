@@ -150,7 +150,6 @@ extension LanesTabView {
       .accessibilityLabel("Add lane")
       WorkHeaderOverflowMenu(
         showsLinear: false,
-        showsCursorCloud: false,
         actions: WorkRootHeaderActions(
           onOpenActivity: { syncService.attentionDrawerPresented = true },
           onOpenSettings: { syncService.settingsPresented = true }

@@ -10,9 +10,7 @@ extension WorkSessionSettingsSheet {
         try await syncService.listChatModels(provider: summary.provider),
         provider: summary.provider
       )
-      let scopedModels = summary.provider == "cursor"
-        ? workFilterChatModelsForCursorAvailability(loadedModels, mode: .chat)
-        : loadedModels
+      let scopedModels = loadedModels
       models = scopedModels
 
       func modelId(matching candidate: String?) -> String? {
@@ -45,17 +43,14 @@ extension WorkSessionSettingsSheet {
 
   @MainActor
   func submit() async {
-    let cursorOwnsName = CursorCloudNaming.ownsName(summary.cursorCloudAgentId)
     let trimmedTitle = titleText.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !cursorOwnsName {
       guard !trimmedTitle.isEmpty else {
         ADEHaptics.error()
         errorMessage = "Chat title cannot be empty."
         return
       }
-    }
 
-    let titleChanged = !cursorOwnsName && trimmedTitle != resolvedInitialTitle
+    let titleChanged = trimmedTitle != resolvedInitialTitle
     let modelChanged = !workModelIdsEquivalent(selectedModelId, resolvedInitialModelId)
     let normalizedReasoning = selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
     let reasoningPayload = normalizedReasoning.isEmpty ? "" : normalizedReasoning
@@ -77,7 +72,6 @@ extension WorkSessionSettingsSheet {
     var copilotContextTier: String?
     var copilotAutoTier: String?
     var devinPermissionMode: String?
-    var cursorModeId: String?
     var runtimeChanged = false
 
     switch WorkPermissionFamily(summary.provider) {
@@ -126,13 +120,6 @@ extension WorkSessionSettingsSheet {
         let wire = workRuntimeWireFields(provider: summary.provider, mode: selectedRuntimeMode)
         copilotPermissionMode = wire.copilotPermissionMode
       }
-    case .cursor:
-      if selectedRuntimeMode != initialRuntimeMode {
-        runtimeChanged = true
-        let wire = workRuntimeWireFields(provider: summary.provider, mode: selectedRuntimeMode)
-        permissionMode = wire.permissionMode
-        cursorModeId = wire.cursorModeId
-      }
     case .pi:
       if selectedRuntimeMode != initialRuntimeMode {
         runtimeChanged = true
@@ -178,7 +165,6 @@ extension WorkSessionSettingsSheet {
           copilotContextTier: copilotContextTier,
           copilotAutoTier: copilotAutoTier,
           devinPermissionMode: devinPermissionMode,
-          cursorModeId: cursorModeId,
           manuallyNamed: titleChanged ? true : nil
         )
       }

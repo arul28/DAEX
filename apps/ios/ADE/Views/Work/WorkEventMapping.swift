@@ -961,6 +961,7 @@ let workStorageReadFailedCategory = "storage_read_failed"
 
 private func workStructuredErrorCategory(from errorInfo: RemoteJSONValue?) -> String? {
   guard case .object(let fields)? = errorInfo else { return nil }
+  if case .bool(true)? = fields["modelUnavailable"] { return "model_unavailable" }
   if case .string(workStorageReadFailedCategory)? = fields["code"] { return workStorageReadFailedCategory }
   guard case .string(let rawCategory)? = fields["category"] else { return nil }
 
@@ -975,9 +976,7 @@ private func workStructuredErrorCategory(from errorInfo: RemoteJSONValue?) -> St
 
 /// Body text for a chat failure that arrived with nothing to say, when not even
 /// the provider is known. Mirrors the desktop fallback in
-/// `shared/chatErrorPresentation.ts`, which stopped naming Cursor once
-/// provider-agnostic call sites began reaching it — a Droid failure must not
-/// tell the user Cursor stopped the turn.
+/// `shared/chatErrorPresentation.ts`.
 let workUnfinishedTurnFallbackBody = "This turn stopped before it could finish."
 
 /// The same sentence once the host told us which provider failed.

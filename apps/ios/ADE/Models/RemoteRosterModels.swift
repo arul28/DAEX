@@ -1232,7 +1232,7 @@ extension RemoteRosterChat {
 
   /// Agent CLI tool types (desktop `isTrackedAgentCliToolType`).
   private static let agentCliToolTypes: Set<String> = [
-    "claude", "codex", "cursor-cli", "droid", "opencode", "pi", "muse", "qwen", "kimi",
+    "claude", "codex", "droid", "opencode", "pi", "muse", "qwen", "kimi",
     "grok", "copilot", "devin", "claude-orchestrated", "codex-orchestrated", "opencode-orchestrated",
   ]
 
@@ -1592,7 +1592,6 @@ private let rosterSavedSettingKeys: Set<String> = [
   "modelId", "presetId", "reasoningEffort", "fastMode", "executionMode", "interactionMode", "permissionMode",
   "claudePermissionMode", "codexApprovalPolicy", "codexSandbox", "codexConfigSource", "opencodePermissionMode",
   "droidPermissionMode", "copilotPermissionMode", "copilotContextTier", "copilotAutoTier", "musePermissionMode",
-  "cursorModeId",
 ]
 
 /// A chat summary built from what this phone already knows (a roster row, or a

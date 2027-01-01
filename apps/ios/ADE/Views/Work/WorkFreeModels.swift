@@ -836,21 +836,18 @@ func workModelCatalog(
 func workReadModelCatalog(
   on host: ProviderAccountsHost,
   mode: String,
-  refreshProvider: String? = nil,
-  cursorSource: String? = nil
+  refreshProvider: String? = nil
 ) async throws -> AgentChatModelCatalog? {
   if let sync = host as? SyncService {
     return try await sync.getChatModelCatalog(
       mode: mode,
-      refreshProvider: refreshProvider,
-      cursorSource: cursorSource
+      refreshProvider: refreshProvider
     )
   }
   let action = "personalChats.modelCatalog"
   guard host.providerAccountsConnected, host.supportsProviderAccountsAction(action) else { return nil }
   var args: [String: Any] = ["mode": mode]
   if let refreshProvider { args["refreshProvider"] = refreshProvider }
-  if let cursorSource { args["cursorSource"] = cursorSource }
   let raw = try await host.runProviderAccountsCommand(action, args: args)
   let data = try JSONSerialization.data(withJSONObject: raw)
   return try JSONDecoder().decode(AgentChatModelCatalog.self, from: data)
@@ -1454,7 +1451,7 @@ struct WorkFreeModelsGateSheet: View {
 /// Keeps their draft intact and offers three direct paths:
 /// 1. Allow tracking (asks ATT if not determined, else opens Settings) — primary filled CTA
 /// 2. Switch to OpenCode Zen (free, no ads or tracking, with OpenCode mark)
-/// 3. Use your own AI subscription (Claude, Codex, Copilot, Cursor…) right from iPhone
+/// 3. Use your own AI subscription (Claude, Codex, Copilot…) right from iPhone
 struct WorkTrackingOffRecoverySheet: View {
   /// Nil leaves the choice out, where there is no message to send on it. Tracking
   /// becoming allowed is `WorkFreeModelsGateSheet`'s to act on.

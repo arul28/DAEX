@@ -257,7 +257,7 @@ struct WorkModelPickerSheet: View {
   /// disabled; the composer's bolt already shows the locked glyph.
   let fastModeAllowed: Bool
   let availableModelIds: [String]?
-  let cursorAvailabilityMode: WorkCursorAvailabilityMode
+  let launchAvailabilityMode: WorkLaunchAvailabilityMode
   let onSwitchToChat: (() -> Void)?
   let lanes: [LaneSummary]
   let isBusy: Bool
@@ -333,7 +333,7 @@ struct WorkModelPickerSheet: View {
     currentCodexFastMode: Bool = false,
     fastModeAllowed: Bool = true,
     availableModelIds: [String]? = nil,
-    cursorAvailabilityMode: WorkCursorAvailabilityMode = .chat,
+    launchAvailabilityMode: WorkLaunchAvailabilityMode = .chat,
     onSwitchToChat: (() -> Void)? = nil,
     lanes: [LaneSummary] = [],
     commandScope: WorkModelPickerScope = .project,
@@ -383,7 +383,7 @@ struct WorkModelPickerSheet: View {
     self.currentCodexFastMode = currentCodexFastMode
     self.fastModeAllowed = fastModeAllowed
     self.availableModelIds = availableModelIds
-    self.cursorAvailabilityMode = cursorAvailabilityMode
+    self.launchAvailabilityMode = launchAvailabilityMode
     self.onSwitchToChat = onSwitchToChat
     self.lanes = lanes
     self.commandScope = commandScope
@@ -435,7 +435,7 @@ struct WorkModelPickerSheet: View {
   /// SwiftUI re-runs on every search keystroke, so scope once and read the result.
   ///
   /// The raw groups are retained because scoping also depends on `availableModelIds`
-  /// and `cursorAvailabilityMode`. Those are `let`s, but a `let` on a View struct is
+  /// and `launchAvailabilityMode`. Those are `let`s, but a `let` on a View struct is
   /// not a constant input: the parent replaces the whole struct while `@State`
   /// persists, so both can change under a live cache. `.onChange` below re-scopes
   /// from the raw copy. Write both only through `setHostGroups` so they cannot drift.
@@ -593,7 +593,7 @@ struct WorkModelPickerSheet: View {
   private func freeGroups(scopedMain: [WorkModelCatalogGroup]) -> [WorkFreeModelGroup] {
     // The ADE Free Models come from the account: any machine, never a CLI launch.
     let adeFree = offeredAdeFree
-    let include = cursorAvailabilityMode != .cli
+    let include = launchAvailabilityMode != .cli
     let fill = modelFilter == nil && runtimeProviderLock == nil && availableModelIds == nil
     guard separateFreeModelsHost != nil else {
       return workFreeModelGroups(scopedMain, adeFree: adeFree, cloudFree: cloudFreeEntries, includeAdeFree: include, fillFromAccount: fill)
@@ -605,7 +605,7 @@ struct WorkModelPickerSheet: View {
   /// a CLI launch) from every page, so none is picked around the account's answer.
   private func gatingAdeFreeModels(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
     let adeFree = offeredAdeFree
-    let allowed = cursorAvailabilityMode != .cli
+    let allowed = launchAvailabilityMode != .cli
     return groups.compactMap { group -> WorkModelCatalogGroup? in
       let providers = group.providers.compactMap { provider -> WorkModelProvider? in
         let models = provider.models.filter { !workIsAdeFreeModel($0.id) || (allowed && adeFree?.offers($0.id) == true) }
@@ -739,7 +739,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private var canSwitchToChat: Bool {
-    cursorAvailabilityMode == .cli && onSwitchToChat != nil
+    launchAvailabilityMode == .cli && onSwitchToChat != nil
   }
 
   private var freeChatAction: (() -> Void)? {
@@ -820,17 +820,6 @@ struct WorkModelPickerSheet: View {
     !catalog.isEmpty || hasConsolePage
   }
 
-  private var cursorCatalogSourceValue: String {
-    switch cursorAvailabilityMode {
-    case .chat: return "sdk"
-    case .cli: return "cli"
-    }
-  }
-
-  private func cursorCatalogSource(for refreshProvider: String? = nil) -> String? {
-    guard refreshProvider == nil || refreshProvider == "cursor" else { return nil }
-    return cursorCatalogSourceValue
-  }
 
   private var piLoginLane: LaneSummary? {
     let candidateLanes = lanes.isEmpty ? fallbackLoginLanes : lanes
@@ -939,7 +928,7 @@ struct WorkModelPickerSheet: View {
                 onShowPlans: { showsCloudPlans = true },
                 syncService: syncService,
                 cheapestFirst: showsAdeFreeTab,
-                cloudChat: cloudCatalog != nil && cursorAvailabilityMode == .chat,
+                cloudChat: cloudCatalog != nil && launchAvailabilityMode == .chat,
                 runtimeProvider: runtimeProvider(for:),
                 dimmedTabs: Set(payerPage?.sources.filter(\.isBlocked).map { Self.payerTab($0.id) } ?? []),
                 payerBar: payerPage == nil ? nil : AnyView(payerBar),
@@ -1011,7 +1000,7 @@ struct WorkModelPickerSheet: View {
     // re-scope it. Both are `let`s the parent can replace while this `@State`
     // survives, so neither can be assumed constant for the sheet's lifetime.
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
-    .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
+    .onChange(of: launchAvailabilityMode) { _, _ in rescopeCatalog() }
     // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
     .onChange(of: offeredAdeFree) { _, _ in rescopeCatalog() }
     .onChange(of: AccountService.shared.identity?.userId) { _, _ in
@@ -1122,7 +1111,7 @@ struct WorkModelPickerSheet: View {
 
   private func scopedCatalogByAvailability(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
     let availabilityScoped = applyModelFilter(
-      workFilterCatalogForCursorAvailability(groups, mode: cursorAvailabilityMode)
+      workFilterCatalogForLaunchAvailability(groups, mode: launchAvailabilityMode)
     )
     guard let availableModelIds else { return availabilityScoped }
     let scopedIds = availableModelIds
@@ -1300,7 +1289,7 @@ struct WorkModelPickerSheet: View {
 
   private func payerView(_ harness: ConnectionHarness) -> WorkPayerHarness? {
     guard payers.listsPayers else { return nil }
-    return payers.harness(harness, cli: cursorAvailabilityMode == .cli)
+    return payers.harness(harness, cli: launchAvailabilityMode == .cli)
   }
 
   private var activePayer: WorkDraftPayer? {
@@ -1311,7 +1300,7 @@ struct WorkModelPickerSheet: View {
     if let activePayer { return activePayer.harness == harness ? activePayer.selection : nil }
     // A DAEX Cloud chat with no choice of its own starts on the key that
     // Settings lets every Cloud chat use.
-    guard payers.listsPayers, payers.openChat == nil, payers.place?.isCloud == true, cursorAvailabilityMode == .chat, selectedPresetId == nil,
+    guard payers.listsPayers, payers.openChat == nil, payers.place?.isCloud == true, launchAvailabilityMode == .chat, selectedPresetId == nil,
           currentProvider == harness.rawValue else { return nil }
     return payerView(harness)?.sources.first { $0.kind == .key }?.options
       .first { $0.kind == .key && $0.block == nil && !$0.manualOnly }?.selection
@@ -1411,7 +1400,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func apiRows(_ payer: WorkPayerOption) -> [WorkModelOption] {
-    let cli = cursorAvailabilityMode == .cli
+    let cli = launchAvailabilityMode == .cli
     guard payer.api?.openCodeConsole == true else { return WorkModelOption.rows(of: payer, cli: cli) }
     return consoleInventory.rows(of: payer, cli: cli).filter(allowedConsoleModel)
   }
@@ -1961,7 +1950,7 @@ struct WorkModelPickerSheet: View {
       guard await refreshCatalog(for: key) else { return }
     }
     // The host lists a provider whose models come from its own CLI or a
-    // probe (OpenCode, Cursor, Droid, Pi, the ACP providers…) only once it
+    // probe (OpenCode, Droid, Pi, the ACP providers…) only once it
     // has read them. A group that is not listed has no tile to tap, so its
     // per-group refresh never runs: ask for each missing one here. One at a
     // time, so the last catalog applied is the most complete. An OpenCode
@@ -2220,8 +2209,7 @@ struct WorkModelPickerSheet: View {
     freeHostCatalogGroups = workModelCatalogGroups(
       hostCatalog: hostCatalog,
       currentModelId: currentModelId,
-      currentProvider: currentProvider,
-      keepCursorFamily: keepHostCursorFamily
+      currentProvider: currentProvider
     )
     rescopeCatalog()
     return true
@@ -2231,7 +2219,7 @@ struct WorkModelPickerSheet: View {
   /// Groups whose models the host reads from the provider itself
   /// (`AgentChatModelCatalogRefreshProvider`).
   static let refreshableGroupKeys = [
-    "codex", "opencode", "cursor", "droid", "pi", "muse", "qwen", "kimi", "grok",
+    "codex", "opencode", "droid", "pi", "muse", "qwen", "kimi", "grok",
     "copilot", "devin", "antigravity", "lmstudio", "ollama",
   ]
 
@@ -2263,19 +2251,13 @@ struct WorkModelPickerSheet: View {
     }
   }
 
-  /// Awake DAEX Cloud chats read the cloud computer's host catalog. Keep the
-  /// Cursor family there the same way the resting and draft Cloud catalogs do.
-  private var keepHostCursorFamily: Bool {
-    existingCloudChat || payers.place?.isCloud == true
-  }
 
   @MainActor
   private func apply(hostCatalog: AgentChatModelCatalog) {
     setHostGroups(workModelCatalogGroups(
       hostCatalog: hostCatalog,
       currentModelId: currentModelId,
-      currentProvider: currentProvider,
-      keepCursorFamily: keepHostCursorFamily
+      currentProvider: currentProvider
     ))
     pickInitialSelectionIfNeeded()
   }
@@ -2284,12 +2266,10 @@ struct WorkModelPickerSheet: View {
     mode: String,
     refreshProvider: String? = nil
   ) async throws -> AgentChatModelCatalog {
-    let cursorSource = cursorCatalogSource(for: refreshProvider)
     if commandScope == .personal {
       return try await syncService.getPersonalChatModelCatalog(
         mode: mode,
         refreshProvider: refreshProvider,
-        cursorSource: cursorSource,
         machineKey: personalMachineKey
       )
     }
@@ -2300,8 +2280,7 @@ struct WorkModelPickerSheet: View {
       guard let catalog = try await workReadModelCatalog(
         on: host,
         mode: mode,
-        refreshProvider: refreshProvider,
-        cursorSource: cursorSource
+        refreshProvider: refreshProvider
       ) else {
         throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "That computer's models could not be read. Try again."])
       }
@@ -2310,7 +2289,6 @@ struct WorkModelPickerSheet: View {
     return try await syncService.getChatModelCatalog(
       mode: mode,
       refreshProvider: refreshProvider,
-      cursorSource: cursorSource,
       project: catalogProject,
       bypassCache: refreshProvider == nil && mode != "cached"
     )
