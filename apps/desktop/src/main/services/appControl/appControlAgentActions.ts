@@ -112,7 +112,7 @@ import {
 } from "../demoVideo/demoTrackTargets";
 import { demoTypingPlan, typeDemoText } from "../demoVideo/demoPacing";
 import { appControlRecordingKey } from "./appControlRecording";
-import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { isAtOwnPlace, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 import {
   keyMayBuy,
   purchaseProbeExpression,
@@ -504,9 +504,17 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     }
     let cleanup: AppControlObservation["cleanup"] = { keepCount, keptCount: 0, deletedCount: 0 };
     if (!input.ephemeral) {
-      const pruned = await pruneObservationDirectory(dir, Math.max(0, keepCount - 1));
-      cleanup = { keepCount, keptCount: pruned.keptCount + 1, deletedCount: pruned.deletedCount };
-      void pruneObservationCacheRoot(rootPath, APP_CONTROL_OBSERVATION_MAX_AGE_MS).catch(() => {});
+      // Ordinary attachments can use an existing cache. Never follow a
+      // redirected session or cache directory when deleting old observations.
+      if (isAtOwnPlace(projectRoot, dir)) {
+        const pruned = await pruneObservationDirectory(dir, Math.max(0, keepCount - 1));
+        cleanup = { keepCount, keptCount: pruned.keptCount + 1, deletedCount: pruned.deletedCount };
+      } else {
+        cleanup.keptCount = 1;
+      }
+      if (isAtOwnPlace(projectRoot, rootPath)) {
+        void pruneObservationCacheRoot(rootPath, APP_CONTROL_OBSERVATION_MAX_AGE_MS).catch(() => {});
+      }
     }
     const observation: AppControlObservation = {
       ...geometry,

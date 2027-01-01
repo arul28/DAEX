@@ -18,6 +18,7 @@ function fakeBrowserConnection(tab: { targetId: string; title: string; url: stri
     if (closed) throw new Error("CDP connection closed.");
     if (method === "Target.getTargets") return { targetInfos: [{ type: "page", ...tab }] };
     if (method === "Target.attachToTarget") return { sessionId: `session-${tab.targetId}` };
+    if (method === "Page.captureScreenshot") return { data: "iVBORw0KGgo=" };
     if (method === "Runtime.evaluate") return { result: { value: { visible: true, focused: true } } };
     return {};
   };
@@ -47,9 +48,9 @@ function chromeProfileWithDebugging(): string {
   return dir;
 }
 
-function createService() {
+function createService(projectRoot = os.tmpdir()) {
   return createUserBrowserAttachService({
-    projectRoot: os.tmpdir(),
+    projectRoot,
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger,
     machineName: () => "Test Mac",
   });
@@ -61,6 +62,29 @@ afterEach(() => {
 });
 
 describe("userBrowserAttachService attach lifecycle", () => {
+  it.each(["session", "cache"])("does not prune another project's observations through a linked %s", async (link) => {
+    const userDataDir = chromeProfileWithDebugging();
+    const projectRoot = path.join(userDataDir, "project");
+    fs.mkdirSync(projectRoot);
+    const browser = fakeBrowserConnection({ targetId: "t-1", title: "Docs", url: "https://docs.test/" });
+    vi.spyOn(CdpClient, "connect").mockResolvedValue(browser.client);
+    const service = createService(projectRoot);
+    const observe = () => service.dispatch("observe", { chatSessionId: "chat-1", includeDom: false, keepCount: 1 });
+    try {
+      await service.attach({ chatSessionId: "chat-1", userDataDir });
+      const first = await observe() as { filePath: string };
+      const dir = path.dirname(first.filePath);
+      const redirected = link === "session" ? dir : path.dirname(dir);
+      const outside = path.join(userDataDir, "outside");
+      fs.renameSync(redirected, outside);
+      fs.symlinkSync(outside, redirected, "junction");
+      await observe();
+      expect(fs.existsSync(first.filePath)).toBe(true);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it.each([
     ["a detach", async (service: ReturnType<typeof createService>) => {
       expect((await service.detach({ chatSessionId: "chat-1" })).detached).toBe(true);
