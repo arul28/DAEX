@@ -203,9 +203,7 @@ function isEmptyDirectory(dir: string): boolean {
 }
 
 /** The repository's common git dir for a checkout at `root`, or null. Reads files only. */
-function resolveCommonGitDir(root: string): string | null {
-  const dotGit = path.join(root, ".git");
-  const stat = lstatOrNull(dotGit);
+function resolveCommonGitDir(dotGit: string, stat = lstatOrNull(dotGit)): string | null {
   if (!stat) return null;
   let gitDir: string;
   if (stat.isDirectory()) {
@@ -213,7 +211,7 @@ function resolveCommonGitDir(root: string): string | null {
   } else if (stat.isFile()) {
     const match = /^gitdir:\s*(.+?)\s*$/im.exec(fs.readFileSync(dotGit, "utf8"));
     if (!match?.[1]) return null;
-    gitDir = path.resolve(root, match[1]);
+    gitDir = path.resolve(path.dirname(dotGit), match[1]);
   } else {
     return null;
   }
@@ -265,10 +263,12 @@ function repointMovedWorktrees(args: {
   projectRoot: string;
   legacyDir: string;
   currentDir: string;
+  gitStat?: fs.Stats | null;
   logger?: MigrationLogger | null;
 }): { changed: number; failed: number } {
   const none = { changed: 0, failed: 0 };
-  const commonDir = resolveCommonGitDir(args.projectRoot);
+  const dotGit = path.join(args.projectRoot, ".git");
+  const commonDir = resolveCommonGitDir(dotGit, args.gitStat);
   if (!commonDir) return none;
   const adminRoot = path.join(commonDir, "worktrees");
   let entries: string[];
@@ -294,7 +294,14 @@ function repointMovedWorktrees(args: {
   };
   let changed = 0;
   let failed = 0;
+  // An async probe can go stale. Confirm the repository once, only if a
+  // record actually needs repair. No further yields occur during the writes.
+  let verifyRepository = args.gitStat !== undefined;
   const write = (file: string, content: string, what: string) => {
+    if (verifyRepository) {
+      if (resolveCommonGitDir(dotGit) !== commonDir) throw new Error("Git directory changed during worktree repair");
+      verifyRepository = false;
+    }
     try {
       writeFileAtomically(file, content);
       changed += 1;
@@ -355,6 +362,7 @@ function repairLeftoverWorktreeRecords(args: {
   parentDir: string;
   legacyPath: string;
   currentPath: string;
+  gitStat?: fs.Stats | null;
   logger?: MigrationLogger | null;
 }): void {
   try {
@@ -362,6 +370,7 @@ function repairLeftoverWorktreeRecords(args: {
       projectRoot: args.parentDir,
       legacyDir: args.legacyPath,
       currentDir: args.currentPath,
+      gitStat: args.gitStat,
       logger: args.logger,
     });
     if (changed > 0 || failed > 0) {
@@ -391,8 +400,23 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
   const legacyPath = path.join(args.parentDir, legacy);
   const logger = args.logger;
   const holdsState = args.kind === "project" ? projectAdeDirHoldsState : machineAdeHomeHoldsState;
-  const legacyStat = lstatOrNull(legacyPath);
-  const currentStat = lstatOrNull(currentPath);
+  let legacyStat = lstatOrNull(legacyPath);
+  let currentStat = lstatOrNull(currentPath);
+  let gitStat: fs.Stats | null | undefined;
+  if (args.kind === "project" && currentStat?.isDirectory() && (!legacyStat || legacyStat.isSymbolicLink())) {
+    // A slow .git lookup on an already migrated drive must not block the
+    // Brain. A peer may change either data folder while the probe runs.
+    gitStat = await fs.promises.lstat(path.join(args.parentDir, ".git")).catch((error: unknown) => {
+      const code = errorCode(error) ?? "unknown";
+      if (code !== "ENOENT") {
+        // Keep the project path out of this warning when bootstrap adds its context.
+        logger?.warn?.("daex_dir.worktree_repair_failed", { operation: "lstat_git", code, projectRoot: undefined });
+      }
+      return null;
+    });
+    legacyStat = lstatOrNull(legacyPath);
+    currentStat = lstatOrNull(currentPath);
+  }
 
   if (currentStat && isRealDirectory(currentPath)) {
     if (!legacyStat || legacyStat.isSymbolicLink()) {
@@ -401,7 +425,7 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
         forgetResolvedAdeDirs();
         forgetResolvedAdeLayouts();
       }
-      repairLeftoverWorktreeRecords({ parentDir: args.parentDir, legacyPath, currentPath, logger });
+      repairLeftoverWorktreeRecords({ parentDir: args.parentDir, legacyPath, currentPath, gitStat, logger });
     }
     if (!legacyStat) return { action: "current", linked: ensureLegacyLink(currentPath, legacyPath, logger) };
     if (legacyStat.isSymbolicLink()) {
