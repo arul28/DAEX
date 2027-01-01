@@ -31,13 +31,15 @@ import type {
   LaneSummary,
   LaneTemplate,
 } from "../../../shared/types";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { isCredentialKey } from "../../../shared/credentialKeys";
 import { hasUnreadable, readableLaneTemplate, runnableLaneTemplate } from "../../../shared/readableLaneTemplate";
 import { matchLaneOverlayPolicies } from "../config/laneOverlayMatcher";
 import { mergeLaneEnvInitConfig, mergeLaneOverrides } from "../lanes/laneEnvInitMerge";
 import { installedDepRoot, mayInstallNodePackages } from "../lanes/hotSpareFs";
 import { resolveSetupScriptConfig } from "../lanes/setupScriptConfig";
-import { laneSetupPrimaryPaths, materializePrimaryPaths } from "../projects/cloudPartialClone";
+import { npmWorkspaceMembers, snapshotDependencies } from "../projects/snapshotDependencies";
+import { laneSetupPrimaryPaths, materializePrimaryPaths, readCloudSnapshotEnv } from "../projects/cloudPartialClone";
 import type { createLaneEnvironmentService } from "../lanes/laneEnvironmentService";
 import type { createLaneTemplateService } from "../lanes/laneTemplateService";
 import { resolvePathWithinRoot, writeTextAtomic } from "../shared/utils";
@@ -187,6 +189,7 @@ type PersistedWorkspaceSetupRecord = {
   templateName: string | null;
   fingerprint: string;
   status: "completed" | "failed";
+  snapshotGroups?: string[];
   error: string | null;
   dependencyRoots: string[];
   startedAt: string;
@@ -291,7 +294,11 @@ export async function computeWorkspaceSetupFingerprint(args: {
       current = parent === "." ? "" : parent;
     }
   }
-  const fileNames = [...new Set<string>([...SETUP_INPUT_FILE_NAMES, "pnpm-workspace.yaml", "pnpm-workspace.yml"])];
+  for (const member of setupWorkspaceMembers(args.copyPath, args.config) ?? []) {
+    dirs.add(member);
+    inputs.push("workspace:" + JSON.stringify(member));
+  }
+  const fileNames = [...new Set<string>([...SETUP_INPUT_FILE_NAMES, "binding.gyp", "pnpm-workspace.yaml", "pnpm-workspace.yml"])];
   for (const dir of [...dirs].sort()) {
     for (const name of fileNames) {
       const relative = dir ? `${dir}/${name}` : name;
@@ -354,8 +361,37 @@ export function expectedDependencyRoots(config: LaneEnvInitConfig | undefined, p
   return [...roots].sort();
 }
 
+function setupWorkspaceMembers(copyPath: string, config: LaneEnvInitConfig | undefined): string[] | null {
+  const members = new Set<string>();
+  for (const root of expectedDependencyRoots(config)) {
+    const dir = path.posix.dirname(root);
+    const base = path.join(copyPath, dir);
+    if (dir !== "." && !isAtOwnPlace(copyPath, base)) return null;
+    const resolved = npmWorkspaceMembers(base);
+    if (!resolved) return null;
+    for (const member of resolved) members.add(path.posix.join(dir, member));
+  }
+  return [...members].sort();
+}
+
+// A member in the fingerprint with no recorded install was fully hoisted.
+// Even a dangling link there changes what a fresh install would see.
+function workspaceLayoutMatches(copyPath: string, config: LaneEnvInitConfig | undefined, roots: string[]): boolean {
+  const members = setupWorkspaceMembers(copyPath, config);
+  if (!members) return false;
+  try {
+    return members.every((member) => {
+      const nested = member + "/node_modules";
+      return roots.includes(nested) || !fs.lstatSync(path.join(copyPath, nested), { throwIfNoEntry: false });
+    });
+  } catch {
+    return false;
+  }
+}
+
 function dependencyRootPresent(copyPath: string, root: string): boolean {
   try {
+    if (!isAtOwnPlace(copyPath, path.join(copyPath, root))) return false;
     const resolved = resolvePathWithinRoot(copyPath, root, { allowMissing: false });
     const stat = fs.lstatSync(resolved);
     if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
@@ -469,6 +505,8 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
       const parsed = JSON.parse(fs.readFileSync(recordPathFor(laneId, copyPath), "utf8")) as Partial<PersistedWorkspaceSetupRecord>;
       if (parsed.version !== STATE_VERSION || typeof parsed.fingerprint !== "string" || typeof parsed.copyPath !== "string") return null;
       if (parsed.laneId !== laneId || typeof parsed.completedAt !== "string" || typeof parsed.startedAt !== "string") return null;
+      if (parsed.snapshotGroups !== undefined && (!Array.isArray(parsed.snapshotGroups)
+        || !parsed.snapshotGroups.every((name) => typeof name === "string"))) return null;
       if (parsed.status !== "completed" && parsed.status !== "failed") return null;
       return {
         version: 1,
@@ -480,6 +518,7 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
         templateName: typeof parsed.templateName === "string" ? parsed.templateName : null,
         fingerprint: parsed.fingerprint,
         status: parsed.status,
+        snapshotGroups: parsed.snapshotGroups,
         error: typeof parsed.error === "string" ? parsed.error : null,
         dependencyRoots: Array.isArray(parsed.dependencyRoots)
           ? parsed.dependencyRoots.filter((entry): entry is string => typeof entry === "string")
@@ -701,8 +740,13 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
 
     if (!options.force && !(existingQueue && existingQueue.entries.size > 0)) {
       const record = readRecord(laneId, copyPath);
+      const groups = new Set(record?.snapshotGroups);
       if (record && record.status === "completed" && record.fingerprint === fingerprint
         && copyIdentity !== null && record.copyIdentity === copyIdentity
+        && (!groups.size || (await snapshotDependencies(deps.projectRoot, copyPath, readCloudSnapshotEnv()?.lockfileFingerprint,
+          "reuse", logger, groups))?.size === groups.size)
+        && !queues.get(key)?.entries.size && copyIdentity === copyIdentityOf(copyPath)
+        && workspaceLayoutMatches(copyPath, resolved.config, record.dependencyRoots)
         && dependenciesPresent(copyPath, [...record.dependencyRoots, ...dependencyRoots])) {
         const progress = completedProgress(record, laneEnvironmentService.getProgress(laneId));
         return makeResult({
@@ -719,7 +763,8 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
       }
     }
 
-    let queue = existingQueue;
+    // A second caller can enqueue while the snapshot inputs are checked.
+    let queue = queues.get(key);
     if (!queue) {
       queue = { tail: Promise.resolve(), entries: new Map() };
       queues.set(key, queue);
@@ -762,6 +807,11 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
         markDetached(progress);
         return result;
       }
+      // With no install command, an existing tree prevents re-seeding. Keep
+      // its verification requirement across runs on this same copy.
+      const prior = !resolved.config?.dependencies?.length && !resolved.config?.setupScript
+        ? readRecord(laneId, copyPath) : null;
+      const snapshotGroups = new Set(prior && prior.copyIdentity === copyIdentity ? prior.snapshotGroups : []);
       let progress: LaneEnvInitProgress;
       try {
         // On a Cloud runner the primary checkout is a lean partial clone: put
@@ -786,6 +836,7 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
             ...(resolved.templateName ? { templateName: resolved.templateName } : {}),
             ...(resolved.unreadableParts.length ? { unreadableParts: resolved.unreadableParts } : {}),
             snapshotSeed: "clone",
+            onSnapshotGroup: (name) => snapshotGroups.add(name),
             warmDependencyFingerprint: fingerprint,
             onBlockingDone: (snapshot) => markDetached(snapshot),
             precondition: async () => {
@@ -823,6 +874,7 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
           templateName: resolved.templateName,
           fingerprint,
           status: "failed",
+          snapshotGroups: [...snapshotGroups],
           error: message,
           dependencyRoots,
           startedAt,
@@ -864,6 +916,10 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
         return result;
       }
       if (progress.overallStatus === "completed") {
+        for (const member of setupWorkspaceMembers(copyPath, resolved.config) ?? []) {
+          const nested = member + "/node_modules";
+          if (!dependencyRoots.includes(nested) && dependencyRootPresent(copyPath, nested)) dependencyRoots.push(nested);
+        }
         writeRecord({
           version: 1,
           laneId,
@@ -874,6 +930,7 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
           templateName: resolved.templateName,
           fingerprint,
           status: "completed",
+          snapshotGroups: [...snapshotGroups],
           error: null,
           dependencyRoots,
           startedAt: progress.startedAt,
@@ -903,6 +960,7 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
         templateName: resolved.templateName,
         fingerprint,
         status: "failed",
+        snapshotGroups: [...snapshotGroups],
         error,
         dependencyRoots,
         startedAt: progress.startedAt,

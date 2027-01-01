@@ -850,16 +850,19 @@ describe("a lock that another worker takes over", () => {
     const lock = holdLockFile(lockPath, {})!;
     const fd = opened.mock.results[0]!.value as number;
     expect(closed).not.toHaveBeenCalled();
+    let replacementMtime: number | undefined;
     const readFileSync = fs.readFileSync;
     vi.spyOn(fs, "readFileSync").mockImplementationOnce((...args: Parameters<typeof readFileSync>) => {
       const content = readFileSync(...args);
       fs.rmSync(lockPath);
       write(path.dirname(lockPath), "warm.lock", { token: "another" });
       fs.utimesSync(lockPath, OLD, OLD);
+      // utimes can round the requested time by a microsecond on APFS.
+      replacementMtime = fs.statSync(lockPath).mtimeMs;
       return content;
     });
     vi.advanceTimersByTime(STALE_CLAIM_LOCK_MS / 5);
-    expect(fs.statSync(lockPath).mtimeMs).toBe(OLD.getTime());
+    expect(fs.statSync(lockPath).mtimeMs).toBe(replacementMtime);
     lock.release();
     expect(heldBy(lockPath)).toBe("another");
     expect(closed).toHaveBeenCalledWith(fd);
