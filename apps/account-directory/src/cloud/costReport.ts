@@ -414,11 +414,15 @@ async function macReportLine(env: CloudEnv, monthStartMs: number, dayEndMs: numb
   return `Mac this month through ${lastDay}: ${row.minutes} minutes, ${usd(row.cost)} (60¢ an hour); drive saves ${usd(row.saves)} (1¢ per GB changed beyond the free saves); ${row.upkeeps} drive upkeep sessions, ${usd(row.upkeep_cost)}.`;
 }
 
-/** Cloudflare's newest invoice, or null with no token or no answer (reported). */
-async function cloudflareLastInvoice(env: CloudEnv): Promise<{ usd: number; day: string } | null> {
+/** Cloudflare's invoice for `day` (or newest invoice on live daily runs), or null with no token or no answer (reported). */
+async function cloudflareLastInvoice(
+  env: CloudEnv,
+  opts: { day?: string; historical?: boolean } = {},
+): Promise<{ usd: number; day: string } | null> {
   const token = env.CLOUDFLARE_BILLING_TOKEN?.trim();
   if (!token) return null;
-  const response = await fetch("https://api.cloudflare.com/client/v4/user/billing/history?per_page=6", {
+  const perPage = opts.historical ? 24 : 6;
+  const response = await fetch(`https://api.cloudflare.com/client/v4/user/billing/history?per_page=${perPage}`, {
     headers: { authorization: `Bearer ${token}`, accept: "application/json" },
     signal: AbortSignal.timeout(10_000),
   });
@@ -430,6 +434,11 @@ async function cloudflareLastInvoice(env: CloudEnv): Promise<{ usd: number; day:
   const invoices = body.result
     .filter((entry) => entry.type === "invoice" && typeof entry.occurred_at === "string" && Number.isFinite(Number(entry.amount)))
     .sort((a, b) => String(b.occurred_at).localeCompare(String(a.occurred_at)));
+  if (opts.historical && opts.day) {
+    const targetMonth = opts.day.slice(0, 7);
+    const matching = invoices.find((entry) => String(entry.occurred_at).slice(0, 7) === targetMonth);
+    return matching ? { usd: Number(matching.amount), day: String(matching.occurred_at).slice(0, 10) } : null;
+  }
   return invoices[0] ? { usd: Number(invoices[0].amount), day: String(invoices[0].occurred_at).slice(0, 10) } : null;
 }
 
@@ -463,9 +472,15 @@ type AllCostsReport = {
  * the report counts it) plus the fixed monthly costs (Cloudflare's newest
  * invoice and the owner's own list), those spread over the month to `day`.
  */
-async function readAllCostsReport(env: CloudEnv, day: string, monthCostMicros: number, monthIncomeMicros: number): Promise<AllCostsReport> {
+async function readAllCostsReport(
+  env: CloudEnv,
+  day: string,
+  monthCostMicros: number,
+  monthIncomeMicros: number,
+  opts: { historical?: boolean } = {},
+): Promise<AllCostsReport> {
   const [cloudflare, fixedRead] = await Promise.all([
-    cloudflareLastInvoice(env).catch((error: unknown) => {
+    cloudflareLastInvoice(env, { day, historical: opts.historical }).catch((error: unknown) => {
       reportCloudFailure("cloud.cloudflare_invoice_read_failed", { message: error instanceof Error ? error.message : "unknown" });
       return null;
     }),
@@ -473,9 +488,11 @@ async function readAllCostsReport(env: CloudEnv, day: string, monthCostMicros: n
   ]);
   const cloudflareGap = cloudflare
     ? null
-    : env.CLOUDFLARE_BILLING_TOKEN?.trim()
-      ? "cloudflare_invoice_unreadable"
-      : "cloudflare_billing_token_unset";
+    : !env.CLOUDFLARE_BILLING_TOKEN?.trim()
+      ? "cloudflare_billing_token_unset"
+      : opts.historical
+        ? "backfill_cloudflare_invoice_unavailable"
+        : "cloudflare_invoice_unreadable";
   const fixedCostsMonthUsd = fixedRead.status === "ok"
     ? fixedRead.items.reduce((sum, item) => sum + item.usd, 0)
     : null;
@@ -527,6 +544,8 @@ export type DailyCostReportOptions = {
   revision?: string;
   /** Dry-run mode for optional backfill/reconciliation inspection: computes `OwnerDaySummary` without writing D1, emailing, or emitting PostHog. */
   dryRun?: boolean;
+  /** Historical backfill mode (`day < yesterday`): uses retained `cloud_account_days` ledger plan/snapshot/model figures and month-matched Cloudflare invoices instead of current live state. */
+  historical?: boolean;
 };
 
 export type DailyCostReportResult = {
@@ -541,13 +560,24 @@ const fmtNullableSignedUsd = (value: number | null): string =>
 export async function runDailyCostReport(env: CloudEnv, day: string, opts: DailyCostReportOptions = {}): Promise<DailyCostReportResult> {
   const now = opts.now ?? Date.now();
   const dryRun = opts.dryRun === true;
+  const historical = opts.historical === true;
   const previousDay = utcDay(Date.parse(`${day}T00:00:00Z`) - 86_400_000);
   const dayStart = Date.parse(`${day}T00:00:00Z`);
   const dayEnd = dayStart + 86_400_000;
-  const [computeRows, diskRows, accountRows, previousRows, phoneRows, snapshotRows, computerRows, modelRows] = await Promise.all([
-    // `disk`: what the provider billed for the computers' disks that day, null when it gave none.
-    env.DB.prepare("select user_id, coalesce(sum(cost_micros), 0) as cost, sum(disk_cost_micros) as disk from cloud_computer_days where day = ? group by user_id")
-      .bind(day).all<{ user_id: string; cost: number; disk: number | null }>(),
+  const monthStart = monthStartDay(dayStart);
+  const monthStartMs = Date.parse(`${monthStart}T00:00:00Z`);
+  const historicalGaps: string[] = [];
+  const [computeRows, diskRows, accountRows, previousRows, phoneRows, snapshotRows, computerRows, modelRows, savedDayLedgerRows] = await Promise.all([
+    // `disk`: what Agent37 billed for non-Mac computers' disks that day, null when none was billed.
+    env.DB.prepare(`
+      select d.user_id, coalesce(sum(d.cost_micros), 0) as cost,
+        sum(case when coalesce(c.provider, '') <> 'nomac' and coalesce(c.type, '') <> 'mac' then d.disk_cost_micros else null end) as disk,
+        sum(case when coalesce(c.provider, '') = 'nomac' or c.type = 'mac' then 1 else 0 end) as mac_rows
+      from cloud_computer_days d
+      left join cloud_computers c on c.instance_id = d.instance_id
+      where d.day = ?
+      group by d.user_id
+    `).bind(day).all<{ user_id: string; cost: number; disk: number | null; mac_rows: number }>(),
     env.DB.prepare("select user_id, peak_gb from cloud_disk_days where day = ?")
       .bind(day).all<{ user_id: string; peak_gb: number }>(),
     env.DB.prepare(`
@@ -559,8 +589,9 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
         or user_id in (select user_id from cloud_phones where created_at >= ? and created_at < ?)
         or user_id in (select user_id from cloud_revyl_days where day = ?)
         or user_id in (select user_id from (${ACCOUNT_SNAPSHOTS_SQL}))
-        or user_id in (select user_id from cloud_free_model_spend where day = ?))
-    `).bind(day, day, dayStart, dayEnd, day, dayEnd, day)
+        or user_id in (select user_id from cloud_free_model_spend where day = ?)
+        or user_id in (select user_id from cloud_account_days where day >= ? and day <= ?))
+    `).bind(day, day, dayStart, dayEnd, day, dayEnd, day, monthStart, day)
       .all<Pick<AccountRow, "user_id" | "plan" | "paid_plan" | "stripe_status" | "stripe_customer_id" | "comp_plan" | "comp_note" | "test_plan" | "test_computers" | "test_hours_milli" | "test_note" | "period_start" | "extra_reported_milli">>(),
     env.DB.prepare("select user_id, extra_reported_milli, period_start from cloud_account_days where day = ?")
       .bind(previousDay).all<{ user_id: string; extra_reported_milli: number; period_start: number | null }>(),
@@ -573,17 +604,24 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
     `).bind(dayStart, dayEnd, day).all<{ user_id: string; cost: number }>(),
     // As they stand now, about two hours after the day ended (`cron.ts` `DAILY_AFTER_HOUR_UTC`). A snapshot with no size yet is counted, never priced at 0.
     env.DB.prepare(ACCOUNT_SNAPSHOTS_SQL).bind(dayEnd).all<{ user_id: string; bytes: number; known: number; unknown: number }>(),
-    // `unbilled`: the ones the provider gave no disk charge for that day.
+    // `unbilled`: non-Mac computers the provider gave no disk charge for that day.
     env.DB.prepare(`
       select c.user_id, sum(c.type = 'default') as containers, sum(c.type = 'vm') as vms,
         sum(d.disk_cost_micros is null) as unbilled
       from cloud_computers c left join cloud_computer_days d on d.instance_id = c.instance_id and d.day = ?
-      where c.created_at < ? and (c.deleted_at is null or c.deleted_at >= ?) and c.type <> 'mac' and c.instance_id not like 'pending:%' group by c.user_id
+      where c.created_at < ? and (c.deleted_at is null or c.deleted_at >= ?) and c.type <> 'mac' and coalesce(c.provider, '') <> 'nomac' and c.instance_id not like 'pending:%' group by c.user_id
     `).bind(day, dayEnd, dayStart).all<{ user_id: string; containers: number; vms: number; unbilled: number }>(),
     // DAEX Free Models on DAEX's own key (`freeModelsFallback.ts`).
     env.DB.prepare(`select user_id, micros as cost from cloud_free_model_spend where day = ? and user_id <> '${ALL}'`)
       .bind(day).all<{ user_id: string; cost: number }>(),
+    historical
+      ? env.DB.prepare(`
+          select user_id, plan_id, snapshot_cost_micros, model_cost_micros
+          from cloud_account_days where day = ?
+        `).bind(day).all<{ user_id: string; plan_id: string; snapshot_cost_micros: number; model_cost_micros: number }>()
+      : Promise.resolve({ results: [] as Array<{ user_id: string; plan_id: string; snapshot_cost_micros: number; model_cost_micros: number }> }),
   ]);
+  const savedLedgerByUser = new Map((savedDayLedgerRows.results ?? []).map((row) => [row.user_id, row]));
   // Free accounts over the plan's disk (`accountDiskLimitOf`): it stops new disk only, and disk bills asleep too. Owner-only.
   const [bigFreeDiskRows, classification] = await Promise.all([
     env.DB.prepare(`
@@ -601,32 +639,68 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
   ]);
   const previous = new Map((previousRows.results ?? []).map((row) => [row.user_id, row]));
   /**
-   * The provider's charge when it covers every computer. Else the price of the
+   * The provider's charge when it covers every non-Mac computer. Else the price of the
    * account's peak that day, never less than what was charged: a computer's own
    * size is known only as it is now, which a later grow would add to that day.
+   * Mac-only accounts (no non-Mac computers on `day`, Mac compute rows present)
+   * never attribute NoMac drive usage to Agent37 disk.
    */
   let anyUnbilledDisk = false;
   const diskMicrosOf = (userId: string): number => {
-    const billed = compute.get(userId)?.disk ?? null;
-    if (billed != null && !computers.get(userId)?.unbilled) return billed;
+    const compRow = compute.get(userId);
+    const billed = compRow?.disk ?? null;
+    const nonMacComputers = computers.get(userId);
+    if (billed != null && !nonMacComputers?.unbilled) return billed;
+    const macOnly = (compRow?.mac_rows ?? 0) > 0 && !nonMacComputers && billed == null;
+    if (macOnly) return 0;
     const peakMicros = (disk.get(userId)?.peak_gb ?? 0) * DISK_COST_MICROS_PER_GB_DAY;
-    if (peakMicros > 0 || (computers.get(userId)?.unbilled ?? 0) > 0) anyUnbilledDisk = true;
+    if (peakMicros > 0 || (nonMacComputers?.unbilled ?? 0) > 0) anyUnbilledDisk = true;
     return Math.max(billed ?? 0, peakMicros);
   };
-  const partsOf = (userId: string): CostParts => ({
-    computeMicros: compute.get(userId)?.cost ?? 0,
-    diskMicros: diskMicrosOf(userId),
-    snapshotMicros: snapshotCostMicros(snapshots.get(userId)?.bytes ?? 0, DISK_COST_MICROS_PER_GB_DAY),
-    phoneMicros: phones.get(userId)?.cost ?? 0,
-    modelMicros: models.get(userId)?.cost ?? 0,
-  });
+  let missingHistoricalSnapshots = false;
+  const partsOf = (userId: string): CostParts => {
+    const ledger = historical ? savedLedgerByUser.get(userId) : undefined;
+    let snapshotMicros: number;
+    if (historical) {
+      if (ledger) {
+        snapshotMicros = Number(ledger.snapshot_cost_micros ?? 0) || 0;
+      } else {
+        snapshotMicros = 0;
+        if ((snapshots.get(userId)?.bytes ?? 0) > 0) missingHistoricalSnapshots = true;
+      }
+    } else {
+      snapshotMicros = snapshotCostMicros(snapshots.get(userId)?.bytes ?? 0, DISK_COST_MICROS_PER_GB_DAY);
+    }
+    const rawModelMicros = models.get(userId)?.cost ?? 0;
+    const modelMicros = historical && ledger ? Math.max(rawModelMicros, Number(ledger.model_cost_micros ?? 0) || 0) : rawModelMicros;
+    return {
+      computeMicros: compute.get(userId)?.cost ?? 0,
+      diskMicros: diskMicrosOf(userId),
+      snapshotMicros,
+      phoneMicros: phones.get(userId)?.cost ?? 0,
+      modelMicros,
+    };
+  };
   const monthDays = daysInMonthOf(day);
+  // Accounts that had activity on `day` (versus accounts loaded only so monthly classification includes idle internal accounts).
+  const dayActiveUserIds = new Set<string>([
+    ...compute.keys(),
+    ...disk.keys(),
+    ...phones.keys(),
+    ...snapshots.keys(),
+    ...models.keys(),
+    ...savedLedgerByUser.keys(),
+  ]);
 
   const rows: DayAccount[] = [];
   for (const account of accountRows.results ?? []) {
-    const planId = planIdOf(account);
+    const isPaidOrComp = account.plan === "paid" || compPlanOf(account) != null;
+    if (!isPaidOrComp && !dayActiveUserIds.has(account.user_id)) continue;
+    const ledger = historical ? savedLedgerByUser.get(account.user_id) : undefined;
+    const ledgerPlanId: CloudPlanId | null = ledger ? (isPaidPlanId(ledger.plan_id) ? ledger.plan_id : "free") : null;
+    const planId: CloudPlanId = ledgerPlanId ?? planIdOf(account);
     const comp = isCompAccount(account);
-    const category = classification.categoryOf(account.user_id, account);
+    const category = classification.categoryOf(account.user_id, account, ledger ? { ledgerPlanId: ledger.plan_id } : undefined);
     // Only Stripe-paying accounts bring in plan revenue; gifted plans count as $0 real income.
     const stripePlan = stripeRules(account) === "paid" ? paidPlanOf(account) : null;
     const parts = partsOf(account.user_id);
@@ -644,14 +718,20 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
   }
   // Cost with no live account (deleted, its rows under its hash): counted, with no income.
   const counted = new Set(rows.map((row) => row.userId));
-  for (const userId of new Set([...compute.keys(), ...disk.keys(), ...phones.keys(), ...snapshots.keys(), ...models.keys()])) {
+  for (const userId of dayActiveUserIds) {
     if (counted.has(userId)) continue;
+    const ledger = historical ? savedLedgerByUser.get(userId) : undefined;
     const parts = partsOf(userId);
     const cost = costOf(parts);
     if (cost > 0) {
-      const category = classification.categoryOf(userId, undefined);
-      rows.push({ userId, planId: "free", comp: false, category, costMicros: cost, parts, incomeMicros: 0, extraReportedMilli: 0, periodStart: null });
+      const category = classification.categoryOf(userId, undefined, ledger ? { ledgerPlanId: ledger.plan_id } : undefined);
+      const ledgerPlanId: CloudPlanId = ledger && isPaidPlanId(ledger.plan_id) ? ledger.plan_id : "free";
+      rows.push({ userId, planId: ledgerPlanId, comp: false, category, costMicros: cost, parts, incomeMicros: 0, extraReportedMilli: 0, periodStart: null });
     }
+  }
+  if (historical && missingHistoricalSnapshots) historicalGaps.push("historical_snapshots_unavailable");
+  if (historical && now - dayStart > 35 * 86_400_000 && savedLedgerByUser.size === 0 && models.size === 0) {
+    historicalGaps.push("historical_free_models_spend_pruned");
   }
   if (!dryRun && rows.length) {
     await env.DB.batch(rows.map((row) => env.DB.prepare(`
@@ -701,8 +781,6 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
     `).bind(day).run();
   }
 
-  const monthStart = monthStartDay(dayStart);
-  const monthStartMs = Date.parse(`${monthStart}T00:00:00Z`);
   const weekStart = utcDay(dayStart - 7 * 86_400_000);
   const [monthRows, weekRows, owner, compLogRows] = await Promise.all([
     env.DB.prepare(`
@@ -848,13 +926,16 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
       reportCloudFailure("cloud.voice_report_failed", { message: error instanceof Error ? error.message : "unknown" });
       return null;
     }),
-    readAllCostsReport(env, day, monthCost, monthIncome).catch((error: unknown) => {
+    readAllCostsReport(env, day, monthCost, monthIncome, { historical }).catch((error: unknown) => {
       reportCloudFailure("cloud.all_costs_report_failed", { message: error instanceof Error ? error.message : "unknown" });
       return { lines: [] as string[], cloudflareInvoiceUsd: null, cloudflareGap: "cloudflare_invoice_unreadable", fixedCostsMonthUsd: null, fixedCostsGap: "fixed_costs_unreadable" };
     }),
     readStripeDayIncome(env, day, classification),
     readPartnerBalances(env, opts.provider),
-    readProviderDaySpendParts(env, day, dayStart, dayEnd),
+    readProviderDaySpendParts(env, day, dayStart, dayEnd).catch((error: unknown) => {
+      reportCloudFailure("cloud.provider_spend_breakdown_failed", { message: error instanceof Error ? error.message : "unknown" });
+      return null;
+    }),
   ]);
   const sponsored = sponsoredReport?.lines ?? [];
   const allCosts = allCostsReport.lines;
@@ -905,7 +986,7 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
   }
 
   const dayUsageParts = addParts(rows.map((row) => row.parts));
-  const authoritativeModelMicros = fallbackFleetMicros > 0 ? fallbackFleetMicros : dayUsageParts.modelMicros;
+  const authoritativeModelMicros = Math.max(fallbackFleetMicros, dayUsageParts.modelMicros);
   const ownerDay = buildOwnerDaySummary({
     day,
     monthDays,
@@ -928,6 +1009,7 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
     sponsored: sponsoredReport?.metrics ?? null,
     balances,
     idleReport,
+    extraGaps: [...classification.gaps, ...historicalGaps],
   });
 
   if (!dryRun) {

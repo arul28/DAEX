@@ -12,7 +12,7 @@
 import { VOICE_FLEET_ROW } from "../daexVoice";
 import type { OwnerDaySummary } from "./analytics";
 import { stripeRequest } from "./billing";
-import { isExampleAddress, readClerkUser } from "./email";
+import { isExampleAddress, lookupClerkUser } from "./email";
 import type { GravityEnv } from "./gravity";
 import type { IdleCleanupDayReport } from "./idleCleanup";
 import { DISK_COST_MICROS_PER_GB_DAY, isPaidPlanId } from "./plans";
@@ -59,10 +59,11 @@ export type AccountClassification = {
   ownerUserIds: ReadonlySet<string>;
   testUserIds: ReadonlySet<string>;
   excludedStripeCustomerIds: ReadonlySet<string>;
+  gaps: string[];
   categoryOf: (
     userId: string,
     account: Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan" | "comp_note" | "test_plan" | "test_computers" | "test_hours_milli" | "test_note"> | undefined,
-    opts?: { compEndedPlan?: string | null },
+    opts?: { compEndedPlan?: string | null; ledgerPlanId?: string | null },
   ) => OwnerAccountCategory;
 };
 
@@ -144,16 +145,29 @@ export async function loadAccountClassification(
     else if (hasTestFields(row) || TEST_NOTE_RE.test(row.comp_note ?? "")) testUserIds.add(row.user_id);
   }
 
+  const gaps: string[] = [];
   const ownerEmail = env.CLOUD_ALERT_EMAIL?.trim().toLowerCase() || null;
-  if (env.CLERK_SECRET_KEY?.trim() && byUser.size > 0) {
-    const candidates = [...byUser.values()].filter((row) => !ownerUserIds.has(row.user_id));
+  const candidates = [...byUser.values()].filter((row) => !ownerUserIds.has(row.user_id));
+  if (candidates.length > 0 && !env.CLERK_SECRET_KEY?.trim()) {
+    gaps.push("clerk_key_unset");
+  } else if (env.CLERK_SECRET_KEY?.trim() && candidates.length > 0) {
+    let clerkFailures = 0;
     for (let index = 0; index < candidates.length; index += CLERK_LOOKUP_CONCURRENCY) {
       const slice = candidates.slice(index, index + CLERK_LOOKUP_CONCURRENCY);
-      const facts = await Promise.all(slice.map((row) => readClerkUser(env, row.user_id).catch(() => null)));
+      const lookups = await Promise.all(
+        slice.map((row) =>
+          lookupClerkUser(env, row.user_id).catch((): { kind: "unavailable" } => ({ kind: "unavailable" })),
+        ),
+      );
       for (let i = 0; i < slice.length; i += 1) {
         const row = slice[i]!;
-        const user = facts[i];
-        if (!user) continue;
+        const lookup = lookups[i]!;
+        if (lookup.kind === "unavailable") {
+          clerkFailures += 1;
+          continue;
+        }
+        if (lookup.kind !== "found") continue;
+        const user = lookup.user;
         const email = user.email?.trim().toLowerCase() ?? "";
         if (ownerEmail && email && email === ownerEmail) {
           ownerUserIds.add(row.user_id);
@@ -162,6 +176,10 @@ export async function loadAccountClassification(
           testUserIds.add(row.user_id);
         }
       }
+    }
+    if (clerkFailures > 0) {
+      gaps.push("clerk_classification_incomplete");
+      reportCloudFailure("cloud.owner_day_clerk_lookup_failed", { failures: clerkFailures, total: candidates.length });
     }
   }
 
@@ -179,11 +197,15 @@ export async function loadAccountClassification(
     ownerUserIds,
     testUserIds,
     excludedStripeCustomerIds,
+    gaps,
     categoryOf(userId, account, opts) {
       if (ownerUserIds.has(userId) || OWNER_NOTE_RE.test(account?.comp_note ?? "")) return "owner";
       if (testUserIds.has(userId) || hasTestFields(account)) return "test";
       if ((account && compPlanOf(account) != null) || (opts?.compEndedPlan != null && isPaidPlanId(opts.compEndedPlan))) {
         return "gifted";
+      }
+      if (opts?.ledgerPlanId != null) {
+        return isPaidPlanId(opts.ledgerPlanId) ? "paid" : "free";
       }
       if (account && stripeRules(account) === "paid") return "paid";
       return "free";
@@ -376,9 +398,9 @@ export async function readStripeDayIncome(
     if (feeMissing) gaps.push("stripe_fees_incomplete");
 
     const grossUsd = roundUsd(grossCents / 100);
-    const feesUsd = roundUsd(feesCents / 100);
+    const feesUsd = feeMissing ? null : roundUsd(feesCents / 100);
     const refundsUsd = roundUsd(refundsCents / 100);
-    const netUsd = roundUsd((grossCents - feesCents - refundsCents) / 100);
+    const netUsd = feeMissing ? null : roundUsd((grossCents - feesCents - refundsCents) / 100);
     const excludedOwnerAndTestUsd = roundUsd(Math.max(0, excludedCents) / 100);
 
     return { grossUsd, feesUsd, refundsUsd, netUsd, excludedOwnerAndTestUsd, gaps };
@@ -467,15 +489,15 @@ export async function readPartnerBalances(
 }
 
 export type ProviderDaySpendParts = {
-  agent37ComputeMicros: number;
-  nomacMacComputeMicros: number;
-  nomacMacUpkeepAndSaveMicros: number;
-  nomacPhoneMicros: number;
-  revylPhoneMicros: number;
-  revylBuildMicros: number;
-  diskEstimateMicros: number;
-  composioMicros: number;
-  voiceMicros: number;
+  agent37ComputeMicros: number | null;
+  nomacMacComputeMicros: number | null;
+  nomacMacUpkeepAndSaveMicros: number | null;
+  nomacPhoneMicros: number | null;
+  revylPhoneMicros: number | null;
+  revylBuildMicros: number | null;
+  diskEstimateMicros: number | null;
+  composioMicros: number | null;
+  voiceMicros: number | null;
   gaps: string[];
 };
 
@@ -484,6 +506,10 @@ export type ProviderDaySpendParts = {
  * zero double counting between Agent37 (Linux compute + disk + snapshots),
  * NoMac (Mac compute + Mac drive saves/upkeep + NoMac iPhones), Revyl
  * (Revyl iPhones + Revyl builds), Composio, Voice, and peak-GB disk estimates.
+ *
+ * Every query is isolated with its own fallback so a transient D1 failure never
+ * aborts the nightly owner email or PostHog rollup; unreadable parts return
+ * `null` with an explicit entry in `gaps`.
  */
 export async function readProviderDaySpendParts(
   env: CloudEnv,
@@ -500,23 +526,43 @@ export async function readProviderDaySpendParts(
       from cloud_computer_days d
       left join cloud_computers c on c.instance_id = d.instance_id
       where d.day = ?
-    `).bind(day).first<{ nomac_compute: number; agent37_compute: number }>(),
+    `).bind(day).first<{ nomac_compute: number; agent37_compute: number }>().catch((error: unknown) => {
+      reportCloudFailure("cloud.owner_day_compute_split_failed", { message: error instanceof Error ? error.message : "unknown" });
+      gaps.push("provider_compute_split_unreadable");
+      return null;
+    }),
     env.DB.prepare(`
       select coalesce(sum(cost_micros), 0) as cost
       from cloud_mac_sessions
       where created_at >= ? and created_at < ? and upkeep = 1
-    `).bind(dayStart, dayEnd).first<{ cost: number }>(),
+    `).bind(dayStart, dayEnd).first<{ cost: number }>().catch((error: unknown) => {
+      reportCloudFailure("cloud.owner_day_mac_upkeep_failed", { message: error instanceof Error ? error.message : "unknown" });
+      gaps.push("mac_upkeep_unreadable");
+      return null;
+    }),
     env.DB.prepare(`
       select
         coalesce(sum(case when coalesce(provider, 'nomac') = 'nomac' then cost_micros else 0 end), 0) as nomac_phone,
         coalesce(sum(case when provider = 'revyl' then cost_micros else 0 end), 0) as revyl_phone
       from cloud_phones
       where created_at >= ? and created_at < ?
-    `).bind(dayStart, dayEnd).first<{ nomac_phone: number; revyl_phone: number }>(),
+    `).bind(dayStart, dayEnd).first<{ nomac_phone: number; revyl_phone: number }>().catch((error: unknown) => {
+      reportCloudFailure("cloud.owner_day_phone_split_failed", { message: error instanceof Error ? error.message : "unknown" });
+      gaps.push("phone_split_unreadable");
+      return null;
+    }),
     env.DB.prepare("select coalesce(sum(cost_micros), 0) as cost from cloud_revyl_days where day = ?")
-      .bind(day).first<{ cost: number }>(),
+      .bind(day).first<{ cost: number }>().catch((error: unknown) => {
+        reportCloudFailure("cloud.owner_day_revyl_builds_failed", { message: error instanceof Error ? error.message : "unknown" });
+        gaps.push("revyl_builds_unreadable");
+        return null;
+      }),
     env.DB.prepare("select coalesce(sum(peak_gb), 0) as peak_gb from cloud_disk_days where day = ?")
-      .bind(day).first<{ peak_gb: number }>(),
+      .bind(day).first<{ peak_gb: number }>().catch((error: unknown) => {
+        reportCloudFailure("cloud.owner_day_disk_peak_failed", { message: error instanceof Error ? error.message : "unknown" });
+        gaps.push("disk_peak_unreadable");
+        return null;
+      }),
     env.DB.prepare("select coalesce(sum(cost_micros), 0) as cost from composio_usage_days where day = ?")
       .bind(day).first<{ cost: number }>().catch(() => {
         gaps.push("composio_spend_unreadable");
@@ -529,19 +575,19 @@ export async function readProviderDaySpendParts(
       }),
   ]);
 
-  const composioMicros = composio ? Number(composio.cost ?? 0) || 0 : -1;
-  const voiceMicros = voice ? Number(voice.cost ?? 0) || 0 : -1;
-  if (composioMicros > 0) gaps.push("composio_spend_tier_estimated");
-  if (voiceMicros > 0) gaps.push("voice_spend_estimated");
+  const composioMicros = composio ? Number(composio.cost ?? 0) || 0 : null;
+  const voiceMicros = voice ? Number(voice.cost ?? 0) || 0 : null;
+  if (composioMicros != null && composioMicros > 0) gaps.push("composio_spend_tier_estimated");
+  if (voiceMicros != null && voiceMicros > 0) gaps.push("voice_spend_estimated");
 
   return {
-    agent37ComputeMicros: Number(computeSplit?.agent37_compute ?? 0) || 0,
-    nomacMacComputeMicros: Number(computeSplit?.nomac_compute ?? 0) || 0,
-    nomacMacUpkeepAndSaveMicros: Number(macUpkeep?.cost ?? 0) || 0,
-    nomacPhoneMicros: Number(phoneSplit?.nomac_phone ?? 0) || 0,
-    revylPhoneMicros: Number(phoneSplit?.revyl_phone ?? 0) || 0,
-    revylBuildMicros: Number(revylBuilds?.cost ?? 0) || 0,
-    diskEstimateMicros: (Number(diskPeak?.peak_gb ?? 0) || 0) * DISK_COST_MICROS_PER_GB_DAY,
+    agent37ComputeMicros: computeSplit ? Number(computeSplit.agent37_compute ?? 0) || 0 : null,
+    nomacMacComputeMicros: computeSplit ? Number(computeSplit.nomac_compute ?? 0) || 0 : null,
+    nomacMacUpkeepAndSaveMicros: macUpkeep ? Number(macUpkeep.cost ?? 0) || 0 : null,
+    nomacPhoneMicros: phoneSplit ? Number(phoneSplit.nomac_phone ?? 0) || 0 : null,
+    revylPhoneMicros: phoneSplit ? Number(phoneSplit.revyl_phone ?? 0) || 0 : null,
+    revylBuildMicros: revylBuilds ? Number(revylBuilds.cost ?? 0) || 0 : null,
+    diskEstimateMicros: diskPeak ? (Number(diskPeak.peak_gb ?? 0) || 0) * DISK_COST_MICROS_PER_GB_DAY : null,
     composioMicros,
     voiceMicros,
     gaps,
@@ -564,7 +610,7 @@ export type OwnerDayBuildInput = {
   anyUnbilledDisk: boolean;
   /** Mutually exclusive per-account-type cost totals for `day` (micros). */
   accountTypeMicros: Record<OwnerAccountCategory, number>;
-  providerParts: ProviderDaySpendParts;
+  providerParts: ProviderDaySpendParts | null;
   /** Latest Cloudflare monthly invoice USD, or null when unreadable/unset. */
   cloudflareInvoiceUsd: number | null;
   cloudflareGap: string | null;
@@ -575,6 +621,8 @@ export type OwnerDayBuildInput = {
   sponsored: SponsoredDayMetrics | null;
   balances: PartnerBalancesSnapshot;
   idleReport: IdleCleanupDayReport | null;
+  /** Additional gaps from account classification or historical ledger reconstruction. */
+  extraGaps?: readonly string[];
 };
 
 /**
@@ -599,10 +647,11 @@ export type OwnerDayBuildInput = {
  */
 export function buildOwnerDaySummary(input: OwnerDayBuildInput): OwnerDaySummary {
   const gaps: string[] = [
-    ...input.providerParts.gaps,
+    ...(input.providerParts?.gaps ?? ["provider_spend_breakdown_unreadable"]),
     ...input.stripe.gaps,
     ...(input.sponsored?.gaps ?? ["sponsored_report_unreadable"]),
     ...input.balances.gaps,
+    ...(input.extraGaps ?? []),
     // TypeSafe Jev bonus (`jev_bonus_days`) tracks call/token counts only; no unit cost or billing API exists in the Worker.
     "typesafe_spend_unpriced",
     // Gravity Advertise spend has no server-side read API in the Worker today.
@@ -626,39 +675,60 @@ export function buildOwnerDaySummary(input: OwnerDayBuildInput): OwnerDaySummary
     ? roundUsd((fixedCostsMonthUsd * dayOfMonth) / input.monthDays)
     : null;
 
-  const spendAgent37Usd = roundUsd(
-    microsToUsd(
-      input.providerParts.agent37ComputeMicros
-      + input.usagePartsMicros.diskMicros
-      + input.usagePartsMicros.snapshotMicros,
-    ),
-  );
-  const spendNomacUsd = roundUsd(
-    microsToUsd(
-      input.providerParts.nomacMacComputeMicros
-      + input.providerParts.nomacMacUpkeepAndSaveMicros
-      + input.providerParts.nomacPhoneMicros,
-    ),
-  );
-  const spendRevylUsd = roundUsd(
-    microsToUsd(input.providerParts.revylPhoneMicros + input.providerParts.revylBuildMicros),
-  );
+  const pp = input.providerParts;
+  const spendAgent37Usd = pp?.agent37ComputeMicros != null
+    ? roundUsd(
+      microsToUsd(
+        pp.agent37ComputeMicros
+        + input.usagePartsMicros.diskMicros
+        + input.usagePartsMicros.snapshotMicros,
+      ),
+    )
+    : null;
+  const spendNomacUsd = pp?.nomacMacComputeMicros != null && pp.nomacMacUpkeepAndSaveMicros != null && pp.nomacPhoneMicros != null
+    ? roundUsd(
+      microsToUsd(
+        pp.nomacMacComputeMicros
+        + pp.nomacMacUpkeepAndSaveMicros
+        + pp.nomacPhoneMicros,
+      ),
+    )
+    : null;
+  const spendRevylUsd = pp?.revylPhoneMicros != null && pp.revylBuildMicros != null
+    ? roundUsd(microsToUsd(pp.revylPhoneMicros + pp.revylBuildMicros))
+    : null;
   const spendOpenrouterUsd = roundUsd(microsToUsd(input.usagePartsMicros.modelMicros));
   const spendTypesafeUsd: number | null = null;
-  const spendComposioUsd = input.providerParts.composioMicros >= 0
-    ? roundUsd(microsToUsd(input.providerParts.composioMicros))
+  const spendComposioUsd = pp?.composioMicros != null
+    ? roundUsd(microsToUsd(pp.composioMicros))
     : null;
-  const spendVoiceUsd = input.providerParts.voiceMicros >= 0
-    ? roundUsd(microsToUsd(input.providerParts.voiceMicros))
+  const spendVoiceUsd = pp?.voiceMicros != null
+    ? roundUsd(microsToUsd(pp.voiceMicros))
     : null;
-  const spendDiskEstimateUsd = roundUsd(microsToUsd(input.providerParts.diskEstimateMicros));
+  const spendDiskEstimateUsd = pp?.diskEstimateMicros != null
+    ? roundUsd(microsToUsd(pp.diskEstimateMicros))
+    : null;
   const gravityAdvertiseSpendUsd: number | null = null;
 
+  // When every provider breakdown read succeeded, sum the non-overlapping provider totals directly.
+  // If a breakdown query failed, fall back to the authoritative `cloud_account_days` usage sum + Mac upkeep if readable, and mark `spend_total_partial`.
+  const providerSplitComplete = spendAgent37Usd != null && spendNomacUsd != null && spendRevylUsd != null;
+  if (!providerSplitComplete) gaps.push("spend_total_partial");
+  const coreCloudSpendUsd = providerSplitComplete
+    ? spendAgent37Usd + spendNomacUsd + spendRevylUsd + spendOpenrouterUsd
+    : roundUsd(
+      microsToUsd(
+        input.usagePartsMicros.computeMicros
+        + input.usagePartsMicros.diskMicros
+        + input.usagePartsMicros.snapshotMicros
+        + input.usagePartsMicros.phoneMicros
+        + input.usagePartsMicros.modelMicros
+        + (pp?.nomacMacUpkeepAndSaveMicros ?? 0),
+      ),
+    );
+
   const spendTotalUsd = roundUsd(
-    spendAgent37Usd
-    + spendNomacUsd
-    + spendRevylUsd
-    + spendOpenrouterUsd
+    coreCloudSpendUsd
     + (spendCloudflareUsd ?? 0)
     + (spendComposioUsd ?? 0)
     + (spendVoiceUsd ?? 0)

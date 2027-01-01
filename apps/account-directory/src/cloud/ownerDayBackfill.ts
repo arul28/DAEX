@@ -65,12 +65,13 @@ export async function backfillOwnerDays(
     if (day >= today) {
       throw new Error(`Refusing to backfill incomplete or future UTC day "${day}" (today is ${today}).`);
     }
+    const isHistorical = day < yesterday;
     const { ownerDay } = await runDailyCostReport(env, day, {
       dryRun: true,
+      historical: isHistorical,
       now,
       provider: opts.provider,
     });
-    const isHistorical = day < yesterday;
     const summary: OwnerDaySummary = isHistorical
       ? {
         ...ownerDay,
@@ -86,7 +87,7 @@ export async function backfillOwnerDays(
 
     const payload = await buildOwnerDayEventPayload(day, summary, opts.revision);
     let sent = false;
-    if (shouldSend) {
+    if (shouldSend && env.POSTHOG_PROJECT_TOKEN?.trim()) {
       sent = await sendAnalyticsEvent(env, payload);
     }
     results.push({ day, sent, uuid: payload.uuid, summary });

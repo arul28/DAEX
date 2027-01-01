@@ -897,11 +897,11 @@ const METERED_MODELS = freeModelIds([
 /** Closed `error_kind` values representing intentional Free Models policy/plan/limit/ad gates (not real errors). */
 const FREE_MODELS_INTENTIONAL_GATE_KINDS = hogqlList(["plan", "permission", "rate_limit", "budget"]);
 
-/** Ordering tuple for `argMax` deduplication of daily `ade_owner_day` records across reconciliations and late corrections. */
+/** Ordering tuple for `argMax` deduplication of daily `ade_owner_day` records across reconciliations and late corrections. Wrapping the value in a non-null 1-tuple ensures a newer revision carrying `NULL` supersedes an older non-null value instead of being skipped by ClickHouse `argMax`. */
 const OWNER_DAY_DEDUP_ORDER = `tuple(toInt64OrZero(coalesce(toString(properties.${PROPERTIES.COMPUTED_AT_MS}), '0')), timestamp)`;
-const ownerDayFloat = (prop) => `argMax(toFloat64OrNull(toString(properties.${prop})), ${OWNER_DAY_DEDUP_ORDER})`;
-const ownerDayInt = (prop) => `argMax(toInt64OrNull(toString(properties.${prop})), ${OWNER_DAY_DEDUP_ORDER})`;
-const ownerDayRaw = (prop) => `argMax(properties.${prop}, ${OWNER_DAY_DEDUP_ORDER})`;
+const ownerDayFloat = (prop) => `argMax(tuple(toFloat64OrNull(toString(properties.${prop}))), ${OWNER_DAY_DEDUP_ORDER}).1`;
+const ownerDayInt = (prop) => `argMax(tuple(toInt64OrNull(toString(properties.${prop}))), ${OWNER_DAY_DEDUP_ORDER}).1`;
+const ownerDayRaw = (prop) => `argMax(tuple(properties.${prop}), ${OWNER_DAY_DEDUP_ORDER}).1`;
 
 function turnHealthTable(dimension, where) {
   return hogqlTable(`select ${dimension}, ifNull(properties.trigger, 'unknown') as trigger,
@@ -3100,7 +3100,7 @@ export const dashboardSpec = Object.freeze({
               day,
               round(ads_usd, 2) AS publisher_ads_usd,
               round(index_usd, 2) AS publisher_index_usd,
-              round(coalesce(ads_usd, 0) + coalesce(index_usd, 0), 2) AS publisher_total_usd,
+              if(ads_usd IS NULL AND index_usd IS NULL, NULL, round(coalesce(ads_usd, 0) + coalesce(index_usd, 0), 2)) AS publisher_total_usd,
               round(advertise_spend_usd, 2) AS advertise_spend_usd,
               round(fm_ad_rev_usd, 2) AS free_models_ad_usd,
               round(cp_ad_rev_usd, 2) AS cloud_phone_ad_usd

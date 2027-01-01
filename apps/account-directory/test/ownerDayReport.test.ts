@@ -422,6 +422,11 @@ describe("ade_owner_day nightly P&L rollup and daily email", () => {
     // Dry run emits zero PostHog events and zero emails.
     expect(capturedPosthog).toHaveLength(0);
     expect(providerCalls(harness, /POST https:\/\/api\.resend\.com\/emails$/)).toHaveLength(0);
+
+    // Unconfigured PostHog token must keep `sent: false` even when `send: true`.
+    delete envMap.POSTHOG_PROJECT_TOKEN;
+    const unsent = await backfillOwnerDays(harness.env, [REPORT_DAY], { send: true, now: Date.parse("2027-01-01T03:00:00Z") });
+    expect(unsent[0]!.sent).toBe(false);
   });
 
   it("backfillOwnerDays defaults to dry-run, strips point-in-time snapshots on historical days, and uses revision seeds when reconciling", async () => {
@@ -431,6 +436,13 @@ describe("ade_owner_day nightly P&L rollup and daily email", () => {
 
     const recent = recentCompletedUtcDays(2, Date.parse("2027-01-02T03:00:00Z"));
     expect(recent).toEqual(["2026-12-31", "2027-01-01"]);
+
+    // Seed retained ledger row (simulating expired `cloud_free_model_spend` & historical snapshot/plan preservation).
+    harness.exec("delete from cloud_free_model_spend where day = ?", REPORT_DAY);
+    harness.exec(
+      "insert or replace into cloud_account_days (user_id, day, plan_id, cost_micros, income_micros, snapshot_cost_micros, model_cost_micros) values (?, ?, 'free', 4500000, 0, 500000, 2500000)",
+      FREE_USER, REPORT_DAY,
+    );
 
     const dry = await backfillOwnerDays(harness.env, ["2026-12-30"], {
       now: Date.parse("2027-01-02T03:00:00Z"),
@@ -442,6 +454,8 @@ describe("ade_owner_day nightly P&L rollup and daily email", () => {
     expect(dry[0]!.summary.balanceAgent37Usd).toBeNull();
     expect(dry[0]!.summary.balanceOpenrouterUsd).toBeNull();
     expect(dry[0]!.summary.idleFailedSaveBacklog).toBeNull();
+    expect(dry[0]!.summary.spendOpenrouterUsd).toBe(2.5);
+    expect(dry[0]!.summary.spendSnapshotsUsd).toBe(0.5);
     expect(dry[0]!.summary.sourceGaps).toContain("backfill_snapshots_omitted");
     expect(capturedPosthog).toHaveLength(0);
 

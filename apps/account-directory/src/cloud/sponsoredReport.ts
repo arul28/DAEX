@@ -202,14 +202,27 @@ export async function readSponsoredDayReport(
   const adHides = rows
     .filter((row) => row.kind === "card_hide" || row.kind.startsWith("ad_hide:"))
     .reduce((sum, row) => sum + (Number(row.count) || 0), 0);
-  const freeModelsAdRequests = n("fm_ad");
-  const freeModelsAdFilled = n("fm_ad_fill");
-  const cloudPhoneAdRequests = n("ad_request") + n("card_request") + n("routed_request");
-  const cloudPhoneAdFilled = Math.max(0, n("ad_fill") - freeModelsAdFilled) + n("card_fill");
+  const gaps: string[] = [];
+  // Every distinct Gravity ad request and fill counted once across reply, retry, timed/routed card, and coverage paths.
+  // Placement breakdowns (`ad_request:<format>`, `ad_request:cli_top`) overlap `ad_request`/`fm_ad` and are not re-added.
+  const freeModelsCardRequests = Math.min(n("card_request"), n("fm_card_request"));
+  const freeModelsCardFilled = Math.min(n("card_fill"), n("fm_card_fill"));
+  const freeModelsRetryFilled = Math.min(n("ad_retry_fill"), n("fm_ad_retry_fill"));
+  if (n("card_request") > 0 && freeModelsCardRequests === 0 && n("fm_ad") > 0) {
+    gaps.push("timed_card_product_split_approximate");
+  }
+  if (n("ad_retry_fill") > 0 && freeModelsRetryFilled === 0 && n("fm_ad_retry") > 0) {
+    gaps.push("retry_fill_product_split_approximate");
+  }
+  const freeModelsAdRequests = n("fm_ad") + n("fm_ad_retry") + freeModelsCardRequests + n("fm_cover_request");
+  const freeModelsAdFilled = n("fm_ad_fill") + freeModelsRetryFilled + freeModelsCardFilled + n("fm_cover_fill");
+  const cloudPhoneAdRequests = n("ad_request") + n("ad_retry") + Math.max(0, n("card_request") - freeModelsCardRequests) + n("routed_request");
+  const cloudPhoneAdFilled = Math.max(0, n("ad_fill") - n("fm_ad_fill"))
+    + Math.max(0, n("ad_retry_fill") - freeModelsRetryFilled)
+    + Math.max(0, n("card_fill") - freeModelsCardFilled);
   const adRequestsTotal = freeModelsAdRequests + cloudPhoneAdRequests;
   const adFilledTotal = freeModelsAdFilled + cloudPhoneAdFilled;
 
-  const gaps: string[] = [];
   let ads: Record<string, unknown> | null = null;
   let index: Record<string, unknown> | null = null;
   const key = env.GRAVITY_API_KEY?.trim();
