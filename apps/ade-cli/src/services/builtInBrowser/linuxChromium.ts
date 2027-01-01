@@ -16,7 +16,19 @@ export const SUPERVISE = String.raw`
 import ctypes, os, select, signal, subprocess, sys, tempfile, time
 if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0: # PR_SET_CHILD_SUBREAPER
     sys.exit("Cannot supervise Chromium children")
-with tempfile.TemporaryDirectory(prefix="daex-chromium-") as profile:
+
+def private_profile():
+    # Linux sun_path has 108 bytes including NUL. Leave room for /dc-XXXXXXXX
+    # and Chromium's /org.chromium.Chromium.XXXXXX/SingletonSocket suffix.
+    for root in (os.environ.get("TMPDIR"), "/tmp", "/var/tmp"):
+        if not root or not os.path.isabs(root): continue
+        root = os.path.realpath(root)
+        if len(os.fsencode(root)) > 40: continue
+        try: return tempfile.TemporaryDirectory(dir=root, prefix="dc-")
+        except OSError: continue
+    sys.exit("Chromium needs a writable /tmp, /var/tmp or TMPDIR with a path of at most 40 bytes.")
+
+with private_profile() as profile:
     # Chromium also places singleton sockets and scratch files in TMPDIR.
     env = dict(os.environ, HOME=profile, XDG_CONFIG_HOME=profile, XDG_CACHE_HOME=profile, TMPDIR=profile)
     fds = (3, 4) if "--remote-debugging-pipe" in sys.argv else ()

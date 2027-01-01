@@ -20,8 +20,8 @@ const unavailable = async (): Promise<never> => { throw new DesktopBridgeUnavail
 const caller = { chatSessionId: "chat", laneId: "lane" };
 
 const roots: string[] = [];
-function fixture() {
-  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "browser-contract-"));
+function fixture(base = os.tmpdir()) {
+  const projectRoot = fs.mkdtempSync(path.join(base, "browser-contract-"));
   roots.push(projectRoot);
   vi.stubEnv("TMPDIR", projectRoot);
   vi.stubEnv("XDG_CONFIG_HOME", projectRoot);
@@ -169,7 +169,7 @@ signal.pause()
   });
 
   it.skipIf(!linux)("fails fast without Chromium and reaps a hung launch including an escaped helper", async () => {
-    const root = fixture();
+    const root = fixture("/tmp");
     const options = { signal: new AbortController().signal, cloud: true };
     await expect(launchLinuxChromium({ ...options, binary: null })).rejects.toThrow(/install chromium/i);
     const binary = path.join(root, "hung");
@@ -234,8 +234,41 @@ signal.pause()
     }
   });
 
+  it.skipIf(!realBrowser)("navigates with a long agent TMPDIR and removes the short private profile on close", async () => {
+    const projectRoot = fixture();
+    const longDir = path.join(projectRoot, "ade-agent-tmp", "30-test-agent-01234567", "browser-contract-nested");
+    fs.mkdirSync(longDir, { recursive: true });
+    vi.stubEnv("TMPDIR", longDir);
+    // Record just this launch's TMPDIR, never enumerate a shared /tmp.
+    const binary = path.join(projectRoot, "launch");
+    fs.writeFileSync(binary, `#!/bin/sh
+printf '%s' "$TMPDIR" > "$0.profile"
+exec "${chromium}" "$@"
+`, { mode: 0o700 });
+    const tabs = createLinuxBrowserTabs({
+      projectRoot, logger, cloud: true,
+      launch: (args) => launchLinuxChromium({ ...args, binary }),
+    });
+    const server = http.createServer((_req, res) => res.end("<title>Ready</title>"));
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const url = "http://127.0.0.1:" + (server.address() as { port: number }).port + "/";
+      await expect(tabs.dispatch("navigate", { ...caller, url, isolated: true })).resolves.toMatchObject({ url, title: "Ready" });
+      const profile = fs.readFileSync(binary + ".profile", "utf8");
+      expect(fs.statSync(profile).mode & 0o777).toBe(0o700);
+      expect(fs.existsSync(path.join(profile, "DevToolsActivePort"))).toBe(true);
+      expect(Buffer.byteLength(fs.readlinkSync(path.join(profile, "SingletonSocket")))).toBeLessThan(70);
+      await tabs.dispatch("closeTab", caller);
+      expect(fs.existsSync(profile)).toBe(false);
+    } finally {
+      tabs.dispose();
+      server.close();
+    }
+  });
+
   it.skipIf(!realBrowser)("removes its profile and reaps Chromium when the runtime dies without an exit handler", async () => {
-    const root = fixture();
+    const root = fixture("/tmp");
     const entry = new URL("./linuxChromium.ts", import.meta.url).href;
     const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
       import { launchLinuxChromium } from ${JSON.stringify(entry)};
@@ -250,7 +283,7 @@ signal.pause()
       child.kill("SIGKILL");
       await vi.waitFor(() => {
         for (const pid of pids) expect(fs.existsSync(`/proc/${pid}`)).toBe(false);
-        expect(fs.readdirSync(root).filter((file) => file.startsWith("daex-chromium-"))).toHaveLength(0);
+        expect(fs.readdirSync(root).filter((file) => file.startsWith("dc-"))).toHaveLength(0);
       }, { timeout: 5000 });
     } finally {
       if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");
@@ -258,7 +291,7 @@ signal.pause()
   });
 
   it.skipIf(!realBrowser).each([true, false])("drives the initial redirected document through the forwarder (cloud=%s)", async (cloud) => {
-    const projectRoot = fixture();
+    const projectRoot = fixture("/tmp");
     const server = http.createServer((req, res) => {
       if (req.url === "/") { res.writeHead(302, { Location: "/app" }).end(); return; }
       res.setHeader("Content-Type", "text/html");
@@ -313,7 +346,7 @@ signal.pause()
       expect(await forwarder.route({ ...caller, here: true }, desktop, "observe")).toMatchObject({ activeTabId: "gui" });
       expect(await run("closeTab", { tabId })).toMatchObject({ tabs: [] });
       await expect(run("navigate", { url: "http://127.0.0.1:1", isolated: true })).rejects.toThrow();
-      expect(fs.readdirSync(projectRoot).filter((name) => name.startsWith("daex-chromium-"))).toEqual([]);
+      expect(fs.readdirSync(projectRoot).filter((name) => name.startsWith("dc-"))).toEqual([]);
     } finally {
       forwarder.dispose();
       server.close();
@@ -321,7 +354,8 @@ signal.pause()
   });
 
   it.skipIf(!realBrowser)("keeps simultaneous isolated tabs, ports, cookies, sessions and teardown scoped to each owner", async () => {
-    const projectRoot = fixture();
+    // Keep the fixture short so all profiles are created under this private root.
+    const projectRoot = fixture("/tmp");
     const server = http.createServer((req, res) => {
       res.setHeader("Content-Type", "text/html");
       if (req.url === "/set") res.setHeader("Set-Cookie", "test=one");
@@ -334,7 +368,7 @@ signal.pause()
     const forwarder = createRemoteBrowserForwarder({ headless: tabs, logger, emitEvent() {}, desktopsConnected: () => false });
     const run = async (method: string, input: Record<string, unknown> = {}) =>
       await forwarder.route({ ...caller, ...input }, unavailable, method) as Record<string, unknown>;
-    const profiles = () => fs.readdirSync(projectRoot).filter((name) => name.startsWith("daex-chromium-"));
+    const profiles = () => fs.readdirSync(projectRoot).filter((name) => name.startsWith("dc-"));
     try {
       const [first, second, other] = await Promise.all([
         run("navigate", { url: url + "/set", isolated: true }),
