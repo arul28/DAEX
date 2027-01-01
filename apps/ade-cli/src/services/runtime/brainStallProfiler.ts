@@ -683,7 +683,7 @@ export function createBrainStallProfiler(deps: {
         deps.log("brain.stall_profile", { caught: false, profiledMs: PROFILE_MS, stallsInProfile, ...pressure });
         return;
       }
-      const lowCpuPreemption = isLowCpuOsPreemption(summary, pressure);
+      const lowCpuPreemption = pressure?.freezeCause !== "memory" && isLowCpuOsPreemption(summary, pressure);
       deps.log("brain.stall_profile", {
         caught: true,
         profiledMs: PROFILE_MS,
