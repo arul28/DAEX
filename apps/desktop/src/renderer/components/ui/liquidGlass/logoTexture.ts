@@ -126,11 +126,21 @@ let workerUnusable = false;
 
 /** One report per renderer for each way the worker can fail; the page builds the field instead. */
 const reportedWorkerFailures = new Set<string>();
-function reportWorkerFailure(kind: "worker_start" | "worker_error" | "post" | "stuck", error: unknown): void {
+function reportWorkerFailure(
+  kind: "worker_start" | "worker_error" | "post" | "stuck",
+  error: unknown,
+  sdfTimerLateness?: "under_250ms" | "250_to_1499ms" | "at_least_1500ms",
+): void {
   workerUnusable = true;
   if (reportedWorkerFailures.has(kind)) return;
   reportedWorkerFailures.add(kind);
-  captureError(error, { fingerprint: ["logo_reveal", "sdf_worker", kind], tags: { area: "logo_reveal", step: "sdf_worker", kind }, level: "warning", handled: true });
+  captureError(error, {
+    fingerprint: ["logo_reveal", "sdf_worker", kind],
+    tags: { area: "logo_reveal", step: "sdf_worker", kind },
+    ...(sdfTimerLateness ? { extra: { sdfTimerLateness } } : {}),
+    level: "warning",
+    handled: true,
+  });
 }
 
 // The field from a worker of its own (moved there with the pixels), or null when no worker can do it.
@@ -154,8 +164,12 @@ function sdfInWorker(rgba: Uint8ClampedArray): Promise<Float32Array | null> {
       worker.terminate();
       resolve(sdf);
     };
+    const deadline = performance.now() + WORKER_ANSWER_CAP_MS;
     const cap = setTimeout(() => {
-      reportWorkerFailure("stuck", new Error("GlassIconReveal: the SDF worker did not answer"));
+      // This measures when the renderer ran its timer, not how long the worker ran.
+      const lateMs = performance.now() - deadline;
+      const bucket = lateMs < 250 ? "under_250ms" : lateMs < 1500 ? "250_to_1499ms" : "at_least_1500ms";
+      reportWorkerFailure("stuck", new Error("GlassIconReveal: the SDF worker did not answer"), bucket);
       finish(null);
     }, WORKER_ANSWER_CAP_MS);
     worker.onmessage = (event: MessageEvent<LogoSdfResponse>) => {
