@@ -61,6 +61,7 @@ export function useCloudLaunchKeys(scope: string | null) {
           payer: {
             brain: {},
             automaticCloudKey: { provider: "grok" as const, version },
+            grokMachineKey: DAEX_CLOUD_WHERE_KEY,
             baseModelId: modelId,
             homeDefault: "automaticKey" as const,
           },

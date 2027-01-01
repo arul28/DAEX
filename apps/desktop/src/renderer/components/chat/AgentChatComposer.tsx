@@ -10276,6 +10276,7 @@ function AgentChatComposerImpl({
             cloudCodexKeyStatus={cloudCodexKeyStatus}
             cloudClaudeKeyDefault={cloudClaudeKeyDefault}
             cloudCodexKeyDefault={cloudCodexKeyDefault}
+            grokBilling={grokBilling ? { ...grokBilling, appliesImmediately: false } : null}
             {...(connections ? { connections } : {})}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>

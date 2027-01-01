@@ -703,6 +703,7 @@ export function issueAdeCloudLaunchArgs(
   };
   if (config.laneOnly) return { ...common, kind: "lane", prompt: "" };
   if ((config.payer?.chosen && config.payer.chosen.machineKey !== DAEX_CLOUD_WHERE_KEY)
+    || (config.payer?.grokMachineKey !== undefined && config.payer.grokMachineKey !== DAEX_CLOUD_WHERE_KEY)
     || config.payer?.brain.credentialId) {
     throw new Error("Choose the account or key on DAEX Cloud before launching.");
   }
@@ -803,7 +804,10 @@ export async function runBatchLaunch(
     let createdLane = false;
     try {
       const chosen = config.payer?.chosen;
-      if (!config.laneOnly && chosen && (!options.machineKey || chosen.machineKey !== options.machineKey)) {
+      const grokMachineKey = config.payer?.grokMachineKey;
+      if (!config.laneOnly && ((chosen && (!options.machineKey || chosen.machineKey !== options.machineKey))
+        || (grokMachineKey !== undefined && (!options.machineKey || grokMachineKey !== options.machineKey))
+        || ((config.payer?.automaticCloudKey || config.payer?.cloudKey) && options.machineKey !== DAEX_CLOUD_WHERE_KEY))) {
         throw new Error("Choose the account or key on this computer before launching.");
       }
       // Validate and freeze the payer and model before creating a worktree.

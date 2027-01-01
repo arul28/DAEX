@@ -19,7 +19,21 @@ import {
   sessionRunsOnConnection,
 } from "./connectionLaunch";
 import { DAEX_CLOUD_WHERE_KEY } from "../../shared/whereScope";
-import { homeLaunchPayer, implicitCloudKeyProblem, workPayerFields } from "../components/chat/workDraftConnections";
+import {
+  EMPTY_PAYER,
+  assertWorkChatPayer,
+  clearIncompatibleDraftPayer,
+  homeLaunchPayer,
+  implicitCloudKeyProblem,
+  payerForChoice,
+  pickedPayer,
+  preserveGrokDraftPayer,
+  resolveCloudGrokDraftPayer,
+  resolveStagedGrokModelPick,
+  workPayerFields,
+  workPayerProblem,
+} from "../components/chat/workDraftConnections";
+import { buildLinearLaunchIssue, issueAdeCloudLaunchArgs, runBatchLaunch } from "./linearBatchLaunch";
 import { lastFailure } from "../components/chat/useCloudChatRecovery";
 import { readCloudKeys } from "./readCloudKeys";
 
@@ -56,7 +70,7 @@ it("uses only the selected Cloud key's eligibility and revision for draft billin
   }
 });
 
-it("confirms explicit Grok Build account:grok and key:xai:default switches and rejects stale or mismatched state", () => {
+it("confirms explicit Grok Build account:grok and key:xai:default switches and rejects stale or mismatched state", async () => {
   const keyV1 = "a".repeat(32);
   const keyV2 = "b".repeat(32);
   const keyConn = nativeKeyConnection("grok", keyV1);
@@ -137,6 +151,7 @@ it("confirms explicit Grok Build account:grok and key:xai:default switches and r
   const autoCloudGrokDraft = {
     brain: {},
     automaticCloudKey: { provider: "grok" as const, version: keyV1 },
+    grokMachineKey: DAEX_CLOUD_WHERE_KEY,
     baseModelId: "xai/grok-4-6",
     homeDefault: "automaticKey" as const,
   };
@@ -145,6 +160,7 @@ it("confirms explicit Grok Build account:grok and key:xai:default switches and r
 
   const cloudPicker = { machineKey: DAEX_CLOUD_WHERE_KEY, loading: false, error: null, harnesses: {}, active: null } as never;
   const localPicker = { machineKey: "local-machine", loading: false, error: null, harnesses: {}, active: null } as never;
+  const remotePicker = { machineKey: "remote-machine", loading: false, error: null, harnesses: {}, active: null } as never;
   expect(implicitCloudKeyProblem(cloudPicker, "grok", keyV1, "xai/grok-4-6")).toBeNull();
   expect(implicitCloudKeyProblem(cloudPicker, "grok", undefined, "xai/grok-4-6")).toBeTruthy();
   expect(implicitCloudKeyProblem(localPicker, "grok", keyV1, "xai/grok-4-6")).toBeTruthy();
@@ -163,6 +179,57 @@ it("confirms explicit Grok Build account:grok and key:xai:default switches and r
   );
   expect(homeOk.problem).toBeNull();
   expect(homeOk.payer).toEqual(autoCloudGrokDraft);
+
+  // Home handoff for Cloud Grok Build sign-in freezes grokAccount + Cloud destination so automatic xAI keys stay off.
+  const homeGrokAccountOk = homeLaunchPayer(
+    {
+      grokAccount: true,
+      connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+    },
+    "xai/grok-4-6",
+    cloudPicker,
+    false,
+  );
+  expect(homeGrokAccountOk.problem).toBeNull();
+  expect(homeGrokAccountOk.payer).toEqual({ brain: {}, grokAccount: true, grokMachineKey: DAEX_CLOUD_WHERE_KEY });
+  expect(workPayerFields(homeGrokAccountOk.payer, "grok", "xai/grok-4-6", "chat")).toEqual({ disableAutomaticApiKey: true });
+
+  // Home handoff rejects Cloud Grok sign-in or automatic Grok key if model changed to another provider, wrong destination, or conflicting key fields.
+  expect(homeLaunchPayer(
+    { grokAccount: true, connectionMachineKey: DAEX_CLOUD_WHERE_KEY },
+    "claude-opus-4-6",
+    cloudPicker,
+    false,
+  ).payer.invalid).toBe(true);
+  expect(homeLaunchPayer(
+    {
+      connectionAutomaticKey: true,
+      connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+      connectionDefaultModelId: "claude-opus-4-6",
+      grokAutomaticCloudKeyVersion: keyV1,
+    },
+    "claude-opus-4-6",
+    cloudPicker,
+    false,
+  ).payer.invalid).toBe(true);
+  expect(homeLaunchPayer(
+    { grokAccount: true, connectionMachineKey: DAEX_CLOUD_WHERE_KEY },
+    "xai/grok-4-6",
+    localPicker,
+    false,
+  ).payer.invalid).toBe(true);
+  expect(homeLaunchPayer(
+    { grokAccount: true, connectionMachineKey: DAEX_CLOUD_WHERE_KEY, credentialId: "default" },
+    "xai/grok-4-6",
+    cloudPicker,
+    false,
+  ).payer.invalid).toBe(true);
+  expect(homeLaunchPayer(
+    { grokAccount: true, connectionMachineKey: DAEX_CLOUD_WHERE_KEY, grokAutomaticCloudKeyVersion: keyV1 },
+    "xai/grok-4-6",
+    cloudPicker,
+    false,
+  ).payer.invalid).toBe(true);
 
   const homeWrongDest = homeLaunchPayer(
     {
@@ -192,6 +259,261 @@ it("confirms explicit Grok Build account:grok and key:xai:default switches and r
   );
   expect(homeWithCred.problem).toBeTruthy();
   expect(homeWithCred.payer.invalid).toBe(true);
+
+  // Post-create confirmation (assertWorkChatPayer) validates Grok Build sign-in and xAI key routes without false failures.
+  const localKeyDraft = {
+    brain: { credentialId: "default", connectionKeyVersion: keyV1 },
+    grokMachineKey: "local-machine",
+  };
+  const explicitCloudKeyDraft = {
+    brain: { credentialId: "default" },
+    cloudKey: { provider: "grok" as const, version: keyV1 },
+    grokMachineKey: DAEX_CLOUD_WHERE_KEY,
+  };
+  const cloudAccountDraft = { brain: {}, grokAccount: true, grokMachineKey: DAEX_CLOUD_WHERE_KEY };
+
+  expect(() => assertWorkChatPayer(cloudAccountDraft, "xai/grok-4-6", subscription, "grok")).not.toThrow();
+  expect(() => assertWorkChatPayer(cloudAccountDraft, "xai/grok-4-6", keyed, "grok")).toThrow();
+  expect(() => assertWorkChatPayer(cloudAccountDraft, "xai/grok-4-6", { ...subscription, provider: "claude" }, "grok")).toThrow();
+
+  expect(() => assertWorkChatPayer(explicitCloudKeyDraft, "xai/grok-4-6", keyed, "grok")).not.toThrow();
+  expect(() => assertWorkChatPayer(explicitCloudKeyDraft, "xai/grok-4-6", subscription, "grok")).toThrow();
+  expect(() => assertWorkChatPayer(explicitCloudKeyDraft, "xai/grok-4-6", { ...keyed, connectionKeyVersion: keyV2 }, "grok")).toThrow();
+  expect(() => assertWorkChatPayer(explicitCloudKeyDraft, "xai/grok-4-6", { ...keyed, connectionKeyVersion: undefined }, "grok")).toThrow();
+
+  expect(() => assertWorkChatPayer(autoCloudGrokDraft, "xai/grok-4-6", keyed, "grok")).not.toThrow();
+  expect(() => assertWorkChatPayer(autoCloudGrokDraft, "xai/grok-4-6", subscription, "grok")).toThrow();
+
+  expect(() => assertWorkChatPayer(localKeyDraft, "xai/grok-4-6", keyed, "grok")).not.toThrow();
+  expect(() => assertWorkChatPayer(localKeyDraft, "xai/grok-4-6", subscription, "grok")).toThrow();
+  expect(() => assertWorkChatPayer(
+    { brain: { credentialId: "default" }, grokMachineKey: "local-machine" },
+    "xai/grok-4-6",
+    keyed,
+    "grok",
+  )).toThrow();
+
+  // Unpinned local Grok drafts and custom presets stay valid on both subscription and signed-out fallback routes.
+  expect(() => assertWorkChatPayer(EMPTY_PAYER, "xai/grok-4-6", subscription, "grok")).not.toThrow();
+  expect(() => assertWorkChatPayer(EMPTY_PAYER, "xai/grok-4-6", keyed, "grok")).not.toThrow();
+  expect(() => assertWorkChatPayer(
+    { brain: { presetId: "custom-grok-preset" } },
+    "xai/grok-4-6",
+    { ...subscription, presetId: "custom-grok-preset" },
+    "grok",
+  )).not.toThrow();
+
+  // Target binding blocks Grok draft billing drift across local/remote/Cloud destinations and provider changes.
+  expect(workPayerProblem(localKeyDraft, "xai/grok-4-6", "grok", localPicker, false)).toBeNull();
+  expect(workPayerProblem(localKeyDraft, "xai/grok-4-6", "grok", undefined, false)).toBeNull();
+  expect(workPayerProblem(localKeyDraft, "xai/grok-4-6", "grok", remotePicker, false)).toMatch(/destination changed/i);
+  expect(workPayerProblem(localKeyDraft, "xai/grok-4-6", "grok", cloudPicker, false)).toMatch(/destination changed/i);
+  expect(workPayerProblem(cloudAccountDraft, "xai/grok-4-6", "grok", cloudPicker, false)).toBeNull();
+  expect(workPayerProblem(cloudAccountDraft, "xai/grok-4-6", "grok", localPicker, false)).toMatch(/destination changed/i);
+  expect(workPayerProblem(cloudAccountDraft, "claude-opus-4-6", "claude", cloudPicker, false)).toBeTruthy();
+  expect(workPayerProblem(autoCloudGrokDraft, "xai/grok-4-6", "grok", cloudPicker, false)).toBeNull();
+  expect(workPayerProblem(autoCloudGrokDraft, "xai/grok-4-6", "grok", localPicker, false)).toMatch(/destination changed/i);
+  // Generic cloudKey destination mismatch uses neutral copy (non-Grok providers included) without regressing valid non-Grok launches.
+  const genericCloudKeyProblem = workPayerProblem(
+    { brain: {}, cloudKey: { provider: "claude", version: keyV1 } },
+    "claude-opus-4-6",
+    "claude",
+    localPicker,
+    false,
+  );
+  expect(genericCloudKeyProblem).toMatch(/destination changed/i);
+  expect(genericCloudKeyProblem).not.toMatch(/grok|xai/i);
+  expect(workPayerProblem(EMPTY_PAYER, "claude-opus-4-6", "claude", localPicker, false)).toBeNull();
+  expect(workPayerFields(EMPTY_PAYER, "claude", "claude-opus-4-6", "chat")).toEqual({});
+
+  // Cross-provider draft switching: Claude/Codex/Antigravity native payers never leak into Grok, and Grok payers never leak into other providers.
+  for (const harness of ["claude", "codex", "antigravity"] as const) {
+    const nativeKeyPayer = payerForChoice({
+      connection: nativeKeyConnection(harness, keyV1),
+      machineKey: "local-machine",
+      by: "person",
+    });
+    expect(nativeKeyPayer.brain.credentialId).toBe("default");
+    expect(preserveGrokDraftPayer(nativeKeyPayer, harness, "grok", "local-machine")).toBeNull();
+    const switchedToGrok = pickedPayer(undefined, "local-machine");
+    expect(switchedToGrok).toEqual(EMPTY_PAYER);
+    expect(workPayerProblem(switchedToGrok, "xai/grok-4-7", "grok", localPicker, false)).toBeNull();
+    expect(clearIncompatibleDraftPayer(nativeKeyPayer, "grok", false, "local-machine")).toEqual(EMPTY_PAYER);
+  }
+  const googleSignInPayer = { brain: {}, google: true as const };
+  expect(preserveGrokDraftPayer(googleSignInPayer, "antigravity", "grok", DAEX_CLOUD_WHERE_KEY)).toBeNull();
+  expect(clearIncompatibleDraftPayer(googleSignInPayer, "grok", true, DAEX_CLOUD_WHERE_KEY)).toEqual(EMPTY_PAYER);
+  expect(preserveGrokDraftPayer({ brain: { credentialId: "default" } }, "claude", "grok", "local-machine")).toBeNull();
+
+  // Same-provider Grok model switch keeps Grok billing on the same target, while switching Grok -> Claude/Codex/Antigravity clears all Grok fields.
+  const localGrokKeyPayer = { brain: { credentialId: "default", connectionKeyVersion: keyV1 }, grokMachineKey: "local-machine" };
+  expect(preserveGrokDraftPayer(localGrokKeyPayer, "grok", "grok", "local-machine")).toBe(localGrokKeyPayer);
+  expect(preserveGrokDraftPayer(localGrokKeyPayer, "grok", "grok", DAEX_CLOUD_WHERE_KEY)).toBeNull();
+  expect(preserveGrokDraftPayer(cloudAccountDraft, "grok", "grok", DAEX_CLOUD_WHERE_KEY)).toBe(cloudAccountDraft);
+  expect(preserveGrokDraftPayer(cloudAccountDraft, "grok", "claude", DAEX_CLOUD_WHERE_KEY)).toBeNull();
+  for (const grokPayer of [cloudAccountDraft, explicitCloudKeyDraft, autoCloudGrokDraft, localGrokKeyPayer]) {
+    for (const targetProvider of ["claude", "codex", "antigravity"] as const) {
+      expect(clearIncompatibleDraftPayer(grokPayer, targetProvider, true, DAEX_CLOUD_WHERE_KEY)).toEqual(EMPTY_PAYER);
+      expect(clearIncompatibleDraftPayer(grokPayer, targetProvider, false, "local-machine")).toEqual(EMPTY_PAYER);
+    }
+  }
+
+  // Work Cloud Grok unsettled key handling & parallel slot automatic key vs explicit sign-in.
+  expect(resolveCloudGrokDraftPayer({
+    payer: EMPTY_PAYER, modelId: "xai/grok-4-7", keyStatus: "loading",
+  })).toEqual({ kind: "blocked", reason: "Checking the xAI API key…" });
+  const unknownSingle = resolveCloudGrokDraftPayer({
+    payer: EMPTY_PAYER, modelId: "xai/grok-4-7", keyStatus: "unknown",
+  });
+  expect(unknownSingle.kind).toBe("blocked");
+  if (unknownSingle.kind === "blocked") expect(unknownSingle.reason).toMatch(/Couldn’t check your Cloud xAI API key/i);
+
+  // Explicit Grok Build subscription is preserved even when Cloud key lookup fails or key is rejected.
+  for (const status of ["loading", "unknown", "rejected", "absent"] as const) {
+    const explicitSub = resolveCloudGrokDraftPayer({
+      payer: cloudAccountDraft, modelId: "xai/grok-4-7", keyStatus: status,
+    });
+    expect(explicitSub).toEqual({ kind: "ready", payer: cloudAccountDraft });
+    expect(resolveCloudGrokDraftPayer({
+      payer: cloudAccountDraft, modelId: "xai/grok-4-7", keyStatus: status, parallel: true,
+    })).toEqual({ kind: "ready", payer: cloudAccountDraft });
+  }
+
+  // Unbound single-chat Cloud Grok uses automaticCloudKey when saved, blocks on drift, and pins grokAccount only once settled non-saved.
+  expect(resolveCloudGrokDraftPayer({
+    payer: EMPTY_PAYER, modelId: "xai/grok-4-7", keyStatus: "saved", keyVersion: keyV1,
+  })).toEqual({
+    kind: "ready",
+    payer: { brain: {}, automaticCloudKey: { provider: "grok", version: keyV1 }, grokMachineKey: DAEX_CLOUD_WHERE_KEY },
+  });
+  expect(resolveCloudGrokDraftPayer({
+    payer: EMPTY_PAYER, modelId: "xai/grok-4-7", keyStatus: "saved", keyVersion: keyV2, seenAutoKeyVersion: keyV1,
+  }).kind).toBe("blocked");
+  expect(resolveCloudGrokDraftPayer({
+    payer: EMPTY_PAYER, modelId: "xai/grok-4-7", keyStatus: "absent",
+  })).toEqual({ kind: "ready", payer: cloudAccountDraft });
+
+  // Parallel Cloud Grok slots never force grokAccount while loading/unknown or when an automatic Cloud key is saved.
+  for (const status of ["loading", "unknown", "saved"] as const) {
+    expect(resolveCloudGrokDraftPayer({
+      payer: EMPTY_PAYER, modelId: "xai/grok-4-7", keyStatus: status, keyVersion: keyV1, parallel: true,
+    }).kind).toBe("blocked");
+  }
+  expect(resolveCloudGrokDraftPayer({
+    payer: explicitCloudKeyDraft, modelId: "xai/grok-4-7", keyStatus: "saved", keyVersion: keyV1, parallel: true,
+  })).toEqual({ kind: "ready", payer: explicitCloudKeyDraft });
+  expect(resolveCloudGrokDraftPayer({
+    payer: explicitCloudKeyDraft, modelId: "xai/grok-4-7", keyStatus: "saved", keyVersion: keyV2, parallel: true,
+  }).kind).toBe("blocked");
+  expect(resolveCloudGrokDraftPayer({
+    payer: EMPTY_PAYER, modelId: "xai/grok-4-7", keyStatus: "absent", parallel: true,
+  })).toEqual({ kind: "ready", payer: cloudAccountDraft });
+
+  // Cross-provider Grok billing staging preserves explicit subscription even when key lookup fails and refuses changed/rejected keys visibly.
+  const stagedAccount = resolveStagedGrokModelPick({
+    staged: { mode: "account" }, keyStatus: "unavailable", keyVersion: null,
+  });
+  expect(stagedAccount).toEqual({ kind: "select", connection: grokAccountConnection() });
+  if (stagedAccount.kind === "select") {
+    expect(pickedPayer({ grokConnection: stagedAccount.connection }, DAEX_CLOUD_WHERE_KEY)).toEqual(cloudAccountDraft);
+  }
+  const stagedKeyOk = resolveStagedGrokModelPick({
+    staged: { mode: "key", keyVersion: keyV1 }, keyStatus: "available", keyVersion: keyV1,
+  });
+  expect(stagedKeyOk).toEqual({ kind: "select", connection: nativeKeyConnection("grok", keyV1) });
+  if (stagedKeyOk.kind === "select") {
+    expect(pickedPayer({ grokConnection: stagedKeyOk.connection }, DAEX_CLOUD_WHERE_KEY)).toEqual(explicitCloudKeyDraft);
+    expect(pickedPayer({ grokConnection: stagedKeyOk.connection }, "local-machine")).toEqual(localKeyDraft);
+  }
+  const stagedKeyChanged = resolveStagedGrokModelPick({
+    staged: { mode: "key", keyVersion: keyV1 }, keyStatus: "available", keyVersion: keyV2,
+  });
+  expect(stagedKeyChanged.kind).toBe("refuse");
+  if (stagedKeyChanged.kind === "refuse") expect(stagedKeyChanged.reason).toMatch(/changed/i);
+  const stagedKeyRejected = resolveStagedGrokModelPick({
+    staged: { mode: "key", keyVersion: keyV1 }, keyStatus: "rejected", keyVersion: keyV1,
+  });
+  expect(stagedKeyRejected.kind).toBe("refuse");
+  if (stagedKeyRejected.kind === "refuse") expect(stagedKeyRejected.reason).toMatch(/rejected/i);
+
+  // Alternate Cloud/batch launch paths keep non-Grok Linear launches intact, emit Cloud Grok disableAutomaticApiKey, and block target drift.
+  const baseIssue = buildLinearLaunchIssue({
+    id: "lin-42",
+    identifier: "ENG-42",
+    title: "Verify Grok billing",
+    url: "https://linear.app/daex/issue/ENG-42",
+    projectId: "proj-1",
+    projectSlug: "daex",
+    teamId: "team-1",
+    teamKey: "ENG",
+    stateId: "state-1",
+    stateName: "Todo",
+    stateType: "unstarted",
+    priority: 2,
+    priorityLabel: "high",
+    labels: [],
+    assigneeId: null,
+    assigneeName: null,
+    createdAt: "2027-01-01T00:00:00.000Z",
+    updatedAt: "2027-01-01T00:00:00.000Z",
+  });
+  const baseConfig = {
+    laneOnly: false,
+    sessionType: "chat" as const,
+    modelId: "xai/grok-4-6",
+    presetId: null,
+    presetLaunch: null,
+    reasoningEffort: null,
+    fastMode: false,
+    branchOverride: "",
+    kickoffPrompt: "Check Grok Cloud billing.",
+  };
+
+  // Non-Grok Linear batch launch on local and Cloud keeps existing behavior with zero regression.
+  const claudeBatchArgs = issueAdeCloudLaunchArgs(
+    { issue: baseIssue, config: { ...baseConfig, modelId: "claude-opus-4-6", payer: EMPTY_PAYER } },
+    { launchId: "launch-claude-1", laneId: "lane-claude-1" },
+  );
+  expect(claudeBatchArgs.provider).toBe("claude");
+  expect(claudeBatchArgs.chat?.create?.disableAutomaticApiKey).toBeUndefined();
+  const okClaudeLane = vi.fn(async () => ({ id: "lane-claude-local" }));
+  const okClaudeLaunch = vi.fn(async () => ({ id: "session-claude-local" }));
+  const okClaudeBatch = await runBatchLaunch(
+    [{ issue: baseIssue, config: { ...baseConfig, modelId: "claude-opus-4-6", payer: EMPTY_PAYER } }],
+    { createLane: okClaudeLane, launch: okClaudeLaunch },
+    { machineKey: "local-machine", onItem: () => {} },
+  );
+  expect(okClaudeBatch.failedIssueIds).toEqual([]);
+  expect(okClaudeBatch.createdLaneIds).toEqual(["lane-claude-local"]);
+  expect(okClaudeBatch.createdSessionIds).toEqual(["session-claude-local"]);
+  expect(okClaudeLane).toHaveBeenCalledTimes(1);
+  expect(okClaudeLaunch).toHaveBeenCalledTimes(1);
+
+  const cloudIssueArgs = issueAdeCloudLaunchArgs(
+    { issue: baseIssue, config: { ...baseConfig, payer: cloudAccountDraft } },
+    { launchId: "launch-1", laneId: "lane-1" },
+  );
+  expect(cloudIssueArgs.chat?.create?.disableAutomaticApiKey).toBe(true);
+  expect(() => issueAdeCloudLaunchArgs(
+    { issue: baseIssue, config: { ...baseConfig, payer: { brain: {}, grokAccount: true, grokMachineKey: "local-machine" } } },
+    { launchId: "launch-2", laneId: "lane-2" },
+  )).toThrow(/DAEX Cloud/);
+
+  // runBatchLaunch blocks Grok target drift before creating a lane or launching a session.
+  const createLane = vi.fn(async () => ({ id: "lane-should-not-create" }));
+  const launch = vi.fn(async () => ({ id: "session-should-not-create" }));
+  const states: Array<{ status?: string; error?: string | null }> = [];
+  const driftedBatch = await runBatchLaunch(
+    [{ issue: baseIssue, config: { ...baseConfig, payer: autoCloudGrokDraft } }],
+    { createLane, launch },
+    { machineKey: "local-machine", onItem: (_id, patch) => states.push(patch) },
+  );
+  expect(driftedBatch.failedIssueIds).toEqual([baseIssue.id]);
+  expect(driftedBatch.createdLaneIds).toEqual([]);
+  expect(driftedBatch.createdSessionIds).toEqual([]);
+  expect(createLane).not.toHaveBeenCalled();
+  expect(launch).not.toHaveBeenCalled();
+  expect(states.some((entry) => entry.status === "failed" && /this computer/i.test(entry.error ?? ""))).toBe(true);
 
   // Finding 7: rejected xAI API key turn is classified as reviewKey failure for Cloud chat recovery.
   const rejectedEvents = [

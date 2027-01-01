@@ -339,7 +339,14 @@ export function useSessionLaunchConnections({
       && !previous.google && !previous.grokAccount && !previous.automaticCloudKey
       && !previous.invalid && !previous.brain.credentialId && !previous.brain.presetId
       ? automaticKey(picker, provider, base.modelId) : null;
-    const start = settings ?? automatic?.start;
+    const grokCloudAccountStart: { payer: WorkDraftPayer; modelId: string } | null = enabled && cloud && !terminal && !settings && !automatic?.start && !automatic?.problem
+      && provider === "grok" && !isFreeModelId(base.modelId) && !base.presetId && !previous.chosen
+      && !previous.google && !previous.grokAccount && !previous.automaticCloudKey
+      && !previous.invalid && !previous.brain.credentialId && !previous.brain.presetId
+      && cloudKeys.grok !== "loading" && cloudKeys.grok !== "unknown" && cloudKeys.grok !== "saved"
+      ? { payer: { brain: {}, grokAccount: true, grokMachineKey: DAEX_CLOUD_WHERE_KEY }, modelId: base.modelId }
+      : null;
+    const start = settings ?? automatic?.start ?? grokCloudAccountStart;
     const config = { ...base, catalogScopeKey, ...(start ? { ...start, presetId: start.payer.brain.presetId ?? null } : {}) };
     const payer = config.payer ?? EMPTY_PAYER;
     const choice = payer.chosen?.connection;
@@ -354,6 +361,9 @@ export function useSessionLaunchConnections({
       } else if (cloudKeys.grok !== "saved" || cloudKeys.versions?.grok !== payer.automaticCloudKey.version) {
         problem = "The Cloud API key changed. Choose the account or key again in the model picker.";
       }
+    }
+    if (!problem && payer.grokMachineKey !== undefined && picker && payer.grokMachineKey !== picker.machineKey) {
+      problem = "The destination changed. Choose the account or key again on this computer.";
     }
     if (!config.presetId && !choice && openCodeConsoleModelSource(config.modelId)) {
       problem = "This launch can’t bind an OpenCode Console plan. Choose another connection.";

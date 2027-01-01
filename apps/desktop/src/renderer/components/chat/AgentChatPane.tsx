@@ -616,7 +616,7 @@ import {
   sessionMatchesConnectionPick, sessionRunsOnConnection, type DraftConnection, type LaunchConnection, type SessionConnectionInfo,
 } from "../../lib/connectionLaunch";
 import {
-  EMPTY_PAYER, assertWorkChatPayer, homeLaunchPayer, implicitCloudKeyProblem, payerForChoice, pickedPayer, restoredPayer, sameConnection,
+  EMPTY_PAYER, assertWorkChatPayer, clearIncompatibleDraftPayer, homeLaunchPayer, implicitCloudKeyProblem, payerForChoice, pickedPayer, preserveGrokDraftPayer, resolveCloudGrokDraftPayer, restoredPayer, sameConnection,
   workDraftDefault, workDraftMentionPick, workPayerFields, workPayerProblem,
   type WorkDraftPayer,
 } from "./workDraftConnections";
@@ -3293,8 +3293,9 @@ function draftMovedToProject(
     builtInBrowserContextItems: files.builtInBrowserContextItems,
     contextAttachments: mergeChatContextAttachments(own?.contextAttachments ?? [], moving.contextAttachments),
     submittedDraftTextEdit: null,
-    // A lane belongs to its project.
+    // A lane and any explicit paid connection belong to their project.
     draftLaunchTargetId: own?.draftLaunchTargetId ?? null,
+    draftConnection: own?.draftConnection,
     restoredFor: undefined,
     updatedAt: new Date().toISOString(),
   };
@@ -18161,7 +18162,9 @@ function AgentChatPaneContent({
         }
       } else {
         setDraftPayer(current => current.chosen || current.invalid || current.grokAccount
-          || current.cloudKey || current.automaticCloudKey || current.brain.credentialId ? EMPTY_PAYER : current);
+          || current.grokMachineKey !== undefined || current.google
+          || current.cloudKey || current.automaticCloudKey || current.brain.credentialId || current.brain.presetId
+          ? EMPTY_PAYER : current);
       }
     }
     composerDraftHydratingRef.current = true;
@@ -18830,7 +18833,7 @@ function AgentChatPaneContent({
     if (!created?.id) {
       throw new Error(`The chat was not created: this ${BRAND.NAME} runtime returned a session with no id.`);
     }
-    assertWorkChatPayer(built.payer, built.launchModelId, created);
+    assertWorkChatPayer(built.payer, built.launchModelId, created, built.provider);
     if (built.createArgs.lead) showLaunchedLead(created.id, built.createArgs.lead);
     invalidateAgentChatSessionListCache({ laneId: targetLaneId });
     // ADE's pick stays its own until a person picks a model. Read from the
@@ -23246,13 +23249,27 @@ function AgentChatPaneContent({
           // The account gate applies to every slot at creation, even one
           // configured while Fast was allowed.
           const slotFastMode = fastModeAllowedForComposer && slot.fastMode === true;
+          let slotPayer = slot.payer;
+          if (cloudConnectionTarget && provider === "grok") {
+            const resolvedSlot = resolveCloudGrokDraftPayer({
+              payer: slot.payer,
+              modelId: slot.modelId,
+              keyStatus: pickerKeys.grok,
+              keyVersion: pickerKeys.versions?.grok,
+              parallel: true,
+            });
+            if (resolvedSlot.kind === "blocked") {
+              throw new Error(resolvedSlot.reason);
+            }
+            slotPayer = resolvedSlot.payer;
+          }
           const created = await agentChatApiRef.current.create({
             laneId: childLane.id,
             provider,
             model,
             modelId: slot.modelId,
-            ...workPayerFields(slot.payer, provider, slot.modelId, "chat"),
-            ...(slot.payer.chosen?.connection?.id.startsWith("api:") ? { rememberLaunchDefaults: false } : {}),
+            ...workPayerFields(slotPayer, provider, slot.modelId, "chat"),
+            ...(slotPayer.chosen?.connection?.id.startsWith("api:") ? { rememberLaunchDefaults: false } : {}),
             ...(launchedLead ? { lead: launchedLead } : {}),
             sessionProfile: resolveChatSessionProfile(),
             reasoningEffort: slot.reasoningEffort,
@@ -23260,7 +23277,7 @@ function AgentChatPaneContent({
             ...(provider === "codex" && slotFastMode && slot.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
             ...buildNativeControlPayloadForSlot(slot, provider),
           }, launchBinding);
-          assertWorkChatPayer(slot.payer, slot.modelId, created);
+          assertWorkChatPayer(slotPayer, slot.modelId, created, provider);
           if (launchedLead) showLaunchedLead(created.id, launchedLead);
           sessionByLane.set(childLane.id, created.id);
         }
@@ -27479,17 +27496,13 @@ function AgentChatPaneContent({
   const waitingForConnections = connectionsEnabled && (connectionPicker?.loading || readingConnections
     || (missingRemoteKey && (!remoteKeysRead || draftTabMachineReconnecting))
     || (!connectionTargetId && !cloudConnectionTarget && !isWebClientMode() && !localConnection.settled));
-  // Clear explicit or automatic Grok draft billing when the target machine/Cloud
-  // changes so a local key pick never leaks into Cloud (or vice versa).
+  // Clear draft billing state when the target machine/Cloud or provider
+  // changes so a local/Cloud or Claude/Codex/Antigravity/Grok payer never
+  // leaks across destinations or providers.
   useEffect(() => {
     if (selectedSessionId) return;
-    setDraftPayer((current) => {
-      if (current.cloudKey?.provider === "grok" && !cloudConnectionTarget) return EMPTY_PAYER;
-      if (current.automaticCloudKey?.provider === "grok" && !cloudConnectionTarget) return EMPTY_PAYER;
-      if (current.grokMachineKey !== undefined && current.grokMachineKey !== connectionMachineKey) return EMPTY_PAYER;
-      return current;
-    });
-  }, [cloudConnectionTarget, connectionMachineKey, selectedSessionId]);
+    setDraftPayer((current) => clearIncompatibleDraftPayer(current, sessionProvider, cloudConnectionTarget, connectionMachineKey));
+  }, [cloudConnectionTarget, connectionMachineKey, selectedSessionId, sessionProvider]);
   const cloudScopeFor = (provider: string, selectedModel: string) => JSON.stringify([
     recoverAccount, selectedSessionId ?? composerDraftStorageKeyValue, provider, selectedModel, cloudChatDraft, draftAccountId,
     adeCloudMode ? ["cloud", adeCloud.os, adeCloudSelectedLane?.laneId] : draftExecutionBindingKey,
@@ -27506,7 +27519,20 @@ function AgentChatPaneContent({
       if (payer.grokMachineKey !== undefined && payer.grokMachineKey !== connectionMachineKey) {
         return "The destination changed. Choose Grok Build or your xAI API key again in the model picker.";
       }
-      if (payer.cloudKey) {
+      if (cloudConnectionTarget && !isWorkCliLaunchDraft && !selectedSessionId) {
+        if (readingConnections && (payer.cloudKey || payer.automaticCloudKey)) {
+          return "Checking the xAI API key…";
+        }
+        const resolved = resolveCloudGrokDraftPayer({
+          payer,
+          modelId: id,
+          keyStatus: parallelDraftActive ? pickerKeys.grok : draftKeys.grok,
+          keyVersion: parallelDraftActive ? pickerKeys.versions?.grok : draftKeys.versions?.grok,
+          seenAutoKeyVersion: parallelDraftActive ? null : seenAutoGrokKeyVersion,
+          parallel: parallelDraftActive,
+        });
+        if (resolved.kind === "blocked") return resolved.reason;
+      } else if (payer.cloudKey) {
         if (!cloudConnectionTarget || payer.cloudKey.provider !== "grok") {
           return "The destination changed. Choose Grok Build or your xAI API key again in the model picker.";
         }
@@ -27542,18 +27568,12 @@ function AgentChatPaneContent({
           return "The destination changed. Choose Grok Build or your xAI API key again in the model picker.";
         }
         if (isWorkCliLaunchDraft || parallelDraftActive) {
-          return "Choose the API key in the model picker to confirm Cloud billing.";
+          return "Choose Grok Build or your xAI API key in the model picker to confirm Cloud billing.";
         }
         if (readingConnections || draftKeys.grok === "loading") return "Checking the xAI API key…";
         if (draftKeys.grok !== "saved" || draftKeys.versions?.grok !== payer.automaticCloudKey.version) {
           return "The Cloud xAI API key changed. Choose Grok Build or your xAI API key again in the model picker.";
         }
-      } else if (cloudConnectionTarget && !isWorkCliLaunchDraft && !selectedSessionId && !payer.grokAccount && !isFreeModelId(id)) {
-        if (draftKeys.grok === "loading") return "Checking the xAI API key…";
-        if (seenAutoGrokKeyVersion && (draftKeys.grok !== "saved" || draftKeys.versions?.grok !== seenAutoGrokKeyVersion)) {
-          return "The Cloud xAI API key changed. Choose Grok Build or your xAI API key again in the model picker.";
-        }
-        if (draftKeys.grok === "saved" && !draftKeys.versions?.grok) return "Checking the xAI API key…";
       }
     }
     if (!payer.chosen && !payer.invalid && !payer.brain.presetId && !payer.brain.credentialId
@@ -27653,13 +27673,22 @@ function AgentChatPaneContent({
       setSeenAutoGrokKey((current) => current?.scope === keySheetScope ? current : { scope: keySheetScope, version: draftKeyVersion });
     }
   }, [draftKeyStatus, draftKeyVersion, draftPayer.automaticCloudKey, draftPayer.grokAccount, grokDraft, keySheetScope, requestedCloudKey, seenAutoGrokKey]);
-  // Freeze the displayed automatic key for this launch only. A default
-  // passes its revision without granting one-time Cloud billing consent.
+  const resolvedGrokCloudDraft = grokDraft
+    ? resolveCloudGrokDraftPayer({
+      payer: draftPayer,
+      modelId,
+      keyStatus: draftKeyStatus,
+      keyVersion: draftKeyVersion,
+      seenAutoKeyVersion: seenAutoGrokKeyVersion,
+    })
+    : null;
+  // Freeze the displayed automatic key or Cloud sign-in for this launch only.
+  // A default passes its revision without granting one-time Cloud billing consent,
+  // and a Cloud Grok Build sign-in draft pins `disableAutomaticApiKey: true` only
+  // after Cloud key state has settled (or when explicitly chosen by the user).
   draftCloudPayerRef.current = googleDraft && !useCloudKey ? { ...draftPayer, google: true }
-    : grokDraft && !useCloudKey ? (draftPayer.grokAccount ? { ...draftPayer, grokAccount: true } : null)
-    : grokDraft && useCloudKey && !draftPayer.cloudKey && !draftPayer.automaticCloudKey
-      && !draftPayer.brain.presetId && !draftPayer.brain.credentialId && draftKeyVersion
-      ? { brain: {}, automaticCloudKey: { provider: "grok", version: draftKeyVersion } }
+    : grokDraft
+      ? (resolvedGrokCloudDraft?.kind === "ready" ? resolvedGrokCloudDraft.payer : null)
     : connectionsEnabled && billingProvider && billingProvider !== "grok" && useCloudKey && !draftPayer.chosen
       && !draftPayer.brain.presetId && !draftPayer.brain.credentialId && draftKeyVersion
       ? payerForChoice({
@@ -27690,8 +27719,14 @@ function AgentChatPaneContent({
     && connectionsByProvider?.[nativeCloudDraft]?.authMethod === "custom";
   const cloudClaudeCli = Boolean(nativeCloudDraft && !useCloudKey && (!directMachineRoute || requestedCloudKey));
   const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
-  const cloudClaudeBlock = !cloudClaudeCli && !nativeSignInKeyBlocked ? null : draftKeyStatus === "loading"
-    ? "Checking saved API keys…" : "Choose how to continue above.";
+  const grokUnsettledBlock = grokDraft && !draftPayer.grokAccount && !requestedCloudKey && !draftPayer.automaticCloudKey
+    && !isFreeModelId(modelId) && (draftKeyStatus === "loading" || draftKeyStatus === "unknown");
+  const cloudClaudeBlock = grokUnsettledBlock
+    ? (draftKeyStatus === "loading"
+      ? "Checking saved API keys…"
+      : "Couldn’t check your Cloud xAI API key. Retry or choose Grok Build sign-in in the model picker.")
+    : !cloudClaudeCli && !nativeSignInKeyBlocked ? null : draftKeyStatus === "loading"
+      ? "Checking saved API keys…" : "Choose how to continue above.";
   cloudDraftBlocked.current = Boolean(cloudClaudeBlock);
   useEffect(() => {
     setCloudKeySheet(current => current?.scope === keySheetScope ? current : null);
@@ -29720,7 +29755,8 @@ function AgentChatPaneContent({
       if (action) return laneReady;
       // A Home submit is one chat, even when this tab was configuring parallel lanes.
       if (parallelChatMode) setParallelChatMode(false);
-      const fromHome = launch.connection || launch.connectionDefaultModelId !== undefined || launch.grokAutomaticCloudKeyVersion
+      const fromHome = launch.connection || launch.connectionDefaultModelId !== undefined
+        || launch.grokAutomaticCloudKeyVersion || launch.grokAccount
         ? homeLaunchPayer(launch, next, connectionPicker, readingConnections) : null;
       // A failed preferences read blocks Send, but the exact choice stays in
       // the box so retrying the read cannot turn it into a different payer.
@@ -29782,6 +29818,16 @@ function AgentChatPaneContent({
           || (launch.laneMode === "primary" && !adeCloudMode && (!homePrimaryLane || draftShelfLaneValue !== homePrimaryLane.id))) {
         return rejectHomeLaunch("Work couldn’t use the lane selected in Home. Choose a lane before sending.");
       }
+      if (launch.grokAutomaticCloudKeyVersion !== undefined
+        && (launch.connectionMachineKey !== DAEX_CLOUD_WHERE_KEY || connectionMachineKey !== DAEX_CLOUD_WHERE_KEY
+          || draftPayer.grokMachineKey !== DAEX_CLOUD_WHERE_KEY)) {
+        return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
+      }
+      if (launch.grokAccount === true
+        && (launch.connectionMachineKey !== DAEX_CLOUD_WHERE_KEY || connectionMachineKey !== DAEX_CLOUD_WHERE_KEY
+          || draftPayer.grokMachineKey !== DAEX_CLOUD_WHERE_KEY)) {
+        return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
+      }
       if (!requested && !launch.connection && !draftPayer.chosen) return true;
       if (requested !== modelId || (launch.presetId ?? null) !== draftHarnessPresetId
         || !sameConnection(launch.connection, draftPayer.chosen?.connection)
@@ -29791,6 +29837,9 @@ function AgentChatPaneContent({
         || (launch.grokAutomaticCloudKeyVersion !== undefined
           && (sessionProvider !== "grok" || draftPayer.automaticCloudKey?.version !== launch.grokAutomaticCloudKeyVersion
             || launch.connectionDefaultModelId !== draftPayer.baseModelId))
+        || (launch.grokAccount === true
+          && (sessionProvider !== "grok" || draftPayer.grokAccount !== true
+            || Boolean(draftPayer.cloudKey) || Boolean(draftPayer.automaticCloudKey) || Boolean(draftPayer.brain.credentialId)))
         || (launch.credentialId ?? null) !== (draftPayer.cloudKey ? "default" : draftCredentialId)) {
         return rejectHomeLaunch("The model, account or key no longer matches Home. Review the selection before sending.");
       }
@@ -31399,6 +31448,7 @@ function AgentChatPaneContent({
       ? sessionRoutePickRef.current.connection
       : undefined;
     const connection: SessionConnectionInfo | undefined = options?.connection
+      ?? options?.grokConnection
       ?? preservedGrokSwitch
       ?? (grokKeyPick
         ? (grokSwitchVersion ? nativeKeyConnection("grok", grokSwitchVersion) : undefined)
@@ -31408,19 +31458,18 @@ function AgentChatPaneContent({
     // applyLaunch installs the verified Settings payer after the model takes.
     // Passing it through pickedPayer would grant one-time Cloud key consent.
     const homeDefault = !selectedSessionId && options && "connectionDefaultModelId" in options && options.connectionDefaultModelId !== undefined;
-    const preservedGrokDraftPayer = !selectedSessionId && !options?.presetId && !options?.connection && !options?.credentialId
-      && snapshot.nextProvider === "grok"
-      && (draftPayer.grokAccount || draftPayer.cloudKey?.provider === "grok" || draftPayer.brain.credentialId === "default")
-      ? draftPayer
+    const preservedGrokDraftPayer = !selectedSessionId && !options?.presetId && !options?.connection && !options?.grokConnection && !options?.credentialId
+      ? preserveGrokDraftPayer(draftPayer, sessionProvider, snapshot.nextProvider, connectionMachineKey)
       : null;
+    const grokDraftTargetKey = cloudConnectionTarget ? DAEX_CLOUD_WHERE_KEY : connectionMachineKey;
     const payer: WorkDraftPayer | null = homeDefault ? null
       : preservedGrokDraftPayer
       ?? (connection?.harness === "grok"
         ? (connection.id === "account:grok"
-          ? { brain: {}, grokAccount: true }
+          ? { brain: {}, grokAccount: true, grokMachineKey: grokDraftTargetKey }
           : cloudConnectionTarget && connection.keyVersion
-            ? { brain: { credentialId: "default" }, cloudKey: { provider: "grok", version: connection.keyVersion } }
-            : { brain: { credentialId: "default", ...(connection.keyVersion ? { connectionKeyVersion: connection.keyVersion } : {}) } })
+            ? { brain: { credentialId: "default" }, cloudKey: { provider: "grok", version: connection.keyVersion }, grokMachineKey: DAEX_CLOUD_WHERE_KEY }
+            : { brain: { credentialId: "default", ...(connection.keyVersion ? { connectionKeyVersion: connection.keyVersion } : {}) }, grokMachineKey: grokDraftTargetKey })
         : pickedPayer({ ...options, connection }, connectionMachineKey));
     if (payer?.invalid || (selectedSessionId && !connection && (options?.credentialId || openCodeConnectionModel(nextModelId)
       || (!options?.presetId && openCodeConsoleModelSource(nextModelId))))) {
@@ -31667,29 +31716,37 @@ function AgentChatPaneContent({
       : null;
 
   const grokBillingControl: GrokBillingControl | null = (() => {
+    const cloudKeyUnsettledOrRejected = cloudConnectionTarget
+      && (draftKeys.grok === "unknown" || pickerKeys.grok === "unknown"
+        || draftKeys.grok === "rejected" || pickerKeys.grok === "rejected");
     if (grokKey.status === "unavailable"
+      && !cloudKeyUnsettledOrRejected
       && !(committedConnection?.harness === "grok" && committedConnection.id === "key:xai:default")
       && !(sessionPick?.connection?.harness === "grok" && sessionPick.connection.id === "key:xai:default")
-      && !((draftPayer.brain.credentialId === "default" || draftPayer.cloudKey?.provider === "grok" || draftPayer.automaticCloudKey?.provider === "grok")
-        && sessionProvider === "grok")) {
+      && !(sessionProvider === "grok" && (((!draftPayer.chosen && draftPayer.brain.credentialId === "default") || draftPayer.cloudKey?.provider === "grok" || draftPayer.automaticCloudKey?.provider === "grok")))) {
       return null;
     }
-    const active: "account" | "key" = selectedSessionId
-      ? (sessionPick?.connection?.harness === "grok"
-        ? (sessionPick.connection.id === "key:xai:default" ? "key" : "account")
-        : committedConnection?.harness === "grok" && committedConnection.id === "key:xai:default"
+    const active: "account" | "key" = sessionProvider !== "grok"
+      ? (cloudConnectionTarget && pickerKeys.grok === "saved" ? "key" : "account")
+      : selectedSessionId
+        ? (sessionPick?.connection?.harness === "grok"
+          ? (sessionPick.connection.id === "key:xai:default" ? "key" : "account")
+          : committedConnection?.harness === "grok" && committedConnection.id === "key:xai:default"
+            ? "key"
+            : "account")
+        : (((!draftPayer.chosen && draftPayer.brain.credentialId === "default") || draftPayer.cloudKey?.provider === "grok" || draftPayer.automaticCloudKey?.provider === "grok")
           ? "key"
-          : "account")
-      : (draftPayer.brain.credentialId === "default" || draftPayer.cloudKey?.provider === "grok" || draftPayer.automaticCloudKey?.provider === "grok"
-        ? "key"
-        : draftPayer.grokAccount
-          ? "account"
-          : (cloudConnectionTarget && pickerKeys.grok === "saved" ? "key" : "account"));
+          : draftPayer.grokAccount
+            ? "account"
+            : (cloudConnectionTarget && pickerKeys.grok === "saved" ? "key" : "account"));
     return {
       active,
       keyStatus: grokKey.status,
+      keyVersion: grokKey.version,
       keyTail: grokKey.tail,
+      appliesImmediately: sessionProvider === "grok",
       onSelectMode: (mode) => {
+        if (sessionProvider !== "grok") return;
         if (selectedSessionId) {
           if (mode === "key") {
             if (grokKey.status !== "available" || !grokKey.version) return;
@@ -31728,7 +31785,11 @@ function AgentChatPaneContent({
             : { brain: { credentialId: "default", connectionKeyVersion: grokKey.version }, grokMachineKey: connectionMachineKey });
         } else {
           setSeenAutoGrokKey(null);
-          setDraftPayer({ brain: {}, grokAccount: true, grokMachineKey: connectionMachineKey });
+          setDraftPayer({
+            brain: {},
+            grokAccount: true,
+            grokMachineKey: cloudConnectionTarget ? DAEX_CLOUD_WHERE_KEY : connectionMachineKey,
+          });
         }
       },
     };

@@ -48,6 +48,8 @@ export type HomePromptLaunch = ModelPickerSelection & {
   connectionAutomaticKey?: true;
   /** Pinned Cloud xAI key revision when Home previewed automatic Cloud Grok billing. */
   grokAutomaticCloudKeyVersion?: string;
+  /** Home submitted a Cloud Grok Build sign-in chat; keeps automatic xAI keys off across handoff. */
+  grokAccount?: true;
   pick: QuickPromptProjectPick | null;
   laneMode: "new-lane" | "primary" | null;
   /** Optional operation id generated per submit so retries never duplicate project/launch creation. */

@@ -2,6 +2,7 @@ import { useStreamerMode } from "../../../lib/streamerMode";
 import { useCloudModelCatalog } from "../../../state/cloudModelCatalog";
 import { navigateToAppTarget } from "../../../lib/openExternal";
 import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
+import type { GrokNativeAccountConnection, GrokNativeKeyConnection } from "../../../lib/connectionLaunch";
 import {
   memo,
   useCallback,
@@ -39,6 +40,7 @@ import { Banner } from "../../ui/notice/Banner";
 import { POPOVER_SURFACE_CLASS } from "../../ui/paneMenuTokens";
 import { resolveProviderGroupForModel } from "../../../../shared/modelRegistry";
 import { CloudChatKeyNotice, useCloudKeyChoice } from "./CloudChatKeyNotice";
+import { resolveStagedGrokModelPick, type StagedGrokBilling } from "../../chat/workDraftConnections";
 import { ModelListRow } from "./ModelListRow";
 import {
   formatTokenCount,
@@ -232,14 +234,24 @@ export type ModelPickerSelection = {
    * the connection's own, and must never replace it with another payer.
    */
   connection?: ModelPickerConnectionPick;
+  /** Staged Grok Build billing choice applied when picking a Grok model from another provider tab. */
+  grokConnection?: GrokNativeAccountConnection | GrokNativeKeyConnection;
 };
 
 export type GrokBillingControl = {
-  /** Active (or pending) payer for Grok Build on this chat or draft. */
+  /** Active (or preview default) payer for Grok Build on this chat or draft. */
   active: "account" | "key";
   /** Availability of the saved xAI API key on this computer or DAEX Cloud. */
   keyStatus: "available" | "rejected" | "unavailable";
+  /** Revision of the saved xAI API key when `keyStatus === "available"`. */
+  keyVersion?: string | null;
   keyTail?: string | null;
+  /**
+   * True when the current chat or draft already runs on Grok Build so toggling
+   * updates it in place. False when browsing Grok Build from another provider:
+   * clicks stage the choice locally until a Grok model row is actually picked.
+   */
+  appliesImmediately?: boolean;
   onSelectMode: (mode: "account" | "key") => void;
 };
 
@@ -509,7 +521,56 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   // that branch on the flag can drop in here without touching the signature.
   void hidePermissionRail;
   const [query, setQuery] = useState("");
+  const [stagedGrokBilling, setStagedGrokBilling] = useState<StagedGrokBilling | null>(null);
+  const [grokBillingRefusal, setGrokBillingRefusal] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!grokBilling || grokBilling.appliesImmediately !== false) {
+      setStagedGrokBilling(null);
+      setGrokBillingRefusal(null);
+      return;
+    }
+    if (stagedGrokBilling?.mode === "key") {
+      const check = resolveStagedGrokModelPick({
+        staged: stagedGrokBilling,
+        keyStatus: grokBilling.keyStatus,
+        keyVersion: grokBilling.keyVersion,
+      });
+      if (check.kind === "refuse") {
+        setStagedGrokBilling(null);
+        setGrokBillingRefusal(check.reason);
+      }
+    }
+  }, [grokBilling, stagedGrokBilling]);
+
+  const effectiveGrokBillingActive: "account" | "key" = grokBilling?.appliesImmediately === false
+    ? (stagedGrokBilling?.mode ?? grokBilling.active)
+    : (grokBilling?.active ?? "account");
+
+  const handleSelectGrokBillingMode = useCallback((mode: "account" | "key") => {
+    if (!grokBilling) return;
+    setGrokBillingRefusal(null);
+    if (grokBilling.appliesImmediately === false) {
+      if (mode === "key") {
+        const check = resolveStagedGrokModelPick({
+          staged: { mode: "key", keyVersion: grokBilling.keyVersion },
+          keyStatus: grokBilling.keyStatus,
+          keyVersion: grokBilling.keyVersion,
+        });
+        if (check.kind === "refuse") {
+          setStagedGrokBilling(null);
+          setGrokBillingRefusal(check.reason);
+          return;
+        }
+        setStagedGrokBilling({ mode: "key", keyVersion: grokBilling.keyVersion });
+      } else {
+        setStagedGrokBilling({ mode: "account" });
+      }
+      return;
+    }
+    grokBilling.onSelectMode(mode);
+  }, [grokBilling]);
   // On touch screens the keyboard would cover the newly opened model list.
   const focusSearch = useCallback(() => {
     if (!window.matchMedia?.("(pointer: coarse)").matches) searchRef.current?.focus({ preventScroll: true });
@@ -1537,6 +1598,27 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         if (control) setNudgedKey(key.provider);
         return;
       }
+      const isGrokTarget = (target != null && (pickerFamilyForModel(target) === "xai" || resolveProviderGroupForModel(target) === "grok"))
+        || /^xai\//i.test(modelId);
+      if (isGrokTarget && grokBilling && grokBilling.appliesImmediately === false && stagedGrokBilling) {
+        const stagedResolution = resolveStagedGrokModelPick({
+          staged: stagedGrokBilling,
+          keyStatus: grokBilling.keyStatus,
+          keyVersion: grokBilling.keyVersion,
+        });
+        if (stagedResolution.kind === "refuse") {
+          setStagedGrokBilling(null);
+          setGrokBillingRefusal(stagedResolution.reason);
+          return;
+        }
+        if (stagedResolution.kind === "select") {
+          recordUsage(modelId);
+          setStagedGrokBilling(null);
+          setGrokBillingRefusal(null);
+          onSelect(modelId, { fastMode: false, grokConnection: stagedResolution.connection });
+          return;
+        }
+      }
       recordUsage(modelId);
       if (key?.usesKey || (target && usesChosenCloudKey(target))) {
         onSelect(modelId, { fastMode: false, credentialId: DEFAULT_API_CREDENTIAL_ID });
@@ -1548,7 +1630,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       const credentialId = target?.credentialId?.trim();
       onSelect(modelId, credentialId ? { fastMode: false, credentialId } : undefined);
     },
-    [automationKeyFor, harnessLaunchMode, onSelect, pickRow, recordUsage, rowByKey, usesChosenCloudKey],
+    [automationKeyFor, grokBilling, harnessLaunchMode, onSelect, pickRow, recordUsage, rowByKey, stagedGrokBilling, usesChosenCloudKey],
   );
   const chooseAutomationKey = (provider: UnattendedProvider) => {
     unattendedKeys?.onUseKey(provider);
@@ -2264,56 +2346,66 @@ export const ModelPickerContent = memo(function ModelPickerContent({
             <CloudChatKeyNotice states={cloudKeyStates} onChoose={setCloudKeyChosen} />
           )}
 
-          {activeProviderFamily === "xai" && !searchActive && grokBilling
-            && (grokBilling.keyStatus !== "unavailable" || grokBilling.active === "key") ? (
-            <div
-              data-testid="grok-billing-switcher"
-              className="mx-2.5 mb-1.5 flex shrink-0 items-center justify-between gap-2 rounded-lg border border-fg/[0.08] bg-fg/[0.03] px-2.5 py-1.5 text-[11px]"
-            >
-              <span className="text-muted-fg">Billing</span>
-              <div role="radiogroup" aria-label="Grok Build billing" className="inline-flex items-center gap-1">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={grokBilling.active === "account"}
-                  onClick={() => grokBilling.onSelectMode("account")}
-                  className={cn(
-                    "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
-                    grokBilling.active === "account"
-                      ? "bg-fg text-bg"
-                      : "text-muted-fg hover:bg-fg/[0.06] hover:text-fg",
-                  )}
-                >
-                  Grok Build
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={grokBilling.active === "key"}
-                  disabled={grokBilling.keyStatus !== "available"}
-                  title={grokBilling.keyStatus === "rejected"
-                    ? "xAI API key rejected. Test or replace it in Settings."
-                    : grokBilling.keyStatus !== "available"
-                      ? "No xAI API key available here."
-                      : "Use your saved xAI API key (bills xAI API credit)"}
-                  onClick={() => grokBilling.onSelectMode("key")}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
-                    grokBilling.active === "key"
-                      ? "bg-fg text-bg"
-                      : grokBilling.keyStatus === "available"
-                        ? "text-muted-fg hover:bg-fg/[0.06] hover:text-fg"
-                        : "cursor-not-allowed text-muted-fg/45",
-                  )}
-                >
-                  <span>xAI API key</span>
-                  {grokBilling.keyStatus === "rejected" ? (
-                    <span className="text-[10px] text-amber-500">Rejected</span>
-                  ) : grokBilling.keyTail ? (
-                    <code className="text-[10px] opacity-75" data-ph-mask="" data-streamer-private="">{grokBilling.keyTail}</code>
-                  ) : null}
-                </button>
+          {activeProviderFamily === "xai" && !searchActive && grokBilling ? (
+            <div className="mx-2.5 mb-1.5 flex shrink-0 flex-col gap-1">
+              <div
+                data-testid="grok-billing-switcher"
+                className="flex items-center justify-between gap-2 rounded-lg border border-fg/[0.08] bg-fg/[0.03] px-2.5 py-1.5 text-[11px]"
+              >
+                <span className="text-muted-fg">Billing</span>
+                <div role="radiogroup" aria-label="Grok Build billing" className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={effectiveGrokBillingActive === "account"}
+                    onClick={() => handleSelectGrokBillingMode("account")}
+                    className={cn(
+                      "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      effectiveGrokBillingActive === "account"
+                        ? "bg-fg text-bg"
+                        : "text-muted-fg hover:bg-fg/[0.06] hover:text-fg",
+                    )}
+                  >
+                    Grok Build
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={effectiveGrokBillingActive === "key"}
+                    disabled={grokBilling.keyStatus !== "available"}
+                    title={grokBilling.keyStatus === "rejected"
+                      ? "xAI API key rejected. Test or replace it in Settings."
+                      : grokBilling.keyStatus !== "available"
+                        ? "No xAI API key available here."
+                        : "Use your saved xAI API key (bills xAI API credit)"}
+                    onClick={() => handleSelectGrokBillingMode("key")}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      effectiveGrokBillingActive === "key"
+                        ? "bg-fg text-bg"
+                        : grokBilling.keyStatus === "available"
+                          ? "text-muted-fg hover:bg-fg/[0.06] hover:text-fg"
+                          : "cursor-not-allowed text-muted-fg/45",
+                    )}
+                  >
+                    <span>xAI API key</span>
+                    {grokBilling.keyStatus === "rejected" ? (
+                      <span className="text-[10px] text-amber-500">Rejected</span>
+                    ) : grokBilling.keyTail ? (
+                      <code className="text-[10px] opacity-75" data-ph-mask="" data-streamer-private="">{grokBilling.keyTail}</code>
+                    ) : null}
+                  </button>
+                </div>
               </div>
+              {grokBillingRefusal ? (
+                <div
+                  role="alert"
+                  data-testid="grok-billing-refusal"
+                  className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200"
+                >
+                  {grokBillingRefusal}
+                </div>
+              ) : null}
             </div>
           ) : null}
 

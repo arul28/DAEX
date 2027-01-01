@@ -689,7 +689,7 @@ export default function HomeComposer({
   useEffect(() => {
     setModelChoice(null);
     setEffortChoice(null);
-  }, [destinationScopeKey]);
+  }, [destinationScopeKey, isCloudTarget]);
 
   useEffect(() => {
     if (isCloudTarget || (webMode && (!pick || pick.needsConnection))) {
@@ -1036,6 +1036,12 @@ export default function HomeComposer({
               connectionDefaultModelId: baseModelId,
               grokAutomaticCloudKeyVersion: automatic.start.payer.automaticCloudKey.version,
             } : {}),
+          } : {}),
+          ...(isCloudTarget && !personal && provider === "grok" && submittedModelId != null && submittedModelId === effectiveModelId
+            && !chosenOptions.presetId && !chosenOptions.credentialId
+            && !chosenOptions.connection && !automatic?.start && !isFreeModelId(effectiveModelId) ? {
+            connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+            grokAccount: true as const,
           } : {}),
           ...(payer?.machineKey ? { connectionMachineKey: payer.machineKey } : {}),
           pick: pick ?? null,
@@ -1464,6 +1470,9 @@ export default function HomeComposer({
             disabled={locked}
             onSelect={(target) => {
               if (target.kind === "personal") useHomeComposerDraftStore.getState().requestModel(null);
+              if (target.id !== selected?.id && localChoice?.options.credentialId && !requestedPayer) {
+                setModelChoice(null);
+              }
               if (target.kind !== "new" || selected?.kind !== "new") {
                 setMachine(null);
                 setLaneChoice(target.kind === "new" ? "primary" : "new-lane");
