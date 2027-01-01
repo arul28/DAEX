@@ -6617,6 +6617,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// The project rows of the last catalog refresh, so a tap can draw from them
   /// without reading the database on the main thread.
   private var cachedProjectRows: [MobileProjectSummary] = []
+  private var projectCatalogDbReadGeneration: UInt64 = 0
+  private var projectCatalogRefreshTask: Task<Void, Never>?
+  private var pendingReconnectPreparationGenerations: [UInt64: Int] = [:]
+  private var hasCurrentReconnectPreparation: Bool {
+    pendingReconnectPreparationGenerations[connectAttemptGeneration, default: 0] > 0
+  }
   private let lastProjectRouteIdKey = "ade.sync.lastProjectRoute.projectId"
   private let lastProjectRouteRestingProjectKey = "ade.sync.lastProjectRoute.restingProject"
   private let lastProjectRouteRestingOriginKey = "ade.sync.lastProjectRoute.restingOrigin"
@@ -8609,7 +8615,19 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// `cachedRows`: the project rows, already read off the main actor (the
   /// post-changeset refresh). Nil reads them here.
-  func refreshProjectCatalog(preferRemoteSelection: Bool = false, cachedRows: [MobileProjectSummary]? = nil) {
+  /// `deferEmptyCatalogClear`: when true on an optimistic in-memory pass, skip
+  /// clearing `activeProjectId` if no remote catalog is present so a pending
+  /// off-main SQLite read can confirm cached rows first.
+  func refreshProjectCatalog(
+    preferRemoteSelection: Bool = false,
+    cachedRows: [MobileProjectSummary]? = nil,
+    deferEmptyCatalogClear: Bool = false
+  ) {
+    // Any catalog publish (whether synchronous SQLite read or an authoritative
+    // off-main hydration/changeset read) supersedes older in-flight reads.
+    projectCatalogDbReadGeneration &+= 1
+    projectCatalogRefreshTask?.cancel()
+    projectCatalogRefreshTask = nil
     cachedProjectRows = cachedRows ?? database.listMobileProjects()
     let cachedProjectIds = Set(cachedProjectRows.map(\.id))
     let cachedProjects = cachedProjectRows.filter { !isCachedProjectHidden($0) }
@@ -8680,6 +8698,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if preferRemoteSelection {
       preferActiveProjectFromRemoteCatalogIfNeeded()
     }
+    if deferEmptyCatalogClear, !hasRemoteCatalog {
+      return
+    }
     // A prefetch may complete before the selected checkout is cached. An
     // incomplete local list cannot revoke the route the user just opened.
     if usesMobileCache, !preferRemoteSelection, !hasRemoteCatalog,
@@ -8730,12 +8751,29 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// Reads the project rows again off the main actor, for a tap that already
   /// changed the screen from the rows in memory.
-  private func refreshProjectCatalogOffMain() {
+  private func refreshProjectCatalogOffMain(preferRemoteSelection: Bool = false) {
     let accountGeneration = accountDataGeneration
-    Task { @MainActor [weak self] in
+    projectCatalogDbReadGeneration &+= 1
+    let dbGeneration = projectCatalogDbReadGeneration
+    projectCatalogRefreshTask?.cancel()
+    projectCatalogRefreshTask = Task { @MainActor [weak self] in
       guard let rows = await self?.readDatabaseOffMain({ $0.listMobileProjects() }) else { return }
-      guard let self, accountGeneration == self.accountDataGeneration else { return }
-      self.refreshProjectCatalog(cachedRows: rows)
+      guard let self,
+            !Task.isCancelled,
+            accountGeneration == self.accountDataGeneration,
+            dbGeneration == self.projectCatalogDbReadGeneration
+      else { return }
+      self.projectCatalogRefreshTask = nil
+      self.refreshProjectCatalog(preferRemoteSelection: preferRemoteSelection, cachedRows: rows)
+    }
+  }
+
+  /// Warms `database.localSiteId()` off the main actor during launch bootstrap
+  /// so the first socket handshake finds the saved site ID already in memory.
+  func warmLocalSiteId() {
+    let db = database
+    Task.detached(priority: .utility) {
+      _ = db.localSiteId()
     }
   }
 
@@ -8903,7 +8941,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   ) {
     forgetRemovedFromHost(listedIn: catalog.projects)
     remoteProjectCatalog = catalog.projects.filter { !isProjectHidden($0) }
-    refreshProjectCatalog(preferRemoteSelection: preferRemoteSelection)
+    refreshProjectCatalog(
+      preferRemoteSelection: preferRemoteSelection,
+      cachedRows: cachedProjectRows,
+      deferEmptyCatalogClear: true
+    )
+    refreshProjectCatalogOffMain(preferRemoteSelection: preferRemoteSelection)
     noteCatalogHostedProject(catalog.projects)
   }
 
@@ -13601,6 +13644,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         beginConnectAttempt()
         teardownSocket(reason: "Reconnect restarted.")
         clearReconnectConnectInFlight()
+      } else if hasCurrentReconnectPreparation {
+        // Invalidate any earlier background reconnect currently suspended on
+        // its off-main Keychain read so this forced reconnect always wins.
+        beginConnectAttempt()
       }
     }
     // Background retries (slow heartbeat, network-path task, discovery
@@ -13626,10 +13673,67 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     refreshPhoneTailnetInterfaceState()
     allowAutoReconnect = true
-    guard let profile = loadProfile(), let token = tokenForProfile(profile) else { return }
-    let automaticAddresses = automaticReconnectAddresses(for: profile)
+    guard let profile = activeHostProfile ?? loadProfile(migrateToken: false) else { return }
+    let storageKey = profileStorageKey(profile)
+    let legacyKeys = legacyProfileStorageKeys(profile)
+    let fallbackToLastPaired = activeHostProfile == profile
+    let keychain = self.keychain
+    let accountGeneration = accountDataGeneration
+    let signOutGeneration = pairingSignOutGeneration
+    let attemptGenerationBeforeAwait = connectAttemptGeneration
+    // Keep `.resuming` protected only during the off-main Keychain read, keyed
+    // by generation so superseded/zombie attempts can never block settling.
+    // Strictly read-only off the main actor (`migrate: false`) so sign-out or
+    // credential clear can never be raced by a background Keychain write.
+    let secretRead: KeychainService.StoredRead
+    do {
+      pendingReconnectPreparationGenerations[attemptGenerationBeforeAwait, default: 0] += 1
+      defer {
+        let next = pendingReconnectPreparationGenerations[attemptGenerationBeforeAwait, default: 0] - 1
+        if next > 0 {
+          pendingReconnectPreparationGenerations[attemptGenerationBeforeAwait] = next
+        } else {
+          pendingReconnectPreparationGenerations.removeValue(forKey: attemptGenerationBeforeAwait)
+        }
+      }
+      secretRead = await Task.detached(priority: .userInitiated) {
+        keychain.readPairedSecret(
+          key: storageKey,
+          legacyKeys: legacyKeys,
+          migrate: false,
+          fallbackToLastPaired: fallbackToLastPaired
+        )
+      }.value
+    }
+    guard !Task.isCancelled,
+          accountGeneration == accountDataGeneration,
+          signOutGeneration == pairingSignOutGeneration,
+          attemptGenerationBeforeAwait == connectAttemptGeneration,
+          let currentProfile = activeHostProfile ?? loadProfile(migrateToken: false),
+          storageKey != nil
+            ? profileStorageKey(currentProfile) == storageKey
+            : currentProfile == profile
+    else { return }
+    guard forcesFreshSession || !canSendLiveRequests() else {
+      syncConnectLog.info("reconnect skipped: already connected")
+      return
+    }
+    guard userInitiated || allowAutoReconnect else {
+      syncConnectLog.info("reconnect skipped: automatic reconnect disabled")
+      automaticReconnectRefused = true
+      return
+    }
+    guard userInitiated || !autoReconnectPausedByUser else {
+      syncConnectLog.info("reconnect skipped: paused by user")
+      return
+    }
+    guard let token = pairedSecret(of: secretRead) else { return }
+    if let storageKey, case .absent = keychain.readToken(hostKey: storageKey, migrate: false) {
+      keychain.saveToken(token, hostKey: storageKey)
+    }
+    let automaticAddresses = automaticReconnectAddresses(for: currentProfile)
     syncConnectLog.info(
-      "ADE_SYNC_TRACE reconnect start userInitiated=\(userInitiated) state=\(self.connectionState.rawValue, privacy: .public) path=\(syncLogPathSummary(self.lastNetworkPathSnapshot), privacy: .public) profile=\(syncLogProfileSummary(profile), privacy: .public) automatic=[\(syncLogAddressList(automaticAddresses), privacy: .public)]"
+      "ADE_SYNC_TRACE reconnect start userInitiated=\(userInitiated) state=\(self.connectionState.rawValue, privacy: .public) path=\(syncLogPathSummary(self.lastNetworkPathSnapshot), privacy: .public) profile=\(syncLogProfileSummary(currentProfile), privacy: .public) automatic=[\(syncLogAddressList(automaticAddresses), privacy: .public)]"
     )
     if !forcesFreshSession && automaticAddresses.isEmpty {
       if !autoReconnectAwaitingLiveDiscovery {
@@ -13649,10 +13753,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     defer {
       clearReconnectConnectInFlight(connectAttemptGeneration)
     }
-    publishReconnectStarted(profile: profile)
+    publishReconnectStarted(profile: currentProfile)
     do {
       let connectedEndpoint = try await connectUsingProfile(
-        profile,
+        currentProfile,
         token: token,
         connectAttemptGeneration: connectAttemptGeneration,
         // A resume sweep is at least as strong as the manual button: the
@@ -13692,7 +13796,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// `.resuming` stands for a running dial, so a return that was refused,
   /// cancelled or found no route ends here instead of staying on it.
   private func settleResumingLink() {
-    guard !hasCurrentDialInFlight, linkHoldTask == nil else { return }
+    guard !hasCurrentDialInFlight, !hasCurrentReconnectPreparation, linkHoldTask == nil else { return }
     // Also off the screen, where `.resuming` itself stays.
     resumingWaiters.releaseAll()
     endResumingLink()
@@ -32161,7 +32265,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       }
     } else {
       helloCarriedProjectCatalog = false
-      refreshProjectCatalog()
+      refreshProjectCatalog(cachedRows: cachedProjectRows, deferEmptyCatalogClear: true)
+      refreshProjectCatalogOffMain()
     }
     if activeProjectId != nil, let incomingHostIdentity {
       publishIfChanged(\.activeProjectHostIdentity, incomingHostIdentity)

@@ -22,7 +22,7 @@ private struct WorkSponsoredTimedPoll: Equatable {
 @MainActor
 private final class WorkSponsoredDockLiveContext {
   var instanceId: String?
-  var events: [WorkChatEnvelope] = []
+  weak var thread: ChatThreadModel?
   var turn: CloudSponsoredTurn?
   var sentTurn: CloudSponsoredSentTurn?
   var turnActive = false
@@ -54,8 +54,10 @@ struct WorkSponsoredDockSlot: View {
   var holdsPhone = false
   /// Human-readable title for the "Why am I seeing this?" sheet.
   var chatTitle: String? = nil
-  /// Transcript events for `phase: "timed"` / `phase: "routed"` context messages.
-  var events: [WorkChatEnvelope] = []
+  /// Reference to the chat thread model, read lazily via `untrackedFrame` in
+  /// `phase: "timed"` / `phase: "routed"` tasks without storing `[WorkChatEnvelope]`
+  /// on the SwiftUI `View` struct (prevents AttributeGraph deep array diffs).
+  var thread: ChatThreadModel? = nil
   /// Running turn with `turnId` for `phase: "timed"`.
   var sentTurn: CloudSponsoredSentTurn? = nil
   var cli = false
@@ -328,7 +330,7 @@ struct WorkSponsoredDockSlot: View {
 
   private func syncLiveContext(hasPrimaryCard: Bool, primaryReplyPending: Bool) {
     liveContext.instanceId = instanceId
-    liveContext.events = events
+    liveContext.thread = thread
     liveContext.turn = turn
     liveContext.sentTurn = sentTurn
     liveContext.turnActive = turnActive
@@ -364,7 +366,10 @@ struct WorkSponsoredDockSlot: View {
         waitSec = 60
         continue
       }
-      let messages = cloudSponsoredRunningTurnMessages(liveContext.events, turnId: turn.turnId)
+      let messages = cloudSponsoredRunningTurnMessages(
+        liveContext.thread?.untrackedFrame?.transcript ?? [],
+        turnId: turn.turnId
+      )
       guard cli || !messages.isEmpty else {
         waitSec = 30
         continue
@@ -418,7 +423,7 @@ struct WorkSponsoredDockSlot: View {
   private func routedContextMessages() -> [CloudSponsoredMessage] {
     if let turn = liveContext.turn, !turn.messages.isEmpty { return turn.messages }
     if let sent = liveContext.sentTurn, !sent.messages.isEmpty { return sent.messages }
-    return cloudSponsoredLastContextMessages(liveContext.events)
+    return cloudSponsoredLastContextMessages(liveContext.thread?.untrackedFrame?.transcript ?? [])
   }
 
   private func pollRoutedCards() async {
@@ -497,7 +502,10 @@ struct WorkSponsoredDockSlot: View {
         } else if answer.reason == "not_cloud" {
           notCloudCount += 1
           let inFirstTurn = cloudSponsoredInFirstTurn(
-            liveContext.events, cli: cli, sentTurn: liveContext.sentTurn, turn: liveContext.turn
+            liveContext.thread?.untrackedFrame?.transcript ?? [],
+            cli: cli,
+            sentTurn: liveContext.sentTurn,
+            turn: liveContext.turn
           )
           if notCloudCount <= workSponsoredRoutedNotCloudTries || inFirstTurn {
             waitSec = 60

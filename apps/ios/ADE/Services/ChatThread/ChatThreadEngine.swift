@@ -170,6 +170,8 @@ actor ChatThreadEngine {
   var visibleTimelineCount = workTimelinePageSize
   var overlays = ChatThreadOverlays()
   var activityPresentationCache: (revision: Int, value: WorkActivityIndicator.Presentation?)?
+  var activeTurnStartCache: (revision: Int, value: String?, usedFallback: Bool)?
+  var activeTurnStartRevision = 0
 
   /// True when a visible view is attached (or for standalone test engines).
   /// When false, `ingest` still appends to `sequenced`, persists to `ChatLogStore`,
@@ -786,6 +788,19 @@ actor ChatThreadEngine {
             timelineFold.invalidate(reason: "self-healed fold, transcript changed above the tail")
           }
           transcriptRevision &+= 1
+          let affectsTurnStart = activeTurnStartCache == nil
+            || activeTurnStartCache?.usedFallback == true
+            || mapped.contains(where: { envelope in
+              switch envelope.event {
+              case .status, .done, .userMessage:
+                return true
+              default:
+                return false
+              }
+            })
+          if affectsTurnStart {
+            activeTurnStartRevision &+= 1
+          }
           if mapped.contains(where: chatThreadEnvelopeFeedsContextUsage) { usageRevision &+= 1 }
           if !transcriptHasSelfHealedSignals, mapped.contains(where: workEnvelopeHasSelfHealedSignal) {
             transcriptHasSelfHealedSignals = true
@@ -842,6 +857,7 @@ actor ChatThreadEngine {
     timelineFold.invalidate(reason: "transcript rebuilt")
     transcriptHasSelfHealedSignals = transcript.contains(where: workEnvelopeHasSelfHealedSignal)
     transcriptRevision &+= 1
+    activeTurnStartRevision &+= 1
     usageRevision &+= 1
     goalState = .untouched
     chatGoalState = .untouched
@@ -1019,6 +1035,18 @@ actor ChatThreadEngine {
     )
 
     let activity: WorkActivityIndicator.Presentation?
+    let activeTurnStart: String?
+    if isStreaming || snapshot.transcriptIndicatesActiveTurn {
+      if let cached = activeTurnStartCache, cached.revision == activeTurnStartRevision {
+        activeTurnStart = cached.value
+      } else {
+        let computed = WorkActivityIndicator.activeTurnStartAnchor(fromSortedTranscript: transcript)
+        activeTurnStartCache = (activeTurnStartRevision, computed.timestamp, computed.usedFallback)
+        activeTurnStart = computed.timestamp
+      }
+    } else {
+      activeTurnStart = nil
+    }
     if isStreaming {
       let derived: WorkActivityIndicator.Presentation?
       if let cached = activityPresentationCache, cached.revision == transcriptRevision {
@@ -1100,6 +1128,7 @@ actor ChatThreadEngine {
       isStreamingTurn: isStreaming,
       streamingAssistantMessageId: streamingAssistantMessageId,
       activityPresentation: activity,
+      activeTurnStartTimestamp: activeTurnStart,
       claudeGoal: goal,
       chatGoal: chatGoal,
       latestReasoningCardId: latestReasoningCardId,
