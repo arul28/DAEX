@@ -2699,9 +2699,16 @@ export class AdeSyncClient {
   }
 
   private activeProjectChangedError(): AdeSyncError {
-    return new AdeSyncError(
-      "The active project changed before the request completed.",
-      "project_changed",
+    // Expected session/routing cancellation (including another client moving
+    // the host's open project). Use `"environment"` — not `"user"` — so
+    // outcome-unknown create guards (`isDraftCreateRefused`) stay intact while
+    // handled captures drop to Sentry Logs and unhandled rejections still alert.
+    return markExpected(
+      new AdeSyncError(
+        "The active project changed before the request completed.",
+        "project_changed",
+      ),
+      "environment",
     );
   }
 
