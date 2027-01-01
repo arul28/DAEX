@@ -531,7 +531,7 @@ const SUBAGENT_SCAN_BYTES = 4 * 1024 * 1024;
  * `provider`: an ADE child chat has one, and is saved as its own chat), the
  * newest `SUBAGENTS_PER_CHAT`, oldest first.
  */
-export function readNativeSubagents(transcriptPath: string): Array<{ agentId: string; taskId: string | null; description: string | null }> {
+export function readNativeSubagents(transcriptPath: string, provider?: string | null): Array<{ agentId: string; taskId: string | null; description: string | null }> {
   let text = "";
   try {
     const fd = fs.openSync(transcriptPath, "r");
@@ -553,13 +553,16 @@ export function readNativeSubagents(transcriptPath: string): Array<{ agentId: st
     try {
       const event = (JSON.parse(line) as { event?: Record<string, unknown> }).event;
       if (!event || event.type !== "subagent_started" || event.provider) continue;
-      const agentId = typeof event.agentId === "string" && event.agentId.trim() ? event.agentId.trim() : null;
+      const rawAgentId = typeof event.agentId === "string" && event.agentId.trim() ? event.agentId.trim() : null;
+      const rawTaskId = typeof event.taskId === "string" && event.taskId.trim() ? event.taskId.trim() : null;
+      // OpenCode emits native children with `taskId: "ses_..."` and no `agentId`.
+      const agentId = rawAgentId ?? (provider === "opencode" && rawTaskId && /^ses_[A-Za-z0-9]+$/.test(rawTaskId) ? rawTaskId : null);
       if (!agentId) continue;
       // The newest start of an agent goes last.
       byAgent.delete(agentId);
       byAgent.set(agentId, {
         agentId,
-        taskId: typeof event.taskId === "string" ? event.taskId : null,
+        taskId: rawTaskId,
         description: typeof event.description === "string" ? event.description.slice(0, 300) : null,
       });
     } catch {
@@ -1764,7 +1767,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               if (!summary || !SUBAGENT_COPY_PROVIDERS.has(summary.provider)) return;
               const scanMark = summary.lastActivityAt ?? "";
               if (state.subagentScans![row.id] === scanMark) return;
-              const spawned = readNativeSubagents(path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`));
+              const spawned = readNativeSubagents(path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`), summary.provider);
               // On idle, query OpenCode only if its server is already live (`liveOnly: true`) so we never spawn a
               // cold server during sleep, yet freshly-idle OpenCode turns still upload their subagent transcripts
               // and certify `allSaved: true`. If the server is not live and an uncopied subagent remains, leave
@@ -1784,6 +1787,7 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
                   ...(openCodeIdleLiveOnly ? { liveOnly: true } : {}),
                 }).catch(() => {
                   copiesSaved = false;
+                  complete = false;
                   return null;
                 });
                 if (messages === null) {

@@ -1125,10 +1125,9 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     }
     const { lane, laneKept } = gone;
     const fellBackToFreeProof = gone.proof === "free_idle_expired";
-    const hadCurrentLaneBackup = work.ok || (computer.backup_rest_at != null && computer.backup_report_state === "current");
     const emailSaveStatus: "verified" | "backup_unverified" | "incomplete" = !fellBackToFreeProof
       ? "verified"
-      : hadCurrentLaneBackup
+      : work.ok
         ? "backup_unverified"
         : "incomplete";
     const stepDetail = !work.ok

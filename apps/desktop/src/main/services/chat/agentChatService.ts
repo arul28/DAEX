@@ -116853,7 +116853,10 @@ export function createAgentChatService(args: {
     const managed = managedSessions.get(normalizedSessionId);
     const runtimeKind = managed?.runtime?.kind ?? null;
     const offline = managed ? null : readPersistedState(normalizedSessionId);
-    const provider = managed?.session.provider ?? (offline?.provider === "antigravity" ? offline.provider : null);
+    const offlineProvider = offline?.provider
+      ?? (!managed && sessionService.get(normalizedSessionId)?.toolType === "opencode-chat" ? "opencode" : null);
+    const provider = managed?.session.provider
+      ?? (offlineProvider === "antigravity" || offlineProvider === "opencode" ? offlineProvider : null);
 
     const normalizedLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
       ? Math.min(Math.trunc(limit), 500)

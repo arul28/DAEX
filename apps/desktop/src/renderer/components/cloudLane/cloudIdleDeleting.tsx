@@ -72,7 +72,7 @@ function IdleDeleteFacts({ entry, scout, after }: { entry: CloudIdleCleanupEntry
     ? `Its memory, skills and routines, in your ${BRAND.NAME} account`
     : entry.deleteEvenIfUnsaved
       ? entry.laneName !== undefined && entry.laneName !== null
-        ? `The lane, its chats, and any work already saved in ${BRAND.CLOUD_NAME}`
+        ? `The lane, saved chats, and any work already saved in ${BRAND.CLOUD_NAME}`
         : `Any work already saved in ${BRAND.CLOUD_NAME}`
       : entry.laneName !== undefined && entry.laneName !== null
         ? "The lane, its chats, and its work that isn't on GitHub"
@@ -112,7 +112,7 @@ function IdleDeleteLosses({ entry }: { entry: CloudIdleCleanupEntry }) {
   const named = ignored && !ignored.copied && (ignored.paths.length > 0 || ignored.more > 0);
   return (
     <>
-      {entry.deleteEvenIfUnsaved ? <span>Recent unpushed changes if an automatic save couldn't finish on the Free plan</span> : null}
+      {entry.deleteEvenIfUnsaved ? <span>Recent unpushed changes or unsaved chats if an automatic save couldn't finish on the Free plan.</span> : null}
       {named ? (
         <>
           {ignored.paths.map((path) => <code key={path} className="kit-tag">{path}</code>)}

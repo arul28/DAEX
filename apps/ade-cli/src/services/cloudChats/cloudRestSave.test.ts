@@ -1201,7 +1201,7 @@ describe("createCloudRestSave PR wakes", () => {
       fs.mkdirSync(transcripts, { recursive: true });
       fs.writeFileSync(
         path.join(transcripts, "chat-oc.jsonl"),
-        `${JSON.stringify({ event: { type: "subagent_started", agentId: "ses_child1", description: "sub" } })}\n`,
+        `${JSON.stringify({ event: { type: "subagent_started", taskId: "ses_child1", description: "sub" } })}\n`,
       );
       let liveServer = false;
       const uploaded: string[] = [];
