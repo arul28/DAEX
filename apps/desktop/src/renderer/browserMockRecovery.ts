@@ -388,7 +388,7 @@ type MockUpdateScenario = {
 };
 
 function mockChat(sessionId: string, title: string, projectName = "ADE") {
-  return { sessionId, title, projectName, projectRoot: `/Users/arul/Projects/${projectName}` };
+  return { sessionId, title, projectName, projectRoot: `/Users/demo/Projects/${projectName}` };
 }
 
 /**
@@ -574,7 +574,7 @@ function applyBrowserMockUpdateScenario(ade: MockUpdateAde): void {
             runtimeName: machine.name,
             transport: "paired" as const,
             projectId: `${machine.id}-project`,
-            rootPath: "/Users/arul/Projects/ADE",
+            rootPath: "/Users/demo/Projects/ADE",
             displayName: "ADE",
           },
           online: true,
