@@ -39,7 +39,7 @@ import type { ProductAnalyticsCapture, ProductAnalyticsCaptureResult, ProductAna
 
 type CuaAnalytics = {
   captureInternal(input: ProductAnalyticsCapture): ProductAnalyticsCaptureResult;
-  getExportConsentSince(): string | null;
+  getExportConsentSince(onBusy?: () => void): string | null;
 };
 type CuaEventName = "cua_observe" | "cua_action" | "cua_replay" | "cua_jev_route";
 type Dimensions = Record<string, string | boolean | undefined>;
@@ -120,12 +120,17 @@ export function flushCuaAnalytics(): void {
   const window = rollups;
   rollups = new Map();
   if (!window.size) return;
-  // Calls made while analytics was off stay here, also when it is on again by now.
-  const consentSince = Date.parse(sink?.getExportConsentSince() ?? "");
-  for (const [key, rollup] of window) {
-    if (!(rollup.startedAt >= consentSince)) continue;
-    // Refused only for this minute (a budget, or another process held the state file): try again next window.
-    if (send(rollup)?.reason === "rate_limited") rollups.set(key, rollup);
+  let busy = false;
+  const consentSince = Date.parse(sink?.getExportConsentSince(() => { busy = true; }) ?? "");
+  if (busy) {
+    // Keep the bounded window and check consent again before sending anything.
+    rollups = window;
+  } else {
+    for (const [key, rollup] of window) {
+      // Exclude calls made before the latest opt-in, including any retained for retry.
+      if (!(rollup.startedAt >= consentSince)) continue;
+      if (send(rollup)?.reason === "rate_limited") rollups.set(key, rollup);
+    }
   }
   if (rollups.size && !timer) {
     timer = setTimeout(flushCuaAnalytics, ROLLUP_WINDOW_MS);
