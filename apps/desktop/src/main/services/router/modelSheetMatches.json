@@ -2,35 +2,6 @@
   "$comment": "Runnable models the router cannot map onto the model registry, matched by hand for the model sheet only (modelSheet.ts). Not read by routing. relation: same = the model Artificial Analysis measured; same-model-faster-serving = that model on faster serving (scores apply, speed does not); nearest-sibling = a related model, shown as a note and never used for scores; none = nothing comparable. Checked 2026-10-20 against the registry snapshot, models.dev prices, and artificialanalysis.ai model pages.",
   "matches": [
     {
-      "harnessModelId": "cursor/composer-2",
-      "registryFamily": null,
-      "relation": "none",
-      "confidence": "high",
-      "reason": "Cursor's own in-house coding model; Artificial Analysis does not measure Composer (no model page, not on its model list)."
-    },
-    {
-      "harnessModelId": "cursor/composer-2.5",
-      "registryFamily": null,
-      "relation": "none",
-      "confidence": "high",
-      "reason": "Cursor's own in-house coding model; Artificial Analysis does not measure Composer (no model page, not on its model list)."
-    },
-    {
-      "harnessModelId": "cursor/default",
-      "registryFamily": null,
-      "relation": "none",
-      "confidence": "high",
-      "reason": "Cursor's Auto mode is a router, not a model: Cursor picks a model per request, so no one benchmark applies."
-    },
-    {
-      "harnessModelId": "cursor/muse-wonder-1.0",
-      "registryFamily": "muse-wonder",
-      "relation": "same",
-      "confidence": "medium",
-      "reason": "Meta's Muse Wonder, released 2026-10-12; Artificial Analysis lists 'Muse Wonder (Max)' and a separate 'Muse Wonder Full'. Cursor's '1.0' with six effort levels reads as the standard model, not Full.",
-      "availabilityDoubt": "Cursor lists every model its models API returns for the API key (Cursor.models.list, else GET api.cursor.com/v1/models); a listing does not prove the plan can run it. Muse Wonder is eight days old and priced like a frontier model ($4/$20 per M); one short chat on it would confirm."
-    },
-    {
       "harnessModelId": "opencode/openai/gpt-5.3-codex-spark",
       "registryFamily": "gpt-5-3-codex",
       "relation": "nearest-sibling",

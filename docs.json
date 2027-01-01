@@ -564,7 +564,7 @@
     },
     {
       "source": "/ai-tools/cursor",
-      "destination": "/agents/pick-an-agent#cursor"
+      "destination": "/agents/pick-an-agent#grok-build"
     },
     {
       "source": "/ai-tools/droid",
@@ -592,7 +592,7 @@
     },
     {
       "source": "/ai-tools/grok",
-      "destination": "/agents/pick-an-agent#grok"
+      "destination": "/agents/pick-an-agent#grok-build"
     },
     {
       "source": "/ai-tools/copilot",

@@ -29,13 +29,42 @@ function CloudKeyPanel({ keys, onChanged }: CloudProviderKeysProps) {
     refreshConnectionPreferences();
     onChanged?.();
   });
+  const harness = keys.provider === "grok" ? null : keys.provider;
   const suggestion = useKeySuggestion(keys, keys.provider, DAEX_CLOUD_WHERE_KEY);
   return (
-    <ProviderPanel title={keys.provider === "antigravity" ? `${BRAND.CLOUD_NAME} API key` : `${BRAND.CLOUD_NAME} API keys`}
+    <ProviderPanel title={keys.provider === "antigravity" || keys.provider === "grok" ? `${BRAND.CLOUD_NAME} API key` : `${BRAND.CLOUD_NAME} API keys`}
       bodyStyle={{ gap: 10 }} actions={<AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={sheet.open} />}>
-      <CloudKeyRows harness={keys.provider} native={{ keys, sheet, suggestion }} />
+      {harness ? (
+        <CloudKeyRows harness={harness} native={{ keys, sheet, suggestion }} />
+      ) : (
+        <CloudNativeOnlyKey native={{ keys, sheet, suggestion }} />
+      )}
       {sheet.element}
     </ProviderPanel>
+  );
+}
+
+/** A provider whose native API key runs on DAEX Cloud without third-party harness connections (Grok Build). */
+function CloudNativeOnlyKey({ native }: { native: NativeControls }) {
+  const { keys, sheet, suggestion } = native;
+  const active = Boolean(keys.saved?.here && !keys.saved.rejectedAt && keys.saved.useForCloudChats);
+  return (
+    <KeyPlaceProvider value={WHOLE_CLOUD_PLACE}>
+      {keys.error ? (
+        <Banner layout="inline" model={{
+          id: "cloud-key-read", tone: "warning", title: keys.error,
+          actions: [
+            ...(keys.cloudReplacementId || keys.personalCloudAccess
+              ? [{ label: "Cloud key settings", variant: "secondary" as const, onClick: sheet.replace }] : []),
+            { label: "Retry", variant: "secondary", onClick: () => void keys.reload() },
+          ],
+        }} />
+      ) : null}
+      <ApiKeyAccountCard keys={keys} inUse={active} onSelect={null} onManage={sheet.open} onReplace={sheet.replace} />
+      {suggestion.shown ? <ApiKeySuggestionCard keys={keys} onDismiss={suggestion.dismiss} placeName={BRAND.CLOUD_NAME} onManage={sheet.open} /> : null}
+      {keys.loading ? <p role="status">Checking for a saved key…</p>
+        : !keys.error && !keys.saved?.here && !suggestion.shown ? <p>Add a key to use it on all your computers and {BRAND.CLOUD_NAME}. New Cloud chats don’t start on it unless you turn that on.</p> : null}
+    </KeyPlaceProvider>
   );
 }
 

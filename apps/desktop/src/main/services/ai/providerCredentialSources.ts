@@ -6,9 +6,7 @@ import { isRecord, safeJsonParse } from "../shared/utils";
 import { runReapedCommand } from "../shared/runReapedCommand";
 
 export type LocalAuthSource =
-  | "claude-credentials-file"
-  | "codex-auth-file"
-  | "cursor-env";
+  "claude-credentials-file" | "codex-auth-file";
 
 export type CodexLocalAuthCredentials = {
   accessToken: string;

@@ -7,26 +7,11 @@ import { PROVIDER_DISPLAY_NAME } from "../../shared/providers";
 import type { AgentChatProvider, AgentChatSession, TerminalSessionSummary, TerminalToolType } from "../../shared/types";
 import { isProviderSlashCommandInput } from "../../shared/chatSlashCommands";
 import { stripElectronErrorWrapper } from "../../shared/codedError";
-import { cursorOwnsSessionName as cursorOwnsCloudAgentId } from "../../shared/cursorCloudNaming";
 import { isChatToolType } from "../../shared/sessionSpawnNesting";
 import { isTrackedAgentCliToolType } from "../../shared/types/sessions";
 import { BRAND } from "../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../shared/brandNames";
-
-export { CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE } from "../../shared/cursorCloudNaming";
 export { isChatToolType };
-
-/**
- * True when Cursor owns this chat's name, so ADE must not rename it.
- *
- * Wrapper over the shared id predicate so renderer menus keep passing a
- * session object. A whitespace-only id is not a cloud agent.
- */
-export function cursorOwnsSessionName(
-  session: Pick<TerminalSessionSummary, "cursorCloudAgentId">,
-): boolean {
-  return cursorOwnsCloudAgentId(session.cursorCloudAgentId);
-}
 
 /**
  * Agent CLI sessions whose PTY accepts pasted tool context (and, with it, an
@@ -91,24 +76,11 @@ export function canBulkDeleteSession(session: Pick<TerminalSessionSummary, "stat
  * on that side compiles fine and is caught by the test, not the compiler.
  */
 export type KnownChatProvider =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "pi"
-  | "muse"
-  | "opencode"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "droid" | "pi" | "muse" | "opencode" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 
 export const CHAT_TOOL_TYPE_BY_PROVIDER: Record<KnownChatProvider, TerminalToolType> = {
   claude: "claude-chat",
   codex: "codex-chat",
-  cursor: "cursor",
   droid: "droid-chat",
   pi: "pi-chat",
   muse: "muse-chat",
@@ -124,7 +96,6 @@ export const CHAT_TOOL_TYPE_BY_PROVIDER: Record<KnownChatProvider, TerminalToolT
 const CHAT_PROVIDER_BY_TOOL_TYPE: Record<string, KnownChatProvider> = {
   "claude-chat": "claude",
   "codex-chat": "codex",
-  cursor: "cursor",
   "droid-chat": "droid",
   "pi-chat": "pi",
   "muse-chat": "muse",
@@ -205,20 +176,18 @@ export function defaultSessionLabel(toolType: string | null | undefined): string
   if (toolType === "pi-chat") return "Pi chat";
   if (toolType === "muse-chat") return "Muse chat";
   if (toolType === "muse") return "Muse CLI session";
-  if (toolType === "cursor") return "Cursor chat";
-  if (toolType === "cursor-cli") return "Cursor CLI session";
   if (toolType === "droid") return "Droid CLI session";
   if (toolType === "opencode") return "OpenCode CLI session";
   if (toolType === "droid-chat") return "Droid chat";
   if (toolType === "qwen-chat") return "Qwen chat";
   if (toolType === "kimi-chat") return "Kimi chat";
-  if (toolType === "grok-chat") return "Grok chat";
+  if (toolType === "grok-chat") return "Grok Build chat";
   if (toolType === "copilot-chat") return "Copilot chat";
   if (toolType === "devin-chat") return "Devin chat";
   if (toolType === "antigravity-chat") return "Antigravity chat";
   if (toolType === "qwen") return "Qwen CLI session";
   if (toolType === "kimi") return "Kimi CLI session";
-  if (toolType === "grok") return "Grok CLI session";
+  if (toolType === "grok") return "Grok Build session";
   if (toolType === "copilot") return "Copilot CLI session";
   if (toolType === "devin") return "Devin CLI session";
   if (toolType === "antigravity") return "Antigravity CLI session";
@@ -276,15 +245,13 @@ export function buildOptimisticChatSessionSummary(args: {
 /** Exact tool-type -> short label map for compact card display. */
 const SHORT_TOOL_TYPE_LABELS: Record<string, string> = {
   shell: "Shell",
-  cursor: "Cursor",
-  "cursor-cli": "Cursor",
   droid: "Droid",
   opencode: "OpenCode",
   pi: "Pi",
   muse: PROVIDER_DISPLAY_NAME.muse,
   qwen: "Qwen",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "Copilot",
   aider: "Aider",
   continue: "Continue",
@@ -299,7 +266,7 @@ const SHORT_TOOL_TYPE_PREFIXES: readonly [string, string][] = [
   ["muse", PROVIDER_DISPLAY_NAME.muse],
   ["qwen", "Qwen"],
   ["kimi", "Kimi"],
-  ["grok", "Grok"],
+  ["grok", "Grok Build"],
   ["copilot", "Copilot"],
   ["devin", "Devin"],
   ["antigravity", "Antigravity"],
@@ -331,20 +298,18 @@ export function formatToolTypeLabel(toolType: string | null | undefined): string
   if (toolType === "opencode-chat") return "OpenCode chat";
   if (toolType === "muse-chat") return "Muse chat";
   if (toolType === "muse") return "Muse CLI session";
-  if (toolType === "cursor") return "Cursor chat";
-  if (toolType === "cursor-cli") return "Cursor CLI session";
   if (toolType === "droid") return "Droid CLI session";
   if (toolType === "opencode") return "OpenCode CLI session";
   if (toolType === "droid-chat") return "Droid chat";
   if (toolType === "qwen-chat") return "Qwen chat";
   if (toolType === "kimi-chat") return "Kimi chat";
-  if (toolType === "grok-chat") return "Grok chat";
+  if (toolType === "grok-chat") return "Grok Build chat";
   if (toolType === "copilot-chat") return "Copilot chat";
   if (toolType === "devin-chat") return "Devin chat";
   if (toolType === "antigravity-chat") return "Antigravity chat";
   if (toolType === "qwen") return "Qwen CLI session";
   if (toolType === "kimi") return "Kimi CLI session";
-  if (toolType === "grok") return "Grok CLI session";
+  if (toolType === "grok") return "Grok Build session";
   if (toolType === "copilot") return "Copilot CLI session";
   if (toolType === "devin") return "Devin CLI session";
   if (toolType === "antigravity") return "Antigravity CLI session";

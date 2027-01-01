@@ -185,7 +185,6 @@ describe("route catalog", () => {
   it.each([
     ["claude", "claude-opus-5-5", { kind: "plan", plan: "claude" }],
     ["codex", "gpt-6-sol", { kind: "plan", plan: "codex" }],
-    ["cursor", "auto", { kind: "plan", plan: "cursor" }],
     ["opencode", "opencode/opencode-go/glm-5", { kind: "plan", plan: "opencode-go" }],
     ["opencode", "opencode/opencode/glm-5", { kind: "metered", channel: "opencode-zen" }],
     ["opencode", "opencode/big-pickle-free", { kind: "free" }],

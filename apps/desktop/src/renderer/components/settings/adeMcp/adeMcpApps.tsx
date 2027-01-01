@@ -302,7 +302,7 @@ const GALLERY: Record<GalleryAppId, GalleryApp> = {
   cursor: {
     id: "cursor",
     label: "Cursor",
-    subtitle: "Anysphere · editor and cloud agents",
+    subtitle: "Anysphere · editor",
     signIn: true,
     token: true,
     tokenSnippet: "cursor",

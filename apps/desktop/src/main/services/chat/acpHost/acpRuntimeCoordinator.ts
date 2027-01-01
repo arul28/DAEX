@@ -19,6 +19,7 @@ import type { Logger } from "../../logging/logger";
 import { getErrorMessage } from "../../shared/utils";
 import { AdeExpectedError, markExpected } from "../../../../shared/expectedError";
 import type { ChatRuntimeBudget } from "../chatRuntimeBudget";
+import { cloudPreviewModel } from "../../../../shared/modelRegistry";
 import { AcpRpcError } from "./acpConnection";
 import { ACP_RPC_INVALID_PARAMS } from "./acpProtocolTypes";
 import {
@@ -445,7 +446,9 @@ export async function setAcpReasoningEffort<TSteer>(
   if (!option || !runtime.dialect.sessionConfig.declared) return "rejected";
   const picked = effort?.trim();
   const cleared = !picked || picked === ADE_DEFAULT_REASONING_EFFORT;
-  const value = cleared ? acpClearedEffortValue(runtime, option) : option.toAgentValue(picked);
+  const value = cleared
+    ? acpClearedEffortValue(runtime, option)
+    : option.toAgentValue(picked, runtime.configOptions.find((entry) => entry.id === option.configId));
   if (value === null) return "unchanged";
 
   // The agent's own reset value goes out whether or not the session lists it.
@@ -521,7 +524,11 @@ async function applyAcpModel<TSteer>(
   const viaConfigOption = !modelBehavior
     && dialect.sessionConfig.declared
     && dialect.configOptionIds.includes(modelOptionId);
-  if (!modelBehavior && !viaConfigOption) return;
+  const preview = cloudPreviewModel(runtime.provider, modelToken);
+  if (!modelBehavior && !viaConfigOption) {
+    if (preview) runtime.refusedModel = modelToken;
+    return;
+  }
   runtime.refusedModel = null;
   const refuse = (): void => {
     // Devin's list proves nothing about a missing id. `default` asks for the
@@ -555,6 +562,12 @@ async function applyAcpModel<TSteer>(
     } else {
       reported = await session.setConfigOption({ configId: modelOptionId, value: resolution.value });
     }
+    // A preview must be confirmed by the agent. Synthesizing a successful
+    // change on an empty reply would also copy the previous model's efforts.
+    if (preview && reported?.find((option) => option.id === modelOptionId)?.value !== resolution.value) {
+      refuse();
+      return;
+    }
     recordConfigChange(runtime, modelOptionId, resolution.value, reported);
     const current = runtime.configOptions.find((option) => option.id === modelOptionId)?.value;
     session.noteCurrentModel(typeof current === "string" && current.length ? current : resolution.value);
@@ -571,7 +584,7 @@ async function applyAcpModel<TSteer>(
     // notice covers it.
     const aboutModel = resolution.kind === "advertised"
       || getErrorMessage(error).toLowerCase().includes(resolution.value.toLowerCase());
-    if (error instanceof AcpRpcError && error.code === ACP_RPC_INVALID_PARAMS && aboutModel) refuse();
+    if (preview || (error instanceof AcpRpcError && error.code === ACP_RPC_INVALID_PARAMS && aboutModel)) refuse();
   }
 }
 
@@ -600,7 +613,7 @@ export async function acpModelRefusal<TSteer>(
   const shown = offered.slice(0, REFUSED_MODEL_CHOICES_SHOWN).join(", ");
   const more = offered.length > REFUSED_MODEL_CHOICES_SHOWN ? `, and ${offered.length - REFUSED_MODEL_CHOICES_SHOWN} more` : "";
   return new AdeExpectedError(
-    `${dialect.displayName} does not offer the model '${refused}' to this account, so your message was not sent. `
+    `${dialect.displayName} did not confirm the model '${refused}', so your message was not sent. `
       + `Pick another model for this chat and send it again.${shown ? ` ${dialect.displayName} offers: ${shown}${more}.` : ""}`,
     "user",
   );

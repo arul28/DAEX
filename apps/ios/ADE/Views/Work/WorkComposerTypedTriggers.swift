@@ -838,13 +838,6 @@ enum WorkModelMentionDetector {
         PermissionOption("full-auto", "Full auto", short: "Full", full, .red, "No sandbox and no approval prompts."),
         PermissionOption("config-toml", "Config", config, .slate, "Uses the Codex config on the machine."),
       ]
-    case "cursor":
-      return [
-        PermissionOption("agent", "Agent", "desktopcomputer", .green, "Cursor Agent's normal approval flow."),
-        PermissionOption("ask", "Ask", manual, .green, "Read-only Q&A mode."),
-        PermissionOption("plan", "Plan", plan, .purple, "Read-only planning mode."),
-        PermissionOption("full-auto", "Full auto", short: "Full", full, .red, "Highest access mode for Cursor Agent."),
-      ]
     case "droid", "factory":
       return [
         PermissionOption("read-only", "Plan", manual, .green, "Reads and plans, builds once you approve."),
@@ -880,7 +873,6 @@ enum WorkModelMentionDetector {
   static func defaultPermission(provider: String?) -> String {
     switch (provider ?? "").lowercased() {
     case "claude", "codex": return "default"
-    case "cursor": return "agent"
     case "droid", "factory": return "auto-low"
     case "muse": return "onRequest"
     default: return "edit"
@@ -1008,13 +1000,12 @@ enum WorkModelMentionDetector {
     "claude": "Claude Code",
     "codex": "Codex",
     "opencode": "OpenCode",
-    "cursor": "Cursor",
     "droid": "Droid",
     "pi": "Pi",
     "muse": "Muse Code",
     "qwen": "Qwen Code",
     "kimi": "Kimi",
-    "grok": "Grok",
+    "grok": "Grok Build",
     "copilot": "Copilot",
     "antigravity": "Antigravity",
     "devin": "Devin",
@@ -3266,7 +3257,13 @@ final class WorkComposerSuggestionController: ObservableObject {
         } else {
           catalog = try? await workReadModelCatalog(on: host, mode: "cached")
         }
-        groups = catalog.map { workModelCatalogGroups(hostCatalog: $0, currentModelId: "", currentProvider: "") }
+        groups = catalog.map {
+          workModelCatalogGroups(
+            hostCatalog: $0,
+            currentModelId: "",
+            currentProvider: ""
+          )
+        }
         if !Task.isCancelled, self?.destination == scope, let groups, !groups.isEmpty {
           self?.cachedCatalog = (groups, Date())
         }

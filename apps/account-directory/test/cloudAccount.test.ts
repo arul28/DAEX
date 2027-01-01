@@ -6858,7 +6858,7 @@ describe("ADE Cloud without a computer", () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { machine_key: "key-cli" });
     const saved = await harness.send(OWNER, "PUT", "/cloud/sessions/key-cli/cli-1", {
-      instanceId: INSTANCE, format: "text", text: "$ ready\n", row: { kind: "cli", toolType: "cursor-cli", laneId: LANE, projectKey: "github.com/acme/widgets" },
+      instanceId: INSTANCE, format: "text", text: "$ ready\n", row: { kind: "cli", toolType: "grok", laneId: LANE, projectKey: "github.com/acme/widgets" },
     });
     expect(saved.status).toBe(200);
     harness.exec("update cloud_computers set deleted_at = ?, status = 'deleted' where instance_id = ?", NOW, INSTANCE);
@@ -6880,7 +6880,7 @@ describe("ADE Cloud without a computer", () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { machine_key: "key-cli" });
     const save = (instanceId: string, key: string, text: string) => harness.send(OWNER, "PUT", `/cloud/sessions/${key}/cli-1`, {
-      instanceId, format: "text", text, row: { kind: "cli", toolType: "cursor-cli", laneId: LANE, projectKey: "github.com/acme/widgets" },
+      instanceId, format: "text", text, row: { kind: "cli", toolType: "grok", laneId: LANE, projectKey: "github.com/acme/widgets" },
     });
     const textAt = async (key: string) => {
       const copy = await harness.send(OWNER, "GET", `/cloud/sessions/${key}/cli-1`);
@@ -7579,7 +7579,7 @@ describe("ADE Cloud without a computer", () => {
     const saveSession = (sessionId: string, kind: "cli" | "shell", toolType: string) => harness.send(OWNER, "PUT", `/cloud/sessions/key-cli/${sessionId}`, {
       instanceId: INSTANCE, format: "text", text: "$ ready\n", row: { kind, toolType, laneId: LANE, projectKey: "github.com/acme/widgets" },
     });
-    expect([(await saveSession("cli-1", "cli", "cursor-cli")).status, (await saveSession("sh-1", "shell", "shell")).status]).toEqual([200, 200]);
+    expect([(await saveSession("cli-1", "cli", "grok")).status, (await saveSession("sh-1", "shell", "shell")).status]).toEqual([200, 200]);
     const send = (sessionId: string, messageId: string) => harness.send(OWNER, "POST", `/cloud/chats/key-cli/${sessionId}/messages`, { messageId, text: "Run the tests." });
 
     // A live computer: the message waits for it, marked as typed input for a CLI.
@@ -7594,7 +7594,7 @@ describe("ADE Cloud without a computer", () => {
     expect(gone.status).toBe(201);
     const { wake } = (await gone.json()) as { wake: { launchId: string } };
     const request = JSON.parse(String(harness.row("select request_json from cloud_launches where launch_id = ?", wake.launchId).request_json)) as Record<string, Record<string, unknown>>;
-    expect([request.continueChat, request.chat!.provider, request.chat!.modelId]).toEqual([{ machineKey: "key-cli", chatId: "cli-1", kind: "cli" }, "cursor", ""]);
+    expect([request.continueChat, request.chat!.provider, request.chat!.modelId]).toEqual([{ machineKey: "key-cli", chatId: "cli-1", kind: "cli" }, "grok", ""]);
 
     // The new computer continued it: the copy and its waiting message move to its key once,
     // and a later send to the old address reaches it instead of starting another computer.
@@ -7609,7 +7609,7 @@ describe("ADE Cloud without a computer", () => {
       return [200, copy.text, copy.session.machineKey, copy.session.toolType];
     };
     // Sealed again under the new key: it opens there, with its summary, and is gone from the old one.
-    expect([await copyAt("key-new"), await copyAt("key-cli")]).toEqual([[200, "$ ready\n", "key-new", "cursor-cli"], [404]]);
+    expect([await copyAt("key-new"), await copyAt("key-cli")]).toEqual([[200, "$ ready\n", "key-new", "grok"], [404]]);
     expect((await send("cli-1", "m4")).status).toBe(201);
     const onNew = (await (await harness.send(OWNER, "GET", `/cloud/instances/${SECOND}/messages`)).json()) as { messages: Array<{ messageId: string; targetKind?: string }> };
     expect(onNew.messages.map((message) => [message.messageId, message.targetKind])).toEqual([["m1", "cli"], ["m4", "cli"]]);

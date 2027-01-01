@@ -1805,7 +1805,7 @@ describe("unsupervised session invariant", () => {
     expect(notices(harness)[0]).toMatchObject({
       type: "system_notice",
       severity: "warning",
-      message: "Grok changed files here without asking DAEX to approve. DAEX's approval cards can't gate this chat.",
+      message: "Grok Build changed files here without asking DAEX to approve. DAEX's approval cards can't gate this chat.",
     });
     expect(session.unsupervised).toBe(true);
   });
@@ -1880,7 +1880,7 @@ describe("unsupervised session invariant", () => {
     const session = await withDeadline("open", harness.open({ permissionMode: "default" }));
     await withDeadline("turn", session.prompt({ turnId: "t1", blocks: [textPromptBlock("go")] }));
     expect(notices(harness)[0]).toMatchObject({
-      message: "Grok ran commands here without asking DAEX to approve. DAEX's approval cards can't gate this chat.",
+      message: "Grok Build ran commands here without asking DAEX to approve. DAEX's approval cards can't gate this chat.",
     });
   });
 
@@ -1896,7 +1896,7 @@ describe("unsupervised session invariant", () => {
     await withDeadline("turn", session.prompt({ turnId: "t1", blocks: [textPromptBlock("go")] }));
     expect(notices(harness)).toHaveLength(1);
     expect(notices(harness)[0]).toMatchObject({
-      message: "DAEX could not confirm that Grok will ask before it edits files here. It may approve its own changes.",
+      message: "DAEX could not confirm that Grok Build will ask before it edits files here. It may approve its own changes.",
     });
     await withDeadline("turn 2", session.prompt({ turnId: "t2", blocks: [textPromptBlock("go")] }));
     expect(notices(harness)).toHaveLength(1);

@@ -53,7 +53,6 @@ const KNOWN_BOTS: readonly KnownBot[] = [
   // Agent reviewers
   { kind: "coderabbit", displayName: "CodeRabbit", role: "agent-reviewer", brandColor: "#FF570A", logins: ["coderabbitai", "coderabbit"] },
   { kind: "devin", displayName: "Devin", role: "agent-reviewer", brandColor: "#3B82F6", logins: ["devin-ai-integration", "devin-ai", "devin"] },
-  { kind: "cursor", displayName: "Cursor", role: "agent-reviewer", brandColor: "#E6E6E6", logins: ["cursor", "cursor-com", "cursoragent", "cursor-bugbot", "bugbot"] },
   { kind: "greptile", displayName: "Greptile", role: "agent-reviewer", brandColor: "#22C55E", logins: ["greptile-apps", "greptileai", "greptile"] },
   { kind: "seer", displayName: "Seer", role: "agent-reviewer", brandColor: "#A78BFA", logins: ["seer-by-sentry"] },
   { kind: "copilot", displayName: "Copilot", role: "agent-reviewer", brandColor: "#8B5CF6", logins: ["copilot-pull-request-reviewer", "copilot", "copilot-swe-agent", "github-copilot"] },

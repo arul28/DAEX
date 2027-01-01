@@ -1,3 +1,4 @@
+import { devinCloudRepoMatchKey, repoMatchKey } from "../../../../shared/cloudRepoMatch";
 /**
  * Devin Cloud side of the cloud-agents contract. Everything rides the ACP
  * relay directory (`devin acp --cloud`, CLI login, no token); opening a
@@ -17,7 +18,6 @@ import {
   DEVIN_CLOUD_VERSIONS,
   stripDevinCloudBranchPin,
 } from "../../../../shared/devinCloud";
-import { devinCloudRepoMatchKey, repoMatchKey } from "../../../../shared/cursorCloudRepoMatch";
 import { devinCloudBareSessionId } from "../acpHost/acpDialects/devinCloud";
 import { AdeExpectedError } from "../../../../shared/expectedError";
 import type { DevinCloudDirectory, DevinCloudDirectoryEntry } from "../devinCloudDirectory";

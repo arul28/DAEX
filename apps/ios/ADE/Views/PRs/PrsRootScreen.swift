@@ -1760,7 +1760,6 @@ struct PrListHeaderBar<Filters: View, Category: View>: View {
         .accessibilityLabel("New pull request")
         WorkHeaderOverflowMenu(
           showsLinear: false,
-          showsCursorCloud: false,
           actions: WorkRootHeaderActions(
             onOpenActivity: onOpenActivity,
             onOpenSettings: onOpenSettings

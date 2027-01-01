@@ -832,7 +832,6 @@ struct FilesRootContent: View, Equatable {
       }
       WorkHeaderOverflowMenu(
         showsLinear: false,
-        showsCursorCloud: false,
         actions: WorkRootHeaderActions(
           onOpenActivity: { syncService.attentionDrawerPresented = true },
           onOpenSettings: { syncService.settingsPresented = true }

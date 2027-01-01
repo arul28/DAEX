@@ -394,21 +394,7 @@ export type ChatLaunchEvent =
 /** The settings a launch's chat starts with, as picked at Send (`ChatLaunchSnapshot.chatSettings`). */
 export type ChatLaunchChatSettings = Pick<
   AgentChatCreateArgs,
-  | "reasoningEffort"
-  | "fastMode"
-  | "fastTier"
-  | "interactionMode"
-  | "permissionMode"
-  | "claudePermissionMode"
-  | "codexApprovalPolicy"
-  | "codexSandbox"
-  | "codexConfigSource"
-  | "opencodePermissionMode"
-  | "droidPermissionMode"
-  | "copilotPermissionMode"
-  | "musePermissionMode"
-  | "devinPermissionMode"
-  | "cursorModeId"
+  "reasoningEffort" | "fastMode" | "fastTier" | "interactionMode" | "permissionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode"
 >;
 
 export type ChatLaunchChatArgs = {

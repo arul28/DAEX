@@ -33,7 +33,7 @@ import { OFF_MESSAGES, PROVIDER_NAMES, STABLE_AGE_MS, clearLocalSlotsForPlace, d
 import { STUCK_MESSAGES, loginRows, type TurnedOn, type WhereParts } from "./providerLoginWhere";
 
 const OTHER_NAMES: Partial<Record<ProviderLoginProvider, string>> = {
-  claude: "Claude", cursor: "Cursor", copilot: "Copilot", qwen: "Qwen", devin: "Devin", antigravity: "Antigravity", muse: "Muse",
+  claude: "Claude", copilot: "Copilot", qwen: "Qwen", devin: "Devin", antigravity: "Antigravity", muse: "Muse",
 };
 const nameOf = (provider: ProviderLoginProvider): string => PROVIDER_NAMES[provider] ?? OTHER_NAMES[provider] ?? provider;
 const withArticle = (label: string): string => (/^[aeiou]/i.test(label) ? `an ${label}` : `a ${label}`);

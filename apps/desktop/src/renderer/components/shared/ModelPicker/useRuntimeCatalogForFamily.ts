@@ -26,7 +26,7 @@ import {
  *
  * `enabled` is the caller's "this control is on screen and a source is picked"
  * condition, so a wizard sitting on another step costs nothing. Families the
- * host enumerates at run time (Cursor, OpenCode, Pi, the ACP CLIs) get the same
+ * host enumerates at run time (OpenCode, Pi, the ACP CLIs) get the same
  * cached → refresh-stale → force ladder the composer's provider rail performs;
  * the rest are satisfied by whatever the shared bucket already holds.
  */
@@ -44,7 +44,6 @@ function willFetchCatalog(
   enabled: boolean,
   family: ProviderFamily | null,
   scopeKey: string,
-  cursorSource?: "cli" | "sdk",
 ): boolean {
   if (!enabled) return false;
   if (typeof window.ade?.agentChat?.modelCatalog !== "function") return false;
@@ -52,25 +51,18 @@ function willFetchCatalog(
   if (!shared) return true;
   const refreshProvider = family ? refreshProviderForFamily(family) : null;
   if (!refreshProvider) return false;
-  const flavor = refreshProvider === "cursor" ? cursorSource : undefined;
-  return !runtimeCatalogProviderIsFresh(refreshProvider, flavor, scopeKey);
+  return !runtimeCatalogProviderIsFresh(refreshProvider, scopeKey);
 }
 
 export function useRuntimeCatalogForFamily(
   enabled: boolean,
   family: ProviderFamily | null,
   scopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
-  /**
-   * Which Cursor source to enumerate. A surface that starts chats must say
-   * `"sdk"`: Cursor reports a union of SDK-capable and CLI-only models, and a
-   * chat session rejects a CLI-only one.
-   */
-  cursorSource?: "cli" | "sdk",
 ): { catalog: AgentChatModelCatalog | null; loading: boolean } {
   const [catalog, setCatalog] = useState<AgentChatModelCatalog | null>(
     () => getSharedRuntimeCatalog(scopeKey),
   );
-  const [loading, setLoading] = useState(() => willFetchCatalog(enabled, family, scopeKey, cursorSource));
+  const [loading, setLoading] = useState(() => willFetchCatalog(enabled, family, scopeKey));
 
   // Re-arm during render, not in the effect. React runs effects after paint,
   // so on the render that first sees a new family the flag would still belong
@@ -78,11 +70,11 @@ export function useRuntimeCatalogForFamily(
   // box reads it on exactly that render. Deriving it on every render instead
   // would be worse: a provider the host never marks fresh would pin it true
   // forever. This is React's documented adjust-state-on-prop-change pattern.
-  const inputs = `${enabled}\u0000${family ?? ""}\u0000${scopeKey}\u0000${cursorSource ?? ""}`;
+  const inputs = `${enabled}\u0000${family ?? ""}\u0000${scopeKey}`;
   const [previousInputs, setPreviousInputs] = useState(inputs);
   if (inputs !== previousInputs) {
     setPreviousInputs(inputs);
-    setLoading(willFetchCatalog(enabled, family, scopeKey, cursorSource));
+    setLoading(willFetchCatalog(enabled, family, scopeKey));
   }
 
   useEffect(() => {
@@ -97,14 +89,11 @@ export function useRuntimeCatalogForFamily(
     const refreshProvider = family ? refreshProviderForFamily(family) : null;
     const shared = getSharedRuntimeCatalog(scopeKey);
     if (shared) setCatalog(shared);
-    if (!willFetchCatalog(enabled, family, scopeKey, cursorSource)) {
+    if (!willFetchCatalog(enabled, family, scopeKey)) {
       setLoading(false);
       return;
     }
 
-    // Only a Cursor refresh carries a flavor, the same rule the composer's
-    // picker follows.
-    const cursorFlavor = refreshProvider === "cursor" ? cursorSource : undefined;
     let cancelled = false;
     setLoading(true);
     void (async () => {
@@ -113,7 +102,6 @@ export function useRuntimeCatalogForFamily(
           scopeKey,
           mode,
           ...(mode === "cached" || !refreshProvider ? {} : { refreshProvider }),
-          ...(cursorFlavor ? { cursorSource: cursorFlavor } : {}),
         });
         return result.status === "ok" ? result.catalog : null;
       };
@@ -124,7 +112,7 @@ export function useRuntimeCatalogForFamily(
         if (cancelled) return;
         if (cached) setCatalog(cached);
         if (!refreshProvider) return;
-        if (cached && runtimeCatalogProviderIsFresh(refreshProvider, cursorFlavor, scopeKey)) return;
+        if (cached && runtimeCatalogProviderIsFresh(refreshProvider, scopeKey)) return;
 
         const refreshed = await load("refresh-stale");
         if (cancelled) return;
@@ -147,7 +135,7 @@ export function useRuntimeCatalogForFamily(
       cancelled = true;
       setLoading(false);
     };
-  }, [cursorSource, enabled, family, scopeKey]);
+  }, [ enabled, family, scopeKey]);
 
   return { catalog, loading };
 }

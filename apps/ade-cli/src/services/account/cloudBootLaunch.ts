@@ -822,7 +822,7 @@ function launchPayloadOf(
             ...(unattended ? { inheritedUnattended: true as const } : {}),
             // The readiness gate already resolved the key. A change to account
             // defaults while setup ran must not change billing on first send.
-            ...(!chat.automaticCloudKey && (["claude", "codex", "antigravity"].includes(chat.provider) || request.disableAutomaticApiKey
+            ...(!chat.automaticCloudKey && (["claude", "codex", "antigravity", "grok"].includes(chat.provider) || request.disableAutomaticApiKey
               || (request.madeBy && request.madeBy.kind !== "person")) ? { disableAutomaticApiKey: true } : {}),
             ...(chatCredentialId ? { credentialId: chatCredentialId } : {}),
             ...((chat.automaticCloudKey || chatCredentialId === "default") && isCloudKeyVersion(chat.cloudKeyVersion)
@@ -1156,11 +1156,13 @@ function beginLaunchSignIn(
         target.modelId = outcome.model;
         if (request.cli) delete request.cli.cloudKeyVersion;
         if (request.chat) {
+          delete request.chat.automaticCloudKey;
           request.chat.credentialId = outcome.credentialId;
           request.chat.cloudKeyVersion = outcome.cloudKeyVersion;
           request.chat.effort = null;
           request.chat.fast = false;
-          if (request.continueChat?.kind !== "cli" && (target.provider === "claude" || target.provider === "codex")) {
+          if (request.continueChat?.kind !== "cli" && (target.provider === "claude" || target.provider === "codex"
+            || (outcome.credentialId === "default" && (target.provider === "antigravity" || target.provider === "grok")))) {
             storedKey = undefined;
             await syncLogin();
             const nextState = await providerReady(target.provider, {
@@ -1175,7 +1177,11 @@ function beginLaunchSignIn(
               await signInReport({ state: "joined", stages: [doneStage(SIGN_IN_STAGE, target.provider)] });
               return;
             }
-            const refusal = typeof nextState === "object" ? nextState.error : cliOnlySubscriptionSentence(target.provider);
+            const refusal = typeof nextState === "object"
+              ? nextState.error
+              : target.provider === "claude" || target.provider === "codex"
+                ? cliOnlySubscriptionSentence(target.provider)
+                : "The selected Cloud API key is unavailable.";
             throw new Error(refusal);
           }
         }
@@ -1197,7 +1203,7 @@ function beginLaunchSignIn(
   const start = (expiresAt?: number | null, current = attempt) => check(current, expiresAt)
     .then(async () => {
       if (storedKey !== "default" || !request.chat || request.chat.credentialId || current.signal.aborted
-        || !["claude", "codex", "antigravity"].includes(request.chat.provider)) return;
+        || !["claude", "codex", "antigravity", "grok"].includes(request.chat.provider)) return;
       const api = deps.api();
       if (!api) throw new Error("Could not save the selected Cloud key.");
       const { provider, modelId, cloudKeyVersion } = request.chat;
@@ -1285,7 +1291,7 @@ function beginLaunchSignIn(
       }
       // The clone can outlive the first key check. A default credential id
       // alone does not identify the key that the person agreed to use.
-      if (!target || request.continueChat || !["claude", "codex", "antigravity"].includes(target.provider)) return;
+      if (!target || request.continueChat || !["claude", "codex", "antigravity", "grok"].includes(target.provider)) return;
       const controls = target.switchedFrom ? undefined : request.cli ? launch?.cli : launch?.chat?.create;
       if ((request.chat?.credentialId ?? controls?.credentialId) !== "default" || controls?.presetId) return;
       if (!isCloudKeyVersion(target.cloudKeyVersion)) throw new Error("Start a new launch to confirm the selected Cloud key.");

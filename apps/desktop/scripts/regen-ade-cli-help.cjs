@@ -37,7 +37,6 @@ const SUBCOMMANDS = [
   "settings",
   "update",
   "actions",
-  "cursor",
 ];
 
 const repoRoot = path.resolve(__dirname, "..", "..", "..");

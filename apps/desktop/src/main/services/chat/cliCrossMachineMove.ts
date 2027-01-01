@@ -16,7 +16,7 @@
  *   the same thread id, its `session_meta` / `turn_context` cwd rewritten),
  *   makes the CLI row in the destination lane and resumes it.
  * - Every other agent (OpenCode keeps its sessions in its own server store,
- *   Cursor, Droid, …), a conversation ADE could not find, or a `--brief` move
+ *   Droid, …), a conversation ADE could not find, or a `--brief` move
  *   starts a fresh CLI there with the same launch settings and the handoff
  *   brief as its first prompt, and the result says so.
  */
@@ -51,7 +51,6 @@ const PROVIDER_NAME: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex",
   opencode: "OpenCode",
-  cursor: "Cursor",
   droid: "Droid",
   pi: "Pi",
   muse: "Muse",

@@ -637,7 +637,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 - `settings` (model, preset, effort, fast) picked while resting travel sealed
   with the message and are applied with `updateSession` before the send.
   `settings.controls` carries the agent's controls (access level, approval
-  policy, sandbox, interaction mode, Cursor values), so a model or access pick
+  policy, sandbox, interaction mode), so a model or access pick
   never wakes the computer on its own. The client sets
   `controlsRequired` when the picks change the chat's access level
   (`picksChangeAccessLevel`). A model switch alone keeps the level, and so
@@ -880,7 +880,7 @@ chat to an API route by itself.
 - A CLI for a provider without a capsule (OpenCode, and any other) starts fresh.
   It gets an info line, and the person's message is its first prompt.
 - Between computers, a fork moves provider-native data only for providers that
-  support it. Cursor and Droid hand off as a brief, not a fork
+  support it. Droid hand off as a brief, not a fork
   ([cross-machine session handoff](../sync-and-multi-device/cross-machine-session-handoff.md#fork-mode)).
 
 **Existing CLI commands**
@@ -1862,7 +1862,7 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
     computer awake but doesn't hold the full price. The computer's sleep
     clears it.
   - Not detected (a decision: that process list also decides what keeps a
-    computer awake): Pi, Qwen, Kimi, Grok, Copilot, Devin and Antigravity
+    computer awake): Pi, Qwen, Kimi, Grok Build, Copilot, Devin and Antigravity
     started by hand in a plain shell, and a hand-started CLI that runs under
     Node (its foreground process reads `node`, not its name). They send no
     proof, so the computer goes to the full price when its window ends, unless
@@ -4187,7 +4187,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   stay until its own list is read (`noteLiveMachineRead`, at most a minute), and
   a lost connection's until the next saved read (`holdSliceUntilSavedRead`).
 - **While resting**, saved rows carry the chat's settings and lane color; model,
-  reasoning, fast-mode, Daybreak, Cursor tier, and auto-continue picks ride the
+  reasoning, fast-mode, Daybreak, and auto-continue picks ride the
   next queued send without waking; thread comments and pasted/attached files
   stay staged on the device (`heldChatAttachments.ts`) whenever a remote chat is
   resting or disconnected until a send carries them (avoiding both unintended
@@ -4245,7 +4245,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   - `ModelPicker`'s `modelsFromAccount` turns off every read of the machine: the
     catalog, the provider status, the OpenCode check, the tool gate and the
     refresh. A pin that the account answers (`isAccountAnsweredPin`) turns it on
-    too. Cursor Cloud's picker does not use it.
+    too.
   - Pi's models, and OpenRouter's after a new key, appear after the computer
     starts, and the picker says so.
 - **The right-click menu at rest** (desktop, web and the phone's long-press)

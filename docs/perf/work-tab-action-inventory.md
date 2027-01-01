@@ -112,12 +112,10 @@ Coverage states:
 | work.start.cli.lane | Change CLI lane combobox | measured | `WorkStartSurface.tsx` |
 | work.start.cli.provider.claude | Select Claude Code provider | measured | `WorkStartSurface.tsx` |
 | work.start.cli.provider.codex | Select Codex CLI provider | measured | `WorkStartSurface.tsx` |
-| work.start.cli.provider.cursor | Select Cursor Agent CLI provider | measured | `WorkStartSurface.tsx` |
 | work.start.cli.provider.droid | Select Factory Droid CLI provider | measured | `WorkStartSurface.tsx` |
 | work.start.cli.provider.opencode | Select OpenCode CLI provider | measured | `WorkStartSurface.tsx` |
 | work.start.cli.permissions.claude | Cycle Claude permission pills: Default, Accept Edits, Plan, Bypass | measured | `WorkStartSurface.tsx` |
 | work.start.cli.permissions.codex | Cycle Codex permission pills: Default permissions, Plan mode, Full access, Custom | measured | `WorkStartSurface.tsx` |
-| work.start.cli.permissions.cursor | Cycle Cursor permission pills: Agent, Plan, Ask, Force | measured | `WorkStartSurface.tsx` |
 | work.start.cli.permissions.droid | Cycle Droid permission pills: Read-only, Auto low, Auto medium, Auto high | measured | `WorkStartSurface.tsx` |
 | work.start.cli.permissions.opencode | Cycle OpenCode permission pills: Ask, Plan, Edit, Allow, Config | measured | `WorkStartSurface.tsx` |
 | work.start.cli.launch | Open selected CLI provider | sandbox-only | `WorkStartSurface.tsx` |
@@ -188,7 +186,6 @@ Coverage states:
 | work.chat.composer.tab-suggestion | Accept Tab suggestion | measured | `AgentChatComposer.tsx` |
 | work.chat.composer.submit | Send message | sandbox-only | `AgentChatComposer.tsx` |
 | work.chat.composer.send-lanes | Send to lanes | sandbox-only | `AgentChatComposer.tsx` |
-| work.chat.composer.send-cloud | Send to Cursor Cloud | external-skip | `AgentChatComposer.tsx` |
 | work.chat.composer.clear | Clear draft | measured | `AgentChatComposer.tsx` |
 | work.chat.composer.steer | Send steer message during active turn | sandbox-only | `AgentChatComposer.tsx` |
 | work.chat.composer.stop | Stop active turn | prompt-only | `AgentChatComposer.tsx` |
@@ -202,7 +199,7 @@ Coverage states:
 | work.chat.model.reasoning | Change reasoning effort | measured | `AgentChatComposer.tsx` |
 | work.chat.permissions.claude | Open/cycle Claude permission control | measured | `AgentChatComposer.tsx` |
 | work.chat.permissions.codex | Open/cycle Codex approval preset | measured | `AgentChatComposer.tsx` |
-| work.chat.permissions.other | Change Droid/Cursor/OpenCode permission select | measured | `AgentChatComposer.tsx` |
+| work.chat.permissions.other | Change Droid/OpenCode permission select | measured | `AgentChatComposer.tsx` |
 | work.chat.attach.open | Open attachment picker | measured | `AgentChatComposer.tsx` |
 | work.chat.attach.search | Search files in attachment picker | measured | `AgentChatComposer.tsx` |
 | work.chat.attach.select-file | Select file attachment | measured | `AgentChatComposer.tsx` |
@@ -218,9 +215,6 @@ Coverage states:
 | work.chat.parallel.remove | Remove parallel model slot | measured | `AgentChatComposer.tsx` |
 | work.chat.parallel.configure | Configure parallel model slot | measured | `AgentChatComposer.tsx` |
 | work.chat.parallel.execution | Change parallel slot execution mode | measured | `AgentChatComposer.tsx` |
-| work.chat.cursor-cloud.open | Open Cursor Cloud actions menu | measured | `AgentChatComposer.tsx` |
-| work.chat.cursor-cloud.launch-mode | Toggle Cursor Cloud launch mode | sandbox-only | `AgentChatComposer.tsx` |
-| work.chat.cursor-cloud.bring-local | Bring Cursor Cloud session local | sandbox-only | `AgentChatComposer.tsx` |
 | work.chat.dismiss.preview | Dismiss attached iOS/App Control/browser preview | measured | `AgentChatComposer.tsx` |
 | work.chat.dismiss.error | Dismiss composer attach error | measured | `AgentChatComposer.tsx` |
 

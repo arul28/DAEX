@@ -102,7 +102,7 @@ export function App() {
     if (!config) return null;
     return adaptSdkClient(bridge, {
       defaults: config.defaults,
-      providerFilter: ["claude", "codex", "muse", "cursor", "opencode", "droid"],
+      providerFilter: ["claude", "codex", "muse", "opencode", "droid"],
       commandHints: {
         claude: { loginCommand: "claude auth login", installCommand: "npm i -g @anthropic-ai/claude-code" },
         codex: { loginCommand: "codex login", installCommand: "npm i -g @openai/codex" },

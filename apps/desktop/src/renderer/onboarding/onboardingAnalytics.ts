@@ -44,7 +44,7 @@ export type OnboardingAction =
   | "onboarding_tour_skipped";
 
 const KNOWN_ANALYTICS_PROVIDERS = new Set([
-  "codex", "openai", "claude", "cursor", "droid", "opencode", "pi", "muse",
+  "codex", "openai", "claude", "droid", "opencode", "pi", "muse",
   "gemini", "lmstudio", "local", "other", "qwen", "kimi", "grok", "copilot",
   "devin", "antigravity",
 ]);

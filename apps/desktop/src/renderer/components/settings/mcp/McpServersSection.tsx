@@ -68,7 +68,6 @@ import "../integrations/connectApps.css";
 const PROVIDER_NAME: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
   droid: "Droid",
   opencode: "OpenCode",
   pi: "Pi",
@@ -76,7 +75,7 @@ const PROVIDER_NAME: Record<string, string> = {
   copilot: "Copilot",
   muse: "Muse",
   qwen: "Qwen",
-  grok: "Grok",
+  grok: "Grok Build",
   devin: "Devin",
   antigravity: "Antigravity",
 };

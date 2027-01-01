@@ -678,11 +678,6 @@ struct WorkChatSummaryRenderContext: Equatable {
   let runtimeMode: String
   /// False while the summary is a roster stand-in: its access mode is unknown.
   let accessModeKnown: Bool
-  /// Set once a Cursor chat has been promoted to a cloud agent. A cloud run
-  /// refuses every inline steer, so the send capability withholds that mode.
-  let cursorCloudAgentId: String?
-  /// Host pin for local vs cloud. When present it wins over a leftover agent id.
-  let cursorRuntime: String?
   let fastModeSupported: Bool
   let idleSinceAt: String?
   let endedAt: String?
@@ -765,8 +760,6 @@ struct WorkChatSummaryRenderContext: Equatable {
       self.fastModeAllowed = true
       self.accessModeKnown = false
       self.runtimeMode = ""
-      self.cursorCloudAgentId = nil
-      self.cursorRuntime = nil
       self.fastModeSupported = false
       self.idleSinceAt = nil
       self.endedAt = nil
@@ -812,8 +805,6 @@ struct WorkChatSummaryRenderContext: Equatable {
     self.fastModeAllowed = summary.effectiveFastModeAllowed
     self.accessModeKnown = summary.rosterDerived != true
     self.runtimeMode = workInitialRuntimeMode(summary)
-    self.cursorCloudAgentId = summary.cursorCloudAgentId
-    self.cursorRuntime = summary.cursorRuntime
     self.fastModeSupported = workChatComposerSupportsFastMode(summary)
     self.idleSinceAt = summary.idleSinceAt
     self.endedAt = summary.endedAt
@@ -1150,6 +1141,7 @@ func workChatTranscriptRowRevision(
 /// between `nil` and non-`nil` always invalidates `Equatable`.
 final class WorkChatSessionActions {
   var onReviewCloudKey: (() -> Void)?
+  var onUseGrokSignIn: (@MainActor () async -> Void)?
   var onUndoHeldModel: (() -> Void)?
   var onOpenCloudCliDraft: (() -> Void)?
   var onOpenLane: (() -> Void)?
@@ -1439,6 +1431,7 @@ final class WorkChatSessionActions {
     if onOpenCloudCliDraft != nil { mask |= 1 << 53 }
     if onUndoHeldModel != nil { mask |= 1 << 54 }
     if openCodeKey != nil { mask |= 1 << 55 }
+    if onUseGrokSignIn != nil { mask |= 1 << 56 }
     return mask
   }
 }
@@ -1834,8 +1827,16 @@ struct WorkChatSessionView: View, Equatable {
     let tiers: (String, String?)?
   }
 
+  private struct GrokBillingPick {
+    let scope: [String?]
+    let modelId: String
+    let connection: ChatSessionConnection
+    let effort: String?
+  }
+
   @State private var pickGeneration = 0
   @State private var retryPick: ModelPick?
+  @State private var retryGrokBillingPick: GrokBillingPick?
   @State private var pickFailure: String?
   /// A newer version of the chat's model its machine runs (ADE-300), and
   /// that machine's models, read with it. Only suggested: an open chat keeps
@@ -2312,6 +2313,7 @@ struct WorkChatSessionView: View, Equatable {
     pickGeneration &+= 1
     modelUpdateInFlight = false
     retryPick = nil
+    retryGrokBillingPick = nil
     pickFailure = nil
     pickedCopilotTiers = nil
     modelPickerRequest = nil
@@ -2325,10 +2327,16 @@ struct WorkChatSessionView: View, Equatable {
   /// The CTO greeting's starters need a prompt box on screen to land in.
   var ctoStartersEnabled: Bool { canComposeMessages && shownProviderSignIn == nil }
 
+  /// Archived legacy Cursor chats stay read-only across the composer,
+  /// error cards, sign-in cards, and model picker.
+  var isRetiredCursorChat: Bool {
+    workIsRetiredCursorChat(provider: chatSummaryContext.provider, toolType: session.providerFallback)
+  }
+
   // CLI login status cannot resolve an API-key failure or unlock a native
   // Cloud subscription in Chat. Keep device and approval actions independent.
   private var canOfferProviderLogin: Bool {
-    guard providerSignInAllowed, !isPersonalChat, cloudBillingFailure == nil else { return false }
+    guard !isRetiredCursorChat, providerSignInAllowed, !isPersonalChat, cloudBillingFailure == nil else { return false }
     guard providerSignInIsAdeCloud else { return true }
     switch chatSummaryContext.provider {
     case "claude", "codex": return false
@@ -2627,11 +2635,7 @@ struct WorkChatSessionView: View, Equatable {
     workChatActiveSendCapability(
       provider: chatSummaryContext.provider,
       liveRedirectOnly: liveRedirectOnlySends,
-      runsInCloud: workChatCursorSessionRunsInCloud(
-        provider: chatSummaryContext.provider,
-        cursorRuntime: chatSummaryContext.cursorRuntime,
-        cursorCloudAgentId: chatSummaryContext.cursorCloudAgentId
-      ),
+      runsInCloud: false,
       hostSupportsOpenCodeSteer: syncServiceReference.service?.supportsOpenCodeInboxSteer ?? false,
       hostHasProviderProfiles: hostHasProviderProfiles
     )
@@ -2892,6 +2896,7 @@ struct WorkChatSessionView: View, Equatable {
       return
     }
     retryPick = nil
+    retryGrokBillingPick = nil
     let option = pick.model
     guard pick.scope == pickerScope else {
       pickFailure = "Computer or account changed. Choose again."
@@ -2915,11 +2920,19 @@ struct WorkChatSessionView: View, Equatable {
       // A successful switch followed by a failed setting only needs that setting.
       change = fresh
     } else {
-      guard pick.chat == payers.openChat, payers.change(to: nil, modelId: option.id) == pick.change else {
+      guard let fresh = payers.change(to: nil, modelId: option.id),
+            workCanRetryBareModelPick(
+              pickedChat: pick.chat,
+              currentChat: payers.openChat,
+              pickedChange: pick.change,
+              freshChange: fresh,
+              targetModelId: option.id,
+              targetProvider: pick.provider
+            ) else {
         pickFailure = "Chat changed. Choose the model again."
         return
       }
-      change = pick.change
+      change = fresh
     }
     pickFailure = nil
     modelUpdateInFlight = true
@@ -2970,6 +2983,82 @@ struct WorkChatSessionView: View, Equatable {
          tiers.0 != chatSummaryContext.copilotContextTier || tiers.1 != chatSummaryContext.copilotAutoTier,
          !(await onSelectCopilotTiers(tiers.0, tiers.1)) {
         failed()
+      }
+    }
+  }
+
+  /// Applies an explicit Grok Build billing switch (`account:grok` or
+  /// `key:xai:default` + pinned `keyVersion`) on the chat's own live computer.
+  /// Never wakes a sleeping computer and never auto-sends.
+  private func applyGrokBillingPick(_ pick: GrokBillingPick, payers: WorkPayerModel) {
+    guard !modelUpdateInFlight else {
+      retryGrokBillingPick = pick
+      pickFailure = "Still applying the first change."
+      return
+    }
+    retryPick = nil
+    retryGrokBillingPick = nil
+    guard pick.scope == pickerScope else {
+      pickFailure = "Computer or account changed. Choose again."
+      return
+    }
+    if payers.reading || payers.place == nil {
+      retryGrokBillingPick = pick
+      pickFailure = "Checking accounts and keys. Try again shortly."
+      return
+    }
+    guard payers.place?.fleetKey == pickerMachineKey else {
+      pickFailure = "Computer or account changed. Choose again."
+      return
+    }
+    let liveHost = providerSignInHost?.providerAccountsConnected == true && modelPickerCloudCatalog == nil
+    let validation = WorkPayerModel.validateGrokBillingSwitch(
+      connection: pick.connection,
+      modelId: pick.modelId,
+      openChat: payers.openChat,
+      state: payers.grokBillingState(),
+      isLiveHost: liveHost
+    )
+    let change: WorkPayerChange?
+    switch validation {
+    case .unchanged:
+      change = nil
+    case .rejected(let reason):
+      pickFailure = reason
+      return
+    case .apply(let resolved):
+      change = resolved
+    }
+    let needsEffort = pick.effort.map { $0 != chatSummaryContext.reasoningEffort } ?? false
+    if change == nil && !needsEffort {
+      pickFailure = nil
+      return
+    }
+    pickFailure = nil
+    modelUpdateInFlight = true
+    let generation = pickGeneration
+    Task { @MainActor in
+      guard generation == pickGeneration else { return }
+      defer { if generation == pickGeneration { modelUpdateInFlight = false } }
+      if let change {
+        guard await actions.onSelectPayer(pick.modelId, "grok", change) else {
+          guard generation == pickGeneration else { return }
+          if retryGrokBillingPick == nil { retryGrokBillingPick = pick }
+          pickFailure = errorMessage ?? "Couldn’t apply this billing change."
+          return
+        }
+        guard generation == pickGeneration else { return }
+        modelUpgradeHandPicked = nil
+      }
+      guard generation == pickGeneration, !Task.isCancelled else { return }
+      if let effort = pick.effort, effort != chatSummaryContext.reasoningEffort {
+        await onSelectEffort(effort)
+        if errorMessage != nil {
+          guard generation == pickGeneration else { return }
+          if retryGrokBillingPick == nil { retryGrokBillingPick = pick }
+          pickFailure = errorMessage ?? "Couldn’t apply reasoning effort."
+          return
+        }
       }
     }
   }
@@ -3317,7 +3406,8 @@ struct WorkChatSessionView: View, Equatable {
 
   /// Opens the chat's model picker, or nil where its model can't change.
   var openModelPicker: (() -> Void)? {
-    !chatSummaryContext.isAvailable
+    isRetiredCursorChat
+      || !chatSummaryContext.isAvailable
       || chatSummaryContext.sideChatModelFixed
       || (isPersonalChat && (!personalModelCatalogAvailable || !personalSessionUpdatesAvailable))
       ? nil
@@ -4267,7 +4357,7 @@ struct WorkChatSessionView: View, Equatable {
     // The CTO never offers: its brain moves it to a fresh thread on its own.
     guard ctoLive == nil,
           chatSummaryContext.compactFirstSupported, chatSummaryContext.compactionIdleMode != "never",
-          // OpenCode only offers `/compact` when its server lists the command, Cursor only on local chats.
+          // OpenCode only offers `/compact` when its server lists the command.
           !workManualCompactDependsOnChat(chatSummaryContext.provider) || chatSummaryContext.manualCompactAvailable,
           !hasPendingInputGate, !isStreamingTurn, sessionStatus != "active",
           // A queued message is about to send on its own; the offer would only flash.
@@ -4636,6 +4726,11 @@ struct WorkChatSessionView: View, Equatable {
             host: providerSignInHost,
             instanceId: providerSignInInstanceId,
             cloudInstanceId: providerSignInCloudInstanceId,
+            keyPlace: .init(
+              name: providerSignInMachineName,
+              scopeKey: providerSignInIsAdeCloud ? IntegrationWhereScope.cloudKey : pickerHostKey,
+              isCloud: providerSignInIsAdeCloud
+            ),
             reason: signIn.reason,
             onSignedIn: {
               dismissedSignInFailureId = signIn.key
@@ -4742,7 +4837,24 @@ struct WorkChatSessionView: View, Equatable {
     }
   }
 
+  @ViewBuilder
   var composerInset: some View {
+    if isRetiredCursorChat {
+      VStack(spacing: 8) {
+        Text("This chat is read-only.").font(.subheadline).foregroundStyle(.secondary)
+        if let fork = onForkChatInLane {
+          Button("Continue in Grok Build") { Task { await fork() } }
+            .buttonStyle(.bordered)
+        }
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 12)
+    } else {
+      activeComposerInset
+    }
+  }
+
+  private var activeComposerInset: some View {
     composerStack
     .padding(.horizontal, compactComposer ? 12 : 16)
     // CTO thread only (no-op elsewhere): keeps "Waiting on you" fresh.
@@ -5192,6 +5304,20 @@ struct WorkChatSessionView: View, Equatable {
       Button(action: wakeForPayerChange) {
         Text("Wake computer").frame(minHeight: 44).contentShape(Rectangle())
       }
+    }
+    if reason != .subscription, let useGrok = actions.onUseGrokSignIn {
+      Button {
+        guard !modelUpdateInFlight else { return }
+        modelUpdateInFlight = true
+        Task { @MainActor in
+          defer { modelUpdateInFlight = false }
+          await useGrok()
+        }
+      } label: {
+        Text("Use Grok Build sign-in").frame(minHeight: 44).contentShape(Rectangle())
+      }
+      .disabled(modelUpdateInFlight)
+      .accessibilityIdentifier("Work.Chat.Billing.UseGrokSignIn")
     }
     if reason != .subscription, let review = actions.onReviewCloudKey {
       Button(action: review) {
@@ -5824,10 +5950,22 @@ struct WorkChatSessionView: View, Equatable {
               selectionFailure: pickFailure,
               retryLabel: retryPick.map { pick in
                 [pick.model.payer?.label, pick.model.displayName].compactMap { $0 }.joined(separator: " · ")
+              } ?? retryGrokBillingPick.map { pick in
+                let billing = pick.connection.id == "account:grok" ? "Grok Build" : "xAI API key"
+                let modelName = workKnownModelDisplayName(pick.modelId) ?? workPrettyModelNameFromId(pick.modelId) ?? pick.modelId
+                return "\(billing) · \(modelName)"
               },
               retrySelection: retryPick.map { pick in
                 { applyPick(pick, payers: payers) }
+              } ?? retryGrokBillingPick.map { pick in
+                { applyGrokBillingPick(pick, payers: payers) }
               },
+              onSelectGrokBilling: (!chatSummaryContext.isSideChat && !isRetiredCursorChat && openChatPayersSync != nil)
+                ? { connection, modelId, effort in
+                  let pick = GrokBillingPick(scope: pickerScope, modelId: modelId, connection: connection, effort: effort)
+                  applyGrokBillingPick(pick, payers: payers)
+                }
+                : nil,
               onSelect: { option, effort, provider, fast in
                 let tiers = pickedCopilotTiers
                 pickedCopilotTiers = nil
@@ -6618,15 +6756,11 @@ private struct WorkChatComposerDraftInput: View {
     workChatActiveSendCapability(
       provider: chatSummary.provider,
       liveRedirectOnly: liveRedirectOnlySends,
-      runsInCloud: workChatCursorSessionRunsInCloud(
-        provider: chatSummary.provider,
-        cursorRuntime: chatSummary.cursorRuntime,
-        cursorCloudAgentId: chatSummary.cursorCloudAgentId
-      ),
+      runsInCloud: false,
       hostSupportsOpenCodeSteer: sync.hostSupportsOpenCodeSteer,
       hostHasProviderProfiles: hostHasProviderProfiles
     )
-    // A draft the live turn cannot carry (Cursor with attachments) is not
+    // A draft the live turn cannot carry is not
     // offered "Send during turn"; the default falls to "Send after turn".
     .withholdingInline(forAttachmentTypes: inputAttachmentTypes)
   }
@@ -6653,7 +6787,7 @@ private struct WorkChatComposerDraftInput: View {
   /// A single mode is not a choice: queue-only providers get the plain send
   /// button, matching the desktop composer.
   private var activeSendModePickerVisible: Bool {
-    // A CTO Cursor draft with attachments is left with interrupt alone. It
+    // A CTO draft with attachments can be left with interrupt alone. It
     // still needs the split button: the plain button stages, which the CTO
     // turns into the inline send its attachments cannot take.
     activeSendModesAvailable

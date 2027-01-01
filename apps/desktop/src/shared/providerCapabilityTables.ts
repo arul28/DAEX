@@ -29,11 +29,6 @@ import { isSupported, none, providerRow, type ProviderId, type Support } from ".
 export const PROVIDER_USAGE_LIMIT_RESUME: Readonly<Record<ProviderId, Support>> = {
   claude: { level: "native", via: "the rate-limit event's `resetsAt` (Claude's plan quota)" },
   codex: { level: "native", via: "`account/rateLimits` `resetsAt`" },
-  cursor: {
-    level: "partial",
-    via: "a 429's `retryAfterMs` or `rateLimit.reset` (@cursor/sdk 1.5.2 `RateLimitError`, `cursorSdkRateLimitResetAtMs`)",
-    gap: "A plan usage limit names no reset, so it waits for the person. Not yet checked against a live limit.",
-  },
   droid: none("Droid reports no reset time for a usage limit."),
   opencode: {
     level: "partial",
@@ -70,7 +65,6 @@ const NO_CONFIG_PERMISSION_MODE = none(
 export const PROVIDER_CONFIG_FILE_PERMISSIONS: Readonly<Record<ProviderId, Support>> = {
   claude: NO_CONFIG_PERMISSION_MODE,
   codex: { level: "native", via: "no `--ask-for-approval` or `--sandbox` flags, so `config.toml` decides" },
-  cursor: NO_CONFIG_PERMISSION_MODE,
   droid: none("Droid has no \"use my config\" mode; its launch takes an autonomy level."),
   opencode: { level: "native", via: "no inline permission config, so `opencode.json` and the global config decide" },
   pi: NO_CONFIG_PERMISSION_MODE,
@@ -103,7 +97,6 @@ export const PROVIDER_AUTO_PERMISSION: Readonly<Record<ProviderId, Support>> = {
     level: "native",
     via: "`approvalsReviewer: \"auto_review\"` with `on-request` and the workspace-write sandbox",
   },
-  cursor: { level: "native", via: "Agent mode, which always runs Cursor's Auto-review (`local.autoReview`)" },
   droid: none("Droid has no Auto mode of its own; it has the levels Auto low, medium and high."),
   opencode: none("OpenCode has no reviewer: its `--auto` approves every request its rules do not deny."),
   pi: none("Pi has no reviewer."),
@@ -158,7 +151,6 @@ const NO_SHELL_PROMPT = none(
 export const PROVIDER_SHELL_PASSWORD_PROMPTS: Readonly<Record<ProviderId, Support>> = {
   claude: none("Claude Code turns off git's terminal prompts and askpass, so a command that needs a password fails."),
   codex: NO_SHELL_PROMPT,
-  cursor: NO_SHELL_PROMPT,
   droid: NO_SHELL_PROMPT,
   opencode: NO_SHELL_PROMPT,
   pi: NO_SHELL_PROMPT,
@@ -193,7 +185,6 @@ export const PROVIDER_RATE_LIMIT_RECOVERY: Readonly<Record<ProviderId, Support>>
   // 0.172 lifts a limit with a reset credit (`account/rateLimitResetCredit/consume`,
   // offered on DAEX's usage surface), not by switching model.
   codex: none("Codex can wait for the reset or use an available reset credit. DAEX keeps the chat on its account."),
-  cursor: NO_RATE_LIMIT_RECOVERY,
   droid: NO_RATE_LIMIT_RECOVERY,
   opencode: NO_RATE_LIMIT_RECOVERY,
   pi: NO_RATE_LIMIT_RECOVERY,
@@ -222,7 +213,6 @@ const NO_AUTO_TIERS = none("Has no Auto routing with quality tiers.");
 export const PROVIDER_AUTO_TIERS: Readonly<Record<ProviderId, Support>> = {
   claude: NO_AUTO_TIERS,
   codex: NO_AUTO_TIERS,
-  cursor: none("Cursor's Auto model has no tiers DAEX can pick."),
   droid: NO_AUTO_TIERS,
   opencode: NO_AUTO_TIERS,
   pi: NO_AUTO_TIERS,
@@ -255,7 +245,6 @@ export const PROVIDER_APPROVAL_REVIEWER: Readonly<Record<ProviderId, Support>> =
     via: "Codex's auto-review (`item/autoApprovalReview/*`): the verdict, risk level and reason on the chat's review row, and \"Approve anyway\" on a blocked action through `thread/approveGuardianDeniedAction`",
     gap: "On in DAEX's Auto mode, or where the person sets `approvals_reviewer = \"auto_review\"` in their Codex config. \"Approve anyway\" covers commands, file edits and MCP tool calls, not stdin, network or permission reviews. Codex marks these messages unstable. Not yet checked live.",
   },
-  cursor: NO_APPROVAL_REVIEWER,
   droid: NO_APPROVAL_REVIEWER,
   opencode: NO_APPROVAL_REVIEWER,
   pi: NO_APPROVAL_REVIEWER,
@@ -311,10 +300,6 @@ export const PROVIDER_MEDIA: Readonly<Record<ProviderId, ProviderMediaProfile>> 
   codex: {
     generated: { level: "native", via: "the app-server `imageGeneration` item (image only)" },
     mcpApps: { level: "native", via: "app-server `mcpServer/resource/read` and `mcpServer/tool/call`" },
-  },
-  cursor: {
-    generated: { level: "native", via: "Cursor's `generate_image` tool (image only)" },
-    mcpApps: NO_MCP_APPS,
   },
   droid: {
     generated: { level: "native", via: "image blocks in Droid's assistant messages (image only)" },

@@ -345,7 +345,7 @@ struct CloudSignInStepDetail: View {
       Button("Cancel", role: .cancel) {}
       Button("Switch and send") { switchModel(choice) }
     } message: { choice in
-      Text("This sends your waiting message to \(choice.label) using your saved \(choice.provider == "codex" ? "OpenAI" : choice.provider == "antigravity" ? "Gemini" : "Anthropic") API key. API usage is billed separately.")
+      Text("This sends your waiting message to \(choice.label) using your saved \(choice.provider == "codex" ? "OpenAI" : choice.provider == "antigravity" ? "Gemini" : choice.provider == "grok" ? "xAI" : "Anthropic") API key. API usage is billed separately.")
     }
     .task(id: [launchId, signIn.provider]) {
       guard launchId != nil else { return }

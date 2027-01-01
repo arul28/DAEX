@@ -46,11 +46,6 @@ export function harnessAvailability(
       ? { available: true, reason: "" }
       : { available: false, reason: "Codex is not downloaded for this machine or not signed in." };
   }
-  if (harness === "cursor") {
-    return providers?.cursor
-      ? { available: true, reason: "" }
-      : { available: false, reason: "Cursor is not downloaded for this machine or not signed in." };
-  }
   if (harness === "droid") {
     return providers?.droid
       ? { available: true, reason: "" }

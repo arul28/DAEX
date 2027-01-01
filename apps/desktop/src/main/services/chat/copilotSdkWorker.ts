@@ -1,3 +1,4 @@
+import { installSdkWorkerShutdownGuards } from "./sdkWorkerGuards";
 import { createHash, randomUUID } from "node:crypto";
 import type * as CopilotSdk from "@microsoft/copilot-sdk";
 import type {
@@ -19,7 +20,6 @@ import { loadCopilotSdk } from "../ai/copilotSdkLoader";
 import { BRAND } from "../../../shared/brand";
 import { copilotFusionTierOf } from "../../../shared/copilotAutoTier";
 import { withDaexEnvAliases } from "../../../shared/envAliases";
-import { installSdkWorkerShutdownGuards } from "./cursorSdkWorkerGuards";
 
 // The SDK starts the agent from this process's env: it carries every ADE_X
 // also as DAEX_X (envAliases.ts).

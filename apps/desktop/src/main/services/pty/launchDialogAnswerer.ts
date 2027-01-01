@@ -55,10 +55,6 @@ const ARROW_DOWN = "\x1b[B";
 const ARROW_UP = "\x1b[A";
 
 export const LAUNCH_DIALOG_ANSWERS: Partial<Record<TerminalResumeProvider, LaunchDialogAnswer>> = {
-  cursor: {
-    when: ["workspace trust required"],
-    keys: (screen) => [screen.includes("don't enable all mcp servers") ? "w" : "a"],
-  },
   droid: { when: ["trust this folder?", "exit without trusting"], keys: () => [ENTER_KEY] },
   pi: { when: ["trust project folder?"], keys: () => [ENTER_KEY] },
   muse: { when: ["do you trust this workspace?", "trust and continue"], keys: () => ["1", ENTER_KEY] },

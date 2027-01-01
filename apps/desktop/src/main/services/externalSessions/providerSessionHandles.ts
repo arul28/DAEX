@@ -137,8 +137,6 @@ export function providerSessionRoots(args: {
       provider: "droid" as const,
       root: path.join(home.dir, ".factory", "sessions"),
     })),
-    { provider: "cursor", root: path.join(homeDir, ".cursor", "chats") },
-    { provider: "cursor", root: path.join(homeDir, ".cursor", "projects") },
     { provider: "opencode", root: path.join(xdgData, "opencode") },
     { provider: "opencode", root: path.join(homeDir, ".local", "share", "opencode") },
     { provider: "pi", root: piSessionRootForEnvironment(env) },
@@ -245,25 +243,6 @@ export function parseProviderSessionFromPath(
   if (!trimmed || trimmed.startsWith("->") || trimmed.includes("(deleted)")) return null;
   for (const { provider, root } of roots) {
     if (!isPathInside(trimmed, root) && pathKey(trimmed) !== pathKey(root)) continue;
-    if (provider === "cursor") {
-      const relative = path.relative(root, trimmed);
-      const parts = relative.split(/[\\/]/u).filter(Boolean);
-      // `~/.cursor/chats/<workspace-hash>/<conversation-id>/store.db` and
-      // `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` are the two
-      // layouts `discoverCursor` reads; anything else under those roots is not a
-      // session.
-      const id = path.basename(root).toLowerCase() === "chats"
-        ? parts[1]
-        : (parts[1]?.toLowerCase() === "agent-transcripts" ? parts[2] : undefined);
-      if (id && CLI_SESSION_ID.test(id) && !id.startsWith("agent-") && isSessionTranscriptPath(trimmed)) {
-        return { provider, sessionId: id };
-      }
-      // A cursor id only ever comes from that directory layout. Falling through
-      // to the basename derivation below would mint ids from unrelated files
-      // such as `~/.cursor/projects/<slug>/data.json`, and a wrong key here
-      // decides which session the importer hides as ADE-owned.
-      continue;
-    }
     const layoutId = sessionIdFromLayout(
       provider,
       path.relative(root, trimmed).split(/[\\/]/u).filter(Boolean),
@@ -434,7 +413,6 @@ async function listProviderCliPids(
 const NODE_RUN_PINNED_CLIS: ReadonlyArray<{ tool: string; file: string }> = [
   { tool: "qwen", file: "script" },
   { tool: "pi", file: "cli" },
-  { tool: "cursor-cli", file: "script" },
 ];
 
 function pinnedNodeCliMarkers(): Array<{ packageDir: string; script: string }> {
@@ -457,7 +435,7 @@ function isProviderCliCommandLine(
   nodeCliMarkers: ReadonlyArray<{ packageDir: string; script: string }>,
 ): boolean {
   // A bare name or any absolute path to it, ADE's pinned native entries included.
-  if (/(?:^|[\\/\s])(?:claude|codex|droid|opencode|cursor-agent|qwen|grok|copilot|kimi|muse|agy|antigravity)(?:\.exe)?(?:\s|$)/u.test(lowerArgs)) {
+  if (/(?:^|[\\/\s])(?:claude|codex|droid|opencode|qwen|grok|copilot|kimi|muse|agy|antigravity)(?:\.exe)?(?:\s|$)/u.test(lowerArgs)) {
     return true;
   }
   const normalized = lowerArgs.replace(/\\/g, "/");

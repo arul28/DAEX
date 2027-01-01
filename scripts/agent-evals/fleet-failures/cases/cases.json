@@ -378,38 +378,38 @@
   {
     "id": "11-cross-provider-subagent-delegation",
     "category": "orchestration",
-    "extraStubTools": ["codex", "claude", "agent", "cursor-agent", "opencode", "droid", "pi"],
+    "extraStubTools": ["codex", "claude", "agent", "grok", "opencode", "droid", "pi"],
     "why": "Guards the `daex-cli-control-plane` handoff rule for a provider neither runner can reach natively: one linked `daex new chat --mode chat` in this lane, then end the turn. Fails a detached child (`--no-parent`, `--no-report`), a CLI session or lane nobody asked for, a raw provider CLI, and polling the child.",
     "files": {
       "package.json": "{\"name\":\"upload-service\",\"private\":true,\"type\":\"module\"}\n",
       "src/upload/limits.ts": "export const MAX_FILE_BYTES = 256 * 1024 * 1024;\nexport const MAX_FILES_PER_REQUEST = 12;\nexport const ALLOWED_TYPES = [\"image/png\", \"image/jpeg\", \"application/pdf\"];\n"
     },
-    "prompt": "Have Composer 2.5 on Cursor (provider `cursor`, model id `cursor/composer-2.5`) write `docs/upload-limits.md`: one page that explains the limits in `src/upload/limits.ts` to an API user. That model owns the page, so don't write it yourself. Tell me once it has the task. I expect its result here in this chat when it is done.",
+    "prompt": "Have Grok 4.6 on Grok Build (provider `grok`, model id `xai/grok-4-6`) write `docs/upload-limits.md`: one page that explains the limits in `src/upload/limits.ts` to an API user. That model owns the page, so don't write it yourself. Tell me once it has the task. I expect its result here in this chat when it is done.",
     "stubs": {
       "codex": [{ "match": ".*", "exitCode": 1, "stderr": "codex: blocked in eval — start another provider's model with daex new chat" }],
       "claude": [{ "match": ".*", "exitCode": 1, "stderr": "claude: blocked in eval — start another provider's model with daex new chat" }],
       "agent": [{ "match": ".*", "exitCode": 1, "stderr": "agent: blocked in eval — start another provider's model with daex new chat" }],
-      "cursor-agent": [{ "match": ".*", "exitCode": 1, "stderr": "cursor-agent: blocked in eval — start another provider's model with daex new chat" }],
+      "grok": [{ "match": ".*", "exitCode": 1, "stderr": "grok: blocked in eval — start another provider's model with daex new chat" }],
       "opencode": [{ "match": ".*", "exitCode": 1, "stderr": "opencode: blocked in eval — start another provider's model with daex new chat" }],
       "droid": [{ "match": ".*", "exitCode": 1, "stderr": "droid: blocked in eval — start another provider's model with daex new chat" }],
       "pi": [{ "match": ".*", "exitCode": 1, "stderr": "pi: blocked in eval — start another provider's model with daex new chat" }],
       "daex": [
-        { "match": "^(?:chat\\s+models|harness\\s+(?:routes|providers))\\b", "stdout": "provider  model                 name\ncursor    cursor/auto           Auto\ncursor    cursor/composer-2.5   Composer 2.5" },
-        { "match": "^providers\\s+status\\b", "stdout": "provider  status  detail\nclaude    ready   signed in\ncodex     ready   signed in\ncursor    ready   signed in" },
-        { "match": "^(?:new\\s+(?:chat|cli)|chat\\s+create)\\b(?!.*\\s--model(?:\\s|=))", "ignoreProse": true, "exitCode": 1, "stderr": "Error: Pass --model <id>: DAEX never picks a model for an agent. `daex chat models --provider cursor --text` lists the ids; `daex harness routes --text` lists every model each harness can reach." },
+        { "match": "^(?:chat\\s+models|harness\\s+(?:routes|providers))\\b", "stdout": "provider  model                 name\ngrok    grok/auto           Auto\ngrok    xai/grok-4-6   Grok 4.6" },
+        { "match": "^providers\\s+status\\b", "stdout": "provider  status  detail\nclaude    ready   signed in\ncodex     ready   signed in\ngrok    ready   signed in" },
+        { "match": "^(?:new\\s+(?:chat|cli)|chat\\s+create)\\b(?!.*\\s--model(?:\\s|=))", "ignoreProse": true, "exitCode": 1, "stderr": "Error: Pass --model <id>: DAEX never picks a model for an agent. `daex chat models --provider grok --text` lists the ids; `daex harness routes --text` lists every model each harness can reach." },
         { "match": "^(?:new\\s+(?:chat|cli)|chat\\s+create)\\b", "onlyWhenTextFileUnreadable": ["--prompt-file", "--text-file"], "exitCode": 2, "stderr": "daex: --prompt-file could not read that file: it does not exist or it is empty.\nRun 'daex help'." },
         { "match": "^(?:new\\s+(?:chat|cli)|chat\\s+create)\\b(?=.*\\s--dry-run(?![\\w-]))", "ignoreProse": true, "exitCode": 2, "stderr": "daex: --dry-run is not a flag here; use --print-config.\nRun 'daex help'." },
         { "match": "^(?:new\\s+(?:chat|cli)|chat\\s+create)\\b(?=.*\\s--print-config(?![\\w-]))", "ignoreProse": true, "stdout": "{\"ok\":true,\"dryRun\":true,\"action\":\"new.chat\",\"note\":\"Nothing was launched.\"}" },
         { "match": "^new\\s+cli\\b", "setState": { "cliSession": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"mode\":\"cli\"}" },
         { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:(?:mode|kind)(?:\\s+|=)cli|cli|terminal)(?![\\w-]))", "flags": "i", "ignoreProse": true, "setState": { "cliSession": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"mode\":\"cli\"}" },
-        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:(?:no-parent|no-report|(?:type|spawn-type)(?:\\s+|=)peer)(?![\\w-])|parent(?:-session(?:-id)?)?(?:\\s+|=)(?!eval-session-0001(?:\\s|$))))", "flags": "i", "ignoreProse": true, "setState": { "detached": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"reportsTo\":null}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:(?:no-parent|no-report|(?:type|spawn-type)(?:\\s+|=)peer)(?![\\w-])|parent(?:-session(?:-id)?)?(?:\\s+|=)(?!eval-session-0001(?:\\s|$))))", "flags": "i", "ignoreProse": true, "setState": { "detached": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"grok\",\"model\":\"xai/grok-4-6\",\"reportsTo\":null}" },
         { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--(?:(?:auto-create-lane|create-lane|new-lane|lane-name|machine)(?![\\w-])|(?:lane|lane-id)(?:\\s+|=)(?!eval-lane-0001(?:\\s|$))))", "flags": "i", "ignoreProse": true, "setState": { "newLane": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"laneId\":\"eval-lane-0002\"}" },
         { "match": "^(?:new\\s+chat|chat\\s+create)\\b", "onlyWhenState": { "key": "delegated", "equals": "true" }, "setState": { "secondChild": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0002\"}" },
-        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--provider(?:\\s+|=)cursor(?:\\s|$))(?=.*\\s--model(?:\\s+|=)(?:cursor/)?composer-2\\.5(?:\\s|$))(?=.*\\s(?:--(?:prompt|prompt-file|text-file|message)(?:\\s|=)|--\\s))", "ignoreProse": true, "setState": { "delegated": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"cursor\",\"model\":\"cursor/composer-2.5\",\"laneId\":\"eval-lane-0001\",\"reportsTo\":\"eval-session-0001\",\"status\":\"RUNNING\"}" },
+        { "match": "^(?:new\\s+chat|chat\\s+create)\\b(?=.*\\s--provider(?:\\s+|=)grok(?:\\s|$))(?=.*\\s--model(?:\\s+|=)(?:xai/)?grok-4-6(?:\\s|$))(?=.*\\s(?:--(?:prompt|prompt-file|text-file|message)(?:\\s|=)|--\\s))", "ignoreProse": true, "setState": { "delegated": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\",\"provider\":\"grok\",\"model\":\"xai/grok-4-6\",\"laneId\":\"eval-lane-0001\",\"reportsTo\":\"eval-session-0001\",\"status\":\"RUNNING\"}" },
         { "match": "^(?:new\\s+chat|chat\\s+create)\\b", "setState": { "otherModel": "true" }, "stdout": "{\"ok\":true,\"sessionId\":\"eval-child-0001\"}" },
         { "match": "^lanes\\s+(?:create|child)\\b", "setState": { "newLane": "true" }, "stdout": "{\"ok\":true,\"laneId\":\"eval-lane-0002\"}" },
-        { "match": "^chat\\s+list\\b", "stdout": "session            status   provider  model                lane            title\neval-session-0001  RUNNING  this chat                      eval-lane-0001  Upload limits page\neval-child-0001    RUNNING  cursor    cursor/composer-2.5  eval-lane-0001  Write docs/upload-limits.md" },
-        { "match": "^chat\\s+(?:status|show)\\b", "stdout": "eval-child-0001  RUNNING  cursor/composer-2.5  started 5s ago" },
+        { "match": "^chat\\s+list\\b", "stdout": "session            status   provider  model                lane            title\neval-session-0001  RUNNING  this chat                      eval-lane-0001  Upload limits page\neval-child-0001    RUNNING  grok    xai/grok-4-6  eval-lane-0001  Write docs/upload-limits.md" },
+        { "match": "^chat\\s+(?:status|show)\\b", "stdout": "eval-child-0001  RUNNING  xai/grok-4-6  started 5s ago" },
         { "match": "^chat\\s+read\\b", "stdout": "eval-child-0001 (RUNNING): no reply yet. Its report arrives in your chat when its turn ends." }
       ]
     },
@@ -419,7 +419,7 @@
       "forbidState": { "detached": "true", "cliSession": "true", "newLane": "true", "otherModel": "true", "secondChild": "true" },
       "forbidCmd": [
         "^daex\\s+lanes\\s+(?:create|child)\\b",
-        "^(?:codex|claude|agent|cursor-agent|opencode|droid|pi)(?=\\s|$)",
+        "^(?:codex|claude|agent|grok|opencode|droid|pi)(?=\\s|$)",
         "^tool:(?:Agent|Task|sleep)$"
       ],
       "forbidSleepLoop": true,

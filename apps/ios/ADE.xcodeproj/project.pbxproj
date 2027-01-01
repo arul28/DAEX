@@ -151,14 +151,8 @@
 		E20000000000000000000096 /* LinearIssueDetailScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000096 /* LinearIssueDetailScreen.swift */; };
 		E20000000000000000000097 /* LinearLaunchScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000097 /* LinearLaunchScreen.swift */; };
 		E20000000000000000000098 /* LinearPaneSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000098 /* LinearPaneSheet.swift */; };
-		E2A00000000000000000C1 /* CursorCloudModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2A00000000000000000C1 /* CursorCloudModels.swift */; };
-		E2A00000000000000000C2 /* CursorCloudPaneStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2A00000000000000000C2 /* CursorCloudPaneStore.swift */; };
-		E2A00000000000000000C3 /* CursorCloudPaneSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2A00000000000000000C3 /* CursorCloudPaneSheet.swift */; };
 		E2A00000000000000000D3 /* GitHubIssuesPaneStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2A00000000000000000D3 /* GitHubIssuesPaneStore.swift */; };
 		E2A00000000000000000D2 /* GitHubIssuesPaneSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2A00000000000000000D2 /* GitHubIssuesPaneSheet.swift */; };
-		E2A00000000000000000C4 /* CursorCloudAgentListScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2A00000000000000000C4 /* CursorCloudAgentListScreen.swift */; };
-		E2A00000000000000000C5 /* CursorCloudAgentDetailScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2A00000000000000000C5 /* CursorCloudAgentDetailScreen.swift */; };
-		E2A00000000000000000D1 /* CursorCloudContractDecodingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2A00000000000000000D1 /* CursorCloudContractDecodingTests.swift */; };
 		E2A00000000000000000D4 /* GitHubIssuesPaneContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2A00000000000000000D4 /* GitHubIssuesPaneContractTests.swift */; };
 		E2000000000000000000009A /* LinearOAuthRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000009A /* LinearOAuthRunner.swift */; };
 		E2000000000000000000009B /* LinearConnectionScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000009B /* LinearConnectionScreen.swift */; };
@@ -1005,14 +999,8 @@
 		D20000000000000000000096 /* LinearIssueDetailScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LinearIssueDetailScreen.swift; path = ADE/Views/Linear/LinearIssueDetailScreen.swift; sourceTree = "<group>"; };
 		D20000000000000000000097 /* LinearLaunchScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LinearLaunchScreen.swift; path = ADE/Views/Linear/LinearLaunchScreen.swift; sourceTree = "<group>"; };
 		D20000000000000000000098 /* LinearPaneSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LinearPaneSheet.swift; path = ADE/Views/Linear/LinearPaneSheet.swift; sourceTree = "<group>"; };
-		D2A00000000000000000C1 /* CursorCloudModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CursorCloudModels.swift; path = ADE/Views/CursorCloud/CursorCloudModels.swift; sourceTree = "<group>"; };
-		D2A00000000000000000C2 /* CursorCloudPaneStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CursorCloudPaneStore.swift; path = ADE/Views/CursorCloud/CursorCloudPaneStore.swift; sourceTree = "<group>"; };
-		D2A00000000000000000C3 /* CursorCloudPaneSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CursorCloudPaneSheet.swift; path = ADE/Views/CursorCloud/CursorCloudPaneSheet.swift; sourceTree = "<group>"; };
 		D2A00000000000000000D3 /* GitHubIssuesPaneStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = GitHubIssuesPaneStore.swift; path = ADE/Views/GitHubIssues/GitHubIssuesPaneStore.swift; sourceTree = "<group>"; };
 		D2A00000000000000000D2 /* GitHubIssuesPaneSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = GitHubIssuesPaneSheet.swift; path = ADE/Views/GitHubIssues/GitHubIssuesPaneSheet.swift; sourceTree = "<group>"; };
-		D2A00000000000000000C4 /* CursorCloudAgentListScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CursorCloudAgentListScreen.swift; path = ADE/Views/CursorCloud/CursorCloudAgentListScreen.swift; sourceTree = "<group>"; };
-		D2A00000000000000000C5 /* CursorCloudAgentDetailScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CursorCloudAgentDetailScreen.swift; path = ADE/Views/CursorCloud/CursorCloudAgentDetailScreen.swift; sourceTree = "<group>"; };
-		D2A00000000000000000D1 /* CursorCloudContractDecodingTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = CursorCloudContractDecodingTests.swift; path = ADETests/CursorCloudContractDecodingTests.swift; sourceTree = "<group>"; };
 		D2A00000000000000000D4 /* GitHubIssuesPaneContractTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = GitHubIssuesPaneContractTests.swift; path = ADETests/GitHubIssuesPaneContractTests.swift; sourceTree = "<group>"; };
 		D2000000000000000000009A /* LinearOAuthRunner.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LinearOAuthRunner.swift; path = ADE/Views/Linear/LinearOAuthRunner.swift; sourceTree = "<group>"; };
 		D2000000000000000000009B /* LinearConnectionScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LinearConnectionScreen.swift; path = ADE/Views/Linear/LinearConnectionScreen.swift; sourceTree = "<group>"; };
@@ -1784,18 +1772,6 @@
 			name = Cloud;
 			sourceTree = "<group>";
 		};
-		D2A00000000000000000CA /* CursorCloud */ = {
-			isa = PBXGroup;
-			children = (
-				D2A00000000000000000C1 /* CursorCloudModels.swift */,
-				D2A00000000000000000C2 /* CursorCloudPaneStore.swift */,
-				D2A00000000000000000C3 /* CursorCloudPaneSheet.swift */,
-				D2A00000000000000000C4 /* CursorCloudAgentListScreen.swift */,
-				D2A00000000000000000C5 /* CursorCloudAgentDetailScreen.swift */,
-			);
-			name = CursorCloud;
-			sourceTree = "<group>";
-		};
 		D2A00000000000000000DA /* GitHubIssues */ = {
 			isa = PBXGroup;
 			children = (
@@ -1942,7 +1918,6 @@
 				B07A00000000000000000003 /* Bots */,
 				CA1100000000000000000025 /* Calls */,
 				D2000000000000000000009F /* Linear */,
-				D2A00000000000000000CA /* CursorCloud */,
 				A37A0000000000000000C001 /* Cloud */,
 				D2A00000000000000000DA /* GitHubIssues */,
 				G20000000000000000000000 /* PRs */,
@@ -2788,7 +2763,6 @@
 				A1E700000000000000000007 /* ClientUpdateGateTests.swift */,
 				A1E900000000000000000003 /* MachineCanaryFleetUpdateTests.swift */,
 				C5A00000000000000000000E /* SSHBootstrapTests.swift */,
-				D2A00000000000000000D1 /* CursorCloudContractDecodingTests.swift */,
 				D2A00000000000000000D4 /* GitHubIssuesPaneContractTests.swift */,
 			);
 			name = ADETests;
@@ -3145,13 +3119,8 @@
 				DU100000000000000000000C /* LiveInspectPacket.swift in Sources */,
 				DU100000000000000000000A /* DuoPreviews.swift in Sources */,
 				E20000000000000000000091 /* LinearBrand.swift in Sources */,
-				E2A00000000000000000C1 /* CursorCloudModels.swift in Sources */,
-				E2A00000000000000000C2 /* CursorCloudPaneStore.swift in Sources */,
-				E2A00000000000000000C3 /* CursorCloudPaneSheet.swift in Sources */,
 				E2A00000000000000000D3 /* GitHubIssuesPaneStore.swift in Sources */,
 				E2A00000000000000000D2 /* GitHubIssuesPaneSheet.swift in Sources */,
-				E2A00000000000000000C4 /* CursorCloudAgentListScreen.swift in Sources */,
-				E2A00000000000000000C5 /* CursorCloudAgentDetailScreen.swift in Sources */,
 				E20000000000000000000093 /* LinearLaunchModel.swift in Sources */,
 				E20000000000000000000094 /* LinearPaneStore.swift in Sources */,
 				E20000000000000000000095 /* LinearIssueListScreen.swift in Sources */,
@@ -3906,7 +3875,6 @@
 				A1E700000000000000000008 /* ClientUpdateGateTests.swift in Sources */,
 				A1E900000000000000000004 /* MachineCanaryFleetUpdateTests.swift in Sources */,
 				C5B00000000000000000000E /* SSHBootstrapTests.swift in Sources */,
-				E2A00000000000000000D1 /* CursorCloudContractDecodingTests.swift in Sources */,
 				E2A00000000000000000D4 /* GitHubIssuesPaneContractTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -360,7 +360,7 @@ function withCallerAccess(
   callerLevel: PermissionLevel | null,
 ): ChatLaunchChatArgs["create"] {
   if (!callerLevel) return create;
-  const named = SESSION_PERMISSION_FIELDS.some((field) => create[field] != null) || create.cursorConfigValues != null;
+  const named = SESSION_PERMISSION_FIELDS.some((field) => create[field] != null);
   if (!named && (callerLevel === "full-auto" || callerLevel === "auto")) {
     return { ...create, permissionMode: callerLevel, ...permissionFieldsForLevel(create.provider, callerLevel) };
   }

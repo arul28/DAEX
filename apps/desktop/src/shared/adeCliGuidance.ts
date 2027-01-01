@@ -84,14 +84,7 @@ export function adeAdvertisedAgentSkillNames(options?: { codeHostKind?: CodeHost
  * list when the user settles them or when their PR merges. Keep this guidance
  * pointed at note/ask; do not re-add settle instructions.
  */
-// NOTE: the Work-board status rule deliberately does NOT live here. This
-// constant is emitted whole inside the Cursor SDK prompt's hard 3 KB budget,
-// which truncates from the END, so every byte added here comes out of the
-// subagent routing contract and the project rules below it. The details (the
-// 72-character cut (MAX_STATUS_NOTE_CHARACTERS), how a question clears, a
-// subagent's report, settling, the other rename commands) live in the "Board
-// and status" section of the ade-cli-control-plane skill. The 2026-11-16
-// discovery bench found agents still find note, ask and rename from this line.
+// Keep shared guidance short. The CLI control-plane skill covers Work board status in detail.
 export const ADE_SESSION_STATUS_PROTOCOL_GUIDANCE = `Work row: \`daex chat note "<${STATUS_NOTE_GUIDELINE_WORDS} words>"\` sets your status, also when done. Need the person? Use your question tool (a card) if you have one; else say it in your reply and run \`daex chat ask "<what>"\` (flags Needs you, no card). Rename: \`daex chat update --title\`.`;
 
 /**
@@ -438,7 +431,7 @@ export function buildAdeBootstrapGuidance(
       ? []
       : ["`mcp__computer_use` drives the user's real screen: use it only on request, after `daex-computer-use`; never substitute `@oai/sky` via `node_repl`."]),
     ...(options.terminal ? [] : [
-      "If a requested MCP tool is missing, check `daex mcp servers --text` and `daex actions run mcp_registry.chatStatus --arg chatSessionId=\"$DAEX_CHAT_SESSION_ID\"` (PowerShell uses `chatSessionId=$env:DAEX_CHAT_SESSION_ID`). In Cursor Cloud, tell the person they need a new chat and omit the button. Otherwise, only for that server in missing or changed, explain and put [[refresh-chat]] alone on the last line of your reply. The button refreshes this chat without sending a message. Tools load on the next idle turn.",
+      "If a requested MCP tool is missing, check `daex mcp servers --text` and `daex actions run mcp_registry.chatStatus --arg chatSessionId=\"$DAEX_CHAT_SESSION_ID\"` (PowerShell uses `chatSessionId=$env:DAEX_CHAT_SESSION_ID`). Only when that server is missing or changed, explain and put [[refresh-chat]] alone on the last line of your reply. The button refreshes this chat without sending a message. Tools load on the next idle turn.",
     ]),
     // Without this line an agent that needed Linear asked for the API key in
     // chat, where it stays in the transcript. Each command shows a card only

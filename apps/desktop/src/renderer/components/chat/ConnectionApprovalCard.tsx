@@ -2,7 +2,7 @@
  * Shared user-only composer cards for:
  * 1. App action approvals (`CONNECTION_APPROVAL_METADATA_KEY`) — used by both
  *    Composio apps and the 7 "This Mac" native apps across normal chats, CLI
- *    sessions, and bots (all 13 providers).
+ *    sessions, and bots (all 12 providers).
  * 2. In-chat app connect requests (`COMPOSIO_CONNECT_METADATA_KEY`) — raised
  *    by `daex apps connect <slug>`.
  *

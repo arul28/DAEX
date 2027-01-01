@@ -7,6 +7,7 @@ import { getModelById, MODEL_REGISTRY } from "../../../../shared/modelRegistry";
 import {
   apiConnectionModelRows,
   buildPickerConnections,
+  connectionHarnessForFamily,
   consoleModelRows,
   initialSourceConnection,
   listedConsoleModels,
@@ -129,6 +130,13 @@ describe("picker connections", () => {
     // No list from the provider: every saved model stays.
     const unlisted = { ...connection("codex"), api: { ...row, modelsByHarness: undefined } };
     expect(apiConnectionModelRows(unlisted).map(pickerModelId)).toEqual(["a/one", "b/two"]);
+  });
+
+  it("keeps the xAI fallback inside one Grok Build provider without a second payer picker", () => {
+    const { harnesses } = build({ nativeKeys: { xai: { status: "saved", keyVersion: "k-xai", maskedTail: "wxyz" } } });
+    expect(connectionHarnessForFamily("xai")).toBeNull();
+    expect(Object.values(harnesses).flatMap((view) => view.sources.flatMap((source) =>
+      source.connections.map((connection) => connection.id)))).not.toContain("key:xai:default");
   });
 
   it("offers a saved connection only to the agents and computers it names", () => {

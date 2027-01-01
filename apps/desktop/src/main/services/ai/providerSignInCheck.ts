@@ -17,7 +17,6 @@ import { AcpProbeLimitError, probeAcpProviderAuth } from "./acpAuthProbe";
 import { checkCliSignInLive, savedCliSignInPresent, verifyProviderApiKey, type DetectedAuth } from "./authDetector";
 import { codexCustomProviderRouteConfigured } from "./codexCustomProviderRoute";
 import { antigravityStatusEmail, canProbeAntigravityLogin } from "./antigravityStatusEmail";
-import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
 import { resolvePiInstallation, withPiSignInRefusals, type PiInstallation, type PiProfileInventory } from "./piInstallation";
 import type { CopilotSdkAuthProbe } from "./providerConnectionStatus";
@@ -76,24 +75,6 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
         if (verdict.state === "signed-in") reportProviderRuntimeReady(provider);
         if (verdict.state === "signed-out") reportProviderRuntimeAuthFailure(provider, verdict.reason ?? "Not signed in.");
         return verdict;
-      }
-      case "cursor": {
-        const auth = await deps.detectAuth();
-        const keyEntry = auth.find(
-          (entry): entry is Extract<DetectedAuth, { type: "api-key" }> => entry.type === "api-key" && entry.provider === "cursor",
-        );
-        if (!keyEntry) return { state: "signed-out", reason: null };
-        const verification = await verifyProviderApiKey("cursor", keyEntry.key);
-        if (verification.ok) {
-          reportProviderRuntimeReady("cursor");
-          const snapshot = await getCursorSdkAuthSnapshot().catch(() => null);
-          return { state: "signed-in", reason: null, account: snapshot?.email ?? null };
-        }
-        if (verification.statusCode === 401 || verification.statusCode === 403) {
-          reportProviderRuntimeAuthFailure("cursor", verification.message);
-          return { state: "signed-out", reason: "Cursor turned down the saved key." };
-        }
-        return { state: "unknown", reason: verification.message || "Cursor did not answer." };
       }
       case "copilot": {
         const probe = await deps.copilotAuthStatus(await deps.detectAuth(), { limitMs: PROVIDER_SIGN_IN_CHECK_LIMIT_MS });

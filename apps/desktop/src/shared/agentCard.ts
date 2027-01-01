@@ -649,8 +649,6 @@ function takesDenyNote(request: Pick<PendingInputRequest, "source" | "questions"
     case "claude":
       return request.questions[0]?.allowsFreeform === true;
     case "copilot":
-    case "cursor":
-      return true;
     case "muse":
       return request.providerMetadata?.denyTakesFeedback === true;
     default:
@@ -749,7 +747,7 @@ export function deriveAgentCard(request: PendingInputRequest, chatProvider?: str
           : request.source === "acp"
             ? readAcpSessionGrantScope(meta) !== null
               || offersRememberedAllow(request)
-            : request.source === "droid" || request.source === "cursor"
+            : request.source === "droid"
               ? chooseProviderOption(requestProviderOptions(request).options, "accept_for_session")?.kind === "allow_always"
               : request.source === "muse"
                 ? offersRememberedAllow(request)

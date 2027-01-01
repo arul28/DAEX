@@ -93,8 +93,6 @@ describe("agentCard wire compatibility", () => {
     ["droid", ["proceed_once", "cancel"], false],
     ["droid", ["proceed_once", "proceed_always_project", "cancel"], false],
     ["droid", ["proceed_once", "proceed_always", "cancel"], true],
-    ["cursor", ["allow_once", "reject_once"], false],
-    ["cursor", ["allow_once", "allow_always", "reject_once"], true],
   ] as const)("offers a chat grant only when %s can remember it for %j", (source, values, canRemember) => {
     const request = {
       requestId: "permission", source, kind: "permissions", questions: [],
@@ -137,7 +135,7 @@ describe("agentCard wire compatibility", () => {
       })!;
       return approvalKeyboardStart(request, agentCardForRequest(request)!);
     };
-    for (const source of ["claude", "codex", "cursor", "acp"]) {
+    for (const source of ["claude", "codex", "acp"]) {
       expect(start(source, "npm test")).toBe("allow");
       expect(start(source, "rm -rf build")).toBe("card");
     }

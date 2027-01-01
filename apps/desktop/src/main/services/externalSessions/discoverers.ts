@@ -3,7 +3,6 @@ import { discoverAntigravitySessions } from "./discoverAntigravity";
 import { discoverClaudeSessions } from "./discoverClaude";
 import { discoverCodexSessions } from "./discoverCodex";
 import { discoverCopilotSessions } from "./discoverCopilot";
-import { discoverCursorSessions } from "./discoverCursor";
 import { discoverDroidSessions } from "./discoverDroid";
 import { discoverGrokSessions } from "./discoverGrok";
 import { discoverKimiSessions } from "./discoverKimi";
@@ -20,7 +19,6 @@ export const EXTERNAL_SESSION_DISCOVERERS: Record<
 > = {
   claude: discoverClaudeSessions,
   codex: discoverCodexSessions,
-  cursor: discoverCursorSessions,
   droid: discoverDroidSessions,
   opencode: discoverOpenCodeSessions,
   pi: discoverPiSessions,

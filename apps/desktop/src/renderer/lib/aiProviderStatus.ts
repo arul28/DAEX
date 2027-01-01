@@ -66,7 +66,6 @@ export function hasConfiguredAiProvider(
   if (
     hasUsableProviderConnection(providerConnections?.claude) ||
     hasUsableProviderConnection(providerConnections?.codex) ||
-    hasUsableProviderConnection(providerConnections?.cursor) ||
     hasUsableProviderConnection(providerConnections?.droid)
   ) {
     return true;
@@ -76,7 +75,6 @@ export function hasConfiguredAiProvider(
   if (
     availableProviders?.claude?.auth?.ready === true ||
     availableProviders?.codex === true ||
-    availableProviders?.cursor === true ||
     availableProviders?.droid === true
   ) {
     return true;

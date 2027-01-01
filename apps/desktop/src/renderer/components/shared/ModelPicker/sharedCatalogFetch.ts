@@ -46,7 +46,6 @@ export type SharedCatalogFetchArgs = {
   scopeKey: string;
   mode: "cached" | "refresh-stale" | "force";
   refreshProvider?: AgentChatModelCatalogRefreshProvider;
-  cursorSource?: "cli" | "sdk";
   pin?: OpenProjectBinding | null;
   /** A person pressed Refresh for `refreshProvider` (see `AgentChatModelCatalogArgs`). */
   userRefresh?: boolean;
@@ -80,7 +79,7 @@ function catalogReadHasNoProject(scopeKey: string, pin: OpenProjectBinding | nul
 export async function fetchSharedRuntimeCatalog(
   args: SharedCatalogFetchArgs,
 ): Promise<SharedCatalogFetchResult> {
-  const { scopeKey, mode, refreshProvider, cursorSource, pin } = args;
+  const { scopeKey, mode, refreshProvider, pin } = args;
   const userRefresh = args.userRefresh === true && refreshProvider != null && mode === "force";
   if (!catalogBridgeAvailable(scopeKey)) return { status: "unavailable" };
   // The account answers this pin, not a computer: there is no catalog to read.
@@ -91,7 +90,7 @@ export async function fetchSharedRuntimeCatalog(
   // A read started before the machine's last change is not joined: its
   // answer may predate the change (`rememberRuntimeCatalog` drops it).
   const invalidationGeneration = runtimeCatalogScopeInvalidationGeneration(scopeKey);
-  const requestKey = `${scopeKey}|${mode}:${refreshProvider ?? "all"}:${cursorSource ?? "all"}${userRefresh ? ":user" : ""}#${invalidationGeneration}`;
+  const requestKey = `${scopeKey}|${mode}:${refreshProvider ?? "all"}${userRefresh ? ":user" : ""}#${invalidationGeneration}`;
   const existing = getRuntimeCatalogRequest(requestKey);
   if (existing) return await existing;
 
@@ -100,7 +99,6 @@ export async function fetchSharedRuntimeCatalog(
   const fetchArgs = {
     mode,
     ...(refreshProvider ? { refreshProvider } : {}),
-    ...(cursorSource ? { cursorSource } : {}),
     ...(userRefresh ? { userRefresh: true } : {}),
   };
   const request: Promise<SharedCatalogFetchResult> = (async () => {

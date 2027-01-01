@@ -417,7 +417,7 @@ ps eww -p <pid> | tr ' ' '\n' | grep ADE_HOME   # no output = the shared ~/.ade
 A dev app or source-checkout brain runs DAEX's own pinned agent CLIs, never the
 ones on your PATH. Codex, Claude Code, OpenCode and the Copilot runtime come from
 the checkout's `node_modules` (the lockfile is the pin). The other pins (Droid,
-Grok, Qwen, Kimi, Devin, Antigravity, Pi, the Copilot and Cursor terminal CLIs,
+Grok, Qwen, Kimi, Devin, Antigravity, Pi, the Copilot terminal CLIs,
 Node, Muse) download into the shared tools root the first time a chat, probe or
 terminal needs them. A dev run does no startup download pass.
 

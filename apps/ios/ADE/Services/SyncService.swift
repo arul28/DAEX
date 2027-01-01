@@ -516,10 +516,8 @@ private let syncReadCommandPrefixes = ["get", "list", "read", "search"]
 private let syncReadCommandActions: Set<String> = [
   "lanes.refreshSnapshots",
   "prs.refresh",
-  "ai.cursorCloudFleet",
 ]
 private let syncNonReadOnlyCommandActions: Set<String> = [
-  "ai.getCursorAgentUsage",
 ]
 
 /// Whether a sync remote command only reads (safe to retry after a timeout).
@@ -6194,7 +6192,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// bound in `ContentView`). Opened from the Work top-bar Linear button and by
   /// `requestedLinearIssueNavigation` deep links.
   @Published var linearPanePresented = false
-  @Published var cursorCloudPanePresented = false
   @Published var githubIssuesPanePresented = false
   /// The provider page (Work ⋯ menu), and whether the account has the provider set up.
   @Published var cloudPanePresented = false
@@ -6216,10 +6213,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Moves with every read that starts, so a read from before a connect,
   /// switch or disconnect cannot land after the one that followed it.
   private var linearWorkspaceTeamKeysGeneration = 0
-  /// Last-known Cursor connection status for the active project. The Work
-  /// toolbar and every mobile Cursor Cloud entry point fail closed until the
-  /// host confirms that a Cursor API key/OAuth credential is available.
-  @Published private(set) var cursorCloudConnectionStatus: CursorCloudConnectionStatus?
   @Published var requestedWorkLaneNavigation: WorkLaneNavigationRequest?
   @Published var requestedWorkSessionNavigation: WorkSessionNavigationRequest? {
     didSet {
@@ -7756,7 +7749,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       requestedWorkSessionNavigation = nil
     }
     // Only the Activity drawer closes: it holds nothing the user typed. The
-    // Linear, Cursor Cloud and GitHub Issues panes can hold a draft, and a
+    // Linear and GitHub Issues panes can hold a draft, and a
     // timed-out tap must never throw that away to show a notice.
     attentionDrawerPresented = false
     showProjectHub()
@@ -7765,7 +7758,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// A pane is up over the Hub. A Hub notice waits until it closes.
   var hubIsCoveredBySheet: Bool {
-    linearPanePresented || cursorCloudPanePresented || githubIssuesPanePresented || cloudPanePresented
+    linearPanePresented || githubIssuesPanePresented || cloudPanePresented
   }
 
   /// A request for a scout's own chat (a link, an Activity row) opens the
@@ -16321,26 +16314,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
   }
 
-  var cursorCloudConnected: Bool { cursorCloudConnectionStatus?.connected == true }
-
-  func fetchCursorCloudConnectionStatus() async throws -> CursorCloudConnectionStatus {
-    try await sendDecodableCommand(action: "ai.getStatus", as: CursorCloudConnectionStatus.self)
-  }
-
-  /// Refreshes the host-owned Cursor credential probe. This is intentionally
-  /// best-effort and fail-closed, matching the Linear entry-point pattern: a
-  /// phone never guesses that a cloud credential exists from an old cache.
-  func refreshCursorCloudConnection() async {
-    guard activeProjectId != nil, isAttached else {
-      cursorCloudConnectionStatus = nil
-      return
-    }
-    do {
-      cursorCloudConnectionStatus = try await fetchCursorCloudConnectionStatus()
-    } catch {
-      cursorCloudConnectionStatus = CursorCloudConnectionStatus(providerConnections: nil)
-    }
-  }
 
   /// Linear issue ids already attached to a lane (primary issue + additional
   /// links) in the active project, read from the local synced DB. Backs the
@@ -16421,140 +16394,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
-  // MARK: - Cursor Cloud fleet (global pane)
-  //
-  // All execution is host-side: the phone renders the fleet the paired
-  // desktop's Cursor connection sees, and every action routes through the
-  // desktop like the Linear pane. No Cursor credentials live on device.
-
-  func fetchCursorCloudRepositories() async throws -> [CursorCloudRepository] {
-    try await sendDecodableCommand(action: "ai.listCursorCloudRepositories", as: [CursorCloudRepository].self)
-  }
-
-  func fetchCursorCloudLaneSecretNames(laneId: String) async throws -> [String] {
-    try await sendDecodableCommand(
-      action: "ai.getCursorCloudLaneSecretNames",
-      args: ["laneId": laneId],
-      as: [String].self
-    )
-  }
-
-  func createCursorCloudRun(
-    promptText: String,
-    repoUrl: String,
-    startingRef: String?,
-    modelId: String?,
-    serviceTier: String?,
-    laneId: String,
-    projectId: String?,
-    autoCreatePR: Bool = false,
-    secretNames: [String] = [],
-    rememberSecretNames: Bool = false,
-    idempotencyKey: String? = nil,
-    sessionId: String? = nil
-  ) async throws -> CursorCloudCreateRunResult {
-    var args: [String: Any] = [
-      "promptText": promptText,
-      "repoUrl": repoUrl,
-      "laneId": laneId,
-      "workOnCurrentBranch": false,
-      "autoCreatePR": autoCreatePR,
-      "skipReviewerRequest": true,
-    ]
-    if let idempotencyKey, !idempotencyKey.isEmpty { args["idempotencyKey"] = idempotencyKey }
-    if let startingRef, !startingRef.isEmpty { args["startingRef"] = startingRef }
-    if let modelId, !modelId.isEmpty { args["modelId"] = modelId }
-    if let serviceTier, !serviceTier.isEmpty { args["serviceTier"] = serviceTier }
-    if let sessionId, !sessionId.isEmpty { args["sessionId"] = sessionId }
-    if let projectId, !projectId.isEmpty { args["projectId"] = projectId }
-    if !secretNames.isEmpty {
-      args["secretNames"] = secretNames
-      if rememberSecretNames { args["rememberSecretNames"] = true }
-    }
-    return try await sendDecodableCommand(
-      action: "ai.createCursorCloudRun",
-      args: args,
-      as: CursorCloudCreateRunResult.self
-    )
-  }
-
-  func fetchCursorCloudFleet() async throws -> CursorCloudFleetResult {
-    try await sendDecodableCommand(action: "ai.cursorCloudFleet", as: CursorCloudFleetResult.self)
-  }
-
-  func fetchCursorCloudRuns(agentId: String) async throws -> CursorCloudRunListResult {
-    guard supportsRemoteAction("ai.listCursorCloudRuns") else {
-      throw NSError(
-        domain: "ADE",
-        code: 17,
-        userInfo: [NSLocalizedDescriptionKey: "Cursor Cloud run details are not available on this machine version."]
-      )
-    }
-    return try await sendDecodableCommand(
-      action: "ai.listCursorCloudRuns",
-      args: ["agentId": agentId, "limit": 1],
-      as: CursorCloudRunListResult.self
-    )
-  }
-
-  func resolveCursorCloudLane(agentId: String) async throws -> CursorCloudResolvedLane {
-    try await sendDecodableCommand(
-      action: "ai.cursorCloudResolveLane",
-      args: ["agentId": agentId],
-      as: CursorCloudResolvedLane.self
-    )
-  }
-
-  func pullCursorCloudAgentIntoLane(agentId: String) async throws -> CursorCloudPullResult {
-    try await sendDecodableCommand(
-      action: "ai.cursorCloudPullIntoLane",
-      args: ["agentId": agentId],
-      as: CursorCloudPullResult.self
-    )
-  }
-
-  func stopCursorCloudAgent(agentId: String) async throws -> [String: Bool] {
-    let response = try await sendCommand(
-      action: "ai.cursorCloudStopRun",
-      args: ["agentId": agentId]
-    )
-    guard let payload = response as? [String: Any] else { return ["stopped": true] }
-    if (payload["queued"] as? Bool) == true { return ["queued": true] }
-    return ["stopped": (payload["stopped"] as? Bool) ?? true]
-  }
-
-  func unarchiveCursorCloudAgent(agentId: String) async throws {
-    _ = try await sendCommand(
-      action: "ai.unarchiveCursorCloudAgent",
-      args: ["agentId": agentId]
-    )
-  }
-
-  func fetchCursorCloudArtifacts(agentId: String) async throws -> [CursorCloudArtifactSummary] {
-    try await sendDecodableCommand(
-      action: "ai.listCursorCloudArtifacts",
-      args: ["agentId": agentId],
-      as: [CursorCloudArtifactSummary].self
-    )
-  }
-
-  func openCursorCloudChat(
-    agentId: String,
-    laneId: String,
-    modelId: String? = nil,
-    serviceTier: String? = nil
-  ) async throws -> CursorCloudOpenChatResult {
-    // The host names the chat from Cursor's own agent record on hydration, so
-    // there is no name to send.
-    var args: [String: Any] = ["cloudAgentId": agentId, "laneId": laneId]
-    if let modelId, !modelId.isEmpty { args["modelId"] = modelId }
-    if let serviceTier, !serviceTier.isEmpty { args["serviceTier"] = serviceTier }
-    return try await sendDecodableCommand(
-      action: "ai.openCursorCloudChat",
-      args: args,
-      as: CursorCloudOpenChatResult.self
-    )
-  }
 
   private struct AttachLinearIssueToSessionPayload: Encodable {
     var chatSessionId: String
@@ -21762,24 +21601,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return isRemoteActionQueueable(chatActionName(projectAction, sessionId: sessionId))
   }
 
-  /// Presence-gated Cursor Cloud inbound sync. The host polls cursor.com only
-  /// while a client is looking at this chat; webhooks are not available yet.
-  func watchCursorCloudMirror(sessionId: String, watching: Bool) async {
-    let action = "ai.watchCursorCloudMirror"
-    let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmedSessionId.isEmpty,
-          canInvokeChatRemoteAction(action, sessionId: trimmedSessionId) else { return }
-    let scope = chatCommandScope(for: trimmedSessionId)
-    _ = try? await sendCommand(
-      action: action,
-      args: [
-        "sessionId": trimmedSessionId,
-        "watching": watching
-      ],
-      targetProjectId: scope.projectId,
-      targetProjectRootPath: scope.rootPath
-    )
-  }
 
   /// Returns true when the requested subscription state is backed by an
   /// envelope dispatched now or, for a full snapshot, a recently dispatched
@@ -23325,17 +23146,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
     let task = Task { @MainActor [weak self] in
       guard let self else { throw CancellationError() }
-      // Cursor/droid model lists are discovered dynamically on the host;
+      // Droid model lists are discovered dynamically on the host;
       // activate the runtime so a fresh key surfaces models on first fetch
       // instead of returning an empty passive cache (mirrors the desktop). Mobile
       // chats run cursor models through the SDK, so only that source is
       // probed synchronously — the CLI flavor revalidates in the background.
       var args: [String: Any] = ["provider": normalizedProvider]
-      if normalizedProvider == "cursor" || normalizedProvider == "droid" || normalizedProvider == "muse" {
+      if normalizedProvider == "droid" || normalizedProvider == "muse" {
         args["activateRuntime"] = true
-      }
-      if normalizedProvider == "cursor" {
-        args["cursorSource"] = "sdk"
       }
       let response = try await self.sendCommand(
         action: "chat.models",
@@ -23400,16 +23218,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   func getChatModelCatalog(
     mode: String = "refresh-stale",
     refreshProvider: String? = nil,
-    cursorSource: String? = nil,
     project: SyncCatalogProject? = nil,
     bypassCache: Bool = false
   ) async throws -> AgentChatModelCatalog {
-    let normalizedCursorSource = cursorSource?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-      .lowercased()
-    let cursorSourceKeySuffix = normalizedCursorSource.map { ":\($0)" } ?? ""
     let cacheKey = chatModelsCacheKey(
-      provider: "catalog:\(mode):\(refreshProvider ?? "")\(cursorSourceKeySuffix)",
+      provider: "catalog:\(mode):\(refreshProvider ?? "")",
       project: project
     )
     let now = Date()
@@ -23442,9 +23255,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if let refreshProvider {
         args["refreshProvider"] = refreshProvider
       }
-      if let normalizedCursorSource, !normalizedCursorSource.isEmpty {
-        args["cursorSource"] = normalizedCursorSource
-      }
       let response = try await self.sendCommand(
         action: "chat.modelCatalog",
         args: args,
@@ -23466,7 +23276,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if mode == "force" {
         let refreshProvider = refreshProvider ?? ""
         let refreshStaleKey = chatModelsCacheKey(
-          provider: "catalog:refresh-stale:\(refreshProvider)\(cursorSourceKeySuffix)",
+          provider: "catalog:refresh-stale:\(refreshProvider)",
           project: project
         )
         chatModelCatalogCache[refreshStaleKey] = ChatModelCatalogCacheEntry(catalog: catalog, fetchedAt: now)
@@ -23637,8 +23447,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String? = nil,
-    cursorConfigValues: [String: RemoteJSONValue]? = nil,
     computerUse: RemoteJSONValue? = nil,
     requestedCwd: String? = nil,
     targetProjectId: String? = nil,
@@ -23678,8 +23486,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       copilotContextTier: copilotContextTier,
       copilotAutoTier: copilotAutoTier,
       devinPermissionMode: devinPermissionMode,
-      cursorModeId: cursorModeId,
-      cursorConfigValues: cursorConfigValues,
       computerUse: computerUse,
       requestedCwd: requestedCwd,
       presetId: presetId,
@@ -23777,8 +23583,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String? = nil,
-    cursorConfigValues: [String: RemoteJSONValue]? = nil,
     computerUse: RemoteJSONValue? = nil,
     requestedCwd: String? = nil,
     targetProjectId: String? = nil,
@@ -23814,8 +23618,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       copilotContextTier: copilotContextTier,
       copilotAutoTier: copilotAutoTier,
       devinPermissionMode: devinPermissionMode,
-      cursorModeId: cursorModeId,
-      cursorConfigValues: cursorConfigValues,
       computerUse: computerUse,
       requestedCwd: requestedCwd,
       presetId: presetId,
@@ -23907,8 +23709,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String?,
-    cursorConfigValues: [String: RemoteJSONValue]?,
     computerUse: RemoteJSONValue?,
     requestedCwd: String?,
     presetId: String?,
@@ -24005,12 +23805,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     if let devinPermissionMode, !devinPermissionMode.isEmpty {
       args["devinPermissionMode"] = devinPermissionMode
-    }
-    if let cursorModeId, !cursorModeId.isEmpty {
-      args["cursorModeId"] = cursorModeId
-    }
-    if let cursorConfigValues, !cursorConfigValues.isEmpty {
-      args["cursorConfigValues"] = cursorConfigValues.mapValues(syncFoundationObject(from:))
     }
     if let computerUse {
       args["computerUse"] = syncFoundationObject(from: computerUse)
@@ -25775,8 +25569,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Returns true only when the host reports it actually dispatched the row.
   ///
   /// `chat.dispatchSteer` answers `{ dispatchedAt: null }` WITHOUT throwing when
-  /// the running turn refused the message — a Cursor inline dispatch that the
-  /// live run declines leaves the row staged. Treating a non-throwing reply as
+  /// the running turn refused the message. Treating a non-throwing reply as
   /// delivery would mark a still-queued message as sent.
   ///
   /// A durably queued command (no `dispatchedAt` key at all, because the machine
@@ -25965,8 +25758,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String? = nil,
-    cursorConfigValues: [String: RemoteJSONValue]? = nil,
     unifiedPermissionMode: String? = nil,
     computerUse: RemoteJSONValue? = nil,
     manuallyNamed: Bool? = nil,
@@ -26002,8 +25793,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       copilotContextTier: copilotContextTier,
       copilotAutoTier: copilotAutoTier,
       devinPermissionMode: devinPermissionMode,
-      cursorModeId: cursorModeId,
-      cursorConfigValues: cursorConfigValues,
       unifiedPermissionMode: unifiedPermissionMode,
       computerUse: computerUse,
       manuallyNamed: manuallyNamed,
@@ -26020,10 +25809,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           targetProjectId: scope.projectId, laneId: nil, workspaceMachineKey: workspaceMachineKey
         ) ?? workspaceMachineKey
         let key = AccountService.shared.accountMachineKey(forFleetKey: fleetKey) ?? fleetKey
+        let cloudVersionProvider = connectionTarget?.rawValue
+          ?? cloudApiKey
+          ?? (connection?.id == "key:xai:default" || connection?.id == "account:grok" ? "grok" : nil)
         try request.validateConnection(
           isCloud: isCloudFleetKey(fleetKey) || isADECloudMachineKey(key) || key == ADECloudMachine.id,
           target: connectionTarget,
-          currentCloudVersion: (connectionTarget?.rawValue ?? cloudApiKey).flatMap { AccountCloudLaunchStore.shared.launchKeyVersion($0) }
+          currentCloudVersion: cloudVersionProvider.flatMap { AccountCloudLaunchStore.shared.launchKeyVersion($0) }
         )
       }
       let session = try await sendDecodableCommand(
@@ -37266,12 +37058,6 @@ extension SyncService {
     if let remoteWork {
       summary.remoteWork = remoteWork
     }
-    // `applyModeUpdate` applies an explicit `cursorModeId: null` /
-    // `cursorConfigValues: null` clear directly to the cached summary (nulling
-    // the field), so the cache is authoritative right here at receipt. The open
-    // view's reconcile mirrors the cache's cursor fields — nil included — on the
-    // revision bump, so the clear reaches the live composer without any stateful
-    // marker to go stale if the host later restores the mode.
     if let update, update.hasAnyField {
       summary.applyModeUpdate(update)
     }
@@ -40316,7 +40102,6 @@ extension SyncService {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String? = nil,
     machineKey: String? = nil
   ) async throws -> AgentChatSessionSummary {
     var args: [String: Any] = [
@@ -40348,7 +40133,6 @@ extension SyncService {
     if let copilotContextTier, !copilotContextTier.isEmpty { args["copilotContextTier"] = copilotContextTier }
     if let copilotAutoTier, !copilotAutoTier.isEmpty { args["copilotAutoTier"] = copilotAutoTier }
     if let devinPermissionMode, !devinPermissionMode.isEmpty { args["devinPermissionMode"] = devinPermissionMode }
-    if let cursorModeId, !cursorModeId.isEmpty { args["cursorModeId"] = cursorModeId }
 
     let summary: AgentChatSessionSummary
     if let machineKey, machineKey != workspaceMachineKey {
@@ -40389,12 +40173,10 @@ extension SyncService {
   func getPersonalChatModelCatalog(
     mode: String = "cached",
     refreshProvider: String? = nil,
-    cursorSource: String? = "sdk",
     machineKey: String? = nil
   ) async throws -> AgentChatModelCatalog {
     var args: [String: Any] = ["mode": mode]
     if let refreshProvider, !refreshProvider.isEmpty { args["refreshProvider"] = refreshProvider }
-    if let cursorSource, !cursorSource.isEmpty { args["cursorSource"] = cursorSource }
     if let machineKey, machineKey != workspaceMachineKey {
       guard let connection = machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive,
             connection.supportsAction("personalChats.modelCatalog") else {

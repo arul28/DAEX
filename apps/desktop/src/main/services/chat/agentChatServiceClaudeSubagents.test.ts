@@ -15,7 +15,6 @@ import {
   AgentChatEventEnvelope,
   PendingInputRequest,
   SESSION_STALE_AFTER_MS,
-  acquireCursorSdkConnection,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createAgentChatService,
@@ -29,7 +28,6 @@ import {
   installRealTranscriptParser,
   loadWholeExternalSessionHistory,
   mockState,
-  parkCursorSend,
   parseAgentChatTranscript,
   path,
   query,
@@ -4169,68 +4167,6 @@ describe("createAgentChatService", () => {
       });
       expect(sessionService.clearTurnStartMarkers).not.toHaveBeenCalled();
       expect(sessionService.clearSessionActivity).not.toHaveBeenCalled();
-    });
-
-
-    it("preserves lifecycle markers when an idle Cursor user steer is rejected before dispatch", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      vi.mocked(acquireCursorSdkConnection).mockRejectedValueOnce(
-        new Error("Cursor rejected the dispatch."),
-      );
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      sessionService.clearTurnStartMarkers.mockClear();
-      sessionService.clearSessionActivity.mockClear();
-
-      await expect(service.steerUserMessage({
-        sessionId: session.id,
-        text: "Continue from my answer.",
-      })).rejects.toThrow("Cursor rejected the dispatch.");
-      expect(sessionService.clearTurnStartMarkers).not.toHaveBeenCalled();
-      expect(sessionService.clearSessionActivity).not.toHaveBeenCalled();
-    });
-
-
-    it("preserves lifecycle markers when a Cursor user steer is rejected by a full queue", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const finishTurn = parkCursorSend();
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "Keep this turn active.",
-      }, { awaitDispatch: true });
-      for (let index = 0; index < 10; index += 1) {
-        await expect(service.steer({
-          sessionId: session.id,
-          text: `Queued agent message ${index + 1}.`,
-        })).resolves.toMatchObject({ queued: true });
-      }
-      sessionService.clearTurnStartMarkers.mockClear();
-
-      try {
-        await expect(service.steerUserMessage({
-          sessionId: session.id,
-          text: "This message should be rejected.",
-        })).resolves.toMatchObject({
-          queued: false,
-          reason: "queue_full",
-        });
-        expect(sessionService.clearTurnStartMarkers).not.toHaveBeenCalled();
-      } finally {
-        await service.interrupt({ sessionId: session.id });
-        finishTurn();
-      }
     });
 
     it("settles a still-open background task as stopped on interrupt (genuine teardown)", async () => {

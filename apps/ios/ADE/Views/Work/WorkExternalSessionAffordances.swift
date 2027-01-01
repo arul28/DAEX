@@ -36,13 +36,10 @@ let workImportSurfaces = ["chat", "cli"]
 /// The provider table. Host capabilities can only narrow it
 /// (see `workEffectiveImportRules`).
 ///
-/// Chat continue seeds the provider's own session pointer. Cursor stays `none`
-/// because its chats run on the Cursor SDK, which cannot open a `cursor-agent`
-/// chat.
+/// Chat continue seeds the provider's own session pointer.
 let workProviderImportRules: [String: WorkProviderImportRules] = [
   "claude": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .any),
   "codex": WorkProviderImportRules(chatContinue: .any, chatCopy: .any, cliContinue: .any, cliCopy: .any),
-  "cursor": WorkProviderImportRules(chatContinue: .none, chatCopy: .any, cliContinue: .home, cliCopy: .none),
   "droid": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .any),
   "opencode": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .home),
   "pi": WorkProviderImportRules(chatContinue: .root, chatCopy: .any, cliContinue: .home, cliCopy: .home),
@@ -318,7 +315,7 @@ func workSetImportSurfacePreference(_ provider: String, surface: String, default
 /// Every provider the importer scans, in display order. Mirrors
 /// `EXTERNAL_SESSION_PROVIDERS`.
 let workImportSessionProviders = [
-  "claude", "codex", "cursor", "droid", "opencode", "pi", "muse", "qwen", "kimi", "grok", "copilot", "antigravity",
+  "claude", "codex", "droid", "opencode", "pi", "muse", "qwen", "kimi", "grok", "copilot", "antigravity",
 ]
 
 /// The providers a host learned together with `work.getExternalSessionDetail`.
@@ -362,14 +359,13 @@ func workExternalSessionProviderName(_ provider: String) -> String {
   switch workExternalSessionProviderKey(provider) {
   case "claude": return "Claude"
   case "codex": return "Codex"
-  case "cursor": return "Cursor"
   case "droid": return "Droid"
   case "opencode": return "OpenCode"
   case "pi": return "Pi"
   case "muse": return "Muse"
   case "qwen": return "Qwen"
   case "kimi": return "Kimi"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "Copilot"
   case "antigravity": return "Antigravity"
   default:

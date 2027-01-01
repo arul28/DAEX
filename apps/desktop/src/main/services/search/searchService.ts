@@ -164,8 +164,7 @@ export type SearchServiceDeps = {
 function isChatToolType(toolType: string | null | undefined): boolean {
   if (!toolType) return false;
   const normalized = toolType.trim().toLowerCase();
-  // Cursor SDK chats are recorded as plain "cursor" (the CLI variant is
-  // "cursor-cli"); every other chat provider uses a "-chat" suffix.
+  // Archived transcripts used the bare tool id before the chat suffix.
   return normalized === "cursor" || normalized.endsWith("-chat");
 }
 

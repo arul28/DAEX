@@ -317,7 +317,7 @@ describe("session trigger filters", () => {
 
   it("matches the provider allow-list case-insensitively", () => {
     expect(triggerMatches({ type: "session.limit_reached", providers: ["Claude"] }, trigger, undefined, undefined)).toBe(true);
-    expect(triggerMatches({ type: "session.limit_reached", providers: ["codex", "cursor"] }, trigger, undefined, undefined)).toBe(false);
+    expect(triggerMatches({ type: "session.limit_reached", providers: ["codex",] }, trigger, undefined, undefined)).toBe(false);
     expect(triggerMatches({ type: "session.limit_reached", providers: [] }, trigger, undefined, undefined)).toBe(true);
   });
 

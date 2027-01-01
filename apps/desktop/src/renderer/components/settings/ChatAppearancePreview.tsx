@@ -11,7 +11,7 @@ import {
   CHAT_TRANSCRIPT_GLASS_CARD_CLASS,
   CHAT_USER_MESSAGE_CARD_STYLE,
 } from "../chat/chatTranscriptChrome";
-import { ClaudeLogo, CodexLogo, CursorAgentLogo, OpenCodeLogo } from "../terminals/ToolLogos";
+import { ClaudeLogo, CodexLogo, OpenCodeLogo } from "../terminals/ToolLogos";
 import { DroidLogo, PiLogo, ProviderLogo } from "../shared/ProviderLogos";
 
 function MuseLogo({ size, className }: { size?: number; className?: string }) {
@@ -101,7 +101,6 @@ export const PREVIEW_PROVIDER_META = {
   codex: { name: "Codex", Logo: CodexLogo },
   claude: { name: "Claude", Logo: ClaudeLogo },
   opencode: { name: "OpenCode", Logo: OpenCodeLogo },
-  cursor: { name: "Cursor", Logo: CursorAgentLogo },
   droid: { name: "Droid", Logo: DroidLogo },
   pi: { name: "Pi", Logo: PiLogo },
   muse: { name: PROVIDER_DISPLAY_NAME.muse, Logo: MuseLogo },
@@ -109,7 +108,7 @@ export const PREVIEW_PROVIDER_META = {
 
 export type PreviewProviderKey = keyof typeof PREVIEW_PROVIDER_META;
 
-export const PREVIEW_PROVIDER_KEYS: readonly PreviewProviderKey[] = ["codex", "claude", "muse", "opencode", "cursor", "droid", "pi"];
+export const PREVIEW_PROVIDER_KEYS: readonly PreviewProviderKey[] = ["codex", "claude", "muse", "opencode", "droid", "pi"];
 
 /** Sample model line per column — structure matches `AgentChatMessageList` “done” usage row. */
 const PREVIEW_USAGE_MODEL: Record<
@@ -119,7 +118,6 @@ const PREVIEW_USAGE_MODEL: Record<
   codex: { Logo: CodexLogo, label: "gpt-6-astra" },
   claude: { Logo: ClaudeLogo, label: "Claude Sonnet 5" },
   opencode: { Logo: OpenCodeLogo, label: "local · runtime" },
-  cursor: { Logo: CursorAgentLogo, label: "cursor · auto" },
   droid: { Logo: DroidLogo, label: "droid · factory" },
   pi: { Logo: PiLogo, label: "pi · xai / grok" },
   muse: { Logo: MuseLogo, label: "Muse Spark 1.3" },

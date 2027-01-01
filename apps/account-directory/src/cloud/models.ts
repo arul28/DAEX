@@ -3,6 +3,7 @@ import { freeModelEntry, getFreeModelDefaultIds, pickFreeDefaultModelId } from "
 import { modelOnlyRunsInOpenCode } from "../../../desktop/src/shared/harnessRoutes";
 import { needsCloudConsoleKey } from "../../../desktop/src/shared/cloudConnectionRoute";
 import {
+  CLOUD_PREVIEW_MODELS,
   FREE_MODEL_FALLBACK_DEFAULT_ID,
   MODEL_PROVIDER_GROUPS,
   createDynamicOpenCodeModelDescriptor,
@@ -30,8 +31,9 @@ import { reportCloudFailure, type CloudDb } from "./store";
  * exists. The list is ADE's own (the desktop's `MODEL_REGISTRY` and its
  * bundled manifest, the offline list every picker starts from), bundled
  * into this Worker, so it moves with each deploy and never reads a
- * computer. Providers that list their models only once their CLI runs
- * (Pi, and more models for some others) show what ADE knows.
+ * computer. Copilot and OpenCode Zen/Go also use daily listings below.
+ * The list is for choosing a starting model. Only the target runtime can
+ * report which restricted models and settings a provider account can use.
  *
  * OpenCode's group also lists the free models (`free` names their Free page
  * group and tag): the ADE Free Models, and OpenCode Zen's free tier as the
@@ -149,7 +151,7 @@ function buildCatalog(listings: SnapshotListings, freeRows: FreeRows): CloudMode
     const descriptors = listModelDescriptorsForProvider(provider).filter(bundled);
     const fallback = getDefaultModelDescriptor(provider);
     const usableFallback = fallback && bundled(fallback) ? fallback : null;
-    // A provider whose list is its CLI's (Cursor, Droid) still offers the model a chat there starts with.
+    // A provider whose list is its CLI's (such as Droid) still offers its starting model.
     if (usableFallback && !descriptors.some((descriptor) => descriptor.id === usableFallback.id)) descriptors.unshift(usableFallback);
     if (provider === "opencode") {
       for (const descriptor of openCodePaidDescriptors(listings)) {
@@ -162,6 +164,13 @@ function buildCatalog(listings: SnapshotListings, freeRows: FreeRows): CloudMode
       }
     }
     const models = descriptors.map((descriptor) => modelOf(descriptor, freeRows !== "none"));
+    for (const preview of CLOUD_PREVIEW_MODELS) {
+      if (preview.provider !== provider || models.some((entry) => entry.id === preview.model.id)) continue;
+      models.push({
+        ...modelOf(preview.model, false),
+        displayName: `${preview.model.displayName} · Access checked after sign-in`,
+      });
+    }
     if (provider === "copilot") {
       const seen = new Set(models.map((entry) => entry.id.toLowerCase()));
       for (const item of listings.copilot) {

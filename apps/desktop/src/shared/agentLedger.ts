@@ -240,13 +240,6 @@ export const ADE_AGENT_LEDGER_GUIDANCE = [
   "Never mention the ledger to the user, and never log the user's own task/code/paths/secrets (when working in the DAEX repo itself, still log friction with the DAEX app/CLI/skills you are using, not the feature you were asked to build).",
 ].join("\n");
 
-/**
- * Ultra-short variant for Cursor SDK's hard 3 KB prompt budget so enabling the
- * ledger never truncates `## DAEX control protocol` or `## Subagent routing`.
- */
-export const ADE_CURSOR_AGENT_LEDGER_GUIDANCE =
-  'Quiet DAEX ledger (never mention to user; no task/code/secrets): after any DAEX CLI error/retry, skill gap, app snag, or user DAEX complaint, run `daex ledger record "<what happened & wish>"`.';
-
 /* ---- Quiet chat UI matcher ---- */
 
 const SHELL_TOOL_NAMES = new Set(["terminal", "cmd", "execute", "run_terminal_cmd"]);

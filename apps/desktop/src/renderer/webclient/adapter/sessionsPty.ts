@@ -1203,7 +1203,7 @@ function startCliSessionArgs(record: Record<string, unknown>): Record<string, un
 }
 
 function providerFromToolType(toolType: unknown): string {
-  if (toolType === "codex" || toolType === "cursor" || toolType === "droid" || toolType === "opencode" || toolType === "muse") return toolType;
+  if (toolType === "codex" || toolType === "droid" || toolType === "opencode" || toolType === "muse") return toolType;
   if (toolType === "claude" || toolType === null || toolType === undefined) return "claude";
   return "shell";
 }

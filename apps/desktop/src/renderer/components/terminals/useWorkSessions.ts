@@ -4742,12 +4742,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     async (args: WorkPtyLaunchArgs): Promise<WorkPtyLaunchResult> => {
       // A cloud lane's machine is its cloud. A shell there is a shell on the
       // cloud VM — Devin's, through `devin ssh` into the lane's latest session —
-      // and Cursor Cloud has no shell to open at all.
+      // has no shell to open at all.
       if (args.profile === "shell" && args.command === undefined && args.startupCommand === undefined) {
         const cloud = laneCloudProvider(lanes.find((lane) => lane.id === args.laneId));
-        if (cloud === "cursor") {
-          throw new Error("This lane lives on Cursor Cloud, which has no shell. Open the agent on cursor.com to take over its desktop.");
-        }
         if (cloud === "devin") {
           const lanePin = args.pin ?? machineRouter.pinForSession({ laneId: args.laneId });
           const chats = lanePin

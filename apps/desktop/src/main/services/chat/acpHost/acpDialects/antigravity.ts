@@ -577,7 +577,7 @@ export const antigravityDialect = defineAcpDialect({
   // `agy acp` takes such folders as `additionalDirectories` on `session/new`,
   // `session/resume`, and `session/load` (`handleSessionLoad` ->
   // `applySessionEnvironment`). The folder is the lane's skill
-  // shim (`cursorAgentSkillShim.ts`), and agy lists its skills in the ACP `/`
+  // shim (`agentSkillShim.ts`), and agy lists its skills in the ACP `/`
   // menu, so `/daex-*` runs as agy's own skill. 1.5.20 also logs "Backend
   // already running with other MCP servers
   // or project directories; this session's are not added to its

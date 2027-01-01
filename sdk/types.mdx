@@ -582,7 +582,7 @@ export type CreateDaexChatOptions = {
    * The environment the runtime starts with. Defaults to this process's
    * environment. `useMachineLogin: false` isolates the providers' sign-in
    * folders, not variables: an `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or
-   * `CURSOR_API_KEY` here is visible to the runtime, so leave them out when end
+   * `XAI_API_KEY` here is visible to the runtime, so leave them out when end
    * users must run only on their own logins and keys. The host's own `ADE_*`
    * variables are always removed.
    */
@@ -863,20 +863,7 @@ Known provider ids for autocomplete; provider strings remain open for newer runt
 
 ````ts
 export type DaexProvider =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity"
-  | (string & {});
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity" | (string & {});
 ````
 
 ### `DaexThread`
@@ -931,8 +918,7 @@ export interface DaexThread {
    * reason: the SDK does not invent a verdict it did not receive.
    *
    * `level` is `"applied"` on Claude, Codex, OpenCode and Pi, which all take
-   * instructions through a channel of their own; `"best-effort"` on Cursor and
-   * Droid, where DAEX merges the text into a prompt it already prefixes.
+   * instructions through a channel of their own; `"best-effort"` on Droid, where DAEX merges the text into a prompt it already prefixes.
    */
   readonly instructionsCapability: InstructionsCapability | null;
   /**
@@ -1800,21 +1786,12 @@ export type PendingInputRequest = {
 
 ### `PendingInputSource`
 
-Who raised a pending input. The ACP harnesses (Qwen, Kimi, Grok, Copilot,
-Devin, Antigravity) all report `"acp"`, not their own name.
+Who raised a pending input. Qwen, Kimi, Grok Build, Devin and Antigravity
+report "acp". DAEX reports "ade" for requests it stages itself.
 
 ````ts
 export type PendingInputSource =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "acp"
-  | "copilot"
-  | "ade";
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "acp" | "copilot" | "ade";
 ````
 
 ### `PermissionCapability`
@@ -2425,7 +2402,6 @@ export type ThreadOpenOptions = {
    * |----------|-------------|------------------------------------------------|
    * | claude   | enforced    | nothing (MCP-wise)                             |
    * | codex    | best-effort | servers contributed by a Codex *plugin*        |
-   * | cursor   | best-effort | user-layer servers                             |
    * | droid    | best-effort | tools appearing only after the first sweep     |
    * | opencode | best-effort | the global OpenCode config dir (for auth)      |
    * | muse     | best-effort | ~/.config/muse and a trusted `.mcp.json`       |

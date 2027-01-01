@@ -335,7 +335,7 @@ function ProvidersCard({ sources, onOpen }: { sources: Sources; onOpen: () => vo
         </SkyTile>
       ))}
       <Rest count={rest} size={SMALL.size} />
-      {found.length > 0 ? null : read === "pending" ? <Waiting /> : (["claude", "codex", "cursor"] as const).map((id) => (
+      {found.length > 0 ? null : read === "pending" ? <Waiting /> : (["claude", "codex",] as const).map((id) => (
         <SkyTile key={id} size={SMALL.size} dim><ProviderLogo family={id} size={20} /></SkyTile>
       ))}
     </GlanceCard>

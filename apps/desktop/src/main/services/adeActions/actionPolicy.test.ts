@@ -373,7 +373,6 @@ describe("ADE_ACTION_ACCESS", () => {
     ["lane", "delete", false],
     ["chat", "sendMessage", false],
     ["file", "writeTextAtomic", false],
-    ["ai", "getCursorAgentUsage", false],
     ["automations", "webhookList", false],
     ["chat", "waitFor", false],
     ["lane", "getaway", false],
@@ -460,10 +459,6 @@ describe("isCtoOnlyAdeAction", () => {
   it("keeps AI credential mutations CTO-only", () => {
     expect(isCtoOnlyAdeAction("ai", "storeApiKey")).toBe(true);
     expect(isCtoOnlyAdeAction("ai", "deleteApiKey")).toBe(true);
-    expect(isCtoOnlyAdeAction("ai", "cursorAuthLogin")).toBe(true);
-    expect(isCtoOnlyAdeAction("ai", "cursorAuthLogout")).toBe(true);
-    expect(isCtoOnlyAdeAction("ai", "cursorAuthCancel")).toBe(true);
-    expect(isCtoOnlyAdeAction("ai", "cursorAuthStatus")).toBe(false);
     expect(isCtoOnlyAdeAction("ai", "listApiKeys")).toBe(false);
   });
 

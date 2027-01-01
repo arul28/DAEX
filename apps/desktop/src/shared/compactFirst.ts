@@ -5,7 +5,7 @@ import { CTO_CONTEXT_REFRESHED_STATUS, type AgentChatEvent, type AgentChatEventE
 // Providers with an idle compaction policy. Support for a manual
 // /compact command alone does not establish a cache lifetime.
 // ---------------------------------------------------------------------------
-const COMPACT_FIRST_PROVIDERS = new Set(["claude", "codex", "pi", "opencode", "cursor"]);
+const COMPACT_FIRST_PROVIDERS = new Set(["claude", "codex", "pi", "opencode",]);
 
 export function compactFirstSupportedProvider(provider: string | null | undefined): boolean {
   return typeof provider === "string" && COMPACT_FIRST_PROVIDERS.has(provider);

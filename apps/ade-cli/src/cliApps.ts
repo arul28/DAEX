@@ -1,6 +1,6 @@
 /**
  * `daex apps …` (Composio app connections + secret-free stdio MCP bridge for
- * all 13 providers) and the 6 new "This Mac" native app CLI commands:
+ * all 12 providers) and the 6 new "This Mac" native app CLI commands:
  * `daex contacts`, `daex notes`, `daex reminders`, `daex calendar`, `daex mail`,
  * and `daex location`.
  */

@@ -13,7 +13,7 @@ import type { OpenProjectBinding } from "../../../../shared/types";
 import { SignInQueueContext } from "./signInQueue";
 import { formatSignInFailureReport } from "./providerDiagnosticsReport";
 import { captureProviderSetup } from "../../../onboarding/onboardingAnalytics";
-import { isMachineFirstSettingsProvider } from "./providerPageModel";
+import { hasAccountKeySheet } from "./keys/useAccountProviderKeys";
 import { useActiveSignInLock } from "./signInTransport";
 import {
   OutputDisclosure,
@@ -196,7 +196,7 @@ export function SignInSheetFrame({
     });
   }, [machine.isThisMachine, providerId, providerLabel, view]);
 
-  const canAddKey = (!deferApiKey || isMachineFirstSettingsProvider(providerId)) && view.stage !== "done"
+  const canAddKey = (!deferApiKey || hasAccountKeySheet(providerId)) && view.stage !== "done"
     && view.stage !== "mismatch" && view.stage !== "verifying";
   if (key.sheet) return key.sheet;
   const skip: DialogAction[] = queue && queue.at < queue.total ? [{ label: "Skip this computer", onClick: () => { queue.skip(); onClose(); }, variant: "secondary" }] : [];

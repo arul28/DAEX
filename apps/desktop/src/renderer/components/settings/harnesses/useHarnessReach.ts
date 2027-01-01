@@ -103,8 +103,8 @@ export function useHarnessReach({
   // stands in (`nativeModelsForProvider`). The machine's personal-chat catalog
   // is no substitute: a cold read of it starts Codex and Pi.
   const catalogEnabled = !useDesktopHomeWithoutProject() && enabled;
-  const { catalog: claudeCatalog } = useRuntimeCatalogForFamily(catalogEnabled, "anthropic", catalogScopeKey, "sdk");
-  const { catalog: codexCatalog } = useRuntimeCatalogForFamily(catalogEnabled, "openai", catalogScopeKey, "sdk");
+  const { catalog: claudeCatalog } = useRuntimeCatalogForFamily(catalogEnabled, "anthropic", catalogScopeKey);
+  const { catalog: codexCatalog } = useRuntimeCatalogForFamily(catalogEnabled, "openai", catalogScopeKey);
   const nativeModels = useMemo(
     () => ({
       claude: nativeModelsForProvider("claude", claudeCatalog, catalogScopeKey),

@@ -218,11 +218,9 @@ function failureCopy(
       // Codex seatbelt/landlock failure reaches this case too.
       return {
         title: TITLE_COULDNT_START,
-        fallbackBody: isCursorProviderLabel(provider)
-          ? `This ${BRAND.NAME} runtime can't use Cursor's sandbox. ${BRAND.NAME} still blocks writes through its own hooks.`
-          : provider
+        fallbackBody: (provider
             ? `This ${BRAND.NAME} runtime can't provide the sandbox ${provider} asked for.`
-            : `This ${BRAND.NAME} runtime can't provide the sandbox this agent asked for.`,
+            : `This ${BRAND.NAME} runtime can't provide the sandbox this agent asked for.`),
         nextAction: "Retry the turn.",
       };
     // `not_found` lands here on purpose: ADE recycles the agent and resumes
@@ -319,7 +317,7 @@ export function presentProviderAccountRefusal(args: {
       }
     : {
         title: "Model not available",
-        body: provider ? `${provider} does not offer this model to your account.` : "This provider does not offer this model to your account.",
+        body: provider ? `${provider} couldn’t use this model for this chat.` : "This model is unavailable for this chat.",
         nextAction: "Choose another model, then retry.",
       };
   return { ...copy, ...(technical ? { technicalDetail: technical } : {}) };
@@ -369,10 +367,6 @@ function providerCardLabel(provider: string | null | undefined): string | undefi
   const raw = trimText(provider);
   if (!raw) return undefined;
   return raw === raw.toLowerCase() ? providerDisplayLabel(raw, raw) : raw;
-}
-
-function isCursorProviderLabel(label: string | undefined): boolean {
-  return label?.toLowerCase().startsWith("cursor") ?? false;
 }
 
 /**

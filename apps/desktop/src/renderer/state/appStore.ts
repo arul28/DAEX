@@ -303,11 +303,10 @@ export type WorkGridSet = {
 /**
  * The Work draft's Run on pick when it is a cloud, not a computer: ADE Cloud
  * (with its lane, null for a new one, and the size picked for this draft, null
- * for the saved default), Cursor Cloud or Devin Cloud.
+ * for the saved default), Devin Cloud.
  */
 export type WorkDraftCloudTarget =
   | { provider: "ade"; laneId: string | null; sizeId: CloudSizeId | null }
-  | { provider: "cursor" }
   | { provider: "devin" };
 
 export type WorkProjectViewState = {
@@ -641,7 +640,7 @@ function normalizeWorkSidebarWidthPct(value: unknown): number {
 function normalizeWorkDraftCloudTarget(value: unknown): WorkDraftCloudTarget | null {
   if (!value || typeof value !== "object") return null;
   const candidate = value as { provider?: unknown; laneId?: unknown; sizeId?: unknown };
-  if (candidate.provider === "cursor" || candidate.provider === "devin") return { provider: candidate.provider };
+  if (candidate.provider === "devin") return { provider: candidate.provider };
   if (candidate.provider !== "ade") return null;
   return {
     provider: "ade",

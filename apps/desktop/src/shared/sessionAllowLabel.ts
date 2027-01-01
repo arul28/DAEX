@@ -55,7 +55,7 @@ function text(value: unknown): string | null {
 
 /**
  * The session-allow button's label for one card, for the providers whose
- * session grant DAEX keys itself (Claude, Cursor, Pi, ACP) and Codex's command
+ * session grant DAEX keys itself (Claude, Pi, ACP) and Codex's command
  * grant, and for Muse when its answer saves a project rule. Null for any other
  * card, which keeps its generic label.
  */
@@ -67,8 +67,6 @@ export function sessionAllowButtonLabel(request: Pick<PendingInputRequest, "sour
       const tool = text(meta.tool);
       return toolSessionAllowLabel(tool, SHELL_TOOLS.has(tool?.toLowerCase() ?? ""));
     }
-    case "cursor":
-      return meta.cursorSdk === true ? toolSessionAllowLabel(text(meta.toolName), meta.risk === "shell") : null;
     case "pi": {
       const tool = meta.origin === "approval" ? text(meta.sourceId) : null;
       return tool ? toolSessionAllowLabel(tool, SHELL_TOOLS.has(tool.toLowerCase())) : null;

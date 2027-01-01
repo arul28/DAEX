@@ -1,4 +1,4 @@
-import { isCursorProviderSupported } from "../../shared/providerPlatformSupport";
+
 import {
   captureGestureChordLabel,
   captureGestureUnavailableReason,
@@ -41,17 +41,6 @@ export function rendererRuntimeTarget(): { platform: string; arch: string } {
     : rendererPlatformAttribute();
   const arch = typeof bridged?.arch === "string" && bridged.arch ? bridged.arch : "x64";
   return { platform, arch };
-}
-
-/**
- * False only on Windows on ARM, where `@cursor/sdk` has no build — the Cursor
- * provider is hidden there rather than shown broken. See
- * shared/providerPlatformSupport.ts. Deliberately a function, not a module-scope
- * const: the preload bridge must exist before it is read.
- */
-export function cursorProviderAvailable(): boolean {
-  const { platform, arch } = rendererRuntimeTarget();
-  return isCursorProviderSupported(platform, arch);
 }
 
 /**
@@ -100,9 +89,7 @@ export function isWindowsPlatform(platform = bridgedPlatform()): boolean {
  * Reads the preload bridge, NOT `navigator.platform`, and deliberately takes no
  * argument: `getPlatformValue()` parses a user-agent string, which reports
  * "Win32" on Windows on ARM and cannot be trusted to answer a question whose
- * gate is arch-aware. Same reason `cursorProviderAvailable()` is a function
- * rather than a module-scope const — the bridge must exist before it is read,
- * so this cannot be hoisted into an `export const` beside `isMac`.
+ * gate is arch-aware. The bridge must exist before it is read.
  */
 export function supportsCaptureGesturePlatform(): boolean {
   const { platform, arch } = rendererRuntimeTarget();

@@ -639,14 +639,14 @@ final class AccountCloudLaunchStore: ObservableObject {
   ) async -> StartOutcome {
     let generation = accountGeneration
     let launchId = UUID().uuidString.lowercased()
-    // A Google sign-in must stay a sign-in even if a Gemini key becomes
-    // eligible for automatic use while the computer is starting.
-    let googleChat = provider == "antigravity" && !cli && presetId == nil
+    // A Google or Grok Build subscription sign-in must stay a sign-in even if
+    // a Gemini or xAI key becomes eligible for automatic use while starting.
+    let subscriptionCloudChat = (provider == "antigravity" || provider == "grok") && !cli && presetId == nil
       && credentialId == nil && expectedCloudKeyVersion == nil
     let connection = NewChatConnectionLaunch(
       provider: provider, modelId: modelId, cli: cli, presetId: presetId, instanceId: instanceId,
       credentialId: credentialId, cloudKeyVersion: expectedCloudKeyVersion?.value,
-      disableAutomaticApiKey: disableAutomaticApiKey || googleChat || connectionChoice?.selection.id.hasPrefix("account:") == true,
+      disableAutomaticApiKey: disableAutomaticApiKey || subscriptionCloudChat || connectionChoice?.selection.id.hasPrefix("account:") == true,
       choice: connectionChoice
     )
     await ApiConnectionsStore.shared.prepareForLaunch(provider: provider, presetId: presetId, using: sync)
@@ -749,7 +749,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       controls["reasoningEffort"] = chat["effort"]
       if let version = connectionChoice?.connectionKeyVersion { controls["connectionKeyVersion"] = .string(version) }
       controls["openCodeSelection"] = create["openCodeSelection"]
-      if connectionChoice?.requiresCliLogin == true || (provider == "copilot" && connection.disableAutomaticApiKey) {
+      if connectionChoice?.requiresCliLogin == true || ((provider == "copilot" || provider == "grok") && connection.disableAutomaticApiKey) {
         controls["disableAutomaticApiKey"] = .bool(true)
       }
       if let presetId { controls["presetId"] = .string(presetId) }
@@ -1056,7 +1056,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     let start = saved.start
     let controls = saved.controls
     guard !saved.ambiguous, start["switchedFrom"] == nil,
-          case .string(let provider)? = start["provider"], let harness = ConnectionHarness(rawValue: provider),
+          case .string(let provider)? = start["provider"],
           case .string(let model)? = start["modelId"],
           controls["provider"] == nil || controls["provider"] == start["provider"],
           ["presetSnapshot", "credentialId", "instanceId", "preferApiKey", "routeHomeId"]
@@ -1066,6 +1066,21 @@ final class AccountCloudLaunchStore: ObservableObject {
             guard case .string(let raw) = value else { return false }
             return raw.utf8.elementsEqual(model.utf8)
           }) else { return changed }
+    if provider == "grok", saved.automaticKey {
+      guard case .string(let version)? = start["expectedCloudKeyVersion"], CloudKeyVersion(version) != nil,
+            controls["cloudKeyVersion"] == .string(version), controls["expectedCloudKeyVersion"] == nil,
+            start["cloudKeyVersion"] == nil, start["disableAutomaticApiKey"] != .bool(true),
+            controls["disableAutomaticApiKey"] != .bool(true),
+            ["presetId", "connectionKeyVersion", "openCodeSelection"].allSatisfy({ controls[$0] == nil && start[$0] == nil })
+      else { return changed }
+      let reviewed = NewChatConnectionLaunch(
+        provider: "grok", modelId: model, cli: false, presetId: nil, instanceId: nil,
+        credentialId: nil, cloudKeyVersion: version, disableAutomaticApiKey: false, choice: nil
+      )
+      if let original, original != reviewed || !original.modelId.utf8.elementsEqual(model.utf8) { return changed }
+      return connectionIssue(reviewed)
+    }
+    guard let harness = ConnectionHarness(rawValue: provider) else { return changed }
     if saved.automaticKey {
       guard let native = harness.nativeKeyProvider,
             case .string(let version)? = start["expectedCloudKeyVersion"], CloudKeyVersion(version) != nil,

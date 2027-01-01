@@ -480,10 +480,10 @@ type QueueTarget = Pick<CopyRow, "machine_key" | "chat_id" | "instance_id" | "pr
 const textOf = (record: Record<string, unknown> | null | undefined, key: string): string | null =>
   typeof record?.[key] === "string" && record[key] ? record[key] as string : null;
 
-/** The agent of a CLI tool type (`LAUNCH_PROFILE_TOOL_TYPES`): `cursor-cli` is `cursor`. A shell has none. */
+/** The agent of a CLI tool type (`LAUNCH_PROFILE_TOOL_TYPES`): A shell has none. */
 function cliProviderOf(toolType: string | null): string | null {
   const provider = toolType?.trim().toLowerCase().replace(/-(cli|orchestrated|chat)$/, "") ?? "";
-  return provider && provider !== "shell" && /^[a-z][a-z0-9_-]{0,39}$/.test(provider) ? provider : null;
+  return provider && provider !== "shell" && provider !== "cursor" && /^[a-z][a-z0-9_-]{0,39}$/.test(provider) ? provider : null;
 }
 
 function chatTarget(chat: CopyRow): QueueTarget {

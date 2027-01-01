@@ -13,7 +13,7 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
   carry-forward, cache) and `getAdeUsageStats`. `usageProviderStrategies.ts`:
   per-provider quota polls. `providerQuotaParsers.ts`: payload normalization.
   `extraProviderQuota.ts`, `museLiveQuota.ts`, `antigravityLiveQuota.ts`:
-  Cursor, Copilot, Grok, OpenCode, Kimi, Muse and Antigravity.
+  Copilot, Grok Build, OpenCode, Kimi, Muse and Antigravity.
 - `claudeSdkUsageProbe.ts` asks Claude Code for plan limits.
   `claudeStatusLineUsage.ts` is a legacy parser used only by tests.
   `claudeCliUsageProbe.ts` handles older builds without the control request.
@@ -31,8 +31,8 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
 - `accountUsageRollup.ts`, `accountUsageRollupStore.ts`,
   `accountUsageLiveRefresh.ts`, `accountUsageSource.ts`, `peerLiveQuota.ts`:
   account scope across machines.
-- `turnUsageLedger.ts`, `turnUsageReconcilers.ts`, `cursorDashboardUsage.ts`,
-  `cursorBilledUsageStore.ts`, `quotaBurnRate.ts`, `tokenSplit.ts`: the
+- `turnUsageLedger.ts`, `turnUsageReconcilers.ts`,
+  `quotaBurnRate.ts`, `tokenSplit.ts`: the
   per-turn ledger; `main/services/ai/cliUsage.ts` parses uncached token counts
   from Codex and Claude CLI runs.
 - `usageResearchReport.ts`, `usageResearchUploader.ts`: the daily research
@@ -92,16 +92,15 @@ in `preload.ts`). A window with no local project borrows a booted brain scope
 
 ## Live limits beyond Claude and Codex
 
-Cursor, Copilot, Grok and Kimi join the header when a credential
+Copilot, Grok Build and Kimi join the header when a credential
 is available. Without one, the header omits the row. Each quota HTTP call
 has a 4 s limit. A failed refresh keeps unexpired windows as stale. The
 Copilot meter shows one account at a time, even when several are connected.
 
 | Provider | Credential | Request |
 |---|---|---|
-| Cursor | `cursorAuth/accessToken` in Cursor's `state.vscdb` (not refreshed) | `cursor.com/api/usage-summary` with the `WorkosCursorSessionToken` cookie |
 | Copilot | The active GitHub OAuth account selected for this computer or DAEX Cloud, or an eligible stored fine-grained PAT. Local credentials can also supply the meter. | OAuth and PAT use `api.github.com/copilot_internal/user`. For local sign-ins the meter checks the SDK account quota, then tries GitHub credentials from the environment, Copilot `hosts.json` or `gh auth token`. |
-| Grok | bearer in `~/.grok/auth.json` (`GROK_HOME`) or `GROK_OAUTH_TOKEN` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
+| Grok Build | bearer in `~/.grok/auth.json` (`GROK_HOME`) or `GROK_OAUTH_TOKEN` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
 | Kimi | Kimi Code's own token file, found as Kimi does (`shared/kimiCodeLogin.ts`); keyring logins not read | `{base}/usages` and `{base}/me` |
 | Muse | none; readings arrive over MSP from a running Muse chat (`usage/read`, `usage/changed`) | none (in-process only) |
 | Antigravity | none read by DAEX; agy uses its own sign-in (`antigravityLiveQuota.ts`) | `agy -p /usage` then `agy -p /credits` (`--output-format json`), headless from the pinned copy, 20 s each with a tree kill |
@@ -152,11 +151,6 @@ from history. Droid session credits come from the Factory API only with an
 optional Factory key. Kimi writes no token counts to disk, so it is not
 scanned.
 
-**Cursor billed usage**: after a Cursor turn on a saved API key, DAEX asks
-`Agent.getUsage` (up to 12 s before `done`) and records one billed row in
-`cursorBilledUsageStore.ts`. A stored Cursor login never calls it; plans without
-the API answer `feature_unavailable`, which is not an error. The production
-history scan does not read billed rows.
 
 ## Smart balance and auto-start windows
 
@@ -497,7 +491,7 @@ reset kinds for compatibility with older clients.
   not shift the cost. `prompt` means no recognized automatic source, `unknown`
   means no matching start or an unfamiliar continuation, and older rows lack
   this field. Claude background turns use `claude_idle` when no explicit wake
-  is attached. Cursor resumes use `resume_turn`. Helper calls use `helper`
+  is attached. Helper calls use `helper`
   alongside `helperTask`. This records
   why a turn started, without judging whether it was useful or sending
   transcripts or costs to the agent issue ledger.
@@ -505,8 +499,7 @@ reset kinds for compatibility with older clients.
   separately (`reasoningBilledSeparately` in `tokenSplit.ts`).
 - **Observe only**: the chat service calls `observe` and `settle`; a ledger
   failure never reaches a turn.
-- **Late corrections** (`turnUsageReconcilers.ts`): Cursor's dashboard events
-  (served model, charge; `ADE_CURSOR_DASHBOARD_USAGE=0` turns it off) and
+- **Late corrections** (`turnUsageReconcilers.ts`):
   Droid's Factory credits append amendment lines.
 - **Quota readings** are written when the percent moves half a point or a new
   window starts (resets within five minutes are one window).
@@ -598,14 +591,13 @@ account server's `/account/spend`
 |---|---|---|---|
 | Claude | estimate (SDK list price) | 5-hour, weekly | plan % only |
 | Codex | estimate (tokens × list price) | 5-hour, weekly | plan % only |
-| Cursor | no (always the Cursor plan) | monthly | plan % only |
 | Droid | estimate (BYOK custom models) | no | nothing |
 | OpenCode | provider bill for pay-as-you-go turns | no | nothing |
 | Pi | provider bill or estimate | no | nothing |
 | Muse | no (plan only) | 5-hour, weekly (from a running chat) | nothing |
 | Qwen | estimate | no | nothing |
 | Kimi | estimate | 5-hour, weekly | plan % only |
-| Grok | provider bill (xAI ticks) | weekly or monthly | plan % only |
+| Grok Build | provider bill (xAI ticks) | weekly or monthly | plan % only |
 | Copilot | no (premium requests) | monthly | plan % only |
 | Devin | no (Windsurf credits) | no | nothing |
 | Antigravity | estimate (Gemini key) | 5-hour, weekly (per model family) | plan % only |

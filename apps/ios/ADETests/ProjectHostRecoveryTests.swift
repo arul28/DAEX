@@ -255,14 +255,14 @@ final class ProjectHostRecoveryTests: XCTestCase {
         "category": .string("unknown"),
         "presentation": .object([
           "title": .string("Couldn't start this turn"),
-          "body": .string("This ADE runtime can't use Cursor's sandbox. ADE still blocks writes through its own hooks."),
+          "body": .string("This DAEX runtime can't use the provider sandbox. DAEX still blocks writes through its own hooks."),
           "nextAction": .string("Retry the turn."),
           "technicalDetail": .string("sandboxing is not supported"),
         ]),
       ])
     )
     XCTAssertEqual(presented.title, "Couldn't start this turn")
-    XCTAssertTrue(presented.body.contains("can't use Cursor's sandbox"))
+    XCTAssertTrue(presented.body.contains("can't use the provider sandbox"))
     XCTAssertEqual(presented.technicalDetail, "sandboxing is not supported")
   }
 
@@ -281,10 +281,10 @@ final class ProjectHostRecoveryTests: XCTestCase {
         "message": "Local SDK sandboxing was requested",
         "errorInfo": {
           "category": "configuration",
-          "provider": "Cursor",
+          "provider": "Codex",
           "presentation": {
             "title": "Couldn't start this turn",
-            "body": "This ADE runtime can't use Cursor's sandbox.",
+            "body": "This DAEX runtime can't use the provider sandbox.",
             "nextAction": "Retry the turn.",
             "technicalDetail": "sandboxing is not supported"
           }
@@ -297,7 +297,7 @@ final class ProjectHostRecoveryTests: XCTestCase {
       return XCTFail("the persisted row has to decode as an error")
     }
     XCTAssertEqual(title, "Couldn't start this turn")
-    XCTAssertEqual(message, "This ADE runtime can't use Cursor's sandbox.")
+    XCTAssertEqual(message, "This DAEX runtime can't use the provider sandbox.")
     XCTAssertEqual(nextAction, "Retry the turn.")
     XCTAssertEqual(detail, "sandboxing is not supported")
     XCTAssertEqual(category, "configuration")
@@ -311,7 +311,7 @@ final class ProjectHostRecoveryTests: XCTestCase {
       detail: nil,
       errorInfo: .object([
         "category": .string("network"),
-        "provider": .string("Cursor"),
+        "provider": .string("Codex"),
         "code": .string("ECONNRESET"),
       ])
     )
@@ -330,7 +330,7 @@ final class ProjectHostRecoveryTests: XCTestCase {
         "type": "error",
         "turnId": "turn-1",
         "message": "Request failed",
-        "errorInfo": { "category": "network", "provider": "Cursor", "code": "ECONNRESET" }
+        "errorInfo": { "category": "network", "provider": "Codex", "code": "ECONNRESET" }
       }
     }
     """)

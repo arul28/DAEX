@@ -182,7 +182,7 @@ extension LaneShareGuestConnection {
   ]
 
   private static let trackedAgentCliToolTypes: Set<String> = [
-    "claude", "codex", "cursor", "droid", "opencode", "pi", "muse",
+    "claude", "codex", "droid", "opencode", "pi", "muse",
     "qwen", "kimi", "grok", "copilot", "devin", "antigravity",
     "claude_cli", "codex_cli", "agent_cli",
   ]

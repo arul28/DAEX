@@ -73,14 +73,11 @@ export function pinnedToolForProvider(provider: string): { tool: string; label: 
 /**
  * The pinned tools a chat or a CLI of `provider` runs on this machine: a
  * chat's runtime (`pinnedToolForProvider`; Copilot's is `copilot`), a CLI's
- * terminal tools (`copilot-cli`; Pi's CLI also needs `node`). A Cursor chat
- * runs the Cursor SDK that ships with ADE, so it needs none; only Cursor's
- * terminal runs `cursor-cli`. For a CLI, `provider` is the launch profile,
+ * terminal tools (`copilot-cli`; Pi's CLI also needs `node`). For a CLI, `provider` is the launch profile,
  * which is the provider id (a shell needs none).
  */
 export function pinnedToolsForLaunch(kind: "chat" | "cli", provider: string): string[] {
   if (kind === "cli") return PINNED_PROVIDER_TOOLS[provider]?.terminal?.tools.map(({ tool }) => tool) ?? [];
-  if (provider === "cursor") return [];
   const pinned = pinnedToolForProvider(provider);
   return pinned ? [pinned.tool] : [];
 }
@@ -322,28 +319,6 @@ export function beginPinnedToolDownload(tool: string): void {
   } catch (error) {
     warnPinnedToolFetch("tools.begin_download_failed", { tool, message: error instanceof Error ? error.message : String(error) });
   }
-}
-
-/** How to run ADE's pinned Cursor CLI: an entry plus the arguments before the CLI's own. */
-export type PinnedCursorAgentCli = { command: string; leadingArgs: string[]; env: Record<string, string> };
-
-/**
- * ADE's pinned Cursor CLI (`cursor-cli`): Cursor's own bundled Node running
- * `index.js`, exactly as its `cursor-agent` launcher does (`--disable-sigusr1`
- * and `--use-system-ca` on POSIX, `CURSOR_INVOKED_AS`), with its self-update
- * off. `--disable-sigusr1` keeps the user's other processes from opening
- * Node's debugger while the CLI loads. Null when it is not on this machine.
- * Never a `cursor-agent` from the PATH, never a download.
- */
-export function resolvePinnedCursorAgentCli(platform: NodeJS.Platform = process.platform): PinnedCursorAgentCli | null {
-  const pinned = resolvePinnedTool(PINNED_PROVIDER_TOOLS.cursor.tool, { platform });
-  const script = pinned?.files.script;
-  if (!pinned || !script) return null;
-  return {
-    command: pinned.entryPath,
-    leadingArgs: [...(platform === "win32" ? [] : ["--disable-sigusr1", "--use-system-ca"]), script, "--disable-auto-update"],
-    env: { CURSOR_INVOKED_AS: "cursor-agent" },
-  };
 }
 
 /** Thrown by a runtime start whose pinned tool is not on this machine. */

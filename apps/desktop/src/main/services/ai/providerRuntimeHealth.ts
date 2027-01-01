@@ -6,18 +6,7 @@ import { classifyProviderAccountRefusal } from "../../../shared/providerAccountR
 
 export type ProviderRuntimeHealthState = "ready" | "auth-failed" | "runtime-failed";
 export type ProviderRuntimeHealthProvider =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "pi"
-  | "muse"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "droid" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 
 export type ProviderRuntimeHealth = {
   provider: ProviderRuntimeHealthProvider;

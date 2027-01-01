@@ -764,7 +764,6 @@ struct ChatLaunchChatConfig: Equatable {
   var copilotContextTier: String? = nil
   var copilotAutoTier: String? = nil
   var devinPermissionMode: String? = nil
-  var cursorModeId: String? = nil
   /// The provider account the host should launch on (Claude/Codex). The id is
   /// resolved against the host's own account store, like `chat.create`.
   var instanceId: String? = nil
@@ -795,15 +794,13 @@ struct ChatLaunchRequest: Equatable {
 /// Whether a new-chat send goes through the host-owned launch
 /// (`chat.startLaunch`) rather than the chained lanes.create → chat.create →
 /// chat.send flow. One gate for every composer (Work new chat, Hub drawer):
-/// only a plain chat into an auto-created lane, never a Cursor Cloud launch
-/// (that has its own cloud-agent flow), and only when the host takes it.
+/// only a plain chat into an auto-created lane on a host that supports it.
 func chatLaunchComposerShouldUseLaunch(
   isAutoCreateLane: Bool,
   isChatSession: Bool,
-  cursorCloudMode: Bool,
   hostCanStartLaunch: Bool
 ) -> Bool {
-  isAutoCreateLane && isChatSession && !cursorCloudMode && hostCanStartLaunch
+  isAutoCreateLane && isChatSession && hostCanStartLaunch
 }
 
 extension ChatLaunchRequest {
@@ -830,7 +827,6 @@ extension ChatLaunchRequest {
     originClientId: String?,
     isAutoCreateLane: Bool,
     isChatSession: Bool,
-    cursorCloudMode: Bool,
     hostCanStartLaunch: Bool,
     instanceId: String? = nil,
     lead: SessionLeadConfig? = nil
@@ -838,7 +834,6 @@ extension ChatLaunchRequest {
     guard chatLaunchComposerShouldUseLaunch(
       isAutoCreateLane: isAutoCreateLane,
       isChatSession: isChatSession,
-      cursorCloudMode: cursorCloudMode,
       hostCanStartLaunch: hostCanStartLaunch
     ) else { return nil }
     let reasoning = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -875,7 +870,6 @@ extension ChatLaunchRequest {
         copilotContextTier: wire.copilotContextTier,
         copilotAutoTier: wire.copilotAutoTier,
         devinPermissionMode: wire.devinPermissionMode,
-        cursorModeId: wire.cursorModeId,
         instanceId: instanceId,
         lead: lead
       ),

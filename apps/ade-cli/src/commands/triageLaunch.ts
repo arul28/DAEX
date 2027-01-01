@@ -22,7 +22,7 @@ import { BRAND } from "../../../desktop/src/shared/brand";
  * How each CLI accepts the prompt we want it to start with.
  *
  * `positional` is verified against each CLI's own `--help`: claude, codex,
- * cursor-agent and droid all document a trailing `[prompt]` that starts an
+ * and droid all document a trailing `[prompt]` that starts an
  * interactive session seeded with it. OpenCode is the exception — its
  * positional argument is the *project directory* (`opencode [project]`), so
  * passing a prompt there would silently launch it in a nonexistent folder. It
@@ -31,12 +31,7 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 type TriagePromptDelivery = "positional" | "paste";
 
 export type TriageProviderName =
-  | "claude"
-  | "codex"
-  | "cursor-agent"
-  | "opencode"
-  | "droid"
-  | "muse";
+  "claude" | "codex" | "opencode" | "droid" | "muse";
 
 export type TriageProviderSpec = {
   name: TriageProviderName;
@@ -51,7 +46,6 @@ export type TriageProviderSpec = {
 export const TRIAGE_PROVIDERS: readonly TriageProviderSpec[] = [
   { name: "claude", label: "Claude Code", command: "claude", promptDelivery: "positional" },
   { name: "codex", label: "Codex", command: "codex", promptDelivery: "positional" },
-  { name: "cursor-agent", label: "Cursor CLI", command: "cursor-agent", promptDelivery: "positional" },
   { name: "opencode", label: "OpenCode", command: "opencode", promptDelivery: "paste" },
   { name: "droid", label: "Droid", command: "droid", promptDelivery: "positional" },
   // `muse [PROMPT]` starts the TUI seeded with the prompt. Only ADE's pinned
@@ -89,7 +83,6 @@ type TriageExecutableResolver = (
 const TRIAGE_PINNED_PROVIDER: Readonly<Record<string, PinnedCliProvider>> = {
   claude: "claude",
   codex: "codex",
-  "cursor-agent": "cursor",
   opencode: "opencode",
   droid: "droid",
   muse: "muse",
@@ -149,9 +142,6 @@ export function parseTriageProviderName(value: string): TriageProviderName {
     claude: "claude",
     "claude-code": "claude",
     codex: "codex",
-    cursor: "cursor-agent",
-    "cursor-agent": "cursor-agent",
-    "cursor-cli": "cursor-agent",
     opencode: "opencode",
     droid: "droid",
     factory: "droid",

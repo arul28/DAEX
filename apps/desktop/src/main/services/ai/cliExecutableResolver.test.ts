@@ -509,7 +509,7 @@ describe("cliExecutableResolver", () => {
       [String.raw`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`]:
         `"ComSpec"="C:\\\\Windows\\\\cmd.exe"\r\n"Path"=hex(2):${hexLines.join(",\\\r\n  ")}\r\n`,
       [String.raw`HKCU\Environment`]:
-        `"TEMP"="x"\r\n"Path"="C:\\\\Users\\\\José\\\\AppData\\\\Local\\\\cursor-agent;"\r\n`,
+        `"TEMP"="x"\r\n"Path"="C:\\\\Users\\\\José\\\\AppData\\\\Local\\\\agent-bin;"\r\n`,
     };
     childProcessMock.execFile = (_command, args, _options, callback) => {
       const [, key, file] = args;
@@ -525,7 +525,7 @@ describe("cliExecutableResolver", () => {
       String.raw`C:\Windows\system32`,
       String.raw`C:\Users\José\bin`,
       String.raw`C:\ツール`,
-      String.raw`C:\Users\José\AppData\Local\cursor-agent`,
+      String.raw`C:\Users\José\AppData\Local\agent-bin`,
     ]);
 
     // A failed read keeps the last answer instead of dropping every folder.

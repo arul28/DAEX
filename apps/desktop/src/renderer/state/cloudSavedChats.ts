@@ -630,8 +630,8 @@ export function savedChatSummary(location: SavedChatLocation): AgentChatSessionS
 }
 
 /** The agent controls a pick carries (`CloudChatMessageControls`): its access fields and the rest the composer sets. */
-type ControlField = (typeof CLOUD_CHAT_MESSAGE_CONTROL_TEXT)[number] | "cursorConfigValues";
-const CONTROL_FIELDS: readonly ControlField[] = [...CLOUD_CHAT_MESSAGE_CONTROL_TEXT, "cursorConfigValues"];
+type ControlField = (typeof CLOUD_CHAT_MESSAGE_CONTROL_TEXT)[number];
+const CONTROL_FIELDS: readonly ControlField[] = [...CLOUD_CHAT_MESSAGE_CONTROL_TEXT,];
 /** The controls that set a chat's access. Every one is a control the queue carries: this fails to compile otherwise. */
 const ACCESS_CONTROL_FIELDS: readonly ControlField[] = SESSION_PERMISSION_FIELDS;
 
@@ -920,10 +920,8 @@ function notePicks(chatId: string, args: AgentChatUpdateSessionArgs): QueuedChat
   return next;
 }
 
-/** Picked controls as a chat's fields: a session has no Cursor values rather than null ones. */
-function sessionControlsOf(controls: Pick<QueuedChatPicks, ControlField>): Omit<Pick<QueuedChatPicks, ControlField>, "cursorConfigValues"> & { cursorConfigValues?: NonNullable<QueuedChatPicks["cursorConfigValues"]> } {
-  const { cursorConfigValues, ...rest } = controls;
-  return { ...rest, ...(cursorConfigValues ? { cursorConfigValues } : {}) };
+function sessionControlsOf(controls: Pick<QueuedChatPicks, ControlField>) {
+  return { ...controls };
 }
 
 const savedCopySummaries = new WeakSet<AgentChatSessionSummary>();

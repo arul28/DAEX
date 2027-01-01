@@ -405,10 +405,10 @@ describe("model and effort selection", () => {
     ]);
   });
 
-  it("keeps Grok's own model when it does not offer the requested one, and still runs", async () => {
+  it("opens Grok on its own model but marks an unoffered selection for refusal before prompting", async () => {
     const logger = testLogger();
     const session = fakeSession(grokDialect, { options: grokOptions("grok-4.7", "medium") });
-    const { onReady } = await openRuntime({
+    const { onReady, runtime } = await openRuntime({
       dialect: grokDialect,
       session,
       model: "grok-9",
@@ -416,11 +416,22 @@ describe("model and effort selection", () => {
       reasoningEffort: "ultracode",
       logger,
     });
+    expect(runtime.refusedModel).toBe("grok-9");
     expect(session.configCalls).toEqual([{ configId: "reasoning_effort", value: "xhigh" }]);
     expect(warningsNamed(logger, "agent_chat.acp_model_not_offered")).toEqual([
       { sessionId: "chat-1", provider: "grok", model: "grok-9", offered: GROK_MODELS },
     ]);
     expect(onReady).toHaveBeenCalledOnce();
+  });
+
+  it("sends Max unchanged when Grok advertises it on the selected model", async () => {
+    const model = "grok-5-beta";
+    const session = fakeSession(grokDialect, { options: [
+      selectOption("model", model, [model]),
+      selectOption("reasoning_effort", "medium", ["low", "medium", "high", "max"]),
+    ] });
+    await openRuntime({ dialect: grokDialect, session, model, reasoningEffort: "max" });
+    expect(session.configCalls).toEqual([{ configId: "reasoning_effort", value: "max" }]);
   });
 
   it("sends nothing the Grok session already runs, and no effort when the chat picked none", async () => {

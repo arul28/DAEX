@@ -149,7 +149,6 @@ function targetParts(target) {
 function platformPackageTarget(packageName) {
   const patterns = [
     /^@openai\/codex-(darwin|linux|win32)-(arm64|x64)$/,
-    /^@cursor\/sdk-(darwin|linux|win32)-(arm64|x64)$/,
     /^@anthropic-ai\/claude-agent-sdk-(darwin|linux|win32)-(arm64|x64)(?:-musl)?$/,
     /^@opencode\/cli-(darwin|linux|windows)-(arm64|x64)$/,
     /^@esbuild\/(darwin|linux|win32)-(arm64|x64)$/,
@@ -179,7 +178,7 @@ function isPackageForOtherTarget(packageName, target) {
 /**
  * A cross-target build (darwin-x64 on an Apple Silicon runner) runs where
  * `npm ci` installed only the host's optional platform packages, so the
- * target's own (`@cursor/sdk-darwin-x64`) is missing. This puts it in
+ * target's own (`@esbuild/darwin-x64`) is missing. This puts it in
  * node_modules from the exact tarball package-lock.json pins, checked against
  * the lockfile's integrity hash. A package the lockfile does not restrict to
  * the target's os and cpu is never fetched: on the target's own host, npm
@@ -220,8 +219,7 @@ async function collectRuntimePackages(target, root = packageRoot) {
   const lock = await readJson(path.join(root, "package-lock.json"));
   const installMissing = root === packageRoot && target !== currentTarget();
   const appName = path.relative(path.join(packageRoot, "..", ".."), root).split(path.sep).join("/");
-  const platformCursorPackage = `@cursor/sdk-${target}`;
-  const queue = [...Object.keys(rootManifest.dependencies ?? {}), platformCursorPackage]
+  const queue = [...Object.keys(rootManifest.dependencies ?? {})]
     .map((packageName) => ({ packageName, issuerKey: "", neededBy: appName }));
   const visited = new Set();
   const packages = [];
@@ -229,7 +227,6 @@ async function collectRuntimePackages(target, root = packageRoot) {
 
   while (queue.length > 0) {
     const { packageName, issuerKey, neededBy } = queue.shift();
-    if (packageName.startsWith("@cursor/sdk-") && packageName !== platformCursorPackage) continue;
     if (isOpenCodePlatformPackage(packageName)) continue;
     if (isPackageForOtherTarget(packageName, target)) continue;
     const key = resolveLockKey(packageName, issuerKey, lock);

@@ -200,7 +200,8 @@ export function computeLaneUsageTombstone(
   let longestSessionMs = 0;
   for (const row of sessionRows) {
     // Same predicate as the stats layer's `isChatSession`.
-    const isChat = Boolean(row.chat_session_id) || (row.tool_type?.toLowerCase() ?? "").endsWith("-chat");
+    const toolType = row.tool_type?.toLowerCase() ?? "";
+    const isChat = Boolean(row.chat_session_id) || toolType === "cursor" || toolType.endsWith("-chat");
     if (isChat) chatSessions += 1;
     else terminalSessions += 1;
     if (!row.ended_at || !row.started_at) continue;

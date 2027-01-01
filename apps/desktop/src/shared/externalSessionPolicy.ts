@@ -37,14 +37,11 @@ export type ProviderImportRules = {
  * (see `effectiveImportRules`).
  *
  * Chat continue seeds the provider's own session pointer: the restore path
- * DAEX's own chats use after a restart. Cursor stays `none` because its chats
- * run on the Cursor SDK, which keeps its agents in a store of its own and
- * cannot open a `cursor-agent` chat; chat mode offers the replay copy.
+ * DAEX's own chats use after a restart.
  */
 export const PROVIDER_IMPORT_RULES: Record<ExternalSessionProvider, ProviderImportRules> = {
   claude: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "any" },
   codex: { chatContinue: "any", chatCopy: "any", cliContinue: "any", cliCopy: "any" },
-  cursor: { chatContinue: "none", chatCopy: "any", cliContinue: "home", cliCopy: "none" },
   droid: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "any" },
   opencode: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "home" },
   pi: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "home" },

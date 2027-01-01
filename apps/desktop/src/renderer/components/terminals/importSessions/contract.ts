@@ -121,7 +121,6 @@ export function readImportedFrom(session: unknown): ImportedFrom | null {
 export const PROVIDER_TOOL_TYPE: Record<ExternalSessionProvider, TerminalToolType> = {
   claude: "claude",
   codex: "codex",
-  cursor: "cursor-cli",
   droid: "droid",
   opencode: "opencode",
   pi: "pi",

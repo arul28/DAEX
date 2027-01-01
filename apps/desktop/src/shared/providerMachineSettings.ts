@@ -17,7 +17,6 @@ export type PiCacheWarmingMode = "off" | "streaming" | "idle";
  */
 export const PROVIDER_IMAGE_SETTINGS = {
   codex: "codexImageGeneration",
-  cursor: "cursorImageGeneration",
   droid: "droidImageGeneration",
   opencode: "opencodeImageGeneration",
   grok: "grokImageGeneration",
@@ -60,7 +59,6 @@ export const DEFAULT_PROVIDER_MACHINE_SETTINGS: ProviderMachineSettings = {
   claudeAllowOwnWorktrees: false,
   piCacheWarmBetweenMessages: null,
   codexImageGeneration: true,
-  cursorImageGeneration: true,
   droidImageGeneration: true,
   opencodeImageGeneration: true,
   grokImageGeneration: true,

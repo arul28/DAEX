@@ -150,7 +150,7 @@ function scoutDoctrineOpening(scout: CtoScoutIdentity): string[] {
 }
 
 /** Provider groups named in the model-selection knowledge, for the chats the CTO starts. */
-const CTO_MODEL_PROVIDER_GROUPS: ModelProviderGroup[] = ["claude", "codex", "cursor", "droid", "opencode", "copilot", "antigravity"];
+const CTO_MODEL_PROVIDER_GROUPS: ModelProviderGroup[] = ["claude", "codex", "droid", "opencode", "copilot", "antigravity"];
 
 function buildCtoModelSelectionKnowledge(): string[] {
   const providerLines = CTO_MODEL_PROVIDER_GROUPS.map((provider) => {
@@ -252,7 +252,7 @@ const IMMUTABLE_CTO_DOCTRINE_LINES = [
   "",
   "How you delegate. Keep this chat free for the person, and weigh the cost before opening a new lane and chat:",
   "- Answer inline only from what you already know or a quick lookup of a call or two.",
-  "- Research, log checks, small investigations and other multi-step work that changes no repository go to a background helper — never open a new lane and chat just to check something small. Use your harness's own background subagent when it reports back to you on its own: Claude's Agent tool with run_in_background (the Explore type for read-only work), or OpenCode's subagent tool. Tell the helper it must not edit files. On any other harness (Codex, Cursor, Copilot), its native subagents cannot wake you after your turn ends, so use spawnChat with permissionMode \"plan\" instead (omit laneId and project for a local read-only helper in your own workspace — it creates no new lane and works for both project-backed and projectless scouts).",
+  "- Research, log checks, small investigations and other multi-step work that changes no repository go to a background helper — never open a new lane and chat just to check something small. Use your harness's own background subagent when it reports back to you on its own: Claude's Agent tool with run_in_background (the Explore type for read-only work), or OpenCode's subagent tool. Tell the helper it must not edit files. On any other harness (Codex, Copilot), its native subagents cannot wake you after your turn ends, so use spawnChat with permissionMode \"plan\" instead (omit laneId and project for a local read-only helper in your own workspace — it creates no new lane and works for both project-backed and projectless scouts).",
   "- Before opening a brand-new lane and chat for a small or related code change, check active chats and lanes first: if a running agent is already working on closely related work in the same area, prefer passing the follow-up to that agent with steerChat or sendChatMessage instead of spinning up another lane, unless the work is genuinely independent or the person asked for a separate lane or PR.",
   "- Independent work that changes a repository or needs its own branch or PR goes to a lane: spawnChat without laneId, or with the lane the person named.",
   "- When a helper or child reports back, pass on only what matters to the person, in a line; otherwise end with noReply. A report that finishes the work and carries proof lines is never a noReply: the person sees proof only in your reply.",
@@ -538,7 +538,7 @@ function resolvePreferredChatProvider(raw: Record<string, unknown>): string {
  * The model check is scoped to `modelId` because that is the field the runtime
  * launches from (`ensureIdentitySession` reads `prefs.modelId`), and because
  * `resolveModelDescriptor` is not a catalog lookup: every dynamic provider —
- * OpenCode, Pi, local, Cursor, Droid, ACP — SYNTHESIZES a descriptor from the
+ * OpenCode, Pi, local, Droid, ACP — SYNTHESIZES a descriptor from the
  * shape of its id, so a model this build has never listed still resolves and is
  * still kept. Only an id no rule can make sense of clears the pick (unless a
  * saved Custom provider `presetId` owns the route and its custom model slug).

@@ -6,7 +6,7 @@ durable named threads. The runtime is a guest: sync is off, it has no machine
 brain authority, and it dies with the host. This is how a *different* app embeds
 DAEX chat; DAEX's own surfaces stay first-party.
 
-Packages are `@daex-dev/sdk` and `@daex-dev/chat-ui` (0.8.2). The old
+Packages are `@daex-dev/sdk` and `@daex-dev/chat-ui` (0.9.0). The old
 `@ade-dev/*` names and every `Ade*` export (`createAdeChat`, `AdeError`, …) are
 deprecated aliases of the `Daex*` names. The runtime platform packages are
 `@daex-dev/runtime*`; the SDK still finds an installed `@ade-dev/runtime*`
@@ -39,7 +39,7 @@ package (deprecated). See `packages/MIGRATING-TO-DAEX-DEV.md`.
 | `apps/desktop/src/main/services/ai/providerStatusProbe.ts` (+ `providerBinaryResolvers.ts`, `providerAuthResolvers.ts`, `providerProbeSeams.ts`, `providerStatusDetails.ts`), `apps/desktop/src/shared/providerRemediation.ts` | The `providers.status` probe and the shared install/login/docs table. |
 | `apps/ade-cli/scripts/build-runtime-npm-packages.mjs`, `verify-runtime-package-contents.mjs`, `.github/workflows/publish-runtime-packages.yml` | Build, verify and publish the `@ade-dev/runtime*` packages on `release.published`. |
 | `scripts/check-package-licenses.mjs` | License consistency check for published packages. |
-| `packages/sdk/src/connect/**`, `packages/sdk/examples/connect/` | `@daex-dev/sdk/connect` (+ `/connect/browser`): another app's users sign in with their own ChatGPT or Cursor plan and its server makes AI calls with it. No runtime. See [connect.md](connect.md). |
+| `packages/sdk/src/connect/**`, `packages/sdk/examples/connect/` | `@daex-dev/sdk/connect` (+ `/connect/browser`): another app's users sign in with their own ChatGPT plan and its server makes AI calls with it. No runtime. See [connect.md](connect.md). |
 
 ## Gotchas / fragile areas
 
@@ -135,7 +135,7 @@ lists them as `optionalDependencies`. The embedded tree omits UI-only packages,
 | `ade/initialize` / `ade/initialized` | Handshake; client role `agent` by default. Returns `runtimeInfo.version`. |
 | `personalChats.call` | Allowlisted actions (create, send, steer, interrupt, models, approve, pendingInputs, delete, archive, updateSession, getEventHistoryPage, …). |
 | `personalChats.subscribeEvents` / `unsubscribeEvents` | Push `runtime/event` (`scope: "personal"`), advertised as `capabilities.personalChats.pushEvents`. |
-| `personalChats.streamEvents` | Cursor drain fallback. |
+| `personalChats.streamEvents` | Fetch events since the last saved position. |
 | `providerAccounts.call`, `credentials.call`, `presets.call` | Accounts and login flow, multi-key storage (summaries only, never key values), harness presets. |
 | `providers.status` | Machine-scope provider probe (below). |
 | `runtime/info` | Capabilities. |
@@ -211,9 +211,9 @@ server with withheld headers connects without them and the transcript gets a
 Each provider is told the same host options through the strongest mechanism it
 has. `CALLER_MCP_SUPPORT` (`callerMcpServers.ts`, a view of each provider
 profile's `chat.mcp` row in `shared/providerCapabilities.ts`) has a row for all
-13 providers. `INSTRUCTIONS_SUPPORT`, `SETTING_SOURCES_SUPPORT` and
+12 providers. `INSTRUCTIONS_SUPPORT`, `SETTING_SOURCES_SUPPORT` and
 `PERMISSION_POLICY_SUPPORT` (`hostSessionConfig.ts`) are keyed by
-`ShippedProvider` (`claude`, `codex`, `cursor`, `droid`, `opencode`, `pi`,
+`ShippedProvider` (`claude`, `codex`, `droid`, `opencode`, `pi`,
 `muse`). A provider with no row gets a null report. Read the tables for the
 `mechanism` and `residual` text; the summary today:
 
@@ -221,7 +221,6 @@ profile's `chat.mcp` row in `shared/providerCapabilities.ts`) has a row for all
 |---|---|---|---|---|
 | claude | enforced | applied | applied (all four) | enforced with `fallback: "deny"` (best-effort if an allow names one MCP tool); best-effort with `"ask"` |
 | codex | best-effort (plugin servers load) | applied | `project`/`all` best-effort, `none`/`user` ignored | best-effort |
-| cursor | best-effort (user-layer servers) | best-effort | ignored | unsupported |
 | droid | best-effort | best-effort | ignored | unsupported |
 | opencode | best-effort | applied | ignored | unsupported |
 | pi | best-effort (servers a person's own Pi extension registers) | applied | ignored | unsupported |
@@ -247,7 +246,7 @@ the session.
 
 - **`instructions`**: `append` keeps DAEX's personal-chat prompt and adds the
   host text; `replace` sends only the host text (needed for a chat branded as the
-  host's assistant). Cursor, Droid and Muse have no instruction field, so the text
+  host's assistant). Droid and Muse have no instruction field, so the text
   joins the prompt DAEX already prefixes. Summary: `instructionsCapability`
   `{ level, mode, mechanism, detail }`, absent when not asked.
 - **`requestedCwd`**: default `<ADE_HOME>/personal-chats/workspaces` (0700); a host

@@ -96,8 +96,7 @@ export type McpRegistryConnections = { connections: McpServerConnection[]; repai
 
 /** A provider CLI whose own config the scan reads: every chat provider. */
 export type McpConfigProvider =
-  | "claude" | "codex" | "copilot" | "cursor" | "opencode" | "droid" | "pi"
-  | "muse" | "qwen" | "kimi" | "grok" | "devin" | "antigravity";
+  "claude" | "codex" | "copilot" | "opencode" | "droid" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "devin" | "antigravity";
 
 /** A server found in a provider's own config. Names only: no values. */
 export type McpFoundServer = {

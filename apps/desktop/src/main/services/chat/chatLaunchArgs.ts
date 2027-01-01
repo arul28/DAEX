@@ -113,23 +113,6 @@ export function parseAgentChatFileRefs(value: unknown): AgentChatFileRef[] | und
   return attachments;
 }
 
-export function parseCursorConfigValues(
-  value: unknown,
-): AgentChatUpdateSessionArgs["cursorConfigValues"] | AgentChatCreateArgs["cursorConfigValues"] {
-  if (value == null) return null;
-  if (!isRecord(value)) return {};
-  return Object.fromEntries(
-    Object.entries(value)
-      .filter((entry): entry is [string, string | boolean | number] => (
-        typeof entry[1] === "string"
-        || typeof entry[1] === "boolean"
-        || (typeof entry[1] === "number" && Number.isFinite(entry[1]))
-      ))
-      .map(([key, entryValue]): [string, string | boolean | number] => [key.trim(), entryValue])
-      .filter(([key]) => key.length > 0),
-  );
-}
-
 /**
  * The `chat.create` fields except the lane (which a new-lane launch assigns
  * itself) and `title`. Only `parseChatLaunchChat` reads `title`: this parser
@@ -218,8 +201,6 @@ export function parseAgentChatCreateFields(value: Record<string, unknown>): Omit
   if (acpPermissionMode) parsed.acpPermissionMode = acpPermissionMode;
   const devinPermissionMode = oneOf(value.devinPermissionMode, AGENT_CHAT_DEVIN_PERMISSION_MODE_VALUES);
   if (devinPermissionMode) parsed.devinPermissionMode = devinPermissionMode;
-  if ("cursorModeId" in value) parsed.cursorModeId = value.cursorModeId == null ? null : asTrimmedString(value.cursorModeId) ?? null;
-  if ("cursorConfigValues" in value) parsed.cursorConfigValues = parseCursorConfigValues(value.cursorConfigValues);
   if ("requestedCwd" in value) parsed.requestedCwd = value.requestedCwd == null ? undefined : requireString(value.requestedCwd, "chat.create requires a non-empty requestedCwd when provided.");
   // A saved harness preset the caller picked (the phone's Custom section). The
   // runtime resolves it against its own account-scoped list and machine stores;
@@ -324,8 +305,7 @@ export function parseAgentChatSendArgs(value: Record<string, unknown>): AgentCha
  * desktop composer names by id (the brain resolves it against its own preset
  * and key stores), and the opening message. Unlike `chat.send`, the opening
  * message may have empty text when it carries only attachments or context (a
- * file-only or visual-context launch), and it keeps its attachments and cursor
- * runtime.
+ * file-only or visual-context launch), and it keeps its attachments.
  */
 function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
   const rawChat = isRecord(value) ? value : null;
@@ -350,7 +330,6 @@ function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
     // chat keeps it instead of an AI title. The launch's own `title` is only its label.
     ...(asTrimmedString(rawCreate.title) ? { title: asTrimmedString(rawCreate.title)! } : {}),
   };
-  const runtime = rawMessage.runtime === "local" || rawMessage.runtime === "cloud" ? rawMessage.runtime : null;
   const remoteMcp = parseRemoteMcpTurnLabel(rawMessage.metadata);
   const sentBy = parseSentByMetadata(rawMessage.metadata);
   // Validated here, not only at send: the launch shows them to every client
@@ -360,7 +339,6 @@ function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
     text: rawMessage.text,
     ...parseAgentChatMessageFields(rawMessage),
     ...(contextAttachments.length ? { contextAttachments } : {}),
-    ...(runtime ? { runtime } : {}),
     ...(remoteMcp || sentBy ? { metadata: { ...(remoteMcp ? { remoteMcp } : {}), ...(sentBy ? { sentBy } : {}) } } : {}),
   };
   return { create, message };
@@ -465,7 +443,7 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
     const workGroup = readRequestedWorkGroup(raw.workGroup);
     cli = {
       ...(raw.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
-      ...((provider === "antigravity" || provider === "copilot") && raw.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+      ...((provider === "antigravity" || provider === "copilot" || provider === "grok") && raw.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
       ...(raw.cloudKeyVersion !== undefined ? { cloudKeyVersion: requireCloudKeyVersion(raw.cloudKeyVersion) } : {}),
       ...(raw.connectionKeyVersion !== undefined ? { connectionKeyVersion: cliConnectionKeyVersion(raw.connectionKeyVersion) } : {}),
       ...(openCodeSelection ? { openCodeSelection } : {}),

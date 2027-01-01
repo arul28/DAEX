@@ -191,7 +191,6 @@ enum ADEColor {
     switch provider.lowercased() {
     case "claude", "anthropic": return brandClaude
     case "codex", "openai": return brandCodex
-    case "cursor": return brandCursor
     case "opencode": return brandOpenCode
     case "google", "gemini": return brandGoogle
     case "mistral": return brandMistral
@@ -441,23 +440,9 @@ enum ADEColor {
         return Color(uiColor: hex(hexValue))
       }
     }
-    // Heuristic fallback for dynamic Cursor SDK ids: `cursor/<id>`.
-    if lower.hasPrefix("cursor/") {
-      let sdk = String(lower.dropFirst("cursor/".count))
-      return Color(uiColor: hex(cursorSdkHex(for: sdk)))
-    }
     return nil
   }
 
-  private static func cursorSdkHex(for sdkId: String) -> UInt32 {
-    if sdkId == "auto" { return 0xA78BFA }
-    if sdkId.range(of: "claude|fable|sonnet|opus|haiku", options: .regularExpression) != nil { return 0xD97706 }
-    if sdkId.contains("composer") { return 0x8B5CF6 }
-    if sdkId.contains("gemini") { return 0x4285F4 }
-    if sdkId.contains("grok") { return 0x1DA1F2 }
-    if sdkId.range(of: "^gpt|^o\\d|codex", options: .regularExpression) != nil { return 0x10A37F }
-    return 0x71717A
-  }
 
   /// Per-model reasoning tiers mirroring desktop's `reasoningTiers` field in
   /// `apps/desktop/src/shared/modelRegistry.ts`. Keys cover both the registry
@@ -560,7 +545,6 @@ enum ADEColor {
     "anthropic": 0xD97706,
     "codex": 0xE7E5E4,
     "openai": 0xE7E5E4,
-    "cursor": 0x13120C,
     "droid": 0xD46C2E,
     "factory": 0xD46C2E,
     "opencode": 0x739CEE,
@@ -619,7 +603,7 @@ enum ADEColor {
   /// A filled button in a provider's colour that stays readable on a card.
   ///
   /// Provider accents are fixed colours: Codex's warm white vanishes on a
-  /// light card and Cursor's, Pi's and Kimi's near-black on a dark one, and
+  /// light card and Pi's and Kimi's near-black on a dark one, and
   /// white words on a pale fill cannot be read in either. The fill keeps the
   /// accent while the card can tell it apart (WCAG contrast ≥ 1.6 against the
   /// card), and otherwise becomes the mode's ink (near-black on light,
@@ -685,7 +669,7 @@ enum ADEColor {
   }
 
   /// Dark enough that shading it further would erase the bubble's edges — the
-  /// near-black runtime accents (Cursor, Pi). Mirrors desktop `isDeepChatAccent`.
+  /// near-black runtime accents (Pi). Mirrors desktop `isDeepChatAccent`.
   static func isDeepChatAccent(_ color: Color) -> Bool {
     chatAccentLuminance(color) < 0.22
   }

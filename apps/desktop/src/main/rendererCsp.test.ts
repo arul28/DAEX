@@ -146,15 +146,6 @@ describe("buildRendererCspPolicy", () => {
     expect(imgTokens).not.toContain("https://*.githubapp.com");
   });
 
-  it("allows Cursor PR badge assets without allowing arbitrary Cursor images", () => {
-    const policy = buildRendererCspPolicy(false);
-    const imgSrc = policy.split("; ").find((directive) => directive.startsWith("img-src "));
-    const imgTokens = imgSrc?.split(/\s+/).slice(1) ?? [];
-
-    expect(imgTokens).toContain("https://cursor.com/assets/images/");
-    expect(imgTokens).not.toContain("https://cursor.com");
-  });
-
   it("allows Clerk-hosted account avatars", () => {
     const policy = buildRendererCspPolicy(false);
     const imgSrc = policy.split("; ").find((directive) => directive.startsWith("img-src "));

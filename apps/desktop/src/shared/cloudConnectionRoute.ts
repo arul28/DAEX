@@ -47,7 +47,7 @@ export function allowsAutomaticCloudKey(request: CloudServerLaunchRequest): bool
   const { chat, launch } = request;
   const { create, cli, saved } = controlsOf(request);
   const creator = launch?.createdBy as { kind?: unknown } | undefined;
-  return request.kind === "chat" && !!chat && ["claude", "codex", "antigravity"].includes(chat.provider)
+  return request.kind === "chat" && !!chat && ["claude", "codex", "antigravity", "grok"].includes(chat.provider)
     && !request.cli && !cli && !saved && !chat.switchedFrom && !request.disableAutomaticApiKey
     && (!request.madeBy || request.madeBy.kind === "person") && !cloudLaunchIsUnattended(request)
     && (!creator || creator.kind === "person") && !launch?.parentGrant && (!launch?.kind || launch.kind === "chat")

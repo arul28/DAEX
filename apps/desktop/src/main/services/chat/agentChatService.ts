@@ -1,3 +1,7 @@
+import {
+  agentSkillShimRoot,
+  resolveAgentSkillDirsAsync,
+} from "../skills/agentSkillShim";
 import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
 import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
 import { parseLaneJiraIssueValue } from "../../../shared/laneJiraIssue";
@@ -240,16 +244,6 @@ import {
 } from "../state/unansweringRoots";
 import { createQuietTurnHandler, staleTurnError, type TurnHealthCardAction, type TurnRecoveryState } from "./chatQuietTurn";
 import {
-  INTERRUPTED_TURN_REASK_TEXT,
-  cursorFailureOffersResume,
-  readCursorResumableTurn,
-  type CursorResumableTurn,
-  cursorResumableOfferFor,
-  readCursorResumableOffer,
-  sameCursorResumableOffer,
-  type CursorResumableOffer,
-} from "./cursorResumableTurn";
-import {
   isAgentActivityEvent,
   quietThresholdsFor,
   type QuietInfo,
@@ -479,7 +473,6 @@ import {
   type McpElicitationAnswer,
   type McpElicitationCard,
 } from "./mcpElicitation";
-import { discoverCursorSlashCommandsAsync } from "./cursorSlashCommandDiscovery";
 import {
   buildOpenCodeSlashCommands,
   discoverOpenCodeSlashCommandsAsync,
@@ -918,7 +911,6 @@ import {
   pinnedToolForProvider,
   pinnedToolChatErrorMessage,
   pinnedToolNotReadyError,
-  resolvePinnedCursorAgentCli,
 } from "../ai/pinnedProviderTools";
 import { createCodexVoiceSessions } from "./codexVoiceSession";
 import { createGeminiVoiceSessions } from "./geminiVoiceSession";
@@ -948,7 +940,6 @@ import {
   adeBackgroundUtilityProvider,
   BACKGROUND_UTILITY_CLAUDE_MODEL_ID,
   BACKGROUND_UTILITY_CODEX_MODEL_ID,
-  BACKGROUND_UTILITY_CURSOR_MODEL_ID,
   backgroundUtilityModelAllowed,
   backgroundUtilityReasoningEffort,
   NATIVE_TITLE_POLL_MS,
@@ -1121,7 +1112,6 @@ import type {
   AgentChatResolveCrossMachineHandoffApprovalArgs,
   AgentChatStartCrossMachineHandoffArgs,
   AgentChatEmitAdeCardArgs,
-  AgentChatCursorModelSource,
   AgentChatModelCatalog,
   AgentChatModelCatalogArgs,
   AgentChatModelCatalogRefreshProvider,
@@ -1203,9 +1193,6 @@ import type {
   AgentChatSuggestLaneNameArgs,
   AgentChatTextPhase,
   AutoLaneIdentitySuggestion,
-  AgentChatCursorConfigOption,
-  AgentChatCursorConfigValue,
-  AgentChatCursorModeSnapshot,
   AgentChatHostInstructions,
   AgentChatInstructionsCapability,
   AgentChatMcpCapability,
@@ -1256,7 +1243,6 @@ import type {
   CtoRefreshContextResult,
   LaneLinearIssue,
   SessionLinearIssueLink,
-  CursorCloudServiceTier,
   SessionAttentionSource,
 } from "../../../shared/types";
 import type {
@@ -1341,7 +1327,6 @@ import {
   type ChatReactionPart,
   type CtoReactionEmoji,
   supportsActiveTurnDispatchMode,
-  cursorSessionRunsInCloud,
   ctoRecoversContinuityInPlace,
   unsupportedActiveTurnDispatchModeMessage,
   waitingOnYouDescription,
@@ -1385,7 +1370,6 @@ import {
   chosenDecision,
   claudeProviderOptions,
   copilotProviderOptions,
-  cursorProviderOptions,
   decisionForOptionKind,
   droidProviderOptions,
   fullAccessAllowOption,
@@ -1665,6 +1649,7 @@ import {
   getAvailableModels as getRegistryModels,
   getLocalProviderDefaultEndpoint,
   isLocalProviderFamily,
+  cloudPreviewModel,
   createDynamicAcpModelDescriptor,
   acpRegistryIdFor,
   listAcpModelDescriptorsForProvider,
@@ -1677,7 +1662,6 @@ import {
   resolveAcpModelDescriptor,
   LOCAL_PROVIDER_LABELS,
   MODEL_REGISTRY,
-  pickDefaultCursorDescriptorFromCliList,
   pickDefaultDroidDescriptorFromCliList,
   getRuntimeModelRefForDescriptor,
   modelSupportsFastMode,
@@ -1724,6 +1708,7 @@ import {
   createModelOrderMap,
 } from "../../../shared/modelCatalog";
 import { detectAllAuth, detectCliAuthStatuses } from "../ai/authDetector";
+import { grokSignedOutFallback } from "../ai/grokKeyFallback";
 import { antigravityAuthGeneration, inspectAntigravityCredentials } from "../ai/antigravityAuth";
 import { probeAcpProviderAuth } from "../ai/acpAuthProbe";
 import { mayAskProviderInBackground } from "../tools/agentToolDemand";
@@ -1966,10 +1951,6 @@ import {
   type CodexSkillsListResponse,
 } from "../skills/agentSkillRuntimeService";
 import {
-  cursorAgentSkillShimRoot,
-  resolveCursorAgentSkillDirsAsync,
-} from "../skills/cursorAgentSkillShim";
-import {
   logSkillDelivery as recordSkillDelivery,
   type SkillDeliveryDetail,
 } from "../skills/skillDelivery";
@@ -2039,12 +2020,9 @@ import {
   chatGoalFromCodexGoal,
   chatGoalFromSnapshot,
   chatGoalIsLive,
-  goalOpForCommand,
-  parseGoalCommand,
   chatGoalStatusFromProvider,
   goalCommandText,
   goalOpAllowed,
-  goalRequestPrompt,
   normalizeChatGoal,
   normalizeGoalObjective,
   parseClaudeGoalCommand,
@@ -2076,7 +2054,6 @@ import {
   getAgentSkillRootsWithSource,
   rewriteLegacyBundledSkillCommand,
 } from "../../../shared/agentSkillRoots";
-import { CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE, cursorOwnsSessionName } from "../../../shared/cursorCloudNaming";
 import {
   COMPACT_BLOCKED_TURN_ACTIVE,
   isManualCompactCommand,
@@ -2199,6 +2176,7 @@ import { resolveDroidExecutable } from "../ai/droidExecutable";
 import { PI_ROUTE_PROVIDER_ID } from "./harnessRouteLaunch";
 import { checkKimiWindowsPrerequisites, resolveAcpExecutable } from "../ai/acpExecutables";
 import { findWindowsGitBash } from "../ai/windowsGitBash";
+import { stripCompetingGrokEnv, withoutGrokCloudKeys } from "../../../shared/grokSupervision";
 import { checkGrokPermissionNeutralization } from "../ai/grokPermissionPreflight";
 import { isAcpAuthError, recordAcpAuthProbeResult } from "../ai/acpAuthProbe";
 import { AcpConnectionClosedError } from "./acpHost/acpConnection";
@@ -2250,34 +2228,6 @@ import {
   readEnvCaseInsensitive,
 } from "../shared/providerConfigHomes";
 import {
-  acquireCursorSdkConnection,
-  isCursorSdkPooledAlive,
-  poisonCursorSdkConnection,
-  releaseCursorSdkConnection,
-  resolveCursorSdkUserHome,
-  runCursorSdkCloudRequest,
-  type CursorSdkPooled,
-} from "./cursorSdkPool";
-import {
-  cloudConversationHasTurns,
-  CURSOR_CLOUD_CONVERSATION_RETRY_ATTEMPTS,
-  CURSOR_CLOUD_CONVERSATION_RETRY_MS,
-  CURSOR_CLOUD_EMPTY_TERMINAL_READ_LIMIT,
-  CURSOR_CLOUD_PLACEHOLDER_NAME_READ_LIMIT,
-  CURSOR_CLOUD_REMOTE_NAME_READ_TTL_MS,
-  flattenCloudConversationMessages,
-  fingerprintAlreadyHydrated,
-  isCloudRunStillLive,
-  cloudRunsFromList,
-  readCloudTextField,
-  cloudTurnFingerprint,
-  transcriptCloudFingerprints,
-  unwrapCloudConversationTurn,
-  releaseCursorCloudAttachLease,
-  type CursorCloudMirrorRefreshResult,
-} from "./cursorCloudConversation";
-import { createCursorCloudMirrorWatch } from "./cursorCloudMirrorWatch";
-import {
   assertDevinCloudChatHasRelay,
   buildDevinCloudBranchPin,
   DEVIN_CLOUD_DEFAULT_VERSION,
@@ -2290,6 +2240,7 @@ import { syncCloudLaneMirror } from "../lanes/cloudLaneMirror";
 import { devinCloudAcpSessionId, devinCloudBareSessionId } from "./acpHost/acpDialects/devinCloud";
 import { ANTIGRAVITY_GOAL_STOP_MESSAGE, antigravityWorktreeGitGuidance, takeAntigravityGoalMarkers } from "./acpHost/acpDialects/antigravity";
 import {
+  acpCatalogSignInGeneration,
   applyPersistedAcpModelCatalogsAsync,
   buildLiveAcpModelDescriptors,
   recordAcpSessionModelCatalog,
@@ -2358,26 +2309,6 @@ import {
   probePiProfileInventory,
   resolvePiInstallation,
 } from "../ai/piInstallation";
-import {
-  discoverCursorCliModelDescriptors,
-  discoverCursorSdkModelDescriptors,
-  mergeCursorModelDescriptorSources,
-  resolveCursorModelAvailability,
-} from "./cursorModelsDiscovery";
-import {
-  cursorModelFastTierFromCache,
-  cursorModelForMention,
-  cursorSdkConfigOptions,
-  cursorSdkSelectionInputForSession,
-  cursorSelectionParams,
-  describeUnappliedCursorSelection,
-  hasExplicitCursorSelection,
-  resolveCursorSdkFollowUpSelection,
-  resolveCursorSdkLocalSelection,
-  resolveCursorSdkModelSelectionParams,
-  unsupportedCursorSelection,
-  verifyExplicitCursorModelSelection,
-} from "./cursorModelSelection";
 import { discoverDroidSdkModelDescriptors } from "./droidModelsDiscovery";
 import {
   PI_APPROVAL_ALLOW,
@@ -2447,20 +2378,6 @@ import {
   createWorkGroupAutoMatcher,
 } from "./workOrganizationJev";
 import { isSelfHostedModelRef } from "./selfHostedModel";
-import {
-  CURSOR_SDK_WORKING_ACTIVITY_DETAIL,
-  createCursorSdkEventMapperState,
-  isCursorSdkLiveOnlyEvent,
-  mapCursorSdkMessageToChatEvents,
-  mapCursorSdkRunResultToDoneEvent,
-  type CursorSdkEventMapperState,
-} from "./cursorSdkEventMapper";
-import {
-  mapCursorAgentUsageToTokenEntry,
-  mapCursorAgentUsageToTokensEvent,
-  selectCursorAgentTurnUsage,
-} from "../usage/cursorUsageMapping";
-import { recordCursorBilledUsage } from "../usage/cursorBilledUsageStore";
 import type { TurnUsageLedger } from "../usage/turnUsageLedger";
 import type { ModelRouterService } from "../router/modelRouterService";
 import { scheduleTurnUsageFollowUps } from "../usage/turnUsageReconcilers";
@@ -2475,7 +2392,6 @@ import {
   parseCodexResetCredits,
 } from "../usage/providerQuotaParsers";
 import type { CodexResetCredits } from "../usage/providerQuotaParsers";
-import type { CursorCloudIngressEventRecord } from "../automations/cursorCloudIngressService";
 import {
   createDroidSdkEventMapperState,
   mapDroidSdkMessageToChatEvents,
@@ -2575,50 +2491,6 @@ import {
   mapLegacyCompactionEvent,
   type CompactionEmitterState,
 } from "./contextCompactionEmitter";
-import {
-  allowCursorCall,
-  allowCursorHook,
-  approvalPolicyLabel,
-  cursorSdkSessionApprovalKey,
-  cursorSdkSettingSources,
-  denyCursorHook,
-  evaluateCursorSdkHook,
-  resolveCursorSdkPolicy as resolveCursorSdkModePolicy,
-} from "./cursorSdkPolicy";
-import {
-  CURSOR_SDK_INLINE_MCP_OMITTED_EVENT,
-  CURSOR_SDK_STALE_ACCESS_TOKEN_TEXT,
-  classifyCursorSdkErrorText,
-  isCursorSdkUsageExhaustedText,
-  isCursorSdkStaleAccessTokenText,
-  readCursorSdkStaleTokenFailure,
-  isCursorSdkBusyErrorText,
-  cursorInlineMcpOmittedNotice,
-  cursorSdkRateLimitResetText,
-  presentCursorSdkInlineMcpBlocked,
-  presentCursorSdkWorkerExit,
-  isCursorSdkWorkerExitText,
-  cursorSdkResumeRefusalCode,
-  readCursorSdkCompactSkipped,
-  readCursorSdkNotSubmitted,
-  type CursorSdkCompactSkipped,
-  type CursorSdkErrorDetail,
-  type CursorSdkStaleTokenFailure,
-  type CursorSdkErrorKind,
-  type CursorSdkAgentMode,
-  type CursorSdkCloudArtifactDescriptor,
-  type CursorSdkCloudArtifactDownloadResult,
-  type CursorSdkCloudFollowupPayload,
-  type CursorSdkCloudRunStartedResult,
-  type CursorSdkCloudSendStreamPayload,
-  type CursorSdkHookDecision,
-  type CursorSdkHookRequest,
-  type CursorSdkToolApprovalDecision,
-  type CursorSdkPermissionPolicy,
-  type CursorSdkSteerOutcome,
-  cursorSdkRateLimitResetAtMs,
-} from "./cursorSdkProtocol";
-import { buildCursorToolApprovalCard, cursorDeleteKeyOfApproval, cursorDeleteKeyOfHook } from "./cursorSdkToolApproval";
 import { workerPathImagesFromAttachments, type WorkerIpcImage } from "./workerAttachmentImages";
 import {
   externalStopSignal,
@@ -2634,7 +2506,6 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
 import { classifyProviderAccountRefusal } from "../../../shared/providerAccountRefusal";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { reportChatPersistenceFailure, reportDetachedDispatch } from "./chatServiceProblem";
-import { resolveCursorCloudCreateCloudExtras } from "./cursorCloudCreateOptions";
 import type {
   DroidSdkAskUserRequest,
   DroidSdkAskUserResponse,
@@ -2646,22 +2517,8 @@ import type {
   DroidSdkSessionReplaced,
   DroidSdkSessionSettings,
 } from "./droidSdkProtocol";
-import {
-  buildCursorSdkSystemPrompt,
-  CURSOR_SDK_PROMPT_INJECT_ENV,
-  findAdeCliHelpDigestFile,
-  isCursorSdkPromptInjectEnabled,
-  loadAdeCliHelpDigest,
-  readProjectRulesText,
-  type CursorSdkRuntime,
-} from "./cursorSdkSystemPrompt";
 import { promises as fsPromises } from "node:fs";
 import { mapStopReasonToTerminalEvents } from "./stopReasonEvents";
-import {
-  CURSOR_AVAILABLE_MODE_IDS,
-  foldLegacyCursorFastConfigValue,
-  legacyPermissionModeToCursorModeId,
-} from "../../../shared/cursorModes";
 import { listAccountProviderApiKeys, markProviderApiKeyRejected, type ProviderKeyGuard } from "../ai/accountProviderKeys";
 import { cliOnlySubscriptionSentence as cloudSubscriptionRefusalMessage } from "../../../shared/cloudSignIns";
 import { cloudProviderKeyEligible, isInvalidProviderKey, nativeKeyProvider, providerKeyEligible, providerKeyErrorName } from "../../../shared/types/apiCredentials";
@@ -3428,13 +3285,6 @@ type PersistedUnprocessedMessageResolutionReceipt = {
   replacementMessageId?: string;
 };
 
-type PersistedCursorCloudPendingRequest = {
-  turnId: string;
-  operation: "create" | "followup";
-  idempotencyKey: string;
-  fingerprint: string;
-};
-
 /**
  * The Copilot session to resume. A chat from before the SDK move stored its
  * session as `acpSessionId`; Copilot's SDK and its ACP mode share one session
@@ -3856,9 +3706,6 @@ type PersistedChatState = OpenCodeLaunchPin & {
   fastTier?: "ultrafast";
   /** Codex: Daybreak is on for this chat (`shared/codexDaybreak.ts`). */
   codexDaybreak?: boolean;
-  cursorCloudServiceTier?: CursorCloudServiceTier | null;
-  /** Retained until Cursor accepts a cloud create/follow-up, including across restarts. */
-  cursorCloudPendingRequest?: PersistedCursorCloudPendingRequest | null;
   /** Explicit `false` is the per-chat opt-out; absent means on. */
   autoContinueAtUsageLimit?: boolean;
   /** See AgentChatSession.fallbackChain. */
@@ -3897,9 +3744,6 @@ type PersistedChatState = OpenCodeLaunchPin & {
   copilotContextTier?: AgentChatCopilotContextTier;
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
   musePermissionMode?: AgentChatMusePermissionMode;
-  cursorModeSnapshot?: AgentChatCursorModeSnapshot;
-  cursorModeId?: string | null;
-  cursorConfigValues?: Record<string, AgentChatCursorConfigValue>;
   mcpServers?: Record<string, AgentChatMcpServerConfig>;
   strictMcpConfig?: boolean;
   mcpCapability?: AgentChatMcpCapability;
@@ -4045,36 +3889,6 @@ type PersistedChatState = OpenCodeLaunchPin & {
   claudeBackgroundLogText?: string;
   /** Claude's last `total_cost_usd` for this transcript; see `ClaudeRuntime.resultCostBaseline`. */
   claudeResultCostTotalUsd?: number;
-  /** Cursor SDK agent/run ids for resume across app restarts. */
-  cursorSdkAgentProtocolVersion?: number;
-  cursorSdkAgentId?: string;
-  cursorSdkRunId?: string;
-  /**
-   * One-shot: the next Cursor send may expire a still-active persisted run
-   * (SDK `local.force`). Durable because the runtime that observed the
-   * abandonment can be evicted (idle TTL, budget) before the next send, while
-   * `cursorSdkAgentId` survives and resumes the very agent holding the run.
-   */
-  cursorSdkForceExpireNextSend?: boolean;
-  /** The interrupted local Cursor turn `resume_turn` can continue; see `CursorResumableTurn`. */
-  cursorResumableTurn?: CursorResumableTurn;
-  /** The `turn_resumable` offer clients were last told; see `announceResumableTurnIfChanged`. */
-  cursorResumableOffered?: CursorResumableOffer;
-  /**
-   * One-shot: ADE decided this session's Cursor agent is unusable and the next
-   * runtime must open a fresh one. Durable for the same reason as the expiry
-   * flag — `teardownRuntime("pool_compaction")` preserves and persists the
-   * *wedged* `cursorSdkAgentId`, so a restart before the next send would
-   * otherwise resume the very thread ADE just abandoned. Holds the previous
-   * agent id so the rotation preamble can name it.
-   */
-  cursorSdkPendingRotationPreviousAgentId?: string;
-  /** Durable Cursor Cloud agent id once this session has been promoted to cloud. */
-  cursorCloudAgentId?: string;
-  /** Default runtime for new turns in this session. Set on promotion. */
-  cursorRuntime?: AgentChatRuntime;
-  /** First turn id at which the session flipped to cloud (renders the system bubble). */
-  cursorPromotedTurnId?: string;
   /** Durable Devin cloud session id once this session has been linked to cloud. */
   devinSessionId?: string;
   /** Default runtime for new turns in this session. Set on promotion. */
@@ -4447,26 +4261,6 @@ type PersistedPendingSteer = {
   interactionMode?: AgentChatInteractionMode | null;
   sentByUser?: boolean;
 };
-
-function normalizeCursorCloudServiceTier(value: unknown): CursorCloudServiceTier | null | undefined {
-  if (value === null) return null;
-  if (value === "fast" || value === "standard") return value;
-  return undefined;
-}
-
-function normalizeCursorCloudPendingRequest(value: unknown): PersistedCursorCloudPendingRequest | null | undefined {
-  if (value === null) return null;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  const turnId = typeof record.turnId === "string" ? record.turnId.trim() : "";
-  const operation = record.operation === "create" || record.operation === "followup"
-    ? record.operation
-    : null;
-  const idempotencyKey = typeof record.idempotencyKey === "string" ? record.idempotencyKey.trim() : "";
-  const fingerprint = typeof record.fingerprint === "string" ? record.fingerprint.trim() : "";
-  if (!turnId || !operation || !idempotencyKey || !fingerprint) return undefined;
-  return { turnId, operation, idempotencyKey, fingerprint };
-}
 
 type PendingRpc = {
   method: string;
@@ -5836,124 +5630,6 @@ function openCodeFormFailureDetails(
   return { reason: "other" };
 }
 
-type CursorPermissionWaiter =
-  {
-    toolName: string;
-    /** What "allow for this chat" remembers for this call (`cursorSdkSessionApprovalKey`). */
-    sessionGrantKey: string | null;
-    /** The one delete this card is about (`cursorDeleteKeyOfHook`), when it is one. */
-    deleteKey?: string | null;
-    pendingInputRequest: PendingInputRequest;
-    resolve: (value: CursorSdkHookDecision) => void;
-  };
-
-type CursorCloudActiveRun = {
-  agentId: string;
-  runId: string;
-  turnId: string | null;
-  modelSdkId: string | null;
-};
-
-type CursorRuntime = {
-  kind: "cursor";
-  /** When the last rate limit lifts (`cursorSdkRateLimitResetAtMs`), for auto-continue. */
-  usageLimitResetAt?: string | null;
-  /**
-   * The turn whose run reported an auth or usage-limit error: resuming it
-   * would fail the same way, so it is not offered (`cursorFailureOffersResume`).
-   */
-  failureWithoutResumeTurnId?: string | null;
-  /**
-   * The turn whose local run, once Cursor starts it, is recorded as resumable
-   * (`worker_exit`) until the turn ends, so a brain that dies mid-turn leaves
-   * it resumable after a restart. Not set for a compaction.
-   */
-  resumableRunTurnId?: string | null;
-  poolKey: string;
-  poolGeneration: number;
-  sdk: CursorSdkPooled;
-  sdkAgentId: string | null;
-  sdkRunId: string | null;
-  sdkPolicy: CursorSdkPermissionPolicy | null;
-  sdkApprovedTools: Set<string>;
-  /** Deletes just allowed on DAEX's card, so Cursor's bare question about the same one needs no second card. */
-  sdkAllowedDeletes: Set<string>;
-  sdkControlBuffer: string | null;
-  activeTurnId: string | null;
-  busy: boolean;
-  interrupted: boolean;
-  modelSdkId: string;
-  modelConfigId: string | null;
-  currentModelId: string | null;
-  availableModelIds: string[];
-  /** Set when the user switches Cursor models during a live run; flushed when idle. */
-  pendingModelSwitchReset?: boolean;
-  /**
-   * Armed only for the "interrupt & continue" redirect. That stop exists purely
-   * to resend on the same thread, so the user's other queued messages must
-   * survive it; every other interrupt still clears the queue.
-   *
-   * A runtime flag rather than an `interrupt()` parameter because the cancel it
-   * suppresses runs later, in the interrupted turn's own tail, not inside
-   * `interrupt()`. Armed until consumed: `cancelQueuedSteers` clears it when it
-   * honors it, so a settle that outlives the redirect call is still covered.
-   */
-  preserveQueuedSteersOnInterrupt?: boolean;
-  /**
-   * Armed with the flag above by a Stop that keeps the queue
-   * (`keepQueueThroughStop`), never by the redirect: the stopped turn's end
-   * runs the kept queue next (`takeQueueKeptByStop`).
-   */
-  runQueueAfterStop?: boolean;
-  /**
-   * Steer ids whose explicit dispatch is mid-flight. Same contract as
-   * ClaudeRuntime's: while one is promoted, the turn boundary must not
-   * auto-deliver another row underneath it (see deliverNextQueuedSteer).
-   */
-  dispatchingSteerIds: Set<string>;
-  pendingSteers: QueuedSteer[];
-  permissionWaiters: Map<string, CursorPermissionWaiter>;
-  modeConfigId: string | null;
-  currentModeId: string | null;
-  availableModeIds: string[];
-  defaultModeId: string | null;
-  configOptions: AgentChatCursorConfigOption[];
-  /** Per-runId tracking for active cloud runs (cancel + stream demux). */
-  cloudRuns: Map<string, CursorCloudActiveRun>;
-  /** RunId attached to the currently active cloud turn, when runtime === "cloud". */
-  activeCloudRunId: string | null;
-  pendingDispatchAck?: { turnId: string; resolve: () => void };
-  /** First-event watchdog bookkeeping for the in-flight local turn. */
-  sdkSilenceWatch: CursorSdkSilenceWatch | null;
-  /**
-   * Set when the bridge swallows a terminal stale-access-token error for the
-   * in-flight turn. The turn body owns what the user sees from there: a silent
-   * recycle-and-resume, or the terminal copy if recovery is already spent.
-   */
-  sdkStaleTokenFailure?: CursorSdkStaleTokenFailure | null;
-  /** What the Cursor mapper carries across events (an open text-signalled compaction). */
-  eventMapperState: CursorSdkEventMapperState;
-};
-
-/**
- * What one local Cursor turn's stream has shown so far. `seen` flips on the
- * first streamed worker event for the run. The silence itself is the shared
- * quiet watchdog's (`chatQuietTurn.ts`); this holds no timer.
- */
-type CursorSdkSilenceWatch = {
-  turnId: string;
-  /** Bound when the run starts; scopes late events from an abandoned run out. */
-  runId: string | null;
-  seen: boolean;
-  /**
-   * Narrower than `seen`: flips only when the run produced something the model
-   * actually did — assistant text, reasoning, a tool call or its result. Status
-   * and activity frames do not count. This is what decides whether a resumed
-   * turn is asked to *continue* rather than to redo the request.
-   */
-  sawVisibleOutput: boolean;
-};
-
 type DroidRuntime = {
   kind: "droid";
   poolKey: string;
@@ -6196,20 +5872,39 @@ type MuseTurnOutcome = {
   durationMs?: number;
 };
 
-type ChatRuntime = CodexRuntime | ClaudeRuntime | OpenCodeRuntime | CursorRuntime | DroidRuntime | CopilotRuntime | PiRuntime | AcpRuntime | MuseRuntime;
+type InlineSteerRefusal =
+  | { kind: "attachments"; imagesOnly: boolean }
+  | { kind: "refused" };
+
+/** Why Droid couldn't deliver this steer as plain text. */
+function inlineSteerRefusalFor(row: {
+  attachments: readonly { type: string }[];
+  contextAttachments: readonly unknown[];
+  resolvedAttachments: readonly unknown[];
+}): InlineSteerRefusal {
+  if (!row.attachments.length && !row.contextAttachments.length && !row.resolvedAttachments.length) {
+    return { kind: "refused" };
+  }
+  return {
+    kind: "attachments",
+    imagesOnly: row.contextAttachments.length === 0
+      && row.attachments.length > 0
+      && row.attachments.every((attachment) => attachment.type !== "file"),
+  };
+}
+
+export const INTERRUPTED_TURN_REASK_TEXT = "Resume the interrupted work from the user's last request. Re-check the current workspace state, continue safely, and report progress.";
+
+type ChatRuntime = CodexRuntime | ClaudeRuntime | OpenCodeRuntime | DroidRuntime | CopilotRuntime | PiRuntime | AcpRuntime | MuseRuntime;
 
 /**
  * Providers whose turn runs in a host ADE drives: a stopped turn may still be
  * settling there after the chat reads idle, so a replacing send waits for it.
  */
-const HOSTED_TURN_PROVIDERS: ReadonlySet<string> = new Set(["cursor", "droid", "copilot", "muse"]);
+const HOSTED_TURN_PROVIDERS: ReadonlySet<string> = new Set([ "droid", "copilot", "muse"]);
 
-function isHostedTurnRuntime(runtime: ChatRuntime): runtime is CursorRuntime | DroidRuntime | CopilotRuntime | MuseRuntime {
+function isHostedTurnRuntime(runtime: ChatRuntime): runtime is DroidRuntime | CopilotRuntime | MuseRuntime {
   return HOSTED_TURN_PROVIDERS.has(runtime.kind);
-}
-
-function cancelCursorPermissionWaiter(waiter: CursorPermissionWaiter, reason: string): void {
-  waiter.resolve(denyCursorHook(reason));
 }
 
 type DroidPermissionWaiter = {
@@ -6550,14 +6245,14 @@ function validateSessionReadyForTurn(managed: ManagedChatSession): { ready: true
   if (hasLivePendingInput(managed)) return { ready: false, reason: PENDING_INPUT_SEND_BLOCKED_MESSAGE };
   const rt = managed.runtime;
   if (
-    (rt.kind === "opencode" || rt.kind === "claude" || rt.kind === "cursor" || rt.kind === "droid" || rt.kind === "copilot"
+    (rt.kind === "opencode" || rt.kind === "claude" || rt.kind === "droid" || rt.kind === "copilot"
       || rt.kind === "pi" || rt.kind === "acp" || rt.kind === "muse")
     && rt.busy
   ) {
     return { ready: false, reason: TURN_ALREADY_ACTIVE_REASON };
   }
   if (rt.kind === "opencode" && rt.pendingApprovals.size > 0) return { ready: false, reason: "Pending approvals not resolved" };
-  if ((rt.kind === "cursor" || rt.kind === "droid") && rt.permissionWaiters.size > 0) {
+  if ((rt.kind === "droid") && rt.permissionWaiters.size > 0) {
     return { ready: false, reason: "Pending permissions not resolved" };
   }
   return { ready: true };
@@ -6592,7 +6287,7 @@ function hasLivePendingInput(managed: ManagedChatSession | null | undefined): bo
     return false;
   }
   if (runtime.kind === "opencode") return runtime.pendingApprovals.size > 0;
-  if (runtime.kind === "cursor" || runtime.kind === "droid") return runtime.permissionWaiters.size > 0;
+  if (runtime.kind === "droid") return runtime.permissionWaiters.size > 0;
   // Claude, Pi, Copilot and the ACP providers raise their cards through
   // `localPendingInputs`, which the check above already covered.
   if (runtime.kind === "claude" || runtime.kind === "pi" || runtime.kind === "acp" || runtime.kind === "copilot") return false;
@@ -6659,7 +6354,7 @@ function mayHaveOpenCard(
  * `awaitingInput: true` with an empty request list is exactly the "blocked with
  * nothing to show" state the pending-inputs action exists to remove.
  *
- * Cursor and Droid permission waiters retain the provider answer resolver and
+ * Droid permission waiters retain the provider answer resolver and
  * the normalized `PendingInputRequest`, so a host can redraw the blocking card
  * after a renderer reload. Pi and the ACP providers raise their cards through
  * `localPendingInputs`, which the first loop covers.
@@ -6693,7 +6388,7 @@ function collectPendingInputRequests(
       for (const pending of runtime.approvals.values()) add(pending.request);
     } else if (runtime.kind === "opencode") {
       for (const pending of runtime.pendingApprovals.values()) add(pending.request);
-    } else if (runtime.kind === "cursor" || runtime.kind === "droid") {
+    } else if (runtime.kind === "droid") {
       for (const pending of runtime.permissionWaiters.values()) add(pending.pendingInputRequest);
     }
   }
@@ -6767,11 +6462,6 @@ function runtimeBackgroundWork(runtime: ChatRuntime | null): SessionBackgroundWo
         backgroundTypes.push("background_task");
       }
       return summarizeBackgroundWork(backgroundTypes);
-    }
-    case "cursor": {
-      // A cloud run keeps executing on Cursor's infrastructure after the local
-      // turn ends — the clearest case of work outliving its turn ADE has.
-      return summarizeBackgroundWork(new Array(runtime.cloudRuns.size).fill(null));
     }
     case "opencode": {
       // OpenCode 2.0 runs `background: true` shells and subagents inside its
@@ -7015,13 +6705,13 @@ function openCodeHasBoundedWorkload(runtime: OpenCodeRuntime): boolean {
 }
 
 /**
- * The chat's work runs on the provider's own computers (Cursor Cloud, Devin
+ * The chat's work runs on the provider's own computers ( Devin
  * Cloud): nothing that happens to this one ends it.
  */
 function runsOnProviderComputers(
-  session: Parameters<typeof cursorSessionRunsInCloud>[0] & Parameters<typeof isDevinCloudAcpSession>[0],
+  session: Parameters<typeof isDevinCloudAcpSession>[0],
 ): boolean {
-  return cursorSessionRunsInCloud(session) || isDevinCloudAcpSession(session);
+  return isDevinCloudAcpSession(session);
 }
 
 /**
@@ -7045,8 +6735,6 @@ function runtimeBackgroundWorkCount(runtime: ChatRuntime | null): number {
     case "opencode":
       return runtime.backgroundShells.size
         + [...runtime.subagents.values()].filter((child) => !child.settled).length;
-    case "cursor":
-      return runtime.cloudRuns.size;
     case "muse": {
       // `runningBackgroundItems` has no foreground subagent: those end with the turn.
       const working = new Set(runtime.runningBackgroundItems.keys());
@@ -7086,14 +6774,6 @@ function hasRuntimeActiveWorkload(runtime: ChatRuntime | null): boolean {
       return claudeHasBoundedWorkload(runtime) || claudeHasBackgroundWorkload(runtime);
     case "opencode":
       return openCodeHasBoundedWorkload(runtime);
-    case "cursor":
-      return Boolean(
-        runtime.busy
-        || runtime.activeTurnId
-        || runtime.activeCloudRunId
-        || runtime.pendingSteers.length > 0
-        || runtime.permissionWaiters.size > 0
-      );
     case "droid":
       return Boolean(
         runtime.busy
@@ -7450,8 +7130,7 @@ const CTO_NO_HANDOFF_MESSAGE =
  * Providers whose model list is discovered rather than static: their runtime
  * must be woken before an empty list can be trusted (`readProviderModelsHere`).
  */
-const MODEL_LIST_NEEDS_RUNTIME: ReadonlySet<string> = new Set([
-  "cursor", "droid", "opencode", "qwen", "kimi", "grok", "copilot", "antigravity",
+const MODEL_LIST_NEEDS_RUNTIME: ReadonlySet<string> = new Set([ "droid", "opencode", "qwen", "kimi", "grok", "copilot", "antigravity",
 ]);
 const FALLBACK_CHAIN_CLI_MESSAGE =
   `A fallback chain is for ${BRAND.NAME} chats. A provider CLI running in a terminal does not use one.`;
@@ -7863,12 +7542,6 @@ type ManagedChatSession = {
   antigravityGoalMarkerCarry?: { text: string; event: Extract<AgentChatEvent, { type: "text" }> } | null;
   antigravityGoalOutcome?: { turnId: string | undefined; outcome: "reached" | "cancelled" } | null;
   /**
-   * A provider whose model owns the goal (profile `goals.askModel`): the goal
-   * change DAEX asked for in a prompt, until the provider's next goal read
-   * answers it (`applyCursorSdkGoal`). In memory only.
-   */
-  goalPromptPending?: ChatGoalOp | null;
-  /**
    * Sends that passed every refusal (disk, sign-in, spend cap) and reached
    * the agent. A caller that must undo its own state on a refused send
    * compares it before and after. In memory only.
@@ -8113,41 +7786,6 @@ type ManagedChatSession = {
    * them queued again instead of losing them.
    */
   usageLimitHeldSteersSending?: QueuedSteer[];
-  /**
-   * One-shot: the next Cursor send may expire a still-active persisted run
-   * (SDK `local.force`). Session-scoped rather than runtime-scoped, because the
-   * runtime that observed the abandonment can be torn down (idle TTL, budget,
-   * a repooling policy change) before the next send while `cursorSdkAgentId`
-   * survives and resumes the very agent still holding the stale run. Mirrored
-   * to disk so it also survives a restart; cleared on consumption and by an
-   * agent rotation, which by definition produces an agent with no stale run.
-   */
-  cursorSdkForceExpireNextSend?: boolean;
-  /**
-   * The interrupted local Cursor turn `resume_turn` can continue. Persisted, so
-   * a turn cut off by a crash or an app restart can still be resumed.
-   */
-  cursorResumableTurn?: CursorResumableTurn;
-  /**
-   * The `turn_resumable` offer the chat's clients were last told, persisted
-   * so a reload neither repeats it nor misses one a crash left unsaid.
-   */
-  cursorResumableOffered?: CursorResumableOffer;
-  /**
-   * Inline MCP servers this chat's Cursor team policy blocks, learned once a
-   * turn started without them. Each send asks the worker to skip them, so a
-   * new worker does not fail a start on them again, and the chat's notice
-   * names each one once. In memory: after a restart the first turn finds the
-   * block again.
-   */
-  cursorSdkBlockedInlineMcpServers?: string[];
-  /** A cloud request key is durable until the remote send is acknowledged. */
-  cursorCloudPendingRequest?: PersistedCursorCloudPendingRequest | null;
-  /**
-   * In-memory mirror of the durable pending-rotation intent; see
-   * `PersistedChatState.cursorSdkPendingRotationPreviousAgentId`.
-   */
-  cursorSdkPendingRotationPreviousAgentId?: string;
   /**
    * CTO only: a fresh provider thread is owed and waits for the running turn
    * to settle. Holds the first reason asked for; one refresh serves them all.
@@ -8625,7 +8263,6 @@ type PreparedSendMessage = {
   onBackendDispatched?: () => void;
   steerId?: string;
   turnId?: string;
-  optimisticCursorTurnStart?: boolean;
   optimisticDroidTurnStart?: boolean;
   optimisticCodexTurnStart?: boolean;
   runtime?: AgentChatRuntime;
@@ -8645,24 +8282,6 @@ function isOpenCodeNothingToCompact(error: unknown): boolean {
   if (nested.some((value) => value.type === "compaction.unavailable")) return true;
   const message = error instanceof Error ? error.message : typeof record?.message === "string" ? record.message : "";
   return /\bnothing to compact yet\b/i.test(message);
-}
-
-/** Cursor Cloud agents compact on their own; only a local chat can be asked to. */
-function cursorRuntimeCanCompact(runtime: AgentChatRuntime | null | undefined): boolean {
-  return runtime !== "cloud";
-}
-
-const CURSOR_COMPACT_SKIPPED_NOTICE: Record<CursorSdkCompactSkipped, string> = {
-  empty: "Nothing to compact yet. Send a message first.",
-  cut_off_run: "Your last turn was cut off, so Cursor can't compact yet. Send a message, then try again.",
-};
-
-/** Where a Cursor turn runs: the turn's own choice, then the chat's default. */
-function effectiveCursorRuntime(
-  managed: ManagedChatSession,
-  runtime: AgentChatRuntime | null | undefined,
-): AgentChatRuntime {
-  return runtime ?? managed.session.cursorRuntime ?? "local";
 }
 
 /**
@@ -8695,18 +8314,6 @@ type ResolvedChatConfig = {
 
 const MAX_PENDING_STEERS = 10;
 const MAX_INJECTED_PROJECT_COMMANDS = 20;
-const CURSOR_SDK_AGENT_PROTOCOL_VERSION = 2;
-/**
- * How long a local Cursor run gets to produce its first stream event before
- * the shared quiet watchdog (`chatQuietWatchdog.ts`) posts the "Cursor hasn't
- * answered" card. A transport failure (NGHTTP2 reset, `[internal] write
- * ECANCELED`) can poison the thread so that every later send hangs at
- * "Preparing response" with no events; Restart on the card recycles it. ADE
- * no longer abandons the run and re-sends the prompt on its own.
- */
-export const CURSOR_SDK_FIRST_EVENT_WATCHDOG_MS = quietThresholdsFor("cursor").firstEventMs;
-/** Upper bound on the best-effort cancel issued while recycling a wedged thread. */
-export const CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS = 3_000;
 const CLAUDE_WARMUP_WAIT_TIMEOUT_MS = 20_000;
 const CLAUDE_STOP_TASK_TIMEOUT_MS = 2_000;
 /** How long an inline steer waits for Claude Code to background a Bash call. */
@@ -8725,14 +8332,12 @@ const CLAUDE_INTERRUPT_REQUEST_TIMEOUT_MS = 2_500;
 // are read on use rather than frozen at module load.
 const defaultCodexDescriptor = () => getDefaultModelDescriptor("codex");
 const defaultClaudeDescriptor = () => getDefaultModelDescriptor("claude");
-const DEFAULT_CURSOR_DESCRIPTOR = getDefaultModelDescriptor("cursor");
 const DEFAULT_DROID_DESCRIPTOR = getDefaultModelDescriptor("droid");
 const defaultCodexModel = (): string => defaultCodexDescriptor()?.providerModelId ?? "gpt-6.3-astra";
 const defaultClaudeModel = (): string => {
   const descriptor = defaultClaudeDescriptor();
   return descriptor?.providerModelId ?? descriptor?.shortId ?? "sonnet";
 };
-const DEFAULT_CURSOR_MODEL = DEFAULT_CURSOR_DESCRIPTOR?.providerModelId ?? "auto";
 const DEFAULT_DROID_MODEL = DEFAULT_DROID_DESCRIPTOR?.providerModelId ?? "claude-sonnet-5";
 const DEFAULT_MUSE_MODEL = getDefaultModelDescriptor("muse")?.providerModelId ?? "muse-spark-1.3";
 /**
@@ -8881,9 +8486,6 @@ const CODEX_STALL_RECONCILE_TIMEOUT_MS = 10_000;
 const CODEX_INTERRUPT_REQUEST_TIMEOUT_MS = 2_500;
 /** How long Codex has to name the turn of a shell command after it took the command: 2 s was too short for a busy one. */
 const CODEX_SHELL_TURN_START_TIMEOUT_MS = CODEX_REQUEST_TIMEOUT_MS;
-/** What a Cursor start throws when a Stop came during it. */
-const CURSOR_START_STOPPED = "Cursor session interrupted.";
-const CURSOR_CLOSED_IN_START = "Cursor session closed during setup.";
 /** How long a message waits for a Stop that still runs in its chat. */
 const STOP_WAIT_LIMIT_MS = 10_000;
 const CODEX_SUBAGENT_INTERRUPT_FALLBACK_MS = 1_000;
@@ -9589,21 +9191,6 @@ function resolveSessionModelDescriptor(session: AgentChatSession): ModelDescript
     ) ?? null;
   }
 
-  if (session.provider === "cursor") {
-    if (session.modelId) {
-      const byStoredId = getModelById(session.modelId) ?? resolveModelAlias(session.modelId);
-      if (byStoredId) return byStoredId;
-    }
-    if (session.model) {
-      return (
-        getModelById(`cursor/${session.model}`)
-        ?? resolveModelDescriptorForProvider(session.model, "cursor")
-        ?? null
-      );
-    }
-    return null;
-  }
-
   if (session.provider === "droid") {
     if (session.modelId) {
       const byStoredId = getModelById(session.modelId) ?? resolveModelAlias(session.modelId);
@@ -9637,77 +9224,11 @@ function sessionSupportsReasoning(session: AgentChatSession): boolean {
   return resolveSessionModelDescriptor(session)?.capabilities.reasoning ?? true;
 }
 
-function normalizeFastModeModelRef(value: unknown): string | null {
-  const raw = String(value ?? "").trim();
-  if (!raw.length) return null;
-  const lower = raw.toLowerCase();
-  return lower.startsWith("cursor/") ? lower.slice("cursor/".length) : lower;
-}
-
-function serviceTierListSupportsFastMode(serviceTiers: readonly string[] | undefined): boolean {
-  return Boolean(serviceTiers?.some((entry) => entry.trim().toLowerCase() === "fast"));
-}
-
-function cursorSessionModelRefs(session: AgentChatSession): Set<string> {
-  const refs = new Set<string>();
-  const add = (value: unknown): void => {
-    const normalized = normalizeFastModeModelRef(value);
-    if (normalized) refs.add(normalized);
-  };
-
-  add(session.model);
-  add(session.modelId);
-  const descriptor = resolveSessionModelDescriptor(session);
-  if (descriptor?.family === "cursor") {
-    add(descriptor.id);
-    add(descriptor.shortId);
-    add(descriptor.providerModelId);
-    for (const alias of descriptor.aliases ?? []) add(alias);
-  }
-  return refs;
-}
-
-function cursorCatalogSupportsFastMode(
-  session: AgentChatSession,
-  catalog: AgentChatModelCatalog | null | undefined,
-): boolean {
-  if (session.provider !== "cursor" || !catalog) return false;
-  const sessionRefs = cursorSessionModelRefs(session);
-  if (!sessionRefs.size) return false;
-
-  for (const group of catalog.groups) {
-    for (const provider of group.providers) {
-      for (const subsection of provider.subsections) {
-        for (const model of subsection.models) {
-          if (!serviceTierListSupportsFastMode(model.serviceTiers)) continue;
-          const modelRefs = [
-            model.id,
-            model.modelId,
-            model.runtimeModelId,
-            ...(model.aliases ?? []),
-          ]
-            .map(normalizeFastModeModelRef)
-            .filter((entry): entry is string => Boolean(entry));
-          if (modelRefs.some((ref) => sessionRefs.has(ref))) return true;
-        }
-      }
-    }
-  }
-  return false;
-}
-
-function cachedCursorSdkParamsSupportFastMode(session: AgentChatSession): boolean {
-  if (session.provider !== "cursor") return false;
-  return cursorModelFastTierFromCache(resolveCursorRuntimeModelSdkId(session)) === true;
-}
-
 function sessionSupportsFastMode(
   session: AgentChatSession,
   catalog?: AgentChatModelCatalog | null,
 ): boolean {
-  return modelSupportsFastMode(resolveSessionModelDescriptor(session))
-    || cursorCatalogSupportsFastMode(session, catalog)
-    || cachedCursorSdkParamsSupportFastMode(session);
+  return modelSupportsFastMode(resolveSessionModelDescriptor(session));
 }
 
 function sessionSupportsCodexServiceTier(session: AgentChatSession): boolean {
@@ -9830,12 +9351,6 @@ type CodexThreadConfigOptions = {
    */
   userServers?: Record<string, Record<string, unknown>> | null;
 };
-
-/** A chat's Cursor policy, without the picture tool when this machine's setting is off. */
-function resolveCursorSdkPolicy(session: Parameters<typeof resolveCursorSdkModePolicy>[0]): ReturnType<typeof resolveCursorSdkModePolicy> {
-  const policy = resolveCursorSdkModePolicy(session);
-  return providerMakesImages("cursor") ? policy : { ...policy, disallowedTools: [...(policy.disallowedTools ?? []), "generateImage"] };
-}
 
 function codexThreadConfigArgs(
   options: CodexThreadConfigOptions = {},
@@ -10488,7 +10003,7 @@ function validateReasoningEffortForTiers(
 type PresetReasoningSettings = { effort?: string; tiers?: string[] };
 
 /** Providers whose adapter takes a free-form reasoning level from the runtime. */
-const RUNTIME_EFFORT_PROVIDERS = new Set(["opencode", "cursor", "droid", "pi", "muse"]);
+const RUNTIME_EFFORT_PROVIDERS = new Set(["opencode", "droid", "pi", "muse"]);
 
 function reasoningSettingsFromTarget(
   target: { reasoningEffort?: string; reasoningTiers?: string[] } | null,
@@ -10618,10 +10133,10 @@ function describeCodexModel(value: string): string | null {
 }
 
 const CHAT_SESSION_TOOL_TYPES = [
+  "cursor", // Persisted transcript rows only. No runtime is registered.
   "codex-chat",
   "claude-chat",
   "opencode-chat",
-  "cursor",
   "droid-chat",
   "pi-chat",
   "muse-chat",
@@ -10636,7 +10151,6 @@ const CHAT_SESSION_TOOL_TYPES = [
 const TRACKED_AGENT_CLI_MOVE_TOOL_TYPES = [
   "claude",
   "codex",
-  "cursor-cli",
   "droid",
   "opencode",
   "pi",
@@ -10669,15 +10183,15 @@ function isSchedulableAgentSession(
     tracked: boolean;
   },
 ): boolean {
-  return isChatToolType(session.toolType)
+  return (isChatToolType(session.toolType) && session.toolType !== "cursor")
     || (session.tracked && isTrackedAgentCliToolType(session.toolType));
 }
 
 function providerFromToolType(toolType: TerminalToolType | null | undefined): AgentChatProvider {
+  if (toolType === "cursor") return "cursor";
   if (toolType === "pi" || toolType === "pi-chat") return "pi";
   if (toolType === "opencode-chat") return "opencode";
   if (toolType === "claude-chat") return "claude";
-  if (toolType === "cursor") return "cursor";
   if (toolType === "droid-chat") return "droid";
   if (toolType === "muse-chat") return "muse";
   if (toolType === "qwen" || toolType === "qwen-chat") return "qwen";
@@ -10690,10 +10204,10 @@ function providerFromToolType(toolType: TerminalToolType | null | undefined): Ag
 }
 
 function toolTypeFromProvider(provider: AgentChatProvider): TerminalToolType {
+  if (provider === "cursor") return "cursor";
   if (provider === "pi") return "pi-chat";
   if (provider === "opencode") return "opencode-chat";
   if (provider === "claude") return "claude-chat";
-  if (provider === "cursor") return "cursor";
   if (provider === "droid") return "droid-chat";
   if (provider === "muse") return "muse-chat";
   if (provider === "qwen") return "qwen-chat";
@@ -10790,11 +10304,6 @@ function readErrorStatusCode(value: unknown): number | null {
   const record = value as Record<string, unknown>;
   if (typeof record.status === "number") return record.status;
   if (typeof record.statusCode === "number") return record.statusCode;
-  const cursorSdk = record.cursorSdk;
-  if (cursorSdk && typeof cursorSdk === "object" && !Array.isArray(cursorSdk)) {
-    const nested = cursorSdk as Record<string, unknown>;
-    if (typeof nested.status === "number") return nested.status;
-  }
   const data = record.data;
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const nested = data as Record<string, unknown>;
@@ -10807,41 +10316,12 @@ function readErrorCodeString(value: unknown): string | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   if (typeof record.code === "string" && record.code.trim()) return record.code.trim();
-  const cursorSdk = record.cursorSdk;
-  if (cursorSdk && typeof cursorSdk === "object" && !Array.isArray(cursorSdk)) {
-    const nested = cursorSdk as Record<string, unknown>;
-    if (typeof nested.code === "string" && nested.code.trim()) return nested.code.trim();
-  }
   const data = record.data;
   if (data && typeof data === "object" && !Array.isArray(data)) {
     const nested = data as Record<string, unknown>;
     if (typeof nested.code === "string" && nested.code.trim()) return nested.code.trim();
   }
   return null;
-}
-
-function readCursorSdkStructuredErrorText(value: unknown): string | null {
-  if (!value || typeof value !== "object") return null;
-  const cursorSdk = (value as Record<string, unknown>).cursorSdk;
-  if (!cursorSdk || typeof cursorSdk !== "object" || Array.isArray(cursorSdk)) return null;
-  const record = cursorSdk as Record<string, unknown>;
-  const lines = uniqueNonEmpty([
-    typeof record.message === "string" ? record.message : null,
-    typeof record.code === "string" ? `Code: ${record.code}` : null,
-    typeof record.requestId === "string" ? `Cursor request ID: ${record.requestId}` : null,
-    typeof record.operation === "string" ? `Operation: ${record.operation}` : null,
-    typeof record.endpoint === "string" ? `Endpoint: ${record.endpoint}` : null,
-  ], 5);
-  return lines.length ? lines.join("\n") : null;
-}
-
-function isCursorSdkAgentNotFoundError(error: unknown): boolean {
-  const rawMessage = readErrorMessage(error);
-  const rawDetail = readCursorSdkStructuredErrorText(error) ?? readErrorDetail(error);
-  const errorCode = readErrorCodeString(error);
-  if (classifyCursorSdkErrorText(rawMessage, rawDetail, errorCode) === "not_found") return true;
-  const combined = `${rawMessage}\n${rawDetail ?? ""}\n${errorCode ?? ""}`.toLowerCase();
-  return combined.includes("agent.resume") && combined.includes("not found");
 }
 
 function parseEmbeddedJsonObject(value: string): Record<string, unknown> | null {
@@ -10924,7 +10404,7 @@ function classifyProviderHostError(
   error: unknown,
   providerLabel: string,
   modelDisplayName: string,
-  options: { cursorSdk?: boolean } = {},
+  options: { } = {},
 ): {
   message: string;
   detail?: string;
@@ -10936,14 +10416,10 @@ function classifyProviderHostError(
   };
 } {
   const rawMessage = readErrorMessage(error);
-  const structuredCursorDetail = readCursorSdkStructuredErrorText(error);
-  const rawDetail = structuredCursorDetail ?? readErrorDetail(error);
+  const rawDetail = readErrorDetail(error);
   const statusCode = readErrorStatusCode(error);
   const errorCode = readErrorCodeString(error);
   const combinedLower = `${rawMessage}\n${rawDetail ?? ""}\n${errorCode ?? ""}`.toLowerCase();
-  const cursorErrorKind: CursorSdkErrorKind = options.cursorSdk
-    ? classifyCursorSdkErrorText(rawMessage, rawDetail, errorCode)
-    : "unknown";
 
   const payload = readErrorPayload(error);
   const payloadDetail = trimLine(
@@ -10955,29 +10431,8 @@ function classifyProviderHostError(
   );
   const payloadRequestId = trimLine(typeof payload?.requestId === "string" ? payload.requestId : null);
 
-  // Ahead of the text checks below, which the policy's quoted reason could trip.
-  if (cursorErrorKind === "mcp_policy") {
-    const presented = presentCursorSdkInlineMcpBlocked({ message: rawMessage, detail: rawDetail });
-    return {
-      message: presented.body,
-      ...(presented.technicalDetail ? { detail: presented.technicalDetail } : {}),
-      errorInfo: { category: "unknown", provider: providerLabel, model: modelDisplayName, presentation: presented },
-    };
-  }
-
-  // A dead Cursor worker: its exit code can hold "429" ("exited (4294967295)").
-  if (cursorErrorKind === "worker_exit") {
-    const presented = presentCursorSdkWorkerExit({ message: rawMessage, detail: rawDetail });
-    return {
-      message: presented.body,
-      ...(presented.technicalDetail ? { detail: presented.technicalDetail } : {}),
-      errorInfo: { category: "unknown", provider: providerLabel, model: modelDisplayName, presentation: presented },
-    };
-  }
-
   if (
     statusCode === 429
-    || cursorErrorKind === "rate_limit"
     || combinedLower.includes("rate limit")
     || combinedLower.includes("rate_limited")
     // A whole token: "429" inside another number is not a status.
@@ -10990,16 +10445,8 @@ function classifyProviderHostError(
     || combinedLower.includes("back off")
   ) {
     const rateLimitDetail = rawDetail || rawMessage;
-    const usageExhausted = isCursorSdkUsageExhaustedText(combinedLower);
-    const resetText = options.cursorSdk
-      ? cursorSdkRateLimitResetText((error as { cursorSdk?: CursorSdkErrorDetail } | null)?.cursorSdk)
-      : null;
     return {
-      message: usageExhausted
-        ? `Your ${providerLabel} plan has no usage left for ${modelDisplayName}. Choose another model to continue.`
-        : resetText
-          ? `Rate limited by ${providerLabel}. ${resetText} Retry then, or switch to a different model.`
-          : `Rate limited by ${providerLabel}. Wait a moment and retry, or switch to a different model if this keeps happening.`,
+      message: `Rate limited by ${providerLabel}. Wait a moment and retry, or switch to a different model if this keeps happening.`,
       ...(rateLimitDetail ? { detail: rateLimitDetail } : {}),
       errorInfo: { category: "rate_limit", provider: providerLabel, model: modelDisplayName },
     };
@@ -11008,7 +10455,6 @@ function classifyProviderHostError(
   if (
     statusCode === 401
     || statusCode === 403
-    || cursorErrorKind === "auth"
     || combinedLower.includes("unauthorized")
     || combinedLower.includes("forbidden")
     || combinedLower.includes("authentication failed")
@@ -11041,14 +10487,11 @@ function classifyProviderHostError(
   }
 
   if (
-    cursorErrorKind === "network"
-    || errorCode === "network"
+    errorCode === "network"
     || errorCode === "transport"
     || combinedLower.includes("nghttp2")
     || combinedLower.includes("http/2")
     || combinedLower.includes("stream closed with error")
-    || (options.cursorSdk && combinedLower.includes("internal_error"))
-    || (options.cursorSdk && combinedLower.includes("internal error"))
     || combinedLower.includes("timeout")
     || combinedLower.includes("timed out")
     || combinedLower.includes("econnrefused")
@@ -11098,7 +10541,7 @@ function classifyProviderHostError(
   if ((rawMessage === "[object Object]" || /^internal error(?::\s*agent error)?$/i.test(rawMessage)) && rawDetail) {
     const promoted = splitDetailSummary(rawDetail);
     const presented = presentChatFailure({
-      kind: cursorErrorKind === "configuration" ? "configuration" : "unknown",
+      kind: ("unknown"),
       message: promoted.message ?? rawMessage,
       detail: promoted.remainder,
       provider: providerLabel,
@@ -11116,7 +10559,7 @@ function classifyProviderHostError(
   }
 
   const presented = presentChatFailure({
-    kind: cursorErrorKind === "configuration" ? "configuration" : "unknown",
+    kind: ("unknown"),
     message: rawMessage,
     detail: rawDetail && rawDetail !== rawMessage ? rawDetail : null,
     errorCode,
@@ -11512,7 +10955,6 @@ function turnInFlightError(message: string): Error & { code: typeof TURN_IN_FLIG
  */
 function refusedBehindRunningTurn(message: string): Error {
   const error = turnInFlightError(message);
-  markCursorTurnReported(error);
   return error;
 }
 
@@ -11631,7 +11073,7 @@ function portableHandoffText(value: string, roots: { worktreePath: string | null
 // "Cursor cloud agent" is the placeholder ADE stamps on a freshly created cloud agent before
 // Cursor has named it. Treating it as a default keeps it from being adopted as a session title
 // (and from standing ADE's own auto-naming down behind a name that says nothing).
-const DEFAULT_SESSION_TITLES = new Set(["Codex Chat", "Claude Chat", "AI Chat", "Cursor Chat", "Droid Chat", "Pi Chat", "Cursor cloud agent"]);
+const DEFAULT_SESSION_TITLES = new Set(["Codex Chat", "Claude Chat", "AI Chat", "Droid Chat", "Pi Chat",]);
 // The placeholders chats were given before "<Provider> chat", and today's.
 const DEFAULT_SESSION_TITLES_NORMALIZED = new Set(
   [
@@ -11642,47 +11084,6 @@ const DEFAULT_SESSION_TITLES_NORMALIZED = new Set(
     ...CHAT_PROVIDER_IDS.map(defaultChatSessionTitle),
   ].map((title) => title.toLowerCase()),
 );
-const CURSOR_RUNTIME_AUTH_ERROR =
-  "Cursor rejected the configured API key for agent/model access. Re-enter a Cursor API key from the Cursor dashboard API page.";
-
-function isCursorRuntimeAuthError(error: unknown): boolean {
-  const statusCode = readErrorStatusCode(error);
-  if (statusCode === 401 || statusCode === 403) return true;
-  const message = readErrorMessage(error).toLowerCase();
-  if (/\b(authentication|unauthorized|forbidden)\b/i.test(message)) return true;
-  return /\bapi[- ]?key\b/i.test(message)
-    && /\b(invalid|missing|required|revoked|expired|rejected|unauthorized|forbidden|not provided|not found)\b/i.test(message);
-}
-
-function isCursorSdkAgentBusyError(error: unknown): boolean {
-  const record = error && typeof error === "object" ? error as Record<string, unknown> : null;
-  const code = typeof record?.code === "string" ? record.code.trim().toLowerCase() : "";
-  const statusCode = readErrorStatusCode(error);
-  return code === "agent_busy"
-    || statusCode === 409
-    || isCursorSdkBusyErrorText(readErrorMessage(error));
-}
-
-function isCursorSdkRuntimeProcessAlive(runtime: CursorRuntime): boolean {
-  return isCursorSdkPooledAlive(runtime.sdk);
-}
-
-/**
- * Why ADE decided a Cursor agent thread had to be thrown away.
- *
- * `quiet_restart` is the user's Restart on the "Cursor hasn't answered" card:
- * a silent thread may be wedged server-side, so it rotates like a transport
- * failure, but only because the user asked.
- *
- * `stale_token` is the odd one out: the *worker* is dead (its access token
- * expired and the SDK never re-exchanges it) but the *thread* is perfectly
- * healthy. That recycle keeps the agent id only where resuming it cannot put
- * the prompt in the thread twice: a turn cut off mid-work (it is asked to
- * continue) and a compaction (nothing is re-sent but the summarize). Before
- * any output it rotates like a transport failure, because the first send may
- * already sit in the thread and a verbatim re-send would add it again.
- */
-type CursorSdkRecycleReason = "transport_error" | "stale_token" | "quiet_restart";
 
 /**
  * Steer ids that have already had a resolution notice emitted — delivered or
@@ -11811,298 +11212,6 @@ function survivingPersistedSteers(
   return order?.length ? applySteerOrder(surviving, (steer) => steer.steerId, order) : surviving;
 }
 
-/**
- * Errors whose turn has already had its error/failed/done set emitted, so a
- * caller that also reports failures does not report it twice.
- *
- * A side table rather than a property on the error: marking happens from inside
- * a catch, and a frozen error would make the write throw. Every Cursor path
- * that can reject does so with an `Error` (the pool's waiters, the worker exit
- * and IPC handlers, and `ensureCursorSdkRuntime` all construct one), so a
- * primitive rejection is unreachable and is deliberately not tracked — it would
- * simply fall through to the caller's own reporting.
- */
-const cursorTurnsAlreadyReported = new WeakSet<object>();
-
-/**
- * A Cursor send a Stop cancelled before it reached Cursor. It takes the
- * pre-dispatch failure path: the turn settles as interrupted, the caller's
- * dispatch acknowledgement is rejected, and the staged context and delivery
- * bookkeeping (lane guidance, directives) stay undelivered for the next turn.
- */
-function cursorSendNotSubmittedError(): Error {
-  return markExpected(new Error("Stopped before the message reached Cursor."), "user");
-}
-
-function markCursorTurnReported(error: unknown): void {
-  if (typeof error === "object" && error !== null) cursorTurnsAlreadyReported.add(error);
-}
-
-function isCursorTurnAlreadyReported(error: unknown): boolean {
-  return typeof error === "object" && error !== null && cursorTurnsAlreadyReported.has(error);
-}
-
-/**
- * True for the synthetic terminal `status: ERROR` event the worker posts
- * immediately before `run_result` whenever a run dies (cursorSdkWorker's
- * heldErrorEvent / streamErrorDetail branches) — including the ECANCELED
- * transport shape this recovery exists for.
- *
- * That event is the run *ending*, exactly like `run_result`, not progress.
- * Counting it as stream activity marked the turn "seen" before the send
- * settled, which made the transport-result recovery branch unreachable in
- * production even though it was reachable in a test that emitted no events.
- * Only this terminal shape is excluded; every other event still counts as
- * the stream being seen.
- */
-function isCursorSdkTerminalErrorEvent(event: unknown): boolean {
-  const record = asRecord(event);
-  if (record?.type !== "status") return false;
-  return typeof record.status === "string" && record.status.trim().toUpperCase() === "ERROR";
-}
-
-/**
- * Starts tracking one local Cursor turn's stream: whether any event (`seen`)
- * or visible output arrived, which the transport and stale-token recoveries
- * key on. The silence itself is the shared quiet watchdog's
- * (`chatQuietWatchdog.ts`), which posts the "Cursor hasn't answered" card and
- * leaves the run alone: ADE no longer abandons a silent run and re-sends the
- * prompt on its own.
- */
-function armCursorSdkSilenceWatch(
-  runtime: CursorRuntime,
-  turnId: string,
-): CursorSdkSilenceWatch {
-  const watch: CursorSdkSilenceWatch = { turnId, runId: null, seen: false, sawVisibleOutput: false };
-  runtime.sdkSilenceWatch = watch;
-  return watch;
-}
-
-/**
- * Called from the worker-event handlers: the first event for the active run
- * marks the stream `seen`. Any streamed worker event counts — text,
- * reasoning, a tool call, a status change — because what the transport and
- * stale-token recoveries ask is whether anything streamed at all.
- *
- * `run_started` deliberately does NOT count: the wedged-thread failure mode is
- * exactly "the run is created and then nothing ever streams". Neither does
- * `run_result`, which is terminal rather than progress.
- *
- * Run-scoped as well as turn-scoped: settlement can clear a turn while its run
- * is still streaming, so late events from an abandoned run must not mark the
- * next turn's watch seen. Fails open when either side lacks a runId.
- */
-function noteCursorSdkStreamActivity(
-  runtime: CursorRuntime,
-  turnId: string | null,
-  runId: string | null,
-): void {
-  const watch = runtime.sdkSilenceWatch;
-  if (!watch || watch.seen) return;
-  if (turnId && watch.turnId !== turnId) return;
-  if (watch.runId && runId && watch.runId !== runId) return;
-  watch.seen = true;
-}
-
-/**
- * Chat events that prove the model did visible work on this turn, as opposed to
- * the run merely existing. Status, activity, token and lifecycle frames are
- * deliberately excluded: after those alone there is nothing for a resumed turn
- * to "pick up from".
- */
-const CURSOR_SDK_VISIBLE_OUTPUT_EVENT_TYPES: ReadonlySet<string> = new Set([
-  "text",
-  "reasoning",
-  "tool_call",
-  "tool_result",
-  "command",
-  "subagent_started",
-  "subagent_result",
-  // Cursor's `updateTodos` maps to these instead of a raw tool row, so a turn
-  // whose only output was a plan still counts as having produced something.
-  "todo_update",
-  "plan",
-]);
-
-/**
- * Narrower companion to `noteCursorSdkStreamActivity`; see `sawVisibleOutput`.
- * Run-scoped for the same reason its sibling is: a late frame from a run the
- * turn already abandoned must not be credited to the turn now in flight.
- */
-function noteCursorSdkVisibleOutput(
-  runtime: CursorRuntime,
-  turnId: string | null,
-  runId: string | null,
-  eventType: string,
-): void {
-  const watch = runtime.sdkSilenceWatch;
-  if (!watch || watch.sawVisibleOutput) return;
-  if (turnId && watch.turnId !== turnId) return;
-  if (watch.runId && runId && watch.runId !== runId) return;
-  if (!CURSOR_SDK_VISIBLE_OUTPUT_EVENT_TYPES.has(eventType)) return;
-  watch.sawVisibleOutput = true;
-}
-
-/**
- * True when a thrown Cursor SDK error is a transport failure — the signal the
- * automatic recycle-and-resend recovery keys on.
- */
-function isCursorSdkTransportError(error: unknown): boolean {
-  return classifyCursorSdkErrorText(
-    readErrorMessage(error),
-    readCursorSdkStructuredErrorText(error) ?? readErrorDetail(error),
-    readErrorCodeString(error),
-  ) === "network";
-}
-
-/**
- * Same check against a settled run result that reports `status: "error"`.
- * Delegates to the thrown-error reader, which matches strictly more shapes
- * (structured `cursorSdk` detail, status codes) than a message/code pair.
- */
-function isCursorSdkTransportErrorResult(result: unknown): boolean {
-  const record = asRecord(result);
-  if (record?.status !== "error") return false;
-  return isCursorSdkTransportError(asRecord(record.error));
-}
-
-/**
- * User-facing copy for the only stale-token failure that ever reaches the
- * transcript: the silent reconnect already happened and Cursor rejected the
- * retry too, so the key itself has to be re-authorized.
- */
-const CURSOR_SDK_STALE_TOKEN_MESSAGE =
-  `Cursor's session expired. ${BRAND.NAME} reconnected and retried, but Cursor rejected the request again — `
-  + "sign in to Cursor again in Settings, then resend.";
-
-/**
- * Prompt for the recovery re-send when the token expired *after* the run had
- * started working. The thread is resumed, so the original request is already in
- * the model's context; repeating it would restart finished work.
- */
-const CURSOR_SDK_STALE_TOKEN_CONTINUATION =
-  "Continue where you left off; the previous run was cut off by a Cursor session refresh. "
-  + "Do not start over — pick up from the last step you completed.";
-
-/**
- * True when a thrown Cursor SDK error is the expired-access-token signature —
- * the worker's token aged out mid-session and the SDK will never refresh it.
- * See `isCursorSdkStaleAccessTokenText` for why this is matched exactly rather
- * than folded into the generic `auth` kind.
- */
-function isCursorSdkStaleTokenError(error: unknown): boolean {
-  return isCursorSdkStaleAccessTokenText(
-    readErrorMessage(error),
-    readCursorSdkStructuredErrorText(error) ?? readErrorDetail(error),
-    readErrorCodeString(error),
-  );
-}
-
-/** Same check against a settled run result that reports `status: "error"`. */
-function isCursorSdkStaleTokenResult(result: unknown): boolean {
-  const record = asRecord(result);
-  if (record?.status !== "error") return false;
-  return isCursorSdkStaleTokenError(asRecord(record.error));
-}
-
-/**
- * Reads and clears the stale-token failure the bridge parked for this turn.
- * A function rather than an inline read, so the turn body's own
- * `sdkStaleTokenFailure = null` reset cannot narrow the property to `never`.
- */
-function takeCursorSdkStaleTokenFailure(
-  runtime: CursorRuntime,
-  turnId: string,
-): CursorSdkStaleTokenFailure | null {
-  const failure = runtime.sdkStaleTokenFailure;
-  if (!failure || failure.turnId !== turnId) return null;
-  runtime.sdkStaleTokenFailure = null;
-  return failure;
-}
-
-/**
- * Rebuilds the suppressed stale-token failure as a throwable error, so the one
- * path that has to surface it (recovery already spent) goes through the same
- * classifier as every other Cursor turn failure and keeps the request id.
- */
-function cursorSdkStaleTokenError(detail: CursorSdkStaleTokenFailure): Error {
-  const error = new Error(detail.message) as Error & { cursorSdk?: Record<string, unknown> };
-  error.cursorSdk = {
-    message: detail.message,
-    ...(detail.code ? { code: detail.code } : {}),
-    ...(detail.requestId ? { requestId: detail.requestId } : {}),
-  };
-  return error;
-}
-
-function clearCursorSdkSilenceWatch(runtime: CursorRuntime, turnId?: string): void {
-  const watch = runtime.sdkSilenceWatch;
-  if (!watch) return;
-  if (turnId && watch.turnId !== turnId) return;
-  runtime.sdkSilenceWatch = null;
-}
-
-function classifyCursorSdkChatError(
-  error: unknown,
-  args: { cloud?: boolean; modelDisplayName?: string | null } = {},
-): {
-  message: string;
-  detail?: string;
-  errorInfo: {
-    category: ChatErrorCategory;
-    provider?: string;
-    model?: string;
-    presentation?: ChatErrorPresentation;
-  };
-  /**
-   * Machine-readable marker for the expired-access-token failure. The category
-   * stays `auth` so renderers keep treating it like any other auth error; this
-   * flag is what the recycle-and-resume recovery keys on.
-   */
-  cursorSdkStaleToken?: true;
-} {
-  if (isCursorSdkStaleTokenError(error)) {
-    const detail = readCursorSdkStructuredErrorText(error) ?? readErrorDetail(error);
-    const presented = presentChatFailure({
-      kind: "auth",
-      message: CURSOR_SDK_STALE_TOKEN_MESSAGE,
-      detail,
-      provider: args.cloud ? "Cursor Cloud" : "Cursor",
-    });
-    return {
-      message: presented.body,
-      ...(presented.technicalDetail ? { detail: presented.technicalDetail } : {}),
-      errorInfo: {
-        category: "auth",
-        provider: args.cloud ? "Cursor Cloud" : "Cursor",
-        ...(args.modelDisplayName ? { model: args.modelDisplayName } : {}),
-        presentation: presented,
-      },
-      cursorSdkStaleToken: true,
-    };
-  }
-  if (isCursorSdkAgentBusyError(error)) {
-    const raw = readErrorMessage(error);
-    return {
-      message: args.cloud
-        ? "Cursor Cloud is already running this agent. Wait for the active run to finish or cancel it before sending another follow-up."
-        : "Cursor is already running this chat. Wait for the active turn to finish or cancel it before sending another message.",
-      ...(raw ? { detail: raw } : {}),
-      errorInfo: {
-        category: "busy",
-        provider: args.cloud ? "Cursor Cloud" : "Cursor",
-        ...(args.modelDisplayName ? { model: args.modelDisplayName } : {}),
-      },
-    };
-  }
-  return classifyProviderHostError(
-    error,
-    args.cloud ? "Cursor Cloud" : "Cursor",
-    args.modelDisplayName ?? "Cursor SDK",
-    { cursorSdk: true },
-  );
-}
-
 function hasCustomChatSessionTitle(title: string | null | undefined, provider: AgentChatProvider): boolean {
   const normalized = String(title ?? "").trim();
   return normalized.length > 0
@@ -12134,7 +11243,6 @@ function resumeCommandForProvider(provider: AgentChatProvider, sessionId: string
   if (provider === "pi") return `chat:pi:${sessionId}`;
   if (provider === "codex") return "chat:codex";
   if (provider === "opencode") return `chat:opencode:${sessionId}`;
-  if (provider === "cursor") return `chat:cursor:${sessionId}`;
   if (provider === "droid") return `chat:droid:${sessionId}`;
   if (provider === "muse") return `chat:muse:${sessionId}`;
   if (provider === "qwen") return `chat:qwen:${sessionId}`;
@@ -12284,7 +11392,6 @@ function resolveModelIdFromStoredValue(
     if (providerHint === "codex" && !(aliasMatch.family === "openai" && aliasMatch.isCliWrapped)) return undefined;
     if (providerHint === "claude" && !(aliasMatch.family === "anthropic" && aliasMatch.isCliWrapped)) return undefined;
     if (providerHint === "opencode" && aliasMatch.isCliWrapped) return undefined;
-    if (providerHint === "cursor" && aliasMatch.family !== "cursor") return undefined;
     if (providerHint === "droid" && aliasMatch.family !== "factory") return undefined;
     return aliasMatch.id;
   }
@@ -12304,8 +11411,6 @@ function resolveModelIdFromStoredValue(
     preferred = matches.find((entry) => entry.isCliWrapped && entry.family === "anthropic");
   } else if (providerHint === "opencode") {
     preferred = matches.find((entry) => !entry.isCliWrapped);
-  } else if (providerHint === "cursor") {
-    preferred = matches.find((entry) => entry.isCliWrapped && entry.family === "cursor");
   } else if (providerHint === "droid") {
     preferred = matches.find((entry) => entry.isCliWrapped && entry.family === "factory");
   }
@@ -12578,7 +11683,7 @@ function fallbackModelForProvider(provider: AgentChatProvider): string {
   if (provider === "pi") return getDynamicPiModelDescriptors()[0]?.id ?? "pi/default";
   if (provider === "codex") return defaultCodexModel();
   if (provider === "claude") return defaultClaudeModel();
-  if (provider === "cursor") return DEFAULT_CURSOR_MODEL;
+  if (provider === "grok") return getDefaultModelDescriptor("grok")?.providerModelId ?? "grok-4.6";
   if (provider === "droid") return DEFAULT_DROID_MODEL;
   if (provider === "muse") return DEFAULT_MUSE_MODEL;
   // A default never picks a payer.
@@ -13785,7 +12890,7 @@ function legacyOpenCodePermissionModeToDroidPermissionMode(
 
 function syncLegacyPermissionMode(session: Pick<
   AgentChatSession,
-  "provider" | "permissionMode" | "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode" | "cursorModeId"
+  "provider" | "permissionMode" | "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode"
 >): AgentChatSession["permissionMode"] | undefined {
   if (session.provider === "claude") {
     if (session.interactionMode === "plan") {
@@ -13832,27 +12937,6 @@ function syncLegacyPermissionMode(session: Pick<
       session.droidPermissionMode
         ?? legacyOpenCodePermissionModeToDroidPermissionMode(session.opencodePermissionMode),
     );
-  }
-
-  if (session.provider === "cursor") {
-    switch (session.cursorModeId) {
-      case "full-auto":
-        return "full-auto";
-      case "plan":
-        return "plan";
-      case "ask":
-        return "edit";
-      case "agent":
-        return "default";
-      case null:
-        // A present null is an explicit native-mode clear, not a request to
-        // resurrect the previous OpenCode compatibility field.
-        return "default";
-      default:
-        // Undefined means an older/legacy caller did not send a native mode;
-        // preserve its already-selected legacy value while it is migrated.
-        return session.permissionMode;
-    }
   }
 
   if (session.provider === "pi") return session.permissionMode;
@@ -13929,7 +13013,7 @@ function reassertIdentityPermissionMode(session: AgentChatSession): void {
 function applyLegacyPermissionModeToNativeControls(
   session: Pick<
     AgentChatSession,
-    "provider" | "permissionMode" | "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode" | "cursorModeId"
+    "provider" | "permissionMode" | "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode"
   >,
   mode: AgentChatSession["permissionMode"] | undefined,
 ): void {
@@ -13974,16 +13058,6 @@ function applyLegacyPermissionModeToNativeControls(
     session.copilotPermissionMode = copilotPermissionModeFromLegacyPermissionMode(mode);
     return;
   }
-
-  if (session.provider === "cursor") {
-    // Overwrite, never fill: this runs when the caller explicitly changed
-    // `permissionMode`, so a stale `full-auto` from an earlier request has to
-    // clear rather than outlive the mode that set it.
-    delete session.interactionMode;
-    session.opencodePermissionMode = legacyPermissionModeToOpenCodePermissionMode(mode, session.provider);
-    session.cursorModeId = legacyPermissionModeToCursorModeId(mode);
-    return;
-  }
   if (session.provider === "devin") {
     // A generic choice is explicit too, so it replaces the Devin mode.
     const devinMode = devinPermissionModeFromLegacyPermissionMode(mode, "chat");
@@ -14025,31 +13099,10 @@ function buildClaudePlanModeNoticeDetail(
   };
 }
 
-
-/**
- * Fill an absent Cursor mode from the legacy `permissionMode` the session was
- * created or updated with. Fill only — an explicit mode is the user's own
- * selection and outranks whatever the legacy field says, which is how picking
- * `agent` on a `full-auto` chat stays `agent`.
- */
-function applyCursorModeIdFromLegacyPermissionMode(
-  session: Pick<AgentChatSession, "provider" | "permissionMode" | "cursorModeId">,
-): void {
-  if (session.provider !== "cursor") return;
-  // `undefined` means the caller did not supply a native mode. `null` is an
-  // explicit clear and must survive normalization instead of being rebuilt
-  // from the legacy permission field. Empty strings remain invalid/missing
-  // input and can still fall back to the legacy field.
-  if (session.cursorModeId === null) return;
-  if (typeof session.cursorModeId === "string" && session.cursorModeId.trim().length) return;
-  const derived = legacyPermissionModeToCursorModeId(session.permissionMode);
-  if (derived) session.cursorModeId = derived;
-}
-
 function hydrateNativePermissionControls(
   session: Pick<
     AgentChatSession,
-    "provider" | "permissionMode" | "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode" | "cursorModeId"
+    "provider" | "permissionMode" | "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode"
   >,
 ): void {
   if (session.provider === "claude") {
@@ -14070,8 +13123,6 @@ function hydrateNativePermissionControls(
     session.interactionMode = museSessionInPlanMode(session) ? "plan" : "default";
   } else if (session.provider === "pi") {
     // Pi keeps whatever interaction mode the session already carries.
-  } else if (session.provider === "cursor") {
-    applyCursorModeIdFromLegacyPermissionMode(session);
   } else {
     session.opencodePermissionMode = session.opencodePermissionMode ?? legacyPermissionModeToOpenCodePermissionMode(session.permissionMode, session.provider);
   }
@@ -14162,7 +13213,7 @@ function codexGetsCloudFullAccess(
 function applyCodexCloudFullAccess(
   session: Parameters<typeof codexGetsCloudFullAccess>[0] & Pick<
     AgentChatSession,
-    "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode" | "cursorModeId"
+    "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode"
   >,
 ): void {
   if (!codexGetsCloudFullAccess(session)) return;
@@ -14411,18 +13462,8 @@ function buildAdeSessionLineageGuidance(
 /**
  * The lane-scoped ADE directive.
  *
- * The Work-board status rule is NOT appended here, and is not in the shared
- * session-status guidance either. A line in either place reaches the Cursor SDK
- * prompt, which already sits at ~100% of its hard 3 KB budget and truncates
- * from the END — so it would silently evict that prompt's subagent routing
- * contract and project rules. The rule is documented in the "Board and status"
- * section of the ade-cli-control-plane skill, which every agent reads.
- *
- * The ADE Cloud computer line (`describeAdeCloudComputer`, only on one) rides
- * here for the providers whose guidance is this block (Cursor, Muse, the ACP
- * agents). Cursor sends this block beside its 3 KB prompt, never inside it, so
- * the line costs that budget nothing. Cursor Cloud and Devin Cloud agents run
- * on their own machines and never get this block.
+ * Muse and ACP agents get local machine guidance here. Devin Cloud runs
+ * on its own machine and does not receive this block.
  */
 function buildAdeGuidanceForLane(
   laneWorktreePath: string,
@@ -14732,53 +13773,6 @@ function enforceManagedLocalHarnessPermissionMode(
   managed.session.opencodePermissionMode = harnessPermissions.requestedOpenCodePermissionMode ?? managed.session.opencodePermissionMode;
 }
 
-function getCursorSdkApiKey(): string | null {
-  try {
-    const stored = getApiKey("cursor")?.trim();
-    if (stored) return stored;
-  } catch {
-    // API key store is initialized by the Electron main process; unit tests may
-    // exercise chat helpers before that setup runs.
-  }
-  const env = process.env.CURSOR_API_KEY?.trim();
-  return env || null;
-}
-
-async function assertCursorChatModelCanUseSdk(args: {
-  modelRef: string;
-  descriptor?: ModelDescriptor | null;
-}): Promise<void> {
-  const availability = args.descriptor?.cursorAvailability
-    ?? await resolveCursorModelAvailability(args.modelRef, getCursorSdkApiKey());
-  if (!availability || availability.sdk !== false) return;
-  const label = args.descriptor?.displayName?.trim() || args.modelRef;
-  throw new AdeExpectedError(cursorChatModelUnavailableMessage(label), "user");
-}
-
-function normalizeCursorConfigValueRecord(
-  value: unknown,
-): Record<string, AgentChatCursorConfigValue> | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const normalized: Record<string, AgentChatCursorConfigValue> = {};
-  for (const [rawKey, rawValue] of Object.entries(value as Record<string, unknown>)) {
-    const key = rawKey.trim();
-    if (!key.length) continue;
-    if (typeof rawValue === "boolean") {
-      normalized[key] = rawValue;
-      continue;
-    }
-    if (typeof rawValue === "number" && Number.isFinite(rawValue)) {
-      normalized[key] = rawValue;
-      continue;
-    }
-    if (typeof rawValue === "string") {
-      const trimmed = rawValue.trim();
-      if (trimmed.length) normalized[key] = trimmed;
-    }
-  }
-  return Object.keys(normalized).length ? normalized : undefined;
-}
-
 type PiRouteIds = Pick<PersistedChatState, "piProfileId" | "piProviderId" | "piModelId">;
 
 /** The Pi route ids to persist: each one from the session, else from `fallback`. */
@@ -14792,92 +13786,6 @@ function persistedPiRouteIds(
     if (value) out[key] = value;
   }
   return out;
-}
-
-/**
- * Why a message could not join the live Cursor run. Only attachments are named
- * to the user; every other refusal reads the same (see
- * `emitInlineSteerFallbackNotice`).
- */
-type CursorInlineSteerRefusal =
-  | { kind: "attachments"; imagesOnly: boolean }
-  | { kind: "refused" };
-
-/** The attachment refusal for a message `Run.steer(text)` cannot carry, if any. */
-function cursorInlineSteerRefusalFor(row: {
-  attachments: readonly { type: string }[];
-  contextAttachments: readonly unknown[];
-  resolvedAttachments: readonly unknown[];
-}): CursorInlineSteerRefusal {
-  if (!row.attachments.length && !row.contextAttachments.length && !row.resolvedAttachments.length) {
-    return { kind: "refused" };
-  }
-  return {
-    kind: "attachments",
-    imagesOnly: row.contextAttachments.length === 0
-      && row.attachments.length > 0
-      && row.attachments.every((attachment) => attachment.type !== "file"),
-  };
-}
-
-function buildCursorModeSnapshotFromRuntime(runtime: CursorRuntime): AgentChatCursorModeSnapshot | undefined {
-  const hasData =
-    Boolean(runtime.modeConfigId)
-    || Boolean(runtime.currentModeId)
-    || runtime.availableModeIds.length > 0
-    || Boolean(runtime.modelConfigId)
-    || Boolean(runtime.currentModelId)
-    || runtime.availableModelIds.length > 0
-    || runtime.configOptions.length > 0;
-  if (!hasData) return undefined;
-  return {
-    ...(runtime.modeConfigId ? { modeConfigId: runtime.modeConfigId } : {}),
-    currentModeId: runtime.currentModeId,
-    availableModeIds: runtime.availableModeIds,
-    ...(runtime.modelConfigId ? { modelConfigId: runtime.modelConfigId } : {}),
-    ...(runtime.currentModelId ? { currentModelId: runtime.currentModelId } : {}),
-    ...(runtime.availableModelIds.length ? { availableModelIds: runtime.availableModelIds } : {}),
-    ...(runtime.configOptions.length ? { configOptions: runtime.configOptions } : {}),
-  };
-}
-
-function syncCursorModeSnapshot(managed: ManagedChatSession, runtime: CursorRuntime): void {
-  const snapshot = buildCursorModeSnapshotFromRuntime(runtime);
-  if (snapshot) {
-    managed.session.cursorModeSnapshot = snapshot;
-    return;
-  }
-  delete managed.session.cursorModeSnapshot;
-}
-
-function resolveCursorDisplayModeId(
-  session: Pick<AgentChatSession, "cursorModeId">,
-  policy: CursorSdkPermissionPolicy,
-): string {
-  return session.cursorModeId === "full-auto" ? "full-auto" : policy.chatMode;
-}
-
-function resolveCursorRuntimeModelSdkId(
-  session: Pick<AgentChatSession, "model" | "modelId">,
-): string {
-  const byModelId = session.modelId ? getModelById(session.modelId) ?? resolveModelAlias(session.modelId) : null;
-  if (byModelId?.family === "cursor") {
-    return byModelId.providerModelId;
-  }
-
-  const rawModel = String(session.model ?? "").trim();
-  if (rawModel.length) {
-    const resolved = getModelById(`cursor/${rawModel}`) ?? resolveModelDescriptorForProvider(rawModel, "cursor");
-    if (resolved?.family === "cursor") {
-      return resolved.providerModelId;
-    }
-  }
-
-  return DEFAULT_CURSOR_MODEL;
-}
-
-function cursorChatModelUnavailableMessage(modelLabel: string): string {
-  return `Cursor chat cannot use "${modelLabel}" because Cursor reports it as CLI-only. Choose a Cursor chat model from the Cursor model list.`;
 }
 
 function resolveDroidRuntimeModelId(
@@ -14971,7 +13879,7 @@ function normalizeDroidReportedModelId(
 function normalizeSessionNativePermissionControls(
   session: Pick<
     AgentChatSession,
-    "provider" | "permissionMode" | "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode" | "cursorModeId"
+    "provider" | "permissionMode" | "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "musePermissionMode" | "devinPermissionMode"
   >,
   config: ResolvedChatConfig,
 ): void {
@@ -15005,9 +13913,6 @@ function normalizeSessionNativePermissionControls(
     session.interactionMode = museSessionInPlanMode(session) ? "plan" : "default";
   } else if (session.provider === "pi") {
     delete session.interactionMode;
-  } else if (session.provider === "cursor") {
-    delete session.interactionMode;
-    applyCursorModeIdFromLegacyPermissionMode(session);
   } else if (session.provider === "devin" && isAgentChatDevinPermissionMode(session.devinPermissionMode)) {
     // Devin's own mode is the truth; the shared OpenCode word follows it so
     // older readers of that word never see a stale level. A chat has no
@@ -15127,7 +14032,6 @@ function normalizeSessionProfile(value: unknown): "light" | "workflow" | undefin
 function inferCapabilityMode(provider: AgentChatProvider): CtoCapabilityMode {
   return provider === "codex"
     || provider === "claude"
-    || provider === "cursor"
     || provider === "droid"
     || provider === "opencode"
     || provider === "pi"
@@ -15187,13 +14091,12 @@ function personalChatUserPromptFallback(
   if (!isPersonalSession(session)) return null;
   // Every current provider has a dedicated instruction channel below:
   // Claude systemPrompt, Codex developerInstructions, OpenCode's system field,
-  // and provider-runner harness prefixes for Cursor/Droid. Keep a fallback for
+  // and provider-runner harness prefixes for Droid. Keep a fallback for
   // a future provider so personal chat never silently inherits coding context.
   switch (session.provider) {
     case "claude":
     case "codex":
     case "opencode":
-    case "cursor":
     case "droid":
     case "pi":
     case "muse":
@@ -15527,18 +14430,6 @@ type TrackedCliTurnSignals = {
 /** How often a launch whose OpenCode model is unknown may force a fresh inventory read. */
 const OPENCODE_LAUNCH_REFRESH_FLOOR_MS = 30_000;
 
-/**
- * `/goal …` for an agent with no `/goal` command (`goals.askModel`, Cursor:
- * its model owns the goal): DAEX sends it as a goal change, not as text.
- */
-function askModelGoalCommand(
-  provider: string | null | undefined,
-  args: Pick<AgentChatSendArgs, "text" | "metadata">,
-) {
-  const goals = chatProfileFor(provider).goals;
-  if (goals.level === "none" || !goals.askModel || isPlainPromptMessage(args.metadata)) return null;
-  return parseGoalCommand(args.text);
-}
 
 /**
  * Whether a turn's end finished work, for the effects that mean "the agent is
@@ -16090,14 +14981,11 @@ export function createAgentChatService(args: {
   }) => void;
   /** Content-free hook: a chat became a DAEX Lead (`enabled`) or a normal chat again (`disabled`). */
   onLeadModeSet?: (event: { provider: AgentChatProvider; outcome: "enabled" | "disabled" }) => void;
-  /** Content-free hook: the user resumed an interrupted turn; the provider continued it or DAEX re-asked. */
-  onTurnResumed?: (event: { provider: AgentChatProvider; outcome: "completed" | "re_asked" }) => void;
   /** Content-free hook: Claude answered on its fallback model; the chat moved to it or kept its own. */
   onModelFallback?: (event: { provider: AgentChatProvider; outcome: "completed" | "kept" }) => void;
   /**
    * Content-free hook: a turn-health card's action (Restart, Keep waiting,
-   * Codex's nudge or retry) went through or failed. Resume reports through
-   * `onTurnResumed` instead.
+   * Codex's nudge or retry) went through or failed.
    */
   onTurnRecovered?: (event: { provider: AgentChatProvider; action: TurnHealthCardAction; outcome: "completed" | "failed" }) => void;
   /** Content-free hook: Copilot lost a chat's conversation and the person chose how to go on. */
@@ -16232,7 +15120,6 @@ export function createAgentChatService(args: {
     onAccountSwitched,
     onFallbackChainOutcome,
     onLeadModeSet,
-    onTurnResumed,
     onModelFallback,
     onTurnRecovered,
     onUsageLimitAutoResumed,
@@ -16612,10 +15499,6 @@ export function createAgentChatService(args: {
   // Never send a message, wake a model, or interrupt work to refresh tools.
   const refreshIdleIntegrations = (managed: ManagedChatSession, manual: boolean): boolean => {
     if (!managed.runtime) return false;
-    if (cursorSessionRunsInCloud(managed.session)) {
-      if (manual) throw new Error("Cursor Cloud keeps the integrations it started with.");
-      return false;
-    }
     if (loginRestartBusy(managed) || totalBackgroundWork(runtimeBackgroundWork(managed.runtime)) > 0) {
       if (manual) throw new Error("Wait for this chat to finish its work and any open questions, then try again.");
       return false;
@@ -17653,6 +16536,12 @@ export function createAgentChatService(args: {
   const rejectRuntimeKey = (runtime: CodexRuntime | ClaudeRuntime | AcpRuntime, reason: "authentication_error" | "invalid_api_key") =>
     rejectCapturedKey(runtimeKeys.get(runtime), reason);
 
+  const acpGoalUnsubscribers = new WeakMap<AcpRuntime, () => void>();
+  const disposeAcpGoalSubscription = (runtime: AcpRuntime) => {
+    acpGoalUnsubscribers.get(runtime)?.();
+    acpGoalUnsubscribers.delete(runtime);
+  };
+
   const resolveSessionLaunchPlan = (managed: ManagedChatSession): HarnessPresetLaunchPlan | null => {
     if (isConnectionRoute(managed.session.presetId)) {
       const route = sessionConnectionRoute({ ...managed.session, mode: "chat" });
@@ -17672,7 +16561,9 @@ export function createAgentChatService(args: {
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
     if (!presetId && !credentialId) return null;
-    const cacheKey = `${apiKeyGeneration()}\u0000${managed.session.provider}\u0000${presetId}\u0000${credentialId}`;
+    const nativeVendor = !presetId && credentialId === DEFAULT_API_CREDENTIAL_ID ? nativeKeyProvider(managed.session.provider) : null;
+    const nativeKeyVersion = nativeVendor ? (newChatKeySummary(nativeVendor)?.keyVersion ?? "") : "";
+    const cacheKey = `${apiKeyGeneration()}\u0000${managed.session.provider}\u0000${presetId}\u0000${credentialId}\u0000${nativeKeyVersion}`;
     const cached = sessionLaunchPlanCache.get(managed.session.id);
     // A plan whose token expired (an OpenCode OAuth login) is resolved again,
     // which reads the refreshed token and rewrites the proxy upstream with it.
@@ -18028,8 +16919,17 @@ export function createAgentChatService(args: {
       ? null : "The selected Gemini API key is unavailable. Test or replace it first.";
   };
 
-  const nativeKeyRefusal = (provider: "claude" | "codex"): string | null => {
-    const key = getApiCredentialSummary(provider === "claude" ? "anthropic" : "openai", DEFAULT_API_CREDENTIAL_ID);
+  // Recheck the saved xAI key even when reusing a warm Grok Build process.
+  const grokKeyRefusal = (session: AgentChatSession): string | null => {
+    if (session.provider !== "grok" || session.presetId || session.credentialId !== DEFAULT_API_CREDENTIAL_ID) return null;
+    const key = newChatKeySummary("xai");
+    return key?.source === "store" && !key.rejectedAt && !key.baseUrl
+      ? null : "The selected xAI API key is unavailable. Test or replace it first.";
+  };
+
+  const nativeKeyRefusal = (provider: "claude" | "codex" | "grok"): string | null => {
+    const vendor = provider === "claude" ? "anthropic" : provider === "codex" ? "openai" : "xai";
+    const key = newChatKeySummary(vendor);
     if (key?.rejectedAt) return "Test or replace the rejected API key before using it.";
     if (key?.source !== "store" || key.baseUrl) return "The selected API key is unavailable on this computer.";
     const plan = resolveLaunchBrain({ provider, mode: "chat", model: null, credentialId: DEFAULT_API_CREDENTIAL_ID }, { writeConfig: false });
@@ -18052,7 +16952,7 @@ export function createAgentChatService(args: {
   ): string | null => {
     const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
     if (freeModelBlock) return freeModelBlock;
-    const keyBlock = scoutKeyBlock(managed) ?? geminiKeyRefusal(managed.session);
+    const keyBlock = scoutKeyBlock(managed) ?? geminiKeyRefusal(managed.session) ?? grokKeyRefusal(managed.session);
     if (keyBlock) return keyBlock;
     const presetId = managed.session.presetId?.trim() ?? "";
     const credentialId = managed.session.credentialId?.trim() ?? "";
@@ -18074,7 +16974,7 @@ export function createAgentChatService(args: {
   ): Promise<string | null> => {
     const freeModelBlock = adeFreeModelBlockReason(managed, metadata);
     if (freeModelBlock) return freeModelBlock;
-    const keyBlock = scoutKeyBlock(managed) ?? geminiKeyRefusal(managed.session);
+    const keyBlock = scoutKeyBlock(managed) ?? geminiKeyRefusal(managed.session) ?? grokKeyRefusal(managed.session);
     if (keyBlock) return keyBlock;
     const captureRoute = (currentPresetId: string, currentCredentialId: string) => ({
       provider: managed.session.provider,
@@ -18329,13 +17229,10 @@ export function createAgentChatService(args: {
     delete managed.seededPiSessionId;
     delete managed.seededPiSessionFile;
     delete managed.seededAcpSessionId;
-    delete managed.cursorSdkPendingRotationPreviousAgentId;
     // Rewind points name messages in the thread that is going (Droid and
     // OpenCode share `rewindPointIds`): a new thread starts with none.
     delete managed.rewindPointIds;
     delete managed.copilotRewindEventIds;
-    managed.cursorSdkForceExpireNextSend = false;
-    delete managed.cursorResumableTurn;
     // Zeroed in place: a message being built may hold this object.
     if (managed.claudeRetainedMedia) {
       Object.assign(managed.claudeRetainedMedia, emptyClaudeRetainedMedia());
@@ -18371,11 +17268,6 @@ export function createAgentChatService(args: {
       delete next.claudeBackgroundResumeSessionId;
       delete next.claudeBackgroundJobShort;
       delete next.claudeRetainedMedia;
-      delete next.cursorSdkAgentId;
-      delete next.cursorSdkRunId;
-      delete next.cursorSdkForceExpireNextSend;
-      delete next.cursorResumableTurn;
-      delete next.cursorSdkPendingRotationPreviousAgentId;
       delete next.droidSdkSessionId;
       delete next.copilotSdkSessionId;
       if (managed.session.provider !== "copilot" || !managed.session.githubUserId) delete next.githubUserId;
@@ -18611,6 +17503,7 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("The selected API connection is unavailable. Choose it again.", "user");
     }
     if (presetPlan) {
+      if (managed.session.provider === "grok") stripCompetingGrokEnv(env);
       if (presetPlan.env.ANTHROPIC_BASE_URL === "") {
         for (const name of Object.keys(env)) if (name.toUpperCase() === "ANTHROPIC_BASE_URL") delete env[name];
       }
@@ -18627,6 +17520,8 @@ export function createAgentChatService(args: {
         delete env.OPENAI_API_KEY;
         delete env.CODEX_API_KEY;
       }
+    } else if (managed.session.provider === "grok" && isAdeCloudComputer()) {
+      stripUnboundCloudKeys("grok", env);
     }
     // `ade chat activity` is executed by the agent's child CLI, so its runtime
     // selection must match this service even when the launcher environment or
@@ -18648,6 +17543,7 @@ export function createAgentChatService(args: {
     // ADE runs its own pinned copy of the provider and moves that pin itself,
     // so the copy must never update itself in place.
     Object.assign(env, providerSelfUpdateEnv(managed.session.provider));
+    if (managed.session.provider === "grok") return withoutGrokCloudKeys(env);
     return directCopilot ? withoutCopilotTokens(env) : env;
   };
 
@@ -20437,20 +19333,11 @@ export function createAgentChatService(args: {
       ? managed.runtime.backgroundWork?.quietEvidence?.(sinceMs) ?? null
       : null,
     recoverCodexTurn: (args) => recoverCodexTurn(args),
-    resumeTurn: (managed, args) => resumeInterruptedCursorTurn(managed, args),
     restart: {
       stopTurn: async (managed) => {
         await interrupt({ sessionId: managed.session.id, mode: DEFAULT_AGENT_CHAT_STOP_MODE });
       },
-      afterStop: async (managed, turnId) => {
-        const runtime = managed.runtime;
-        if (runtime?.kind !== "cursor") return;
-        // A silent Cursor thread can be wedged server-side (every later send
-        // hangs the same way), so its restart rotates onto a fresh agent
-        // seeded with the conversation, as a transport failure's does.
-        const carried = await recycleCursorSdkAgentThread(managed, runtime, "quiet_restart");
-        if (carried.length) cancelCarriedCursorSteers(managed, turnId, carried);
-      },
+      afterStop: async () => {},
       endProviderProcess: (managed) => {
         teardownRuntime(managed, "restart", { backgroundLossCause: "explicit_restart" });
         // The person restarted the agent: it asks again before it controls this computer.
@@ -20652,21 +19539,8 @@ export function createAgentChatService(args: {
   const stopsRunning = new Map<string, Promise<void>>();
   /** Released Pi workers still holding their chat's session-file lease. */
   const piWorkerExits = createPiWorkerExitTracker({ maxWaitMs: PI_WORKER_EXIT_WAIT_MS });
-  /** A Stop of a Cursor turn that has no runtime and no start yet. The next start takes it; a new turn clears it. */
-  const cursorRuntimeSetupInterruptRequested = new WeakMap<ManagedChatSession, boolean>();
-  /** The Cursor start that owns the chat now. A Stop marks only this one. */
-  type CursorStart = { stopped: boolean; promise: Promise<CursorRuntime> | null };
-  const cursorStarts = new WeakMap<ManagedChatSession, CursorStart>();
   /** Gives back the app-server seat of a Codex start that still waits for `initialize`. */
   const leaveCodexHostInStart = new WeakMap<ManagedChatSession, () => void>();
-  /**
-   * Set when ADE has decided the persisted Cursor agent thread is unusable
-   * (silent run, transport-poisoned run). The next `ensureCursorSdkRuntime`
-   * acquires with `agentId: null` and stages the rotation-recovery context so
-   * the fresh agent inherits the conversation, instead of resuming into the
-   * dead thread again.
-   */
-  const cursorSdkForcedAgentRotation = new WeakMap<ManagedChatSession, { previousAgentId: string | null }>();
   const sessionTurnCollectors = new Map<string, SessionTurnCollector>();
   const subagentStates = new Map<string, Map<string, AgentChatSubagentSnapshot>>();
 
@@ -24965,8 +23839,6 @@ export function createAgentChatService(args: {
       copilotSdkSessionId: runtime?.kind === "copilot" ? runtime.sdkSessionId : undefined,
       piSessionId: managed.session.piSessionId ?? undefined,
       piSessionFile: managed.session.piSessionFile ?? undefined,
-      cursorSdkAgentId: runtime?.kind === "cursor" ? runtime.sdkAgentId ?? undefined : undefined,
-      cursorCloudAgentId: managed.session.cursorCloudAgentId ?? undefined,
       acpSessionId: runtime?.kind === "acp" ? runtime.session.sessionId : undefined,
       museSessionId: runtime?.kind === "muse" ? runtime.museSessionId : managed.session.museSessionId ?? undefined,
     // The live runtime handle rides along as the thread's identity of last
@@ -25472,43 +24344,6 @@ export function createAgentChatService(args: {
     }
   };
 
-  const CURSOR_CONTINUITY_DISCLAIMER =
-    "Use this DAEX transcript context to continue the user's work. Do not claim access to hidden Cursor SDK state that was not restored.";
-
-  /**
-   * Shared seeding for every case where a Cursor conversation has to continue
-   * on an agent that has never seen it: an agent rotation (target === source)
-   * and an ADE-side fork (target is the new chat).
-   *
-   * Only the short header lands here. The conversation itself travels as the
-   * full fitted transcript replay (`pendingTranscriptReplay`), so nothing here
-   * repeats a conversation tail — that produced a doubled, and much thinner,
-   * view of the same chat.
-   *
-   * The lane directive key is cleared regardless, because the agent is new and
-   * must receive the lane execution directive rather than have it deduped away.
-   */
-  const stageCursorSdkContinuityHeader = (
-    target: ManagedChatSession,
-    headerSection: string,
-  ): void => {
-    const existing = target.pendingReconstructionContext?.trim() ?? "";
-    const header = headerSection.trim();
-    const nextContext = [header, existing]
-      .filter((section) => section.length > 0)
-      .join("\n\n");
-    target.pendingReconstructionContext = nextContext.length ? nextContext : null;
-    // The header goes in front, so every section the send path finds by offset
-    // (the tail the replay stands down, a section a budget cut) moves with it.
-    if (header && existing && target.pendingReconstructionSections) {
-      const shift = header.length + 2;
-      target.pendingReconstructionSections = target.pendingReconstructionSections.map((span) => ({
-        ...span,
-        start: span.start + shift,
-      }));
-    }
-    clearDeliveredDirectiveEpoch(target);
-  };
 
   /**
    * Every replay a switch, fork, import or restore stages is compact (every
@@ -25690,8 +24525,6 @@ export function createAgentChatService(args: {
       museSessionId: (runtime?.kind === "muse" ? runtime.museSessionId : null)
         ?? managed.session.museSessionId
         ?? persisted?.museSessionId,
-      cursorSdkAgentId: (runtime?.kind === "cursor" ? runtime.sdkAgentId : null) ?? persisted?.cursorSdkAgentId,
-      cursorSdkAgentProtocolVersion: persisted?.cursorSdkAgentProtocolVersion,
       acpSessionId: (runtime?.kind === "acp" ? runtime.session.sessionId : null)
         ?? managed.seededAcpSessionId
         ?? persisted?.acpSessionId,
@@ -25718,11 +24551,10 @@ export function createAgentChatService(args: {
       logger.info("agent_chat.parked_thread_skipped", { sessionId, provider, reason });
     };
     // A cloud agent runs on the vendor's machines under its own lifecycle.
-    if (cursorSessionRunsInCloud(managed.session) || managed.session.devinCloud) return skip("cloud");
+    if (managed.session.devinCloud) return skip("cloud");
     // A thread under recovery, or one about to be replaced, is not one to go back to.
     if (managed.session.continuityRecovery) return skip("continuity_recovery");
     if (provider === "claude" && managed.claudeFreshThreadPending) return skip("fresh_thread_pending");
-    if (provider === "cursor" && managed.cursorSdkPendingRotationPreviousAgentId) return skip("rotation_pending");
     // A deliberate teardown already dropped these providers' pointers. Claude,
     // Codex and Cursor resume their saved pointer regardless.
     if (
@@ -25730,7 +24562,6 @@ export function createAgentChatService(args: {
       && !managed.runtime
       && provider !== "claude"
       && provider !== "codex"
-      && provider !== "cursor"
     ) {
       return skip("runtime_invalidated");
     }
@@ -26343,95 +25174,6 @@ export function createAgentChatService(args: {
     };
   };
 
-  /**
-   * Agent rotation recovery. The Cursor SDK opened a different agent than the
-   * one ADE asked to resume, so the new agent has none of the thread. It is
-   * seeded with the full fitted transcript replay (bounded by the session
-   * model's context window) rather than a 20-line tail, so the turn that
-   * triggered the rotation continues with the conversation intact.
-   */
-  const stageCursorSdkAgentRotationRecovery = (
-    managed: ManagedChatSession,
-    previousAgentId: string,
-    nextAgentId: string,
-  ): void => {
-    const fit = buildFittedTranscriptReplay(
-      readTranscriptEnvelopes(managed, { includeBuffered: true }),
-      resolveSessionModelDescriptor(managed.session)?.contextWindow ?? null,
-      undefined,
-      compactReplayOptions(managed.session.id),
-    );
-    if (!fit.turnCount || !fit.text.trim().length) {
-      // Nothing to carry: a header that announces restored context with no
-      // context attached just lies to the model.
-      clearDeliveredDirectiveEpoch(managed);
-      return;
-    }
-    stageCursorSdkContinuityHeader(managed, [
-      "Cursor SDK continuity recovery",
-      `DAEX attempted to resume Cursor SDK agent ${previousAgentId}, but the Cursor SDK opened agent ${nextAgentId} instead.`,
-      "The conversation so far was replayed into this agent in full.",
-      CURSOR_CONTINUITY_DISCLAIMER,
-    ].join("\n"));
-    // Same guard as the recycle restage: a replay already staged (a fork seed,
-    // or a previous rotation the turn has not consumed yet) is not overwritten.
-    // Both fits derive from the same transcript, so the incumbent is never
-    // thinner — and clobbering it would drop a fork's disclosure staging.
-    // A kept thread's missed turns are the exception: the agent they were
-    // staged for is the one that is gone, so the new one needs everything.
-    // A missed-turns replay a failed send restaged (its check already passed)
-    // is caught by its header.
-    if (
-      !managed.pendingTranscriptReplay
-      || managed.parkedThreadResume
-      || managed.pendingTranscriptReplay.startsWith(MISSED_TURNS_REPLAY_HEADER)
-    ) {
-      managed.pendingTranscriptReplay = fit.text;
-      managed.parkedThreadResume = null;
-    }
-    persistChatState(managed);
-    if (fit.truncated) {
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        message: `Replayed the full prior transcript onto a new Cursor agent. Oldest ${fit.truncatedTurnCount} turn${fit.truncatedTurnCount === 1 ? " was" : "s were"} dropped to fit the context window.`,
-      });
-    }
-    logger.info("agent_chat.cursor_sdk_rotation_transcript_replay_staged", {
-      sessionId: managed.session.id,
-      keptTurnCount: fit.keptTurnCount,
-      truncatedTurnCount: fit.truncatedTurnCount,
-    });
-  };
-
-  /**
-   * Cursor's ADE-side fork. `@cursor/sdk` exposes no fork/clone/branch
-   * operation on an agent, and a Cursor thread cannot be resumed twice, so the
-   * forked chat necessarily starts on a fresh agent. It is seeded with the same
-   * full fitted transcript replay the cross-provider fork uses, staged by the
-   * caller right after the transcript is copied into the new chat.
-   *
-   * Only the header and the continuity summary fields are handled here. The
-   * summary is carried over for the forked chat's own identity-continuity
-   * reconstruction (`refreshReconstructionContext`, identity-keyed chats only);
-   * agent rotation no longer reads it, and it is deliberately not injected into
-   * the seeding context here: the verbatim transcript replay strictly contains
-   * everything the tail-derived summary would have said.
-   *
-   * The new session deliberately has no `cursorSdkAgentId`, so its first send
-   * creates a brand-new Cursor agent instead of resuming the source's thread.
-   */
-  const stageCursorSdkForkContinuity = (
-    source: ManagedChatSession,
-    created: ManagedChatSession,
-  ): void => {
-    stageCursorSdkContinuityHeader(created, [
-      "Forked Cursor chat",
-      "This chat was forked from an earlier DAEX chat. Cursor threads cannot be resumed twice, so this is a brand-new Cursor agent and the earlier conversation was replayed into it in full.",
-      CURSOR_CONTINUITY_DISCLAIMER,
-    ].join("\n"));
-  };
-
   const detectAuth = async () => {
     const snapshot = projectConfigService.get();
     const configured = snapshot.effective.ai?.apiKeys;
@@ -26482,7 +25224,7 @@ export function createAgentChatService(args: {
     };
     if (isManagedChatPermanentlyClosed(managed)) return { kind: "closed", message: "This chat is no longer available for handoff." };
     if (managed.session.status === "active") return turnActive;
-    if (managed.awaitingInputAtLoad) return awaitingInput;
+    if (managed.session.provider !== "cursor" && managed.awaitingInputAtLoad) return awaitingInput;
     if (!managed.runtime) {
       return deriveTranscriptTurnActive(transcript ?? readTranscriptEnvelopes(managed)) ? turnActive : null;
     }
@@ -26735,11 +25477,6 @@ export function createAgentChatService(args: {
   /**
    * The single writer of a session's title metadata.
    *
-   * Cursor owns the name of a cloud chat, so the rule is enforced here rather
-   * than at each caller: a title writer added later inherits the protection
-   * instead of having to remember it. Cursor's own name arrives through
-   * `adoptCursorCloudSessionTitle`, which writes past this guard.
-   *
    * A CTO's or scout's chat is called by who it is, and any chat or terminal
    * can send it a message, so nothing names it on its own: only a person's
    * rename, or clearing one back to the placeholder, is written.
@@ -26749,7 +25486,6 @@ export function createAgentChatService(args: {
     rawTitle: string,
     manuallyNamed: boolean,
   ): string | null => {
-    if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) return null;
     const title = rawTitle.trim();
     if (!title) return null;
     if (
@@ -26883,47 +25619,12 @@ export function createAgentChatService(args: {
     return appliedTitle;
   };
 
-  const adoptCursorCloudSessionTitle = (
-    managed: ManagedChatSession,
-    rawTitle: unknown,
-    source: string,
-  ): string | null => {
-    if (managed.deleted) return null;
-    const title = normalizeRuntimeSessionTitle(managed, rawTitle);
-    if (!title) return null;
-
-    const currentTitle = sessionService.get(managed.session.id)?.title ?? null;
-    if (currentTitle?.trim() !== title) {
-      sessionService.updateMeta({ sessionId: managed.session.id, title, manuallyNamed: false });
-      managed.sessionMetadataTitleRevision += 1;
-      emitTransientChatEnvelope(managed.session.id, {
-        type: "session_meta_updated",
-        title,
-        manuallyNamed: false,
-      });
-    }
-    managed.manuallyNamed = false;
-    managed.runtimeTitleAdopted = true;
-    managed.autoTitleStage = "initial";
-    logger.info("agent_chat.runtime_title_adopted", {
-      sessionId: managed.session.id,
-      provider: managed.session.provider,
-      source,
-      titleLength: title.length,
-    });
-    persistChatState(managed);
-    return title;
-  };
-
   const adoptRuntimeSessionTitle = (
     managed: ManagedChatSession,
     rawTitle: unknown,
     source: string,
   ): string | null => {
     if (managed.session.identityKey) return null;
-    if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) {
-      return adoptCursorCloudSessionTitle(managed, rawTitle, source);
-    }
     if (managed.deleted) return null;
     if (sessionIsManuallyNamed(managed)) return null;
     const title = normalizeRuntimeSessionTitle(managed, rawTitle);
@@ -27141,7 +25842,6 @@ export function createAgentChatService(args: {
     if (managed.deleted) return;
     // `persistSessionTitleMetadata` refuses these titles; no model is asked for one.
     if (managed.session.identityKey) return;
-    if (cursorOwnsSessionName(managed.session.cursorCloudAgentId)) return;
     if (sessionIsManuallyNamed(managed)) return;
     if (managed.runtimeTitleAdopted) return;
     if (managed.autoTitleInFlight) return;
@@ -27436,7 +26136,7 @@ export function createAgentChatService(args: {
       || managed.runtimeTitleAdopted
       || managed.autoTitleSeed != null
       || managed.autoTitleStage !== "none";
-    if (shouldAbort() || cursorOwnsSessionName(managed.session.cursorCloudAgentId)) return;
+    if (shouldAbort()) return;
     const contextLines = forkTitleContext(null, keptEnvelopes);
     if (!contextLines?.length) return;
 
@@ -27520,10 +26220,8 @@ export function createAgentChatService(args: {
     // `async`, so `ensureManagedSession` rejects for an unknown session id like
     // every other failure here rather than throwing at the call site.
     const managed = ensureManagedSession(args.sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
     const requestedFields = args.fields ?? ["title", "laneName", "statusLine"];
-    if (cursorOwnsSessionName(managed.session.cursorCloudAgentId) && requestedFields.includes("title")) {
-      throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
-    }
     if (managed.session.identityKey && requestedFields.includes("title")) {
       throw new AdeExpectedError(
         `A CTO's or ${BRAND.BOT_NOUN}'s chat is not named from its conversation. Rename it instead.`,
@@ -29592,7 +28290,6 @@ export function createAgentChatService(args: {
       && (managed.runtime?.kind === "claude"
         || managed.runtime?.kind === "codex"
         || managed.runtime?.kind === "opencode"
-        || managed.runtime?.kind === "cursor"
         || managed.runtime?.kind === "droid"
         || managed.runtime?.kind === "pi")
     ) {
@@ -29906,39 +28603,6 @@ export function createAgentChatService(args: {
     });
   };
 
-  /**
-   * `turn_resumable` (ADE-350): tells every open copy of the chat that its
-   * interrupted Cursor turn can be resumed, or, with no actions, that it no
-   * longer can. Offered while the chat keeps a resumable record and no turn
-   * runs; withdrawn when a later turn starts (a resume included) or the record
-   * goes; a newer record replaces the offer. Read on every save, so each path
-   * that changes the record or starts a turn announces it without a call of
-   * its own. A new event, not `turn_health`: older clients ignore it.
-   */
-  const announceResumableTurnIfChanged = (managed: ManagedChatSession): void => {
-    const record = managed.cursorResumableTurn;
-    // A turn still runs while the chat is active, or while Cursor's run for the
-    // recorded turn has not settled (its record is only a crash guard then).
-    const runtime = managed.runtime;
-    const running = managed.session.status === "active"
-      || (runtime?.kind === "cursor" && record != null && runtime.resumableRunTurnId === record.turnId);
-    const offer = cursorResumableOfferFor(record, running);
-    const previous = managed.cursorResumableOffered ?? null;
-    if (sameCursorResumableOffer(offer, previous)) return;
-    if (offer) managed.cursorResumableOffered = offer;
-    else delete managed.cursorResumableOffered;
-    const shown = offer ?? previous;
-    if (!shown) return;
-    emitChatEvent(managed, {
-      type: "turn_resumable",
-      provider: managed.session.provider,
-      turnId: shown.turnId,
-      reason: shown.reason,
-      supportedActions: offer ? ["resume_turn"] : [],
-      at: nowIso(),
-    });
-  };
-
   const lastSyncedSpawnLineageKey = new Map<string, string>();
 
   const syncSpawnLineageIfChanged = (
@@ -30032,7 +28696,6 @@ export function createAgentChatService(args: {
       return false;
     }
     announceSessionModelIfChanged(managed);
-    announceResumableTurnIfChanged(managed);
     // When runtime has been torn down (null) but NOT intentionally invalidated,
     // fall back to the last persisted state so that provider session ids and
     // lastLaneDirectiveKey survive a transient teardown (e.g. app backgrounding).
@@ -30118,16 +28781,6 @@ export function createAgentChatService(args: {
       ...(managed.session.fastMode === true ? { fastMode: true } : {}),
       ...(managed.session.fastMode === true && managed.session.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
       ...(managed.session.provider === "codex" && managed.session.codexDaybreak === true ? { codexDaybreak: true } : {}),
-      ...(managed.session.cursorCloudServiceTier !== undefined
-        ? { cursorCloudServiceTier: managed.session.cursorCloudServiceTier }
-        : prevPersisted?.cursorCloudServiceTier !== undefined
-          ? { cursorCloudServiceTier: prevPersisted.cursorCloudServiceTier }
-          : {}),
-      ...(managed.cursorCloudPendingRequest !== undefined
-        ? { cursorCloudPendingRequest: managed.cursorCloudPendingRequest }
-        : prevPersisted?.cursorCloudPendingRequest !== undefined
-          ? { cursorCloudPendingRequest: prevPersisted.cursorCloudPendingRequest }
-          : {}),
       ...(managed.session.autoContinueAtUsageLimit === false ? { autoContinueAtUsageLimit: false } : {}),
       ...(managed.session.fallbackChain ? { fallbackChain: managed.session.fallbackChain } : {}),
       ...(!isEmptyFallbackChainState(managed.session.fallbackChainState)
@@ -30168,9 +28821,6 @@ export function createAgentChatService(args: {
         : !managed.runtimeInvalidated && (managed.session.museSessionId || prevPersisted?.museSessionId)
           ? { museSessionId: managed.session.museSessionId ?? prevPersisted?.museSessionId }
           : {}),
-      ...(managed.session.cursorModeSnapshot ? { cursorModeSnapshot: managed.session.cursorModeSnapshot } : {}),
-      ...(managed.session.cursorModeId !== undefined ? { cursorModeId: managed.session.cursorModeId } : {}),
-      ...(managed.session.cursorConfigValues ? { cursorConfigValues: managed.session.cursorConfigValues } : {}),
       // Header VALUES are withheld: the record keeps each server's header
       // names and drops the credentials, which live only in memory for as
       // long as this runtime does.
@@ -30375,35 +29025,6 @@ export function createAgentChatService(args: {
       ...(managed.session.provider === "claude" && managed.claudeBackgroundLogText
         ? { claudeBackgroundLogText: tailTextAtCodePoint(managed.claudeBackgroundLogText, 64_000) }
         : managed.session.provider === "claude" && prevPersisted?.claudeBackgroundLogText ? { claudeBackgroundLogText: tailTextAtCodePoint(prevPersisted.claudeBackgroundLogText, 64_000) } : {}),
-      ...(managed.runtime?.kind === "cursor" && managed.runtime.sdkAgentId
-        ? {
-            cursorSdkAgentProtocolVersion: CURSOR_SDK_AGENT_PROTOCOL_VERSION,
-            cursorSdkAgentId: managed.runtime.sdkAgentId,
-          }
-        : prevPersisted?.cursorSdkAgentId && prevPersisted.cursorSdkAgentProtocolVersion === CURSOR_SDK_AGENT_PROTOCOL_VERSION
-          ? {
-              cursorSdkAgentProtocolVersion: CURSOR_SDK_AGENT_PROTOCOL_VERSION,
-              cursorSdkAgentId: prevPersisted.cursorSdkAgentId,
-            }
-          : {}),
-      ...(managed.runtime?.kind === "cursor" && managed.runtime.sdkRunId
-        ? { cursorSdkRunId: managed.runtime.sdkRunId }
-        : prevPersisted?.cursorSdkRunId ? { cursorSdkRunId: prevPersisted.cursorSdkRunId } : {}),
-      ...(managed.cursorSdkForceExpireNextSend ? { cursorSdkForceExpireNextSend: true } : {}),
-      ...(managed.cursorResumableTurn ? { cursorResumableTurn: managed.cursorResumableTurn } : {}),
-      ...(managed.cursorResumableOffered ? { cursorResumableOffered: managed.cursorResumableOffered } : {}),
-      ...(managed.cursorSdkPendingRotationPreviousAgentId
-        ? { cursorSdkPendingRotationPreviousAgentId: managed.cursorSdkPendingRotationPreviousAgentId }
-        : {}),
-      ...(managed.session.cursorCloudAgentId
-        ? { cursorCloudAgentId: managed.session.cursorCloudAgentId }
-        : prevPersisted?.cursorCloudAgentId ? { cursorCloudAgentId: prevPersisted.cursorCloudAgentId } : {}),
-      ...(managed.session.cursorRuntime
-        ? { cursorRuntime: managed.session.cursorRuntime }
-        : prevPersisted?.cursorRuntime ? { cursorRuntime: prevPersisted.cursorRuntime } : {}),
-      ...(managed.session.cursorPromotedTurnId
-        ? { cursorPromotedTurnId: managed.session.cursorPromotedTurnId }
-        : prevPersisted?.cursorPromotedTurnId ? { cursorPromotedTurnId: prevPersisted.cursorPromotedTurnId } : {}),
       ...(managed.session.devinSessionId
         ? { devinSessionId: managed.session.devinSessionId }
         : prevPersisted?.devinSessionId ? { devinSessionId: prevPersisted.devinSessionId } : {}),
@@ -30779,9 +29400,8 @@ export function createAgentChatService(args: {
       const record = rawRecord as Partial<PersistedChatState>;
       let provider = record.provider;
       if (provider === "unified") provider = "opencode";
-      if (
-        provider !== "codex" && provider !== "claude" && provider !== "opencode"
-        && provider !== "cursor" && provider !== "droid" && provider !== "copilot" && provider !== "pi"
+      if (provider !== "cursor" &&
+        provider !== "codex" && provider !== "claude" && provider !== "opencode" && provider !== "droid" && provider !== "copilot" && provider !== "pi"
         && provider !== "muse"
         && !isAcpChatProvider(provider)
       ) {
@@ -30803,7 +29423,7 @@ export function createAgentChatService(args: {
       const storedModelId = typeof record.modelId === "string" ? (exactModel ? record.modelId : record.modelId.trim()) : "";
       const paidOpenCodeId = provider === "opencode" && !exactModel
         ? openCodeChatRecovery(provider, storedModelId || model, undefined)?.modelId : undefined;
-      const modelId = exactModel
+      const modelId = exactModel || provider === "cursor"
         ? storedModelId || model
         : paidOpenCodeId ?? (storedModelId.length
           ? (getModelById(storedModelId) ?? resolveModelAlias(storedModelId))?.id
@@ -30812,8 +29432,6 @@ export function createAgentChatService(args: {
       const sessionProfile = normalizeSessionProfile(record.sessionProfile);
       const reasoningEffort = normalizeReasoningEffort(record.reasoningEffort);
       const storedFastMode = readLegacyFastMode(record as Record<string, unknown>);
-      const cursorCloudServiceTier = normalizeCursorCloudServiceTier(record.cursorCloudServiceTier);
-      const cursorCloudPendingRequest = normalizeCursorCloudPendingRequest(record.cursorCloudPendingRequest);
       const autoContinueAtUsageLimit = record.autoContinueAtUsageLimit === false ? false : undefined;
       const fallbackChain = parseFallbackChain(record.fallbackChain);
       const fallbackChainState = parseFallbackChainState(record.fallbackChainState);
@@ -30857,23 +29475,8 @@ export function createAgentChatService(args: {
       const museSessionId = provider === "muse" && typeof record.museSessionId === "string" && record.museSessionId.trim().length
         ? record.museSessionId.trim()
         : undefined;
-      const cursorModeSnapshot = record.cursorModeSnapshot && typeof record.cursorModeSnapshot === "object"
-        ? record.cursorModeSnapshot as AgentChatCursorModeSnapshot
-        : undefined;
-      const cursorModeId = typeof record.cursorModeId === "string"
-        ? (record.cursorModeId.trim() || null)
-        : record.cursorModeId === null
-          ? null
-          : undefined;
-      // Older builds stored Cursor's Fast toggle as a model option; it is the
-      // chat's Fast tier now, so a saved choice carries over to the Fast chip.
-      const foldedCursorFast = foldLegacyCursorFastConfigValue(
-        storedFastMode,
-        normalizeCursorConfigValueRecord(record.cursorConfigValues),
-      );
-      const fastMode = foldedCursorFast.fastMode === true;
+      const fastMode = storedFastMode === true;
       const fastTier = fastMode ? normalizeFastTier(record.fastTier) : null;
-      const cursorConfigValues = foldedCursorFast.configValues ?? undefined;
       const callerMcpServers = normalizeCallerMcpServers(record.mcpServers);
       const strictMcpConfig = typeof record.strictMcpConfig === "boolean"
         ? record.strictMcpConfig
@@ -31043,33 +29646,6 @@ export function createAgentChatService(args: {
       const claudeBackgroundLogText = provider === "claude" && typeof record.claudeBackgroundLogText === "string"
         ? tailTextAtCodePoint(record.claudeBackgroundLogText, 64_000)
         : undefined;
-      const cursorSdkAgentProtocolVersion = typeof record.cursorSdkAgentProtocolVersion === "number"
-        ? record.cursorSdkAgentProtocolVersion
-        : undefined;
-      const cursorSdkAgentId = typeof record.cursorSdkAgentId === "string" && record.cursorSdkAgentId.trim().length
-        ? record.cursorSdkAgentId.trim()
-        : undefined;
-      const cursorSdkForceExpireNextSend = record.cursorSdkForceExpireNextSend === true;
-      const cursorResumableTurn = readCursorResumableTurn(record.cursorResumableTurn);
-      const cursorResumableOffered = readCursorResumableOffer(record.cursorResumableOffered);
-      const cursorSdkPendingRotationPreviousAgentId =
-        typeof record.cursorSdkPendingRotationPreviousAgentId === "string"
-          && record.cursorSdkPendingRotationPreviousAgentId.trim().length
-          ? record.cursorSdkPendingRotationPreviousAgentId.trim()
-          : undefined;
-      const cursorSdkRunId = typeof record.cursorSdkRunId === "string" && record.cursorSdkRunId.trim().length
-        ? record.cursorSdkRunId.trim()
-        : undefined;
-      const cursorCloudAgentId = typeof record.cursorCloudAgentId === "string" && record.cursorCloudAgentId.trim().length
-        ? record.cursorCloudAgentId.trim()
-        : undefined;
-      const cursorRuntime: AgentChatRuntime | undefined =
-        record.cursorRuntime === "cloud" || record.cursorRuntime === "local"
-          ? (record.cursorRuntime as AgentChatRuntime)
-          : undefined;
-      const cursorPromotedTurnId = typeof record.cursorPromotedTurnId === "string" && record.cursorPromotedTurnId.trim().length
-        ? record.cursorPromotedTurnId.trim()
-        : undefined;
       const devinSessionId = typeof record.devinSessionId === "string" && record.devinSessionId.trim().length
         ? record.devinSessionId.trim()
         : undefined;
@@ -31135,8 +29711,6 @@ export function createAgentChatService(args: {
         ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(fastMode ? { fastMode: true } : {}),
         ...(fastTier ? { fastTier } : {}),
-        ...(cursorCloudServiceTier !== undefined ? { cursorCloudServiceTier } : {}),
-        ...(cursorCloudPendingRequest !== undefined ? { cursorCloudPendingRequest } : {}),
         ...(autoContinueAtUsageLimit === false ? { autoContinueAtUsageLimit: false } : {}),
         ...(fallbackChain ? { fallbackChain } : {}),
         ...(fallbackChainState && !isEmptyFallbackChainState(fallbackChainState) ? { fallbackChainState } : {}),
@@ -31161,9 +29735,6 @@ export function createAgentChatService(args: {
       ...(provider === "copilot" && isCopilotGithubUserId(record.githubUserId) ? { githubUserId: record.githubUserId } : {}),
         ...(musePermissionMode ? { musePermissionMode } : {}),
         ...(museSessionId ? { museSessionId } : {}),
-        ...(cursorModeSnapshot ? { cursorModeSnapshot } : {}),
-        ...(cursorModeId !== undefined ? { cursorModeId } : {}),
-        ...(cursorConfigValues ? { cursorConfigValues } : {}),
         ...(callerMcpServers ? { mcpServers: callerMcpServers } : {}),
         ...(strictMcpConfig !== undefined ? { strictMcpConfig } : {}),
         ...(mcpCapability ? { mcpCapability } : {}),
@@ -31255,18 +29826,6 @@ export function createAgentChatService(args: {
           && Number.isFinite(record.claudeResultCostTotalUsd) && record.claudeResultCostTotalUsd >= 0
           ? { claudeResultCostTotalUsd: record.claudeResultCostTotalUsd }
           : {}),
-        ...(cursorSdkAgentProtocolVersion ? { cursorSdkAgentProtocolVersion } : {}),
-        ...(cursorSdkAgentId ? { cursorSdkAgentId } : {}),
-        ...(cursorSdkRunId ? { cursorSdkRunId } : {}),
-        ...(cursorSdkForceExpireNextSend ? { cursorSdkForceExpireNextSend: true } : {}),
-        ...(cursorResumableTurn ? { cursorResumableTurn } : {}),
-        ...(cursorResumableOffered ? { cursorResumableOffered } : {}),
-        ...(cursorSdkPendingRotationPreviousAgentId
-          ? { cursorSdkPendingRotationPreviousAgentId }
-          : {}),
-        ...(cursorCloudAgentId ? { cursorCloudAgentId } : {}),
-        ...(cursorRuntime ? { cursorRuntime } : {}),
-        ...(cursorPromotedTurnId ? { cursorPromotedTurnId } : {}),
         ...(devinSessionId ? { devinSessionId } : {}),
         ...(devinRuntime ? { devinRuntime } : {}),
         ...(devinCloud ? { devinCloud } : {}),
@@ -32025,7 +30584,6 @@ export function createAgentChatService(args: {
       case "copilot": return { copilotSdkSessionId: candidate.pointer };
       case "pi": return { piSessionId: candidate.pointer };
       case "muse": return { museSessionId: candidate.pointer };
-      case "cursor": return { cursorSdkAgentId: candidate.pointer };
       case "opencode": return { providerSessionId: candidate.pointer };
       case "qwen":
       case "kimi":
@@ -32411,7 +30969,6 @@ export function createAgentChatService(args: {
 
   const setSessionActive = (managed: ManagedChatSession): void => {
     if (managed.session.status !== "active") {
-      cursorRuntimeSetupInterruptRequested.delete(managed);
       // A turn starting from anything (a scheduled wake, a cron, a background
       // job or subagent reporting back, a restart resume) takes a settled chat
       // out of settled. Settle only classifies a chat at rest. A failed write
@@ -32462,7 +31019,7 @@ export function createAgentChatService(args: {
 
   /**
    * Shows a turn (its message, `started`, the working row) before its provider
-   * process is ready, as Claude, Codex, Cursor and Droid do: an ACP agent, Muse,
+   * process is ready, as Claude, Codex, Droid do: an ACP agent, Muse,
    * Pi, Copilot or OpenCode that starts cold (a new chat, or one whose process
    * was released) otherwise left the message with no working row for the whole
    * start. The turn is active from here, so `turnAcceptedAt` clears; the
@@ -32664,7 +31221,7 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * The turn already marked active (Codex, Cursor and Droid start optimistically)
+   * The turn already marked active (Codex, Droid start optimistically)
    * runs at the effort its send just applied, not the one it was marked with.
    */
   const recordTurnReasoningEffort = (managed: ManagedChatSession): void => {
@@ -32888,11 +31445,10 @@ export function createAgentChatService(args: {
     const reply = extractLatestAssistantParagraphs(entries);
     const sessionId = managed.session.id;
 
-    // 1. Title-drift gate (only on person-driven turns; not self-hosted, not Cursor Cloud, not an identity/CTO chat, and >= 2 user turns).
+    // 1. Title-drift gate (only on person-driven turns; not self-hosted, not  not an identity/CTO chat, and >= 2 user turns).
     if (
       !isBackgroundWake
       && !sessionRunsOnSelfHostedModel(managed)
-      && !cursorOwnsSessionName(managed.session.cursorCloudAgentId)
       && !managed.session.identityKey
     ) {
       checkTitleDrift({
@@ -33931,21 +32487,30 @@ export function createAgentChatService(args: {
     const existingInfo = typeof event.errorInfo === "object" && event.errorInfo ? event.errorInfo : null;
     if (existingInfo?.credentialFailure === "invalid_api_key") return event;
     if (existingInfo?.agentCli) return event;
-    // A runtime that already named the failure a sign-in (Cursor's expired
-    // session after its own reconnect) and built its own card keeps it; the
-    // wider sign-in words below must not replace it with the generic CLI
-    // card. An "auth" error with no card still gets one below.
+    if (existingInfo?.modelUnavailable) return event;
     if (existingInfo?.category === "auth" && existingInfo.presentation) return event;
 
     const text = `${event.message}\n${event.detail ?? ""}`;
-    // Signed in, but the plan or the model is the refusal: no button fixes
-    // it, so the card says so in plain words instead of a crash frame. A card
-    // the runtime already built keeps its own words. A usage limit (Codex's
-    // `usageLimitExceeded`, "Upgrade to Pro or try again later") keeps its
-    // own words too: rewriting it would hide the reset and skip auto-resume.
-    const refusal = existingInfo?.presentation || isUsageLimitChatError(event)
+    // A model can be refused by the provider SDK or by the session before
+    // dispatch. Keep typed limits, key failures and other recoveries intact.
+    const typed = typeof event.errorInfo === "string" ? event.errorInfo : event.codexErrorKind;
+    const refusal = isUsageLimitChatError(event) || existingInfo?.code
+      || (existingInfo?.category && existingInfo.category !== "unknown" && existingInfo.category !== "auth")
       ? null
-      : classifyProviderAccountRefusal(text);
+      : typed && turnFailureKind("unknown", "", { provider: managed.session.provider, errorInfo: typed }) === "model_unavailable"
+        ? "model" : classifyProviderAccountRefusal(text);
+    if (existingInfo?.presentation && refusal) {
+      // Keep the provider's actionable diagnosis and its technical details.
+      if (refusal === "model") return {
+        ...event,
+        errorInfo: {
+          ...existingInfo,
+          modelUnavailable: true,
+          presentation: { nextAction: "Choose another model, then retry.", ...existingInfo.presentation },
+        },
+      };
+      return event;
+    }
     if (refusal === "plan" || refusal === "model") {
       const providerLabel = existingInfo?.provider
         ?? providerDisplayLabel(managed.session.provider, String(managed.session.provider));
@@ -33957,12 +32522,14 @@ export function createAgentChatService(args: {
       });
       return {
         ...event,
+        ...(typed && managed.session.provider === "codex" ? { codexErrorKind: typed } : {}),
         message: presentation.body,
         ...(presentation.technicalDetail ? { detail: presentation.technicalDetail } : {}),
         errorInfo: {
+          ...existingInfo,
           category: existingInfo?.category ?? "unknown",
+          ...(refusal === "model" ? { modelUnavailable: true } : {}),
           provider: providerLabel,
-          ...(existingInfo?.model ? { model: existingInfo.model } : {}),
           presentation,
         },
       };
@@ -34036,7 +32603,7 @@ export function createAgentChatService(args: {
     // Copilot names the reset on its rate-limit prompt (`retryAfterSeconds`),
     // Cursor on its 429 (`retryAfterMs`, `rateLimit.reset`). One already past
     // belongs to an earlier limit.
-    if ((runtime?.kind === "copilot" || runtime?.kind === "cursor") && runtime.usageLimitResetAt) {
+    if ((runtime?.kind === "copilot") && runtime.usageLimitResetAt) {
       const parsed = Date.parse(runtime.usageLimitResetAt);
       if (Number.isFinite(parsed) && parsed > Date.now()) return parsed;
     }
@@ -36404,13 +34971,7 @@ export function createAgentChatService(args: {
     // `run_result` clears `activeCloudRunId` before the turn emits `done`, so
     // reading that alone reconciled every cloud turn against the local agent
     // and the dashboard's served model never reached the ledger.
-    const cloudTurn = event.runtime === "cloud"
-      || (runtime?.kind === "cursor" && Boolean(runtime.activeCloudRunId));
-    const cursorAgentId = runtime?.kind !== "cursor"
-      ? null
-      : cloudTurn
-        ? managed.session.cursorCloudAgentId ?? null
-        : runtime.sdkAgentId;
+    const cloudTurn = event.runtime === "cloud";
     // A correction that changes what the turn cost goes to the spend cap too,
     // on top of the corrections before it.
     let amended = record;
@@ -36421,7 +34982,6 @@ export function createAgentChatService(args: {
         amended = { ...amended, ...patch };
         noteSpendCapAmendment(amended, patch);
       },
-      cursorAgentId,
       droidSessionId: runtime?.kind === "droid" ? runtime.sdkSessionId : null,
       logger,
     });
@@ -36692,8 +35252,6 @@ export function createAgentChatService(args: {
       ...(session.claudeGoal !== undefined ? { claudeGoal: session.claudeGoal } : {}),
       ...(session.musePermissionMode !== undefined ? { musePermissionMode: session.musePermissionMode } : {}),
       ...(session.devinPermissionMode !== undefined ? { devinPermissionMode: session.devinPermissionMode } : {}),
-      ...(session.cursorModeId != null ? { cursorModeId: session.cursorModeId } : {}),
-      ...(session.cursorModeSnapshot ? { cursorModeSnapshot: session.cursorModeSnapshot } : {}),
       // An ACP session has no interaction mode of its own, so the word that ends the plan is said here.
       ...(managed.acpAgentPlans ? ACP_AGENT_PLANS_FIELDS
         : managed.runtime?.kind === "acp" && managed.runtime.dialect.ownPlanMode && resolveAcpPermissionMode(session) !== "plan"
@@ -40913,13 +39471,13 @@ export function createAgentChatService(args: {
   };
 
   // DAEX's own goal record for the providers with none of their own (Muse,
-  // OpenCode, Cursor's SDK, the ACP agents), and the goal commands they were sent.
+  // OpenCode, the ACP agents), and the goal commands they were sent.
   const {
     applyChatGoal,
     refreshAcpGoal,
+    applyAcpGoalReading,
     applyOpenCodeGoal,
     readOpenCodeGoal,
-    applyCursorSdkGoal,
     settleAntigravityGoalOnTurnEnd,
     noteSentGoalCommand,
     noteClaudeModelSetGoal,
@@ -41900,7 +40458,7 @@ export function createAgentChatService(args: {
 
   /**
    * Builds the advertised CTO tool map sized for the session's HTTP MCP
-   * provider. Antigravity, Cursor, and Droid receive all 155 tools (Antigravity
+   * provider. Antigravity, and Droid receive all 155 tools (Antigravity
    * splits them into 20 eager + 135 native `Lazy:` via per-tool `_meta`);
    * providers that inject every tool eagerly against 128-tool model caps
    * (Copilot, OpenCode, Pi, Muse, non-Antigravity ACP) receive the compact
@@ -42469,21 +41027,6 @@ export function createAgentChatService(args: {
     if (managed.localPendingInputs.size !== before) persistChatState(managed);
   };
 
-  const settleCursorPermissionWaiters = (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    reason: string,
-  ): void => {
-    runtime.sdkAllowedDeletes.clear();
-    settlePendingWaiters(
-      managed,
-      runtime.permissionWaiters,
-      (waiter) => cancelCursorPermissionWaiter(waiter, reason),
-      () => ({ turnId: runtime.activeTurnId ?? null, questions: [] }),
-    );
-    settleLocalCardsFrom(managed, "cursor");
-  };
-
   const settleDroidPermissionWaiters = (
     managed: ManagedChatSession,
     runtime: DroidRuntime,
@@ -42636,7 +41179,7 @@ export function createAgentChatService(args: {
    *
    * The provider registries stay as adapters: Codex keeps its JSON-RPC store
    * (`settleCodexPendingInputs`), OpenCode answers its permission and form
-   * requests, Cursor and Droid answer their hook waiters. Every other card,
+   * requests, Droid answer their hook waiters. Every other card,
    * Claude's included (`parkClaudeCard`), waits in `localPendingInputs` and is
    * closed by source. A turn owns its provider's cards and the `ade` cards
    * DAEX's own tools raised during it, so both go.
@@ -42689,13 +41232,6 @@ export function createAgentChatService(args: {
           closeLocal("opencode", "ade");
         }
         break;
-      case "cursor":
-        if (runtime?.kind === "cursor") {
-          settleCursorPermissionWaiters(managed, runtime, providerReason(CURSOR_PERMISSION_WAITER_CLOSED_REASON));
-        }
-        // With no live runtime its own cards still close; and DAEX's own with them.
-        closeLocal("cursor", "ade");
-        break;
       case "droid":
         if (runtime?.kind === "droid") {
           settleDroidPermissionWaiters(managed, runtime, providerReason("Droid tool approval was cancelled because the session closed."));
@@ -42727,8 +41263,6 @@ export function createAgentChatService(args: {
     return closed;
   };
 
-  const CURSOR_PERMISSION_WAITER_CLOSED_REASON =
-    "Cursor tool approval was cancelled because the session closed.";
 
   /**
    * Wake a chat whose awaited background work was just lost, on the next tick
@@ -42907,7 +41441,7 @@ export function createAgentChatService(args: {
     });
   };
 
-  /** A runtime's process ended: its rows close with it. `processRows` leaves out what runs in Cursor Cloud; all of a Devin Cloud chat does. */
+  /** Close the process rows owned by this runtime. */
   const closeRowsOfEndedProcess = (
     managed: ManagedChatSession,
     runtime: ChatRuntime,
@@ -42918,7 +41452,7 @@ export function createAgentChatService(args: {
   };
 
   /** An SDK worker that dies outside a turn fails no turn: only its exit says that its helpers ended. */
-  const closeRowsOnWorkerExit = (managed: ManagedChatSession, runtime: CursorRuntime | DroidRuntime): void => {
+  const closeRowsOnWorkerExit = (managed: ManagedChatSession, runtime: DroidRuntime): void => {
     const { sdk } = runtime;
     sdk.bridge.onExit = () => {
       if (managed.runtime !== runtime || runtime.sdk !== sdk) return;
@@ -42975,8 +41509,6 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     openCodeReason: "handle_close" | "idle_ttl" | "ended_session" | "model_switch" | "project_close" | "budget_eviction" | "pool_compaction" | "paused_run" | "shutdown" | "restart" = "handle_close",
     options?: {
-      /** Overrides the copy shown when pending Cursor tool approvals are cancelled. */
-      cursorPermissionWaiterReason?: string;
       /** Overrides the cause derived from the reason when background work is lost. */
       backgroundLossCause?: BackgroundLossCause;
       /**
@@ -43062,7 +41594,7 @@ export function createAgentChatService(args: {
     // already hold the conversation.
     const restageIfThreadDropped = (): void => {
       const provider = managed.session.provider;
-      if (provider === "claude" || provider === "cursor") return;
+      if (provider === "claude") return;
       if (provider === "codex" && managed.session.threadId) return;
       restageSectionsForNewProviderThread(managed);
     };
@@ -43086,7 +41618,7 @@ export function createAgentChatService(args: {
     const lossCause = options?.backgroundLossCause ?? backgroundLossCauseForTeardown(openCodeReason);
 
     const preserveProviderResumeState =
-      (managed.runtime.kind === "claude" || managed.runtime.kind === "cursor" || managed.runtime.kind === "pi" || managed.runtime.kind === "copilot"
+      (managed.runtime.kind === "claude" || managed.runtime.kind === "pi" || managed.runtime.kind === "copilot"
         // Every ACP dialect can rejoin a session by id, so an idle or
         // shutdown teardown must keep the pointer it would resume from.
         || managed.runtime.kind === "acp"
@@ -43291,56 +41823,6 @@ export function createAgentChatService(args: {
       runtime.freeModelsRegistration = null;
       managed.runtime = null;
     }
-    if (managed.runtime?.kind === "cursor") {
-      const rt = managed.runtime;
-      clearCursorSdkSilenceWatch(rt);
-      // Released here: a run still settling must not release it again.
-      rt.pendingModelSwitchReset = false;
-      // A run cut off here no longer owns the chat (its catch and finally
-      // check `managed.runtime`), so its turn ends now, once. A shutdown
-      // leaves it unsettled, so restart recovery picks the turn up again.
-      if (rt.busy && rt.activeTurnId && openCodeReason !== "shutdown") {
-        const turnId = rt.activeTurnId;
-        rt.interrupted = true;
-        // Only a move to another provider stops the run itself, rather than
-        // leaving it editing the worktree for a chat that is no longer
-        // Cursor's. Every other reason only releases the worker, as before:
-        // a Cursor Cloud run lives on and reopening the chat re-attaches it.
-        if (openCodeReason === "model_switch") {
-          const cloudAgentId = managed.session.cursorCloudAgentId;
-          const cloudApiKey = rt.activeCloudRunId && cloudAgentId ? getCursorSdkApiKey() : null;
-          if (rt.activeCloudRunId && cloudAgentId && cloudApiKey) {
-            void rt.sdk.request("cloud.run.cancel", {
-              apiKey: cloudApiKey,
-              agentId: cloudAgentId,
-              runId: rt.activeCloudRunId,
-            }).catch((error: unknown) => {
-              logger.warn("agent_chat.cursor_switch_cancel_failed", { sessionId: managed.session.id, cloud: true, error: getErrorMessage(error) });
-            });
-          } else {
-            void rt.sdk.cancel().catch((error: unknown) => {
-              logger.warn("agent_chat.cursor_switch_cancel_failed", { sessionId: managed.session.id, cloud: false, error: getErrorMessage(error) });
-            });
-          }
-        }
-        cancelQueuedSteers(managed, rt, "interrupted");
-        void emitTurnDiffSummaryIfChanged(managed, turnId);
-        emitCursorTurnInterrupted(managed, {
-          turnId,
-          turnModel: managed.session.model,
-          turnModelId: managed.session.modelId,
-        });
-        if (managed.session.status === "active") markSessionIdleWithFreshCache(managed);
-      }
-      settleOpenCards(managed, {
-        reason: "teardown",
-        runtime: rt,
-        ...(options?.cursorPermissionWaiterReason ? { providerReason: options.cursorPermissionWaiterReason } : {}),
-      });
-      if (preserveProviderResumeState) persistChatState(managed);
-      releaseCursorSdkConnection(rt.poolKey, rt.poolGeneration);
-      managed.runtime = null;
-    }
     if (managed.runtime?.kind === "droid") {
       const rt = managed.runtime;
       settleOpenCards(managed, { reason: "teardown", runtime: rt });
@@ -43387,6 +41869,7 @@ export function createAgentChatService(args: {
     if (managed.runtime?.kind === "acp") {
       const rt = managed.runtime;
       rt.interrupted = true;
+      disposeAcpGoalSubscription(rt);
       endAcpBackgroundWork(managed, rt, {
         cause: lossCause,
         waiting: !rt.busy && options?.suppressBackgroundLossWake !== true,
@@ -43682,13 +42165,11 @@ export function createAgentChatService(args: {
       ?? resolveModelIdFromStoredValue(fallbackModel, provider)
       ?? (provider === "opencode" || provider === "pi"
         ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : restoredOpenCodeModelId(persisted))
-        : provider === "cursor"
-          ? DEFAULT_CURSOR_DESCRIPTOR?.id
-          : provider === "droid"
+        : (provider === "droid"
             ? DEFAULT_DROID_DESCRIPTOR?.id
           : provider === "muse"
             ? getDefaultModelDescriptor("muse")?.id
-          : undefined);
+          : undefined));
     const model = provider === "opencode" || provider === "pi" ? (hydratedModelId ?? fallbackModel) : fallbackModel;
     const lane = laneService.getLaneBaseAndBranch(row.laneId);
     const rowGoal = typeof row.goal === "string" && row.goal.trim().length
@@ -43747,9 +42228,6 @@ export function createAgentChatService(args: {
         fastMode: persisted?.fastMode === true,
         ...(persisted?.fastMode === true && persisted.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
         ...(persisted?.provider === "codex" && persisted.codexDaybreak === true ? { codexDaybreak: true } : {}),
-        ...(persisted?.cursorCloudServiceTier !== undefined
-          ? { cursorCloudServiceTier: persisted.cursorCloudServiceTier }
-          : {}),
         ...(persisted?.autoContinueAtUsageLimit === false ? { autoContinueAtUsageLimit: false } : {}),
         ...(persisted?.fallbackChain ? { fallbackChain: persisted.fallbackChain } : {}),
         ...(persisted?.fallbackChainState ? { fallbackChainState: persisted.fallbackChainState } : {}),
@@ -43772,12 +42250,6 @@ export function createAgentChatService(args: {
         ...(persisted?.piProfileId ? { piProfileId: persisted.piProfileId } : {}),
         ...(persisted?.piProviderId ? { piProviderId: persisted.piProviderId } : {}),
         ...(persisted?.piModelId ? { piModelId: persisted.piModelId } : {}),
-        ...(persisted?.cursorModeSnapshot ? { cursorModeSnapshot: persisted.cursorModeSnapshot } : {}),
-        ...(persisted?.cursorModeId !== undefined ? { cursorModeId: persisted.cursorModeId } : {}),
-        ...(persisted?.cursorConfigValues ? { cursorConfigValues: persisted.cursorConfigValues } : {}),
-        ...(persisted?.cursorCloudAgentId ? { cursorCloudAgentId: persisted.cursorCloudAgentId } : {}),
-        ...(persisted?.cursorRuntime ? { cursorRuntime: persisted.cursorRuntime } : {}),
-        ...(persisted?.cursorPromotedTurnId ? { cursorPromotedTurnId: persisted.cursorPromotedTurnId } : {}),
         ...(persisted?.devinSessionId ? { devinSessionId: persisted.devinSessionId } : {}),
         ...(persisted?.devinRuntime ? { devinRuntime: persisted.devinRuntime } : {}),
         ...(persisted?.devinCloud ? { devinCloud: persisted.devinCloud } : {}),
@@ -43873,15 +42345,6 @@ export function createAgentChatService(args: {
       readQueuedSteers: new Set([...(persisted?.pendingSteers ?? []), ...(persisted?.usageLimitHeldSteers ?? [])].map((steer) => steer.steerId)),
       manuallyNamed: persisted?.manuallyNamed === true || row.manuallyNamed === true,
       summaryInFlight: false,
-      ...(persisted?.cursorSdkForceExpireNextSend === true ? { cursorSdkForceExpireNextSend: true } : {}),
-      ...(persisted?.cursorResumableTurn ? { cursorResumableTurn: persisted.cursorResumableTurn } : {}),
-      ...(persisted?.cursorResumableOffered ? { cursorResumableOffered: persisted.cursorResumableOffered } : {}),
-      ...(persisted?.cursorCloudPendingRequest !== undefined
-        ? { cursorCloudPendingRequest: persisted.cursorCloudPendingRequest }
-        : {}),
-      ...(persisted?.cursorSdkPendingRotationPreviousAgentId
-        ? { cursorSdkPendingRotationPreviousAgentId: persisted.cursorSdkPendingRotationPreviousAgentId }
-        : {}),
       preferredExecutionLaneId: persisted?.preferredExecutionLaneId ?? null,
       selectedExecutionLaneId: persisted?.selectedExecutionLaneId ?? null,
       lastLaneDirectiveKey: persisted?.lastLaneDirectiveKey ?? null,
@@ -43937,7 +42400,7 @@ export function createAgentChatService(args: {
     // Reading a closed chat must never register it, repair its queue, start
     // fallback work or reopen a detached turn as a side effect of a fork.
     if (options?.handoffSnapshot) {
-      managed.awaitingInputAtLoad = persisted?.awaitingInput === true;
+      managed.awaitingInputAtLoad = managed.session.provider !== "cursor" && persisted?.awaitingInput === true;
       return managed;
     }
     const transcriptHydration = readTranscriptHydrationState(managed, options?.preloaded);
@@ -44068,7 +42531,7 @@ export function createAgentChatService(args: {
     // same as "no runtime". A second brain on the same ADE home sees every
     // sibling-owned chat that way, and recovering one closes the sibling's
     // in-flight turn as interrupted. Only the owner (or nobody) may recover.
-    if (persisted?.awaitingInput === true) {
+    if (managed.session.provider !== "cursor" && persisted?.awaitingInput === true) {
       if (transcriptHydration.transcriptReadOk) {
         const loadedCount = populateLoadedWaitIdsFromEvents(managed, transcriptHydration.transcriptEvents);
         managed.awaitingInputAtLoad = loadedCount > 0;
@@ -44255,7 +42718,7 @@ export function createAgentChatService(args: {
 
   /**
    * ADE's lane guidance (the `## ADE` block, a provider's own framing) for a
-   * provider whose only instruction channel is the user turn: Cursor, Droid
+   * provider whose only instruction channel is the user turn: Droid
    * and the ACP agents. It used to ride every turn — about 1k tokens per turn,
    * and Droid's whole harness prompt — although each of these keeps its own
    * conversation. It is now sent on the first turn of each provider thread
@@ -44398,7 +42861,6 @@ export function createAgentChatService(args: {
       providerSlashCommand?: boolean;
       forceClaudeUserMessage?: boolean;
       optimisticCodexTurnStart?: boolean;
-      /** See `CursorSdkTurnArgs.steerId`. */
       steerId?: string;
       leadReports?: LeadReportHold;
       onDispatched?: () => void;
@@ -47666,7 +46128,6 @@ export function createAgentChatService(args: {
       laneDirectiveKey?: string | null;
       providerSlashCommand?: boolean;
       forceClaudeUserMessage?: boolean;
-      /** See `CursorSdkTurnArgs.steerId`. */
       steerId?: string;
       messageUuid?: string;
       onDispatched?: () => void;
@@ -50937,6 +49398,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     runtime: AcpRuntime,
     snapshot: { options: AcpSessionConfigOption[]; currentModeId: string | null },
+    catalogGeneration: number,
   ): void => {
     if (managed.runtime !== runtime) return;
     // A `current_mode_update` carries only the mode, and a
@@ -51012,7 +49474,9 @@ export function createAgentChatService(args: {
     // shows it too). The effort option the session advertises (Grok's and
     // Copilot's `reasoning_effort`) describes the current model; see
     // `buildLiveAcpModelDescriptors` for what the other models take.
-    if (next.availableModelIds?.length) {
+    // An open chat may still report its old account after a sign-in change.
+    // Keep the chat's own snapshot above without repopulating the new picker.
+    if (next.availableModelIds?.length && catalogGeneration === acpCatalogSignInGeneration(runtime.provider)) {
       const effortConfigId = runtime.dialect.reasoningEffortOption?.configId;
       recordAcpSessionModelCatalog(
         runtime.provider,
@@ -51706,10 +50170,10 @@ export function createAgentChatService(args: {
         return pluginRoots;
       }
       if (provider === "antigravity" || provider === "devin") {
-        const shimRoot = cursorAgentSkillShimRoot({ laneWorktreePath: managed.laneWorktreePath });
+        const shimRoot = agentSkillShimRoot({ laneWorktreePath: managed.laneWorktreePath });
         // agy reads `.agents/skills` in the folder itself and in each parent
         // up to its repository root, so the shim's own folder always counts.
-        const shim = await resolveCursorAgentSkillDirsAsync({
+        const shim = await resolveAgentSkillDirsAsync({
           personalSession: false,
           settingSources: ["all"],
           skillRoots: existingAgentSkillRoots(skillEnv),
@@ -51739,11 +50203,14 @@ export function createAgentChatService(args: {
       : acpModelTokenFor(managed.session);
     const geminiKeyChat = provider === "antigravity" && !managed.session.presetId
       && managed.session.credentialId === DEFAULT_API_CREDENTIAL_ID;
-    const keyRefusal = geminiKeyRefusal(managed.session);
+    const grokKeyChat = provider === "grok" && !managed.session.presetId
+      && managed.session.credentialId === DEFAULT_API_CREDENTIAL_ID;
+    const nativeKeyChat = geminiKeyChat || grokKeyChat;
+    const keyRefusal = geminiKeyRefusal(managed.session) ?? grokKeyRefusal(managed.session);
     if (keyRefusal) throw new AdeExpectedError(keyRefusal, "user");
     // Capture before building the spawn environment, never from the account
-    // at error time. Google sign-in and Agent Platform have no Gemini key.
-    const geminiKey = geminiKeyChat ? captureRuntimeKey(managed) : null;
+    // at error time. Subscription logins have no native API key.
+    const nativeKey = nativeKeyChat ? captureRuntimeKey(managed) : null;
     const spawnPlan = dialect.buildSpawnPlan({
       ...(managed.session.antigravityGoogle ? { antigravityGoogle: true as const } : {}),
       ...(geminiKeyChat ? { geminiKeyDir: prepareAntigravityChatHome(resolveMachineAdeDir(), managed.session.id, laneService.projectId) } : {}),
@@ -51795,6 +50262,7 @@ export function createAgentChatService(args: {
       throw new AcpRuntimeSupersededError(dialect.displayName);
     }
     const existing = managed.runtime;
+    const catalogGeneration = acpCatalogSignInGeneration(provider);
     const runtime = await createAcpRuntime<QueuedSteer>({
       owner: managed,
       provider,
@@ -51820,7 +50288,7 @@ export function createAgentChatService(args: {
       runtimeBudget,
       existingRuntime: existing?.kind === "acp" ? existing : null,
       runtimeInvalidated: managed.runtimeInvalidated || (existing?.kind === "acp"
-        && runtimeKeys.get(existing)?.expectedKeyVersion !== geminiKey?.expectedKeyVersion),
+        && runtimeKeys.get(existing)?.expectedKeyVersion !== nativeKey?.expectedKeyVersion),
       hasExistingRuntime: existing !== null,
       teardownExistingRuntime: () => {
         // This start replacing its chat's old runtime must stay joinable; a
@@ -51854,8 +50322,8 @@ export function createAgentChatService(args: {
             // counts the task (the Stop menu's "Turn + background (N jobs)").
             // False: DAEX already settled the row (a task the user stopped).
             if (!noteAcpBackgroundTask(runtime, event)) continue;
-            if (geminiKey && event.type === "error" && isInvalidProviderKey([event.message, event.detail].join(" "))) {
-              rejectCapturedKey(geminiKey, "invalid_api_key");
+            if (nativeKey && event.type === "error" && isInvalidProviderKey([event.message, event.detail].join(" "))) {
+              rejectCapturedKey(nativeKey, "invalid_api_key");
             }
             emitChatEvent(managed, event);
             if (event.type === "tool_call") runtime.backgroundWork?.onToolCall?.(event.tool);
@@ -51879,7 +50347,7 @@ export function createAgentChatService(args: {
         },
         onConfigOptions: (runtime, snapshot) => {
           if (!runtime) return;
-          applyAcpConfigOptions(managed, runtime, snapshot);
+          applyAcpConfigOptions(managed, runtime, snapshot, catalogGeneration);
         },
         onSessionInfo: (runtime, info) => {
           if (!runtime || managed.runtime !== runtime) return;
@@ -51944,6 +50412,7 @@ export function createAgentChatService(args: {
               // Its open cards stay: they answer the agent's requests through
               // their own pending objects. Its close ends nothing the new
               // runtime holds (`AcpSession.close`).
+              disposeAcpGoalSubscription(stray);
               stray.backgroundWork?.dispose();
               stray.backgroundWork = null;
               void stray.session.close("replaced by a newer runtime").catch((error) => {
@@ -51988,22 +50457,32 @@ export function createAgentChatService(args: {
             sessionId: runtime.session.sessionId,
             emit: (events) => applyAcpBackgroundEvents(managed, runtime, events),
           }) ?? null;
-          // The agent's "goal changed" notification reads its goal back
-          // (`refreshAcpGoal`), under both extension spellings.
-          const goalChanged = runtime.dialect.goalStatus?.changedNotification;
+          // A change can carry the goal itself or trigger a read.
+          const pushedGoal = runtime.dialect.goalNotification;
+          const goalChanged = pushedGoal?.method ?? runtime.dialect.goalStatus?.changedNotification;
           if (goalChanged) {
             const ownSessionId = runtime.session.sessionId;
-            for (const method of [goalChanged, `_${goalChanged}`]) {
+            const bare = goalChanged.replace(/^_/, "");
+            const unsubs: Array<() => void> = [];
+            for (const method of [bare, `_${bare}`]) {
               const unsubscribe = runtime.session.connection.onNotification(method, (params) => {
                 if (managed.runtime !== runtime) {
-                  unsubscribe();
+                  disposeAcpGoalSubscription(runtime);
                   return;
                 }
                 const target = params && typeof params === "object" ? (params as { sessionId?: unknown }).sessionId : null;
+                if (pushedGoal) {
+                  if (target === ownSessionId) applyAcpGoalReading(managed, runtime, pushedGoal.read(params));
+                  return;
+                }
                 if (typeof target === "string" && target !== ownSessionId) return;
                 void refreshAcpGoal(managed, runtime);
               });
+              unsubs.push(unsubscribe);
             }
+            acpGoalUnsubscribers.set(runtime, () => {
+              for (const fn of unsubs) fn();
+            });
           }
           if (devinCloud) {
             // The ACP id and the web id name one session; the panel,
@@ -52021,6 +50500,7 @@ export function createAgentChatService(args: {
           settleParkedAcpPermissions(managed, runtime);
         },
         onRuntimeSetupFailed: (runtime) => {
+          disposeAcpGoalSubscription(runtime);
           if (managed.runtime !== runtime) return;
           managed.runtime = null;
           managed.runtimeInvalidated = true;
@@ -52038,10 +50518,11 @@ export function createAgentChatService(args: {
           // An agent build that cannot take ADE's mode works otherwise; the chat says why.
           if (error instanceof AcpModeUnsupportedError) return;
           const message = error instanceof Error ? error.message : String(error);
-          if (geminiKeyChat && isInvalidProviderKey(message)) {
-            rejectCapturedKey(geminiKey, "invalid_api_key");
+          if (nativeKeyChat && isInvalidProviderKey(message)) {
+            rejectCapturedKey(nativeKey, "invalid_api_key");
             return;
           }
+          if (nativeKeyChat) return;
           recordAcpAuthProbeResult(
             provider,
             managed.laneWorktreePath,
@@ -52052,12 +50533,12 @@ export function createAgentChatService(args: {
           );
         },
         onReady: () => {
-          if (!geminiKeyChat) recordAcpAuthProbeResult(provider, managed.laneWorktreePath, { state: "ready", message: null });
+          if (!nativeKeyChat) recordAcpAuthProbeResult(provider, managed.laneWorktreePath, { state: "ready", message: null });
           persistChatState(managed);
         },
       },
     });
-    if (geminiKey && runtime !== existing) runtimeKeys.set(runtime, geminiKey);
+    if (nativeKey && runtime !== existing) runtimeKeys.set(runtime, nativeKey);
     return runtime;
   };
 
@@ -52446,6 +50927,7 @@ export function createAgentChatService(args: {
       turnId,
       errorInfo: {
         category: usageLimit ? "rate_limit" : "unknown",
+        ...(refusal === "model" ? { modelUnavailable: true } : {}),
         provider: providerLabel,
         presentation: presented,
       },
@@ -52540,7 +51022,6 @@ export function createAgentChatService(args: {
       metadata?: AgentChatEventMetadata | null | undefined;
       laneDirectiveKey?: string | null;
       providerSlashCommand?: boolean;
-      /** See `CursorSdkTurnArgs.steerId`. */
       steerId?: string;
       leadReports?: LeadReportHold;
       onDispatched?: () => void;
@@ -52595,18 +51076,35 @@ export function createAgentChatService(args: {
     let runtime: AcpRuntime;
     let behindActiveTurn: "queued" | "dropped" | null = null;
     let refusedBehindActiveTurn = false;
+    let modelRefusal: AdeExpectedError | null = null;
+    let missingFromAccount = false;
     try {
       runtime = await ensureAcpSessionRuntime(managed);
-      // A custom provider or a saved key that launches the agent names its model
-      // in the agent's own config, so the agent's list does not decide there.
-      const modelRefusal = runtime.refusedModel && !runtime.busy && !resolveSessionLaunchPlan(managed)
+      // Recheck an existing session too. A later config update (including
+      // an effort change) can report that the agent switched models.
+      const preview = cloudPreviewModel(provider, managed.session.modelId ?? managed.session.model ?? "");
+      if (preview && !runtime.busy) {
+        const modelOption = runtime.dialect.modelConfigOptionId ?? "model";
+        if (runtime.configOptions.find((entry) => entry.id === modelOption)?.value !== preview.providerModelId) {
+          runtime.refusedModel = preview.providerModelId;
+        }
+      }
+      // Custom providers can name their own model outside the agent's list.
+      modelRefusal = runtime.refusedModel && !runtime.busy && (preview || !resolveSessionLaunchPlan(managed))
         ? await acpModelRefusal(runtime, { sessionId: managed.session.id, logger })
         : null;
       // Stopped during the start: the Stop ended the turn, so nothing is sent.
       if (shownEarly && settleTurnShownBeforeRuntime(managed, turnId)) return;
       const validation = validateSessionReadyForTurn(managed);
       if (validation.ready) {
-        if (modelRefusal) throw modelRefusal;
+        if (modelRefusal) {
+          const options = runtime.configOptions.find((entry) => entry.id === (runtime.dialect.modelConfigOptionId ?? "model"))?.options;
+          const plain = runtime.dialect.modelIdFromAgent ?? ((id: string) => id);
+          const refused = runtime.refusedModel;
+          missingFromAccount = Boolean(options?.length && refused
+            && !options.some((option) => plain(option.id) === plain(refused)));
+          throw modelRefusal;
+        }
       } else {
         // Another send started a turn while this one waited for the runtime.
         // ACP takes no mid-turn message, so this one runs next, from the
@@ -52654,7 +51152,23 @@ export function createAgentChatService(args: {
         const sandboxRefusal = qwenExecutionSandboxRefusal([stderrTail, message].filter(Boolean).join("\n"), "chat");
         reportChatProviderFailure(managed, provider, sandboxRefusal ?? acpAgentErrorText(message));
       }
-      emitAcpTurnFailure(managed, turnId, message, stderrTail);
+      if (modelRefusal && error === modelRefusal) {
+        const providerName = providerDisplayLabel(provider, String(provider));
+        const name = cloudPreviewModel(provider, managed.session.modelId ?? managed.session.model ?? "")?.displayName
+          ?? resolveSessionModelDescriptor(managed.session)?.displayName ?? managed.session.model ?? "This model";
+        const presentation = {
+          title: missingFromAccount ? `${name} isn’t available for this account` : `${providerName} couldn’t confirm ${name}`,
+          body: "Your message is saved and hasn’t been sent.",
+          nextAction: "Choose another model, then retry.",
+          technicalDetail: message,
+        };
+        emitChatEvent(managed, {
+          type: "error", turnId, message: presentation.body, detail: message,
+          errorInfo: { category: "unknown", modelUnavailable: true, provider: providerName, presentation },
+        });
+      } else {
+        emitAcpTurnFailure(managed, turnId, message, stderrTail);
+      }
       emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
       emitChatEvent(managed, { type: "done", turnId, status: "failed", ...doneModel });
       persistChatState(managed);
@@ -52838,10 +51352,15 @@ export function createAgentChatService(args: {
       // wrote that to its wire log and answered `end_turn`) proves the opposite of
       // ready: the provider reads "Sign in needed" until a sign-in or a turn
       // that works. Any other upstream failure still means the agent runs.
-      if (upstreamFailure && upstreamFailure.kind !== "usage_limit" && provider === "antigravity"
+      if (upstreamFailure && upstreamFailure.kind !== "usage_limit"
+        && (provider === "antigravity" || (provider === "grok" && runtimeKeys.has(runtime)))
         && isInvalidProviderKey([upstreamFailure.message, upstreamFailure.code].join(" "))) {
         rejectRuntimeKey(runtime, "invalid_api_key");
-        emitChatEvent(managed, { type: "error", message: "Google rejected the API key.", turnId });
+        emitChatEvent(managed, {
+          type: "error",
+          message: provider === "grok" ? "xAI rejected the API key." : "Google rejected the API key.",
+          turnId,
+        });
       } else {
         if (upstreamFailure && upstreamFailure.kind !== "usage_limit"
           && classifyProviderAccountRefusal(upstreamFailure.message, upstreamFailure.code) === "auth") {
@@ -52893,7 +51412,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
         emitChatEvent(managed, { type: "done", turnId, status: "interrupted", ...doneModel });
       } else {
-        if (provider === "antigravity" && isInvalidProviderKey(message)) {
+        if ((provider === "antigravity" || (provider === "grok" && runtimeKeys.has(runtime))) && isInvalidProviderKey(message)) {
           rejectRuntimeKey(runtime, "invalid_api_key");
         } else if (expectedErrorKind(error) !== "user" && !(error instanceof AcpConnectionClosedError && error.intentional)) {
           reportChatProviderFailure(managed, provider, acpAgentErrorText(message));
@@ -54857,7 +53376,6 @@ export function createAgentChatService(args: {
       resolvedAttachments?: ResolvedAgentChatFileRef[];
       metadata?: AgentChatEventMetadata | null | undefined;
       laneDirectiveKey?: string | null;
-      /** See `CursorSdkTurnArgs.steerId`. */
       steerId?: string;
       onDispatched?: () => void;
       onBackendDispatched?: () => void;
@@ -67221,7 +65739,7 @@ export function createAgentChatService(args: {
 
   const cancelQueuedSteers = (
     managed: ManagedChatSession,
-    runtime: Pick<ClaudeRuntime | OpenCodeRuntime | CursorRuntime | DroidRuntime, "pendingSteers" | "activeTurnId">
+    runtime: Pick<ClaudeRuntime | OpenCodeRuntime | DroidRuntime, "pendingSteers" | "activeTurnId">
       & { preserveQueuedSteersOnInterrupt?: boolean },
     reason: "interrupted" | "failed" | "disposed",
   ): void => {
@@ -67258,7 +65776,7 @@ export function createAgentChatService(args: {
 
   /**
    * A Stop that keeps the queue, on a runtime whose stopped turn's end
-   * cancels it (Cursor, Droid): that end keeps the queue
+   * cancels it (Droid): that end keeps the queue
    * (`preserveQueuedSteersOnInterrupt`) and runs it next (`runQueueAfterStop`).
    * Cursor's "interrupt & continue" redirect arms the keep itself and resends
    * first, so a keep already armed is left as it is. No turn: nothing ends,
@@ -67399,6 +65917,7 @@ export function createAgentChatService(args: {
     recoveryId,
   }: AgentChatRestoreCancelledQueueArgs): Promise<AgentChatRestoreCancelledQueueResult> => {
     const managed = ensureManagedSession(sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
     const recovery = cancelledQueueRecoveries.get(recoveryId);
     if (!recovery || recovery.sessionId !== sessionId || recovery.expiresAt <= Date.now()) {
       if (recovery) {
@@ -68031,7 +66550,7 @@ export function createAgentChatService(args: {
 
   const deliverNextQueuedSteer = async (
     managed: ManagedChatSession,
-    runtime: CodexRuntime | ClaudeRuntime | OpenCodeRuntime | CursorRuntime | DroidRuntime | CopilotRuntime | PiRuntime | AcpRuntime | MuseRuntime,
+    runtime: CodexRuntime | ClaudeRuntime | OpenCodeRuntime | DroidRuntime | CopilotRuntime | PiRuntime | AcpRuntime | MuseRuntime,
     options?: { targetSteerId?: string; onDispatched?: () => void },
   ): Promise<boolean> => turnEnds.run({ sessionId: managed.session.id, turn: null }, () => withDirectiveDispatch(
     managed,
@@ -68040,7 +66559,7 @@ export function createAgentChatService(args: {
 
   const deliverNextQueuedSteerInner = async (
     managed: ManagedChatSession,
-    runtime: CodexRuntime | ClaudeRuntime | OpenCodeRuntime | CursorRuntime | DroidRuntime | CopilotRuntime | PiRuntime | AcpRuntime | MuseRuntime,
+    runtime: CodexRuntime | ClaudeRuntime | OpenCodeRuntime | DroidRuntime | CopilotRuntime | PiRuntime | AcpRuntime | MuseRuntime,
     options?: { targetSteerId?: string; onDispatched?: () => void },
   ): Promise<boolean> => {
     // A compaction can land before the current send has finished its delivery
@@ -68205,19 +66724,6 @@ export function createAgentChatService(args: {
         steerId: nextSteer.steerId,
         onDispatched: options?.onDispatched,
         messageUuid: nextSteer.uuid,
-        attachments: nextSteer.attachments,
-        contextAttachments: nextSteer.contextAttachments,
-        resolvedAttachments: nextSteer.resolvedAttachments,
-        metadata: nextSteer.metadata,
-        laneDirectiveKey: shouldInjectLaneDirective ? laneDirectiveKey : null,
-      });
-    } else if (runtime.kind === "cursor") {
-      await runCursorSdkTurn(managed, {
-        promptText,
-        userText: trimmed,
-        displayText,
-        steerId: nextSteer.steerId,
-        onDispatched: options?.onDispatched,
         attachments: nextSteer.attachments,
         contextAttachments: nextSteer.contextAttachments,
         resolvedAttachments: nextSteer.resolvedAttachments,
@@ -72298,6 +70804,9 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError(`Session '${sessionId}' is not an agent chat session.`, "user");
     }
     const chatState = parent?.session ?? readPersistedState(sessionId);
+    if (row.toolType === "cursor" || chatState?.provider === "cursor") {
+      throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
+    }
     if (chatState && isPersonalSession(chatState)) {
       throw new AdeExpectedError("Personal chats cannot be DAEX Leads.", "user");
     }
@@ -73874,7 +72383,6 @@ export function createAgentChatService(args: {
     reasoningEffort,
     fastMode: requestedFastModeArg,
     fastTier: requestedFastTier,
-    cursorCloudServiceTier: requestedCursorCloudServiceTier,
     codexDaybreak: requestedCodexDaybreak,
     devinCloud: requestedDevinCloud,
     codexFastMode: requestedLegacyFastModeArg,
@@ -73911,8 +72419,6 @@ export function createAgentChatService(args: {
     musePermissionMode: requestedMusePermissionModeArg,
     devinPermissionMode: requestedDevinPermissionModeArg,
     museSessionId: requestedMuseSessionId,
-    cursorModeId: requestedCursorModeId,
-    cursorConfigValues: requestedCursorConfigValues,
     mcpServers: requestedMcpServers,
     strictMcpConfig: requestedStrictMcpConfig,
     permissionPolicy: requestedPermissionPolicy,
@@ -73962,13 +72468,7 @@ export function createAgentChatService(args: {
     const markStep = (name: string) => {
       if (steps) steps[name] = Date.now();
     };
-    // A client that still sends Cursor's Fast toggle as a model option gets it
-    // as the chat's Fast tier, the one control that now carries it.
-    const foldedRequestedCursorFast = foldLegacyCursorFastConfigValue(
-      requestedFastModeArg ?? requestedLegacyFastModeArg,
-      requestedCursorConfigValues,
-    );
-    const requestedFastMode = foldedRequestedCursorFast.fastMode;
+    const requestedFastMode = requestedFastModeArg ?? requestedLegacyFastModeArg;
     // The account gate. Checked before anything is written, so a refused launch
     // leaves no session row, lane, or transcript behind. The composer never
     // sends this while the chip is locked; a script or an older client gets a
@@ -74110,15 +72610,15 @@ export function createAgentChatService(args: {
         ? defaultCodexModel()
         : provider === "claude"
           ? defaultClaudeModel()
-          : provider === "cursor"
-            ? DEFAULT_CURSOR_MODEL
+          : (provider === "grok"
+              ? (getDefaultModelDescriptor("grok")?.providerModelId ?? "grok-4.6")
             : provider === "droid"
               ? DEFAULT_DROID_MODEL
               : provider === "muse"
                 ? DEFAULT_MUSE_MODEL
               : provider === "pi"
                 ? getDynamicPiModelDescriptors()[0]?.id ?? "pi/default"
-                : "");
+                : ""));
     const lookUpModelId = (): string | undefined => {
       if (requestedModelDescriptor) return requestedModelDescriptor.id;
       const id = resolveModelIdFromStoredValue(normalizedInputModel, provider);
@@ -74186,10 +72686,6 @@ export function createAgentChatService(args: {
         throw new AdeExpectedError(`OpenCode has no model '${normalizedInputModel}'.${closestOpenCodeModelsHint(normalizedInputModel)} ${unknownModelHint("opencode")}`, "user");
       }
     }
-
-    if (launchingProvider === "cursor" && !resolvedModelId) {
-      throw new AdeExpectedError(`Cursor has no model '${normalizedInputModel}'. ${unknownModelHint("cursor")}`, "user");
-    }
     if (launchingProvider === "droid" && !resolvedModelId && !presetSuppliesModel) {
       throw new AdeExpectedError(`Droid has no model '${normalizedInputModel}'. ${unknownModelHint("droid")}`, "user");
     }
@@ -74224,7 +72720,11 @@ export function createAgentChatService(args: {
       const moves = !trimmedPresetId && !listed && !keyBringsModel && found && (requestedName.includes("/") || !isAcpChatProvider(launchingProvider));
       const owner = moves ? resolveProviderGroupForModel(found) : launchingProvider;
       if (isAcpChatProvider(owner)) {
-        const row = listed ?? (keyBringsModel ? null : await resolveAcpModelByName(owner, requestedName));
+        // Let a known preview reach the session even if a discovery probe
+        // omitted it. The session verifies the selection before the prompt,
+        // so the original chat can recover on this computer.
+        const row = listed ?? cloudPreviewModel(owner, requestedName)
+          ?? (keyBringsModel ? null : await resolveAcpModelByName(owner, requestedName));
         if (!row && !keyBringsModel) {
           throw new AdeExpectedError(
             `${handoffProviderLabel(owner)} has no model '${requestedName}' for this account. ${unknownModelHint(owner)}`,
@@ -74239,13 +72739,6 @@ export function createAgentChatService(args: {
     const resolvedDescriptor = requestedModelDescriptor ?? (resolvedModelId ? getModelById(resolvedModelId) : undefined);
     if (resolvedModelId && !resolvedDescriptor) {
       throw new AdeExpectedError(`Unknown model '${resolvedModelId}'. ${unknownModelHint(launchingProvider)}`, "user");
-    }
-
-    if (launchingProvider === "cursor") {
-      await assertCursorChatModelCanUseSdk({
-        modelRef: resolvedDescriptor?.providerModelId ?? normalizedInputModel,
-        descriptor: resolvedDescriptor,
-      });
     }
 
     let effectiveProvider: AgentChatProvider = provider;
@@ -74348,6 +72841,26 @@ export function createAgentChatService(args: {
       provider: effectiveProvider, presetId: trimmedPresetId, credentialId: effectiveCredentialId,
     }, implicitCloudKey);
     checkLaunchKey();
+    // Choose the fallback once, before persisting the session. A key added
+    // later must never silently take over a subscription chat on resume.
+    if (effectiveProvider === "grok" && mayPickKey && !trimmedPresetId && !effectiveCredentialId && !requestedInstanceId?.trim()) {
+      if (isAdeCloudComputer()) {
+        const key = newChatKeySummary("xai");
+        if (key?.source === "store" && key.useForCloudChats === true) {
+          if (!cloudProviderKeyEligible(key) || key.baseUrl) {
+            throw new AdeExpectedError("The Cloud API key is unavailable. Test or replace it before using it.", "user");
+          }
+          effectiveCredentialId = DEFAULT_API_CREDENTIAL_ID;
+          selectedKeyVersion ??= key.keyVersion;
+        }
+      } else {
+        const version = await grokSignedOutFallback(getAdeCliAgentEnv?.(process.env) ?? process.env);
+        if (version) {
+          effectiveCredentialId = DEFAULT_API_CREDENTIAL_ID;
+          selectedKeyVersion ??= version;
+        }
+      }
+    }
     if (mayPickKey && !trimmedPresetId && !effectiveCredentialId && !requestedInstanceId?.trim()
       && isProviderInstanceProvider(effectiveProvider)) {
       const before = newChatKeySummary(effectiveProvider === "claude" ? "anthropic" : "openai")?.keyVersion;
@@ -74480,15 +72993,6 @@ export function createAgentChatService(args: {
         throw new AdeExpectedError("Choose a model for this OpenCode connection.", "user");
       }
     }
-    const initialCursorCloudServiceTier = effectiveProvider === "cursor"
-      ? normalizeCursorCloudServiceTier(requestedCursorCloudServiceTier)
-      : undefined;
-    const normalizedCursorModeId = typeof requestedCursorModeId === "string"
-      ? (requestedCursorModeId.trim() || null)
-      : requestedCursorModeId === null
-        ? null
-        : undefined;
-    const normalizedCursorConfigValues = normalizeCursorConfigValueRecord(foldedRequestedCursorFast.configValues);
     // Caller-injected MCP servers arrive only from an external embedder (the
     // ADE SDK). A chat that asks for none keeps its persisted state and every
     // provider option byte-for-byte identical to before this feature existed.
@@ -74575,7 +73079,6 @@ export function createAgentChatService(args: {
       : requestedCodexSandbox ?? (policyDrivesPermissions ? "workspace-write" : undefined);
     const effectiveCodexConfigSource = permissionsPinned ? undefined : requestedCodexConfigSource;
     const requestedDroidPermissionMode = permissionsPinned ? undefined : requestedDroidPermissionModeArg;
-    const effectiveCursorModeId = permissionsPinned ? undefined : normalizedCursorModeId;
     // Plan wins: beside a generic `plan`, a looser Copilot, ACP or Devin mode
     // is dropped and the chat reads its mode from the word. Here rather than
     // in a parser, so every create path (a launch, the phone, the renderer's
@@ -74635,17 +73138,6 @@ export function createAgentChatService(args: {
             ?? legacyPermissionModeToCodexSandbox(effectivePermissionMode)
             ?? chatConfig.codexSandboxMode,
           codexConfigSource,
-        };
-      }
-      if (effectiveProvider === "cursor") {
-        return {
-          opencodePermissionMode: requestedOpenCodePermissionMode
-            ?? legacyPermissionModeToOpenCodePermissionMode(effectivePermissionMode, effectiveProvider)
-            ?? chatConfig.opencodePermissionMode,
-          ...(effectiveCursorModeId !== undefined ? { cursorModeId: effectiveCursorModeId } : {}),
-          ...(normalizedCursorConfigValues
-            ? { cursorConfigValues: normalizedCursorConfigValues }
-            : {}),
         };
       }
       if (effectiveProvider === "droid") {
@@ -74761,9 +73253,7 @@ export function createAgentChatService(args: {
         || requestedDevinPermissionModeArg != null
         || requestedDroidPermissionModeArg != null
         || requestedCopilotPermissionModeArg != null
-        || requestedMusePermissionModeArg != null
-        || requestedCursorModeId != null
-        || requestedCursorConfigValues != null;
+        || requestedMusePermissionModeArg != null;
       // An unspecified child mode follows an Auto or full-auto parent rather
       // than falling back to machine-wide ask defaults, where it stops on
       // prompts nobody sees. Explicit child restrictions and host policies
@@ -74864,7 +73354,7 @@ export function createAgentChatService(args: {
         presetId: trimmedPresetId, credentialId: effectiveCredentialId || undefined, instanceId: selectedInstanceId,
         implicit: !requestedInstanceId?.trim() && !requestedCredentialId?.trim() && !trimmedPresetId
           && requestedGithubUserId == null
-          && !((effectiveProvider === "antigravity" || effectiveProvider === "copilot") && disableAutomaticApiKey)
+          && !((effectiveProvider === "antigravity" || effectiveProvider === "copilot" || effectiveProvider === "grok") && disableAutomaticApiKey)
           && !selectedEndpoint,
         keyVersion: selectedKeyVersion,
         ...(implicitCloudKey ? { cloudKeyVersion } : {}),
@@ -75016,9 +73506,6 @@ export function createAgentChatService(args: {
             ? { fastTier: "ultrafast" as const }
             : {}),
           ...(effectiveProvider === "codex" && requestedCodexDaybreak === true ? { codexDaybreak: true } : {}),
-          ...(initialCursorCloudServiceTier !== undefined
-            ? { cursorCloudServiceTier: initialCursorCloudServiceTier }
-            : {}),
           ...initialPermissionFields,
           ...(initialClaudeOutputStyle ? { claudeOutputStyle: initialClaudeOutputStyle } : {}),
         ...(callerMcpServers ? { mcpServers: callerMcpServers } : {}),
@@ -75402,8 +73889,11 @@ export function createAgentChatService(args: {
   const createSession = async (
     args: AgentChatCreateArgs,
     // `anyLane`: DAEX's own caller (the CTO's helpers, an import) that picked its lane by its own rules.
-    internal: { anyLane?: boolean } = {},
+    internal: { anyLane?: boolean; } = {},
   ): Promise<AgentChatSession> => {
+    if (args.provider?.trim().toLowerCase() === "cursor" || [args.modelId, args.model].some((id) => /^cursor\//i.test(id?.trim() ?? ""))) {
+      throw new AdeExpectedError("This agent has been retired. Choose Grok Build to start a new chat.", "user");
+    }
     // A caller-sent `launchedBySessionId` is dropped here: lineage comes only
     // from the RPC-stamped runtime actor, never from the payload.
     const {
@@ -75459,11 +73949,8 @@ export function createAgentChatService(args: {
     const replayKey = typeof (publicArgs as AgentChatCreateInternalArgs).idempotencyKey === "string"
       ? (publicArgs as AgentChatCreateInternalArgs).idempotencyKey!.trim()
       : "";
-    const isExistingReplay = Boolean(
-      replayKey
-      && !publicArgs.sessionId?.trim()
-      && sessionService.get(deterministicChatSessionId(replayKey)),
-    );
+    const replayId = replayKey && !publicArgs.sessionId?.trim() ? deterministicChatSessionId(replayKey) : "";
+    const isExistingReplay = Boolean(replayId && sessionService.get(replayId));
     const spawnReservation = spawnCallerId && !isExistingReplay
       ? reserveAgentSpawn(spawnCallerId)
       : null;
@@ -76468,12 +74955,7 @@ export function createAgentChatService(args: {
     }
     checkHandoffRoute();
     recheckTarget?.();
-    // Cursor's "native" fork is native only in the sense that it stays on the
-    // same provider — there is no SDK fork API, so the new chat starts on a
-    // fresh agent and needs the same full transcript replay a cross-provider
-    // fork gets.
-    const cursorReplayFork = nativeFork && sourceProvider === "cursor";
-    const replayFork = handoffMode === "fork" && (!nativeFork || cursorReplayFork);
+    const replayFork = handoffMode === "fork" && !nativeFork;
     const sourceClaudeRuntime = nativeFork && managed.session.provider === "claude"
       ? ensureClaudeSessionRuntime(managed)
       : null;
@@ -76677,10 +75159,6 @@ export function createAgentChatService(args: {
         : {}),
       acpPermissionMode: args.acpPermissionMode ?? inheritedAccess?.acpPermissionMode,
       permissionMode: args.permissionMode ?? managed.session.permissionMode,
-      cursorModeId: args.cursorModeId !== undefined ? args.cursorModeId : managed.session.cursorModeId,
-      cursorConfigValues: args.cursorConfigValues !== undefined
-        ? args.cursorConfigValues ?? null
-        : managed.session.cursorConfigValues,
       surface: args.automationId ? "automation" : managed.session.surface,
       automationId: args.automationId ?? managed.session.automationId,
       automationRunId: args.automationRunId ?? managed.session.automationRunId,
@@ -76707,12 +75185,6 @@ export function createAgentChatService(args: {
         createdManaged.claudeRetainedMedia = { ...managed.claudeRetainedMedia };
       }
       await pointAtProviderFork?.(createdManaged);
-      if (createdManaged.session.provider === "cursor") {
-        // No provider-side pointer to seed: a Cursor thread cannot be resumed
-        // twice, so the fork starts on a fresh agent and the source
-        // conversation reaches it as a full transcript replay.
-        stageCursorSdkForkContinuity(managed, createdManaged);
-      }
     }
     // The source's goal follows the work, note or not; a cut at an earlier
     // turn drops it, since it may describe the turns left behind.
@@ -77195,7 +75667,7 @@ export function createAgentChatService(args: {
     }
     if (capsule.cli !== undefined) {
       validateCrossMachineCliMove(capsule);
-    } else if (!new Set<string>(["claude", "codex", "opencode", "cursor", "droid"]).has(capsule.source.provider)) {
+    } else if (!new Set<string>(["claude", "codex", "opencode", "droid"]).has(capsule.source.provider)) {
       throw new Error("The handoff capsule has an invalid source provider.");
     }
     if (
@@ -77206,14 +75678,8 @@ export function createAgentChatService(args: {
     }
     assertPortableText(capsule.brief, 16_000, "handoff brief", { allowEmpty: true });
     assertPortableText(capsule.continuationPrompt, 4_000, "continuation instruction");
-    if (capsule.target.cursorConfigValues != null) {
-      throw new Error("Machine-local Cursor configuration cannot be included in a handoff capsule.");
-    }
     if (capsule.target.reasoningEffort != null) {
       assertPortableText(capsule.target.reasoningEffort, 100, "target reasoning effort");
-    }
-    if (capsule.target.cursorModeId != null) {
-      assertPortableText(capsule.target.cursorModeId, 200, "target Cursor mode");
     }
     if (
       capsule.target.acpPermissionMode != null
@@ -78113,9 +76579,6 @@ export function createAgentChatService(args: {
       || (args.permissionMode ? undefined : managed.session.acpPermissionMode);
     const targetDevinPermissionMode = args.devinPermissionMode
       || (args.permissionMode ? undefined : managed.session.devinPermissionMode);
-    const targetCursorModeId = args.cursorModeId !== undefined
-      ? args.cursorModeId
-      : managed.session.cursorModeId;
     // The chat's own sign-in route travels when the moved chat can keep it.
     const routeSource = managed.session.provider === "codex" && !managed.session.instanceId?.trim()
       && !managed.session.presetId && !managed.session.credentialId
@@ -78194,7 +76657,6 @@ export function createAgentChatService(args: {
         ...(targetPermissionMode ? { permissionMode: targetPermissionMode } : {}),
         ...(targetAcpPermissionMode ? { acpPermissionMode: targetAcpPermissionMode } : {}),
         ...(targetDevinPermissionMode ? { devinPermissionMode: targetDevinPermissionMode } : {}),
-        ...(targetCursorModeId !== undefined ? { cursorModeId: targetCursorModeId } : {}),
         // Cursor config values are machine-local and may contain private
         // runtime configuration. The destination resolves its own settings.
       },
@@ -78739,8 +77201,16 @@ export function createAgentChatService(args: {
       await prepareLaunchPreview({ provider, presetId: preset, mode: "chat" });
       return null;
     }
-    if (provider !== "claude" && provider !== "codex") return null;
     const credential = route.targetCredentialId ?? "";
+    if (provider === "grok") {
+      if (preset || route.targetAccount || credential !== DEFAULT_API_CREDENTIAL_ID) return null;
+      const refusal = nativeKeyRefusal("grok");
+      if (!refusal) return null;
+      return isAdeCloudComputer()
+        ? `The selected API key isn't available for this model on ${BRAND.CLOUD_NAME}. Check its settings or choose another model for the move.`
+        : refusal;
+    }
+    if (provider !== "claude" && provider !== "codex") return null;
     if (!isAdeCloudComputer()) {
       // Moving a native key chat never authorizes a fallback to a working login.
       return !preset && !route.targetAccount && credential === DEFAULT_API_CREDENTIAL_ID ? nativeKeyRefusal(provider) : null;
@@ -78844,7 +77314,7 @@ export function createAgentChatService(args: {
         // The normal catalog probes the default login, which can be broken
         // even when this move uses a working key in its own config home.
         // The route check above verified the selected key on this computer.
-        const verifiedNativeKey = (targetProvider === "claude" || targetProvider === "codex")
+        const verifiedNativeKey = (targetProvider === "claude" || targetProvider === "codex" || targetProvider === "grok")
           && args.targetCredentialId === DEFAULT_API_CREDENTIAL_ID && !args.targetPresetId && !args.targetAccount;
         const verifiedOpenCodeKey = recheckKey !== undefined && targetProvider === "opencode";
         if (verifiedNativeKey || verifiedOpenCodeKey || isConnectionRoute(args.targetPresetId)) {
@@ -79052,11 +77522,7 @@ export function createAgentChatService(args: {
           supported: false,
           reason: sourceProvider === "droid"
             ? DROID_FORK_NOT_PORTABLE_REASON
-            : sourceProvider === "cursor"
-              // Cursor forks locally by re-seeding context, which produces no
-              // transportable provider artifact to hand another machine.
-              ? "Cursor forks can't move between machines."
-              : "This chat's provider can't fork history.",
+            : ("This chat's provider can't fork history."),
         };
       } else {
         const providerUsable = targetProvider === sourceProvider && providerAuthorized;
@@ -79656,14 +78122,14 @@ export function createAgentChatService(args: {
       && (provider !== "copilot" || (cliRoute && cli && copy.githubUserId !== saved.githubUserId))) {
       throw new AdeExpectedError("The CLI’s saved GitHub account does not match its history.", "user");
     }
-    if ((copy.disableAutomaticApiKey || saved.disableAutomaticApiKey) && ((provider !== "antigravity" && provider !== "copilot") || cli)) {
+    if ((copy.disableAutomaticApiKey || saved.disableAutomaticApiKey) && ((provider !== "antigravity" && provider !== "copilot" && provider !== "grok") || cli)) {
       throw new AdeExpectedError("This CLI’s saved sign-in does not match its history.", "user");
     }
     if (copy.requiresLocalKey || saved.requiresLocalKey) {
       throw new Error("This CLI needs a sign-in from its original computer. Start a new CLI and choose a sign-in here.");
     }
     if ((copy.nativeKeyVersion || saved.nativeKeyVersion)
-      && ((provider !== "claude" && provider !== "codex")
+      && ((provider !== "claude" && provider !== "codex" && provider !== "grok")
         || (cliRoute && cli && copy.nativeKeyVersion !== saved.nativeKeyVersion))) {
       throw new AdeExpectedError("The CLI’s saved API key does not match its history. Choose the key again.", "user");
     }
@@ -79701,6 +78167,15 @@ export function createAgentChatService(args: {
       }
       const refusal = nativeKeyRefusal(provider);
       if (refusal) throw new Error(refusal);
+    }
+    if (route.credentialId && provider === "grok") {
+      if (isAdeCloudComputer() || route.nativeKeyVersion) {
+        await assertOpeningKey({ provider, mode: "cli", credentialId: route.credentialId }, route.nativeKeyVersion);
+      }
+      const key = newChatKeySummary("xai");
+      if (key?.source !== "store" || key.rejectedAt || key.baseUrl) {
+        throw new AdeExpectedError("The selected xAI API key is unavailable. Test or replace it first.", "user");
+      }
     }
     const plan = await prepareLaunchPreview({ provider, ...route, mode: "cli" });
     if (plan?.status !== "ready" || plan.provider !== provider) {
@@ -80507,8 +78982,6 @@ export function createAgentChatService(args: {
         permissionMode: capsule.target.permissionMode,
         acpPermissionMode: capsule.target.acpPermissionMode,
         devinPermissionMode: capsule.target.devinPermissionMode,
-        cursorModeId: capsule.target.cursorModeId,
-        cursorConfigValues: capsule.target.cursorConfigValues,
         ...(route?.presetId
           ? { presetId: route.presetId, ...(route.presetSnapshot ? { presetSnapshot: route.presetSnapshot } : {}) }
           : {}),
@@ -81587,8 +80060,7 @@ export function createAgentChatService(args: {
    * Antigravity open a CLI session with ACP `session/resume` under the same id
    * and with its history (checked 2026-12-22 on DAEX's pinned copies: a session
    * from qwen 0.22.3 in 0.29.10, kimi 2.5.3 in 2.10.0, agy 1.6.2 in 1.5.32, and
-   * grok 1.0.116; Grok and agy also from their full-screen mode). Cursor is
-   * out: the SDK's agent store holds no `cursor-agent` chat.
+   * grok 1.0.116; Grok and agy also from their full-screen mode).
    */
   const continuesNativeSession = (provider: AgentChatImportProvider): boolean =>
     // Claude and Codex have import paths of their own; nothing here seeds their pointer.
@@ -83404,6 +81876,7 @@ export function createAgentChatService(args: {
       metadata, reasoningEffort, executionMode, interactionMode, runtime, cloudOverrides,
     } = sendArgs;
     const managed = ensureManagedSession(sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
     checkCloudLaunchKey(sendArgs.cloudKeyVersion, managed.session);
     // The account gate, re-read at every turn start. A chat that was already on
     // Fast when the account switched the permission off runs Standard from here,
@@ -83531,23 +82004,6 @@ export function createAgentChatService(args: {
         `This chat ran on a ${managed.session.provider} account that this ${BRAND.NAME} (home ${brainAdeHome}) does not have, so it cannot resume its conversation here. Open it from the ${BRAND.NAME} where it was created, or start a new chat.`,
       );
     }
-    // A Claude sign-out is not refused here. The turn runs, stops on the
-    // sign-in in a second or two, and records it as an `unauthenticated`
-    // error with the user's message, which is what puts the sign-in card in
-    // the composer and resends after it. A refusal here kept no message and no
-    // event, so the chat showed only the raw error (the first message on a
-    // new cloud machine, after its pre-warm failed). The health mark is also
-    // process-wide: it would refuse a chat on another Claude account, or one
-    // sent after a sign-in from a terminal.
-    const cursorRuntimeHealth = managed.session.provider === "cursor"
-      ? getProviderRuntimeHealth("cursor")
-      : null;
-    if (
-      managed.session.provider === "cursor"
-      && (cursorRuntimeHealth?.state === "auth-failed" || cursorRuntimeHealth?.state === "runtime-failed")
-    ) {
-      throw new Error(cursorRuntimeHealth.message ?? CURSOR_RUNTIME_AUTH_ERROR);
-    }
 
     // Repair the PERSISTED row, not just the in-memory one: a hot chat's
     // in-memory status is active/idle, so the `=== "ended"` reset below never
@@ -83568,10 +82024,6 @@ export function createAgentChatService(args: {
       HOSTED_TURN_PROVIDERS.has(managed.session.provider)
       && managed.session.status === "active"
       && !allowActiveSession
-      // Settlement left a one-shot expiry for the next Cursor send. The
-      // abandoned execute may still read as active until it finishes, and
-      // that send must go through rather than bounce as busy.
-      && !(managed.session.provider === "cursor" && managed.cursorSdkForceExpireNextSend === true)
     ) {
       throw turnInFlightError("Turn is already active.");
     }
@@ -83585,7 +82037,7 @@ export function createAgentChatService(args: {
     const shouldInjectLaneDirective = laneDirectiveKey != null && managed.lastLaneDirectiveKey !== laneDirectiveKey;
     // Every provider ADE runs delivers its own guidance, and none of them on
     // every turn. Claude, Codex, OpenCode, Pi and Copilot carry it in a system
-    // prompt or developer instructions. Muse, Cursor, Droid and the ACP agents
+    // prompt or developer instructions. Muse, Droid and the ACP agents
     // have only the user turn, so their runners send it once per provider
     // thread (`runMuseTurn`, `undeliveredLaneGuidance`). This send-path copy
     // used to ride every turn on those providers — ~1k tokens a turn, and a
@@ -83598,7 +82050,6 @@ export function createAgentChatService(args: {
       || provider === "muse"
       || provider === "pi"
       || provider === "copilot"
-      || provider === "cursor"
       || provider === "droid"
       || isAcpChatProvider(provider);
     const shouldInjectGuidance = !personalSession && !providerDeliversOwnGuidance;
@@ -83617,14 +82068,6 @@ export function createAgentChatService(args: {
       : null;
     const shouldInjectComputerUseDirective = computerUseDirectiveKey != null
       && managed.deliveredDirectiveKeys.computerUse !== computerUseDirectiveKey;
-    // The lane's Apple device, named at turn time so the agent drives it with
-    // `ade apple` instead of `simctl` / `open -a Simulator` without first
-    // having to find the `ade-apple` skill. Sent on the first turn after a
-    // device is bound and again only when the bound udid changes; a lookup
-    // failure means no hint, never a failed send. A Cursor cloud turn runs on
-    // Cursor's VM, which cannot reach this Mac's simulator, so it gets none.
-    const cursorCloudTurn = managed.session.provider === "cursor"
-      && effectiveCursorRuntime(managed, runtime) === "cloud";
     // The lane's Android emulator goes in the same block (one hint names both
     // devices); an Apple-only lane keeps its text and key exactly.
     // A lookup that throws returns null like "no device", but it says nothing
@@ -83634,7 +82077,7 @@ export function createAgentChatService(args: {
     // null still revokes it.
     let laneAppleLookupFailed = false;
     let laneAndroidLookupFailed = false;
-    const laneDevices = personalSession || cursorCloudTurn
+    const laneDevices = personalSession
       ? null
       : resolveLaneDeviceDirective({
           laneId: executionContext.laneId,
@@ -83673,7 +82116,7 @@ export function createAgentChatService(args: {
       && managed.deliveredDirectiveKeys.laneScreen !== laneScreenDirectiveKey;
     // A Lead's job, on the first turn after it is promoted, its thread is
     // replaced or its context compacted. A cloud VM has no `daex` to run it with.
-    const lead = personalSession || cursorCloudTurn ? null : getSessionLead(sessionId);
+    const lead = personalSession ? null : getSessionLead(sessionId);
     const leadPrompt = lead ? buildLeadPrompt({ silentWakes: lead.quietBackgroundWakes }) : null;
     const leadPromptKey = leadPrompt ? directiveTextFingerprint(leadPrompt) : null;
     const shouldInjectLeadPrompt = leadPromptKey != null && managed.deliveredDirectiveKeys.leadPrompt !== leadPromptKey;
@@ -83685,7 +82128,7 @@ export function createAgentChatService(args: {
     // gone now. The old block is conversation history, so leaving it out of
     // this turn does not retract it; the revocation text says it is void.
     const revokedEpochDirectives: EpochDirective[] = [];
-    if (!personalSession && !cursorCloudTurn && !providerSlashCommand && !devinCloudPrompt) {
+    if (!personalSession && !providerSlashCommand && !devinCloudPrompt) {
       if (computerUseDirectiveKey == null && managed.deliveredDirectiveKeys.computerUse != null) {
         revokedEpochDirectives.push("computerUse");
       }
@@ -83786,8 +82229,7 @@ export function createAgentChatService(args: {
       // gets no title call, so its opening turn still writes a status line.
       managed.statusLineCoveredByTitle = !managed.session.identityKey
         && !sessionIsManuallyNamed(managed)
-        && !managed.runtimeTitleAdopted
-        && !cursorOwnsSessionName(managed.session.cursorCloudAgentId);
+        && !managed.runtimeTitleAdopted;
       void maybeAutoTitleSession(managed, {
         mode: "initial",
         latestUserText: autoTitleSeed ?? "",
@@ -83919,10 +82361,6 @@ export function createAgentChatService(args: {
       openTurn?.settle();
     }
     if (managed.runtime?.kind === "claude" && !isBusyError) {
-      managed.runtime.busy = false;
-      managed.runtime.activeTurnId = null;
-    }
-    if (managed.runtime?.kind === "cursor" && !isBusyError) {
       managed.runtime.busy = false;
       managed.runtime.activeTurnId = null;
     }
@@ -84290,7 +82728,7 @@ export function createAgentChatService(args: {
       delete prepared.managed.turnStartContinuations;
     }
     // The provider path already emitted this turn's error/failed/done set.
-    if (error instanceof ChildNoteDeferred || isCursorTurnAlreadyReported(error)) return;
+    if (error instanceof ChildNoteDeferred) return;
     // A Stop ended the turn it showed. A Codex process that never answered still goes.
     if (turnsShownBeforeRuntime.get(prepared.sessionId)?.stopped) {
       if (prepared.managed.runtime?.kind === "codex" && isCodexAppServerUnresponsiveError(error)) {
@@ -84305,140 +82743,6 @@ export function createAgentChatService(args: {
     }
   };
 
-  const cursorSdkPoolKeyFor = (
-    managed: ManagedChatSession,
-    policy: CursorSdkPermissionPolicy,
-    modelSdkId: string,
-    modelParams?: Array<{ id: string; value: string }>,
-  ): string => [
-    "sdk",
-    managed.session.id,
-    managed.session.laneId,
-    managed.laneWorktreePath,
-    modelSdkId,
-    stableStringify((modelParams ?? []).map((entry) => [entry.id, entry.value])),
-    policy.chatMode,
-    policy.approvalPolicy,
-    policy.fullAuto ? "full-auto" : "guarded",
-    `g${providerLoginGeneration("cursor")}`,
-  ].join(":");
-
-  const cursorSdkStateKeyFor = (managed: ManagedChatSession): string => [
-    "sdk-state",
-    CURSOR_SDK_AGENT_PROTOCOL_VERSION,
-    managed.session.id,
-    managed.session.laneId,
-    managed.laneWorktreePath,
-  ].join(":");
-
-  /** Sessions already told that a Cursor run could not apply everything they chose. */
-  const cursorModelParamsUnavailableNoticed = new Set<string>();
-
-  /**
-   * Tell the chat once what a best-effort Cursor run could not apply, or, when
-   * it applied everything, re-arm the notice for the next gap.
-   */
-  const noteUnappliedCursorSelection = (managed: ManagedChatSession, unapplied: string | null): void => {
-    const sessionId = managed.session.id;
-    if (!unapplied) {
-      cursorModelParamsUnavailableNoticed.delete(sessionId);
-      return;
-    }
-    if (cursorModelParamsUnavailableNoticed.has(sessionId)) return;
-    rememberBoundedId(cursorModelParamsUnavailableNoticed, sessionId, 256);
-    emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: unapplied });
-  };
-
-  /**
-   * Params for a LOCAL Cursor send or worker launch (see
-   * `resolveCursorSdkLocalSelection`). If the catalog cannot load, the turn
-   * runs without the chosen params. Only a send tells the chat (`announce`);
-   * a runtime warm-up on session open or model pick only logs, because no
-   * turn has lost anything yet.
-   */
-  const resolveCursorSdkLocalModelParams = async (
-    managed: ManagedChatSession,
-    modelSdkId: string,
-    options: {
-      announce?: boolean;
-      /** A lookup the caller started earlier with the same input (`startCursorSdkLocalSelection`). */
-      selection?: ReturnType<typeof resolveCursorSdkLocalSelection>;
-    } = {},
-  ): Promise<Array<{ id: string; value: string }> | undefined> => {
-    const input = cursorSdkSelectionInputForSession(managed.session, modelSdkId);
-    const selection = await (options.selection ?? resolveCursorSdkLocalSelection(getCursorSdkApiKey(), input));
-    if (selection.status === "catalog-unavailable" && hasExplicitCursorSelection(input)) {
-      logger.warn("agent_chat.cursor_model_params_unavailable", {
-        sessionId: managed.session.id,
-        modelSdkId,
-        reason: selection.reason,
-      });
-      if (options.announce) noteUnappliedCursorSelection(managed, describeUnappliedCursorSelection(input, selection));
-      return undefined;
-    }
-    // A local send tells only about a catalog it could not load. Anything
-    // else it could not apply keeps the notice state as it is, so a cloud
-    // follow-up still tells its gap only once.
-    if (!describeUnappliedCursorSelection(input, selection)) noteUnappliedCursorSelection(managed, null);
-    return cursorSelectionParams(selection);
-  };
-
-  /**
-   * Start the catalog lookup of `resolveCursorSdkLocalModelParams` now, so it
-   * runs while the turn builds its prompt. Only the lookup moves: the notice
-   * about a catalog that could not load is still decided when the params are
-   * read. A failed lookup is observed here, so it never becomes an unhandled
-   * rejection; the reader still receives the failure.
-   */
-  const startCursorSdkLocalSelection = (
-    managed: ManagedChatSession,
-    modelSdkId: string,
-  ): ReturnType<typeof resolveCursorSdkLocalSelection> => {
-    const pending = resolveCursorSdkLocalSelection(
-      getCursorSdkApiKey(),
-      cursorSdkSelectionInputForSession(managed.session, modelSdkId),
-    );
-    void pending.catch(() => undefined);
-    return pending;
-  };
-
-  /**
-   * Resolve the model params for a CLOUD run, or refuse to start it.
-   *
-   * A create fails closed (`verifyExplicitCursorModelSelection`): Cursor Cloud
-   * runs its default variant for params it was not sent, so a new agent must
-   * not start on settings ADE could not express. A follow-up refuses only a
-   * model the catalog does not list (`resolveCursorSdkFollowUpSelection`). A
-   * catalog that cannot load, or a control the model cannot express, sends
-   * the params that did resolve and tells the chat once what was left out. A
-   * session that chose no control sends its best-effort params either way.
-   */
-  const resolveCursorCloudModelParams = async (
-    managed: ManagedChatSession,
-    modelSdkId: string,
-    apiKey: string,
-    operation: "create" | "followup",
-  ): Promise<Array<{ id: string; value: string }> | undefined> => {
-    const input = cursorSdkSelectionInputForSession(managed.session, modelSdkId);
-    if (operation === "create") {
-      return (await verifyExplicitCursorModelSelection(apiKey, input)) ?? resolveCursorSdkModelSelectionParams(input);
-    }
-    const selection = await resolveCursorSdkFollowUpSelection(apiKey, input);
-    if (!selection) return resolveCursorSdkModelSelectionParams(input);
-    const unapplied = describeUnappliedCursorSelection(input, selection);
-    if (unapplied) {
-      logger.warn("agent_chat.cursor_cloud_followup_params_unapplied", {
-        sessionId: managed.session.id,
-        modelSdkId,
-        status: selection.status,
-        ...(selection.status === "partial" ? { unmet: selection.unmet } : {}),
-        ...(selection.status === "catalog-unavailable" ? { reason: selection.reason } : {}),
-      });
-    }
-    noteUnappliedCursorSelection(managed, unapplied);
-    return cursorSelectionParams(selection);
-  };
-
   /**
    * Whether the session's current model can take Fast, or `null` when ADE
    * cannot tell. A Cursor model's tier is known only from Cursor's catalog,
@@ -84446,690 +82750,7 @@ export function createAgentChatService(args: {
    * which must not wait on a fetch. Unknown is not unsupported.
    */
   const sessionModelSupportsFastMode = (managed: ManagedChatSession): boolean | null => {
-    if (sessionSupportsFastMode(managed.session)) return true;
-    if (managed.session.provider !== "cursor") return false;
-    return cursorModelFastTierFromCache(resolveCursorRuntimeModelSdkId(managed.session));
-  };
-
-  const cursorModelParamsForLog = (
-    modelParams?: Array<{ id: string; value: string }>,
-  ): Array<{ id: string; value: string }> | undefined =>
-    modelParams?.length
-      ? modelParams.map((entry) => ({ id: entry.id, value: entry.value }))
-      : undefined;
-
-  const cursorCloudIdempotencyKey = (
-    managed: ManagedChatSession,
-    turnId: string,
-    operation: "create" | "followup",
-  ): string => `ade:${managed.session.id}:${turnId}:cursor-cloud:${operation}`;
-
-  const cursorCloudRequestFingerprint = (
-    managed: ManagedChatSession,
-    operation: "create" | "followup",
-    promptText: string,
-    overrides?: AgentChatCloudOverrides,
-  ): string => createHash("sha256").update(stableStringify({
-    operation,
-    promptText,
-    modelId: managed.session.modelId ?? managed.session.model,
-    serviceTier: managed.session.cursorCloudServiceTier ?? null,
-    repoUrl: overrides?.repoUrl ?? null,
-    startingRef: overrides?.startingRef ?? null,
-    prUrl: overrides?.prUrl ?? null,
-    autoCreatePR: overrides?.autoCreatePR ?? null,
-    workOnCurrentBranch: overrides?.workOnCurrentBranch ?? null,
-    skipReviewerRequest: overrides?.skipReviewerRequest ?? null,
-    linearIssueId: overrides?.linearIssueId ?? null,
-    secretNames: overrides?.secretNames ? [...overrides.secretNames].sort() : null,
-    rememberSecretNames: overrides?.rememberSecretNames ?? null,
-  }), "utf8").digest("hex").slice(0, 32);
-
-  const cursorLocalIdempotencyKey = (
-    managed: ManagedChatSession,
-    turnId: string,
-  ): string => `ade:${managed.session.id}:${turnId}:cursor-local:send`;
-
-  const cursorSdkModeForPolicy = (policy: CursorSdkPermissionPolicy): CursorSdkAgentMode =>
-    policy.chatMode === "agent" ? "agent" : "plan";
-
-  /**
-   * A Cursor permission answer as the hook's verdict, through the shared
-   * chooser: an option picked on the card is honoured ("Reject once" sent
-   * with an accept denies), and the decision the card really reached is
-   * returned for the receipt and the chat-wide grant. A typed note rides a
-   * deny as its reason.
-   */
-  const mapChatDecisionToCursorSdkHook = (
-    decision: AgentChatApprovalDecision | undefined,
-    request: Pick<PendingInputRequest, "options">,
-    answer: { answers?: Record<string, string | string[]>; responseText?: string | null } = {},
-  ): { hook: CursorSdkHookDecision; decision: AgentChatApprovalDecision } => {
-    const options = cursorProviderOptions((request.options ?? []).map((option) => option.value));
-    const chosen = chooseProviderOption(options, decision, checkedApprovalPicks(options, decision, answer));
-    if (chosen && isAllowOptionKind(chosen.kind)) {
-      return { hook: allowCursorHook(), decision: decisionForOptionKind(chosen.kind) };
-    }
-    const note = typeof answer.responseText === "string" ? answer.responseText.trim() : "";
-    const ownNote = note && !(request.options ?? []).some((option) => option.value === note) ? note : "";
-    return {
-      hook: denyCursorHook(ownNote ? `The user denied this Cursor tool call: ${ownNote}` : "DAEX denied this Cursor tool call."),
-      decision: decision === "cancel" ? "cancel" : "decline",
-    };
-  };
-
-  const cursorSdkAdeControlDirective = (): string =>
-    [
-      "DAEX renders Cursor planning controls from private fenced control blocks in assistant text.",
-      "DAEX consumes these blocks and removes them from the visible transcript; treat them as private formatting instructions and do not explain this mechanism in user-facing replies.",
-      "Any prior transcript text that says DAEX planning controls are unavailable or require external planning tools is obsolete.",
-      "To publish a visible plan, include ```ade_update_plan followed by JSON like {\"explanation\":\"...\",\"steps\":[{\"text\":\"Inspect wiring\",\"status\":\"pending\"}]} and close the fence.",
-      "To ask a blocking question, output only ```ade_request_user_input followed by JSON like {\"title\":\"Input requested\",\"questions\":[{\"id\":\"scope\",\"header\":\"Scope\",\"question\":\"Which scope should I use?\",\"options\":[{\"label\":\"UI\"},{\"label\":\"Backend\"}],\"allowsFreeform\":true}]} and close the fence, then stop.",
-      "When a plan is ready for approval, include ```ade_plan_approval followed by JSON like {\"planDescription\":\"1. Inspect\\n2. Patch\\n3. Verify\"} and close the fence.",
-    ].join(" ");
-
-  const buildCursorSdkInjectedSystemPrompt = async (args: {
-    runtime: CursorSdkRuntime;
-    laneWorktreePath: string | undefined;
-  }): Promise<string> => {
-    if (!isCursorSdkPromptInjectEnabled(process.env[CURSOR_SDK_PROMPT_INJECT_ENV])) return "";
-    const moduleDir = typeof __dirname === "string" ? __dirname : undefined;
-    const cliFile = findAdeCliHelpDigestFile(moduleDir);
-    // Two independent reads, done at the same time.
-    const [cliHelpDigest, rulesText] = await Promise.all([
-      (async () => {
-        if (!cliFile) return "";
-        try {
-          const stat = await fsPromises.stat(cliFile);
-          return stat.isFile() ? await loadAdeCliHelpDigest(path.dirname(cliFile)) : "";
-        } catch {
-          return "";
-        }
-      })(),
-      readProjectRulesText(args.laneWorktreePath).catch(() => ""),
-    ]);
-    const built = buildCursorSdkSystemPrompt({
-      runtime: args.runtime,
-      laneWorktreePath: args.laneWorktreePath,
-      cliHelpDigest,
-      rulesText,
-      envInjectFlag: process.env[CURSOR_SDK_PROMPT_INJECT_ENV],
-    });
-    return built.text;
-  };
-
-  // Permission mode is enforced by SDK AgentOptions (tools / autoReview /
-  // sandboxOptions) plus ADE hook path guards. This injects only the ADE
-  // control-protocol reminder — never advisory "you are in Ask/Plan" text.
-  const buildCursorSdkModeDirective = (
-    managed: Pick<ManagedChatSession, "session">,
-    policy: CursorSdkPermissionPolicy,
-  ): string => [
-    cursorSdkAdeControlDirective(),
-    buildSessionActivityGuidance(managed.session, policy.chatMode === "agent"),
-  ].filter(Boolean).join("\n");
-
-  const buildCursorSdkPendingInputRequest = (
-    itemId: string,
-    req: CursorSdkHookRequest,
-    turnId?: string | null,
-  ): PendingInputRequest => ({
-    requestId: itemId,
-    itemId,
-    source: "cursor",
-    kind: "permissions",
-    title: "Cursor SDK permission required",
-    description: req.summary || req.title || "Cursor wants to use a tool.",
-    questions: [],
-    allowsFreeform: false,
-    blocking: true,
-    canProceedWithoutAnswer: false,
-    options: [
-      { label: "Allow once", value: "allow_once" },
-      { label: toolSessionAllowLabel(req.toolName, req.risk === "shell") ?? "Allow for this chat", value: "allow_always", recommended: true },
-      { label: "Reject once", value: "reject_once" },
-    ],
-    providerMetadata: {
-      cursorSdk: true,
-      toolName: req.toolName,
-      title: req.title,
-      summary: req.summary,
-      risk: req.risk,
-      cwd: req.cwd,
-      raw: req.raw,
-      toolInput: req.toolInput,
-    },
-    turnId: turnId ?? null,
-  });
-
-  type CursorSdkControlAction = {
-    kind: "request_user_input" | "update_plan" | "plan_approval";
-    payload: Record<string, unknown>;
-    raw: string;
-  };
-
-  const cursorControlString = (value: unknown): string | null => {
-    const text = typeof value === "string" ? value.trim() : "";
-    return text.length ? text : null;
-  };
-
-  const normalizeCursorControlQuestions = (value: unknown): PendingInputQuestion[] | undefined => {
-    if (!Array.isArray(value)) return undefined;
-    const questions = value.flatMap((entry, index) => {
-      const record = asRecord(entry);
-      const question = cursorControlString(record?.question);
-      if (!record || !question) return [];
-      const rawOptions = Array.isArray(record.options) ? record.options : [];
-      const options = rawOptions.flatMap((option) => {
-        const optionRecord = asRecord(option);
-        const label = cursorControlString(optionRecord?.label);
-        if (!optionRecord || !label) return [];
-        const previewFormat: "markdown" | "html" | undefined =
-          optionRecord.previewFormat === "markdown"
-            ? "markdown"
-            : optionRecord.previewFormat === "html"
-              ? "html"
-              : undefined;
-        return [{
-          label,
-          value: cursorControlString(optionRecord.value) ?? label,
-          ...(cursorControlString(optionRecord.description) ? { description: cursorControlString(optionRecord.description)! } : {}),
-          ...(optionRecord.recommended === true ? { recommended: true } : {}),
-          ...(cursorControlString(optionRecord.preview) ? { preview: cursorControlString(optionRecord.preview)! } : {}),
-          ...(previewFormat ? { previewFormat } : {}),
-        }];
-      });
-      return [{
-        id: cursorControlString(record.id) ?? `question_${index + 1}`,
-        header: cursorControlString(record.header) ?? `Question ${index + 1}`,
-        question,
-        ...(options.length ? { options } : {}),
-        ...(record.multiSelect === true ? { multiSelect: true } : {}),
-        ...(record.allowsFreeform !== undefined ? { allowsFreeform: record.allowsFreeform === true } : { allowsFreeform: true }),
-        ...(record.isSecret === true ? { isSecret: true } : {}),
-        ...(cursorControlString(record.defaultAssumption) ? { defaultAssumption: cursorControlString(record.defaultAssumption) } : {}),
-        ...(cursorControlString(record.impact) ? { impact: cursorControlString(record.impact) } : {}),
-      }];
-    });
-    return questions.length ? questions : undefined;
-  };
-
-  const formatCursorControlAnswers = (
-    request: PendingInputRequest,
-    response: {
-      answers?: Record<string, string | string[]>;
-      responseText?: string | null;
-    },
-  ): string => {
-    const normalized = answersForModel(
-      request,
-      normalizePendingInputAnswers(request, response.answers, response.responseText),
-    );
-    const lines = Object.entries(normalized).flatMap(([id, values]) => {
-      if (!values.length) return [];
-      const question = request.questions.find((entry) => entry.id === id);
-      const label = question?.header?.trim() || question?.question?.trim() || id;
-      return [`- ${label}: ${values.join(", ")}`];
-    });
-    return lines.length ? lines.join("\n") : "No answer text was provided.";
-  };
-
-  const waitForCursorControlFollowupSlot = async (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-  ): Promise<boolean> => {
-    for (let attempt = 0; attempt < 200; attempt += 1) {
-      if (managed.closed || managed.runtime !== runtime) return false;
-      if (!runtime.busy && !runtime.activeTurnId) return true;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    return false;
-  };
-
-  const queueCursorControlFollowup = (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    text: string,
-  ): void => {
-    void (async () => {
-      const ready = await waitForCursorControlFollowupSlot(managed, runtime);
-      if (!ready || managed.closed || managed.runtime !== runtime) return;
-      // A synthetic follow-up with no user bubble: it opts out of the turn-start
-      // block and emits its own working indicator, the same way the optimistic
-      // send path does — including the turnId, so the indicator is scoped to
-      // this turn rather than floating free.
-      const followupTurnId = randomUUID();
-      emitChatEvent(managed, {
-        type: "activity",
-        ...initialTurnActivity(managed.session),
-        turnId: followupTurnId,
-      });
-      await runCursorSdkTurn(managed, {
-        promptText: text,
-        displayText: "",
-        attachments: [],
-        contextAttachments: [],
-        resolvedAttachments: [],
-        turnId: followupTurnId,
-        optimisticCursorTurnStart: true,
-      });
-    })().catch((error) => {
-      logger.warn("agent_chat.cursor_control_followup_failed", {
-        sessionId: managed.session.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-  };
-
-  const CURSOR_SDK_CONTROL_BUFFER_LIMIT = 256 * 1024;
-  const CURSOR_SDK_CONTROL_OPENINGS = [
-    "```ade_request_user_input",
-    "```ade_update_plan",
-    "```ade_plan_approval",
-  ];
-  const CURSOR_SDK_CONTROL_OPEN_RE = /```ade_(request_user_input|update_plan|plan_approval)/g;
-
-  const trailingCursorControlPrefixLength = (text: string): number => {
-    const max = Math.min(
-      text.length,
-      Math.max(...CURSOR_SDK_CONTROL_OPENINGS.map((entry) => entry.length)) - 1,
-    );
-    for (let length = max; length > 0; length -= 1) {
-      const suffix = text.slice(-length);
-      if (CURSOR_SDK_CONTROL_OPENINGS.some((opening) => opening.startsWith(suffix))) {
-        return length;
-      }
-    }
-    return 0;
-  };
-
-  const findNextCursorControlOpening = (
-    text: string,
-    fromIndex: number,
-  ): { index: number; payloadStart: number; kind: CursorSdkControlAction["kind"] } | null => {
-    CURSOR_SDK_CONTROL_OPEN_RE.lastIndex = fromIndex;
-    for (;;) {
-      const match = CURSOR_SDK_CONTROL_OPEN_RE.exec(text);
-      if (!match) return null;
-      const next = text[CURSOR_SDK_CONTROL_OPEN_RE.lastIndex] ?? "";
-      if (/[\w-]/.test(next)) continue;
-      return {
-        index: match.index,
-        payloadStart: CURSOR_SDK_CONTROL_OPEN_RE.lastIndex,
-        kind: match[1] as CursorSdkControlAction["kind"],
-      };
-    }
-  };
-
-  const parseCursorSdkControlBlocks = (
-    runtime: CursorRuntime,
-    text: string,
-  ): { text: string; actions: CursorSdkControlAction[] } => {
-    const source = runtime.sdkControlBuffer ? `${runtime.sdkControlBuffer}${text}` : text;
-    runtime.sdkControlBuffer = null;
-    const actions: CursorSdkControlAction[] = [];
-    let stripped = "";
-    let cursor = 0;
-    for (;;) {
-      const opening = findNextCursorControlOpening(source, cursor);
-      if (!opening) {
-        stripped += source.slice(cursor);
-        break;
-      }
-
-      stripped += source.slice(cursor, opening.index);
-      const closeIndex = source.indexOf("```", opening.payloadStart);
-      if (closeIndex < 0) {
-        const pending = source.slice(opening.index);
-        if (pending.length <= CURSOR_SDK_CONTROL_BUFFER_LIMIT) {
-          runtime.sdkControlBuffer = pending;
-        } else {
-          logger.warn("agent_chat.cursor_control_buffer_exceeded", {
-            kind: opening.kind,
-            bytes: pending.length,
-          });
-        }
-        return {
-          text: stripped.replace(/\n{3,}/g, "\n\n"),
-          actions,
-        };
-      }
-
-      const raw = source.slice(opening.payloadStart, closeIndex).trim();
-      try {
-        const payload = asRecord(JSON.parse(raw));
-        if (payload) {
-          actions.push({ kind: opening.kind, payload, raw });
-        } else {
-          logger.warn("agent_chat.cursor_control_payload_invalid", { kind: opening.kind, raw });
-        }
-      } catch (error) {
-        logger.warn("agent_chat.cursor_control_payload_parse_failed", {
-          kind: opening.kind,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-      cursor = closeIndex + 3;
-    }
-
-    const trailingPrefixLength = trailingCursorControlPrefixLength(stripped);
-    if (trailingPrefixLength > 0) {
-      runtime.sdkControlBuffer = stripped.slice(-trailingPrefixLength);
-      stripped = stripped.slice(0, -trailingPrefixLength);
-    }
-
-    return {
-      text: stripped.replace(/\n{3,}/g, "\n\n"),
-      actions,
-    };
-  };
-
-  const emitCursorSdkControlInputRequest = (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    payload: Record<string, unknown>,
-  ): void => {
-    const itemId = randomUUID();
-    const title = cursorControlString(payload.title) ?? "Input requested";
-    const body =
-      cursorControlString(payload.body)
-      ?? cursorControlString(payload.question)
-      ?? waitingOnYouDescription();
-    const questions = normalizeCursorControlQuestions(payload.questions) ?? [{
-      id: "answer",
-      header: "Question 1",
-      question: body,
-      allowsFreeform: true,
-    }];
-    const request: PendingInputRequest = {
-      requestId: itemId,
-      itemId,
-      source: "cursor",
-      kind: questions.some((question) => question.options?.length) ? "structured_question" : "question",
-      title,
-      description: questions[0]?.question ?? body,
-      questions,
-      allowsFreeform: questions.some((question) => question.allowsFreeform !== false),
-      blocking: true,
-      canProceedWithoutAnswer: false,
-      providerMetadata: {
-        cursorSdk: true,
-        control: "request_user_input",
-      },
-      turnId: runtime.activeTurnId ?? null,
-    };
-
-    managed.localPendingInputs.set(itemId, {
-      request,
-      resolve: (response: {
-        decision?: AgentChatApprovalDecision;
-        answers?: Record<string, string | string[]>;
-        responseText?: string | null;
-      }) => {
-        const accepted = response.decision === "accept" || response.decision === "accept_for_session";
-        // The follow-up is a whole new turn. A cancel is Escape or a settle /
-        // teardown ("make this quiet"), so it must not start one; only an
-        // answer or an explicit decline does.
-        if (response.decision === "cancel") return;
-        const answerText = formatCursorControlAnswers(request, response);
-        queueCursorControlFollowup(
-          managed,
-          runtime,
-          accepted
-            ? `The user answered the Cursor planning question:\n${answerText}\n\nContinue from this answer.`
-            : QUESTION_DECLINED_MODEL_MESSAGE,
-        );
-      },
-    });
-    emitPendingInputRequest(managed, request, {
-      kind: "tool_call",
-      description: request.description ?? body,
-      detail: { cursorSdk: true, control: "request_user_input" },
-      answeredByNewTurn: true,
-    });
-  };
-
-  const syncLiveCursorSdkPolicy = async (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    reason: string,
-  ): Promise<void> => {
-    const policy = resolveCursorSdkPolicy(managed.session);
-    runtime.sdkPolicy = policy;
-    runtime.currentModeId = resolveCursorDisplayModeId(managed.session, policy);
-    syncCursorModeSnapshot(managed, runtime);
-    persistChatState(managed);
-    try {
-      await runtime.sdk.updatePolicy(policy);
-      logger.info("agent_chat.cursor_sdk_policy_updated", {
-        sessionId: managed.session.id,
-        reason,
-        mode: runtime.currentModeId,
-        approvalPolicy: approvalPolicyLabel(policy.approvalPolicy),
-        fullAuto: policy.fullAuto,
-      });
-    } catch (error) {
-      logger.warn("agent_chat.cursor_sdk_policy_update_failed", {
-        sessionId: managed.session.id,
-        reason,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-
-  const emitCursorSdkPlanApprovalRequest = (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    payload: Record<string, unknown>,
-  ): void => {
-    const itemId = randomUUID();
-    const summary =
-      cursorControlString(payload.planDescription)
-      ?? cursorControlString(payload.plan)
-      ?? cursorControlString(payload.summary)
-      ?? "Plan ready for review.";
-    const request: PendingInputRequest = {
-      requestId: itemId,
-      itemId,
-      source: "cursor",
-      kind: "plan_approval",
-      title: "Plan ready for review",
-      description: summary,
-      questions: [{
-        id: "plan_decision",
-        header: "Implementation plan",
-        question: summary,
-        options: [
-          { label: "Approve and implement", value: "approve", recommended: true },
-          { label: "Reject and revise", value: "reject" },
-        ],
-        allowsFreeform: true,
-      }],
-      allowsFreeform: true,
-      blocking: true,
-      canProceedWithoutAnswer: false,
-      providerMetadata: {
-        cursorSdk: true,
-        control: "plan_approval",
-        planContent: summary,
-      },
-      turnId: runtime.activeTurnId ?? null,
-    };
-
-    managed.localPendingInputs.set(itemId, {
-      request,
-      resolve: (response: {
-        decision?: AgentChatApprovalDecision;
-        answers?: Record<string, string | string[]>;
-        responseText?: string | null;
-      }) => {
-        // A cancel is a Stop, a failed turn or a teardown closing the card,
-        // not a rejection: it must not queue a "rejected the plan" turn.
-        if (response.decision === "cancel") return;
-        const approved = response.decision === "accept" || response.decision === "accept_for_session";
-        const feedback = typeof response.responseText === "string" && response.responseText.trim().length
-          ? response.responseText.trim()
-          : null;
-        if (approved) {
-          applyLegacyPermissionModeToNativeControls(managed.session, "default");
-          managed.session.cursorModeId = "agent";
-          managed.session.interactionMode = "default";
-          reassertIdentityPermissionMode(managed.session);
-          void syncLiveCursorSdkPolicy(managed, runtime, "plan_approval");
-          // The sync above recomputed the mode snapshot before its first await.
-          emitSessionModeMeta(managed);
-          queueCursorControlFollowup(
-            managed,
-            runtime,
-            "The user approved the plan. Continue implementation under DAEX approval gates.",
-          );
-        } else {
-          queueCursorControlFollowup(
-            managed,
-            runtime,
-            feedback
-              ? `The user rejected the plan with this feedback:\n${feedback}\n\nRevise the plan before implementing.`
-              : "The user rejected the plan. Revise the plan before implementing.",
-          );
-        }
-      },
-    });
-    emitPendingInputRequest(managed, request, {
-      kind: "tool_call",
-      description: "Plan ready for approval",
-      detail: { cursorSdk: true, control: "plan_approval", planContent: summary },
-      answeredByNewTurn: true,
-    });
-  };
-
-  const handleCursorSdkControlAction = (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    action: CursorSdkControlAction,
-  ): void => {
-    if (action.kind === "request_user_input") {
-      emitCursorSdkControlInputRequest(managed, runtime, action.payload);
-      return;
-    }
-    if (action.kind === "update_plan") {
-      const todoItems = normalizeClaudeTodoItems({ todos: action.payload.todos });
-      if (todoItems) {
-        emitChatEvent(managed, {
-          type: "todo_update",
-          items: todoItems,
-          ...(runtime.activeTurnId ? { turnId: runtime.activeTurnId } : {}),
-        });
-      }
-      const normalized = parseCodexPlanPayload(action.payload);
-      if (normalized) {
-        emitChatEvent(managed, {
-          type: "plan",
-          steps: normalized.steps,
-          explanation: normalized.explanation,
-          ...(runtime.activeTurnId ? { turnId: runtime.activeTurnId } : {}),
-        });
-      }
-      return;
-    }
-    emitCursorSdkPlanApprovalRequest(managed, runtime, action.payload);
-  };
-
-  const emitCursorSdkMappedEvent = (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    event: AgentChatEvent,
-  ): void => {
-    if (event.type !== "text") {
-      // A running shell call's output is live only; its finished call stores it.
-      if (isCursorSdkLiveOnlyEvent(event)) emitLiveOnlyChatEvent(managed, event);
-      else emitChatEvent(managed, event);
-      return;
-    }
-    const parsed = parseCursorSdkControlBlocks(runtime, event.text);
-    for (const action of parsed.actions) {
-      handleCursorSdkControlAction(managed, runtime, action);
-    }
-    if (parsed.text.length > 0 && (!parsed.actions.length || parsed.text.trim().length > 0)) {
-      emitChatEvent(managed, { ...event, text: parsed.text });
-    }
-  };
-
-  /**
-   * Drop the effort, Fast, tier and model-option choices an adopted model
-   * cannot take (see `unsupportedCursorSelection`). The chat did not pick the
-   * model, so its choices were made for another one. Kept, they came back
-   * unmet on every follow-up. Nothing is dropped while the catalog in memory
-   * cannot answer for the model: unknown is not unsupported.
-   */
-  const dropCursorChoicesTheModelCannotTake = (managed: ManagedChatSession, modelSdkId: string): void => {
-    const unsupported = unsupportedCursorSelection(managed.session, modelSdkId);
-    if (!unsupported) return;
-    const dropped: string[] = [];
-    if (unsupported.reasoningEffort) {
-      managed.session.reasoningEffort = null;
-      dropped.push("reasoningEffort");
-    }
-    if (unsupported.fastMode) {
-      delete managed.session.fastMode;
-      dropped.push("fastMode");
-    }
-    if (unsupported.serviceTier) {
-      delete managed.session.cursorCloudServiceTier;
-      dropped.push("cursorCloudServiceTier");
-    }
-    if (unsupported.configKeys.length && managed.session.cursorConfigValues) {
-      const kept = { ...managed.session.cursorConfigValues };
-      for (const key of unsupported.configKeys) delete kept[key];
-      if (Object.keys(kept).length) managed.session.cursorConfigValues = kept;
-      else delete managed.session.cursorConfigValues;
-      dropped.push(...unsupported.configKeys.map((key) => `cursorConfigValues.${key}`));
-    }
-    if (!dropped.length) return;
-    logger.info("agent_chat.cursor_adopted_model_choices_dropped", {
-      sessionId: managed.session.id,
-      modelSdkId,
-      dropped,
-    });
-    persistChatState(managed);
-    if (!unsupported.configKeys.length) return;
-    if (managed.runtime?.kind === "cursor") {
-      managed.runtime.configOptions = cursorSdkConfigOptions(modelSdkId, managed.session.cursorConfigValues);
-      syncCursorModeSnapshot(managed, managed.runtime);
-    }
-    emitTransientChatEnvelope(managed.session.id, {
-      type: "session_meta_updated",
-      cursorConfigValues: managed.session.cursorConfigValues ?? null,
-      ...(managed.session.cursorModeSnapshot ? { cursorModeSnapshot: managed.session.cursorModeSnapshot } : {}),
-    });
-  };
-
-  /**
-   * Point the chat at a Cursor model the runtime reports. `adopted` marks a
-   * model the chat did not pick (a cloud run started elsewhere): on a change
-   * of model, the choices it cannot take are dropped.
-   */
-  const syncCursorSessionDescriptor = (
-    managed: ManagedChatSession,
-    providerModelId: string,
-    options: { adopted?: boolean } = {},
-  ): void => {
-    const trimmed = providerModelId.trim();
-    if (!trimmed.length) return;
-    const previousModelSdkId = options.adopted ? resolveCursorRuntimeModelSdkId(managed.session) : null;
-    managed.session.model = trimmed;
-    const descriptor = getModelById(`cursor/${trimmed}`) ?? resolveModelDescriptorForProvider(trimmed, "cursor");
-    if (descriptor) {
-      managed.session.modelId = descriptor.id;
-    } else {
-      delete managed.session.modelId;
-    }
-    const modelSdkId = descriptor?.providerModelId ?? trimmed;
-    if (managed.runtime?.kind === "cursor") {
-      managed.runtime.modelSdkId = modelSdkId;
-    }
-    if (options.adopted && previousModelSdkId !== modelSdkId) {
-      dropCursorChoicesTheModelCannotTake(managed, modelSdkId);
-    }
+    return sessionSupportsFastMode(managed.session);
   };
 
   const syncDroidSessionDescriptor = (
@@ -85373,41 +82994,6 @@ export function createAgentChatService(args: {
       return image ? [image] : [];
     })
   );
-
-  /**
-   * Cursor carries images beside the prompt, not inside it, so a label cannot
-   * sit right before each image block. The images go in attachment-list order
-   * instead (local and URL images interleaved, exactly as the user attached
-   * them), and the prompt ends with a legend naming each one, so `[Image #2]`
-   * in the prompt is the second image the model receives.
-   */
-  const buildCursorWorkerPrompt = async (
-    promptText: string,
-    resolvedAttachments: ResolvedAgentChatFileRef[],
-  ): Promise<{ promptText: string; images: WorkerIpcImage[] }> => {
-    const text = await promptTextWithoutInlineImages(promptText, resolvedAttachments);
-    const labels = labelAttachments(resolvedAttachments);
-    const images: WorkerIpcImage[] = [];
-    const sentLabels: AttachmentLabel[] = [];
-    resolvedAttachments.forEach((attachment, index) => {
-      const label = labels[index];
-      let image: WorkerIpcImage | null = null;
-      if (attachment.type === "image-url") {
-        const url = attachment.url?.trim();
-        image = url ? { url } : null;
-      } else {
-        image = pathImageFromResolved(attachment);
-      }
-      if (!image) return;
-      images.push(image);
-      if (label) sentLabels.push(label);
-    });
-    const legend = formatAttachedImageLegend(sentLabels);
-    return {
-      promptText: [...(text ? [text] : []), ...(legend ? [legend] : [])].join("\n\n"),
-      images,
-    };
-  };
 
   const buildPathOnlyWorkerPrompt = async (
     promptText: string,
@@ -85845,848 +83431,6 @@ export function createAgentChatService(args: {
     };
   };
 
-  const wireCursorSdkBridgeHandlers = (managed: ManagedChatSession, runtime: CursorRuntime): void => {
-    closeRowsOnWorkerExit(managed, runtime);
-    runtime.sdk.bridge.onRunStarted = (event, meta) => {
-      const pendingDispatchAck = runtime.pendingDispatchAck;
-      if (pendingDispatchAck && pendingDispatchAck.turnId === runtime.activeTurnId) {
-        runtime.pendingDispatchAck = undefined;
-        pendingDispatchAck.resolve();
-      }
-      const isCloud = meta?.runtime === "cloud";
-      if (isCloud) {
-        const turnId = runtime.activeTurnId;
-        runtime.cloudRuns.set(event.runId, {
-          agentId: event.agentId,
-          runId: event.runId,
-          turnId,
-          modelSdkId: event.modelSdkId ?? null,
-        });
-        runtime.activeCloudRunId = event.runId;
-        managed.session.cursorCloudAgentId = event.agentId;
-        if (turnId && !managed.session.cursorPromotedTurnId) {
-          managed.session.cursorPromotedTurnId = turnId;
-        }
-        managed.session.cursorRuntime = "cloud";
-        persistChatState(managed);
-        return;
-      }
-      runtime.sdkControlBuffer = null;
-      runtime.sdkAgentId = event.agentId;
-      runtime.sdkRunId = event.runId;
-      // Cursor started this turn's run, so it may save steps: resumable if the
-      // turn never ends here (the brain dies), until its own end decides.
-      const resumableTurnId = runtime.resumableRunTurnId;
-      if (resumableTurnId && resumableTurnId === runtime.activeTurnId) {
-        managed.cursorResumableTurn = { turnId: resumableTurnId, agentId: event.agentId, reason: "worker_exit", at: nowIso() };
-      }
-      // Scope the in-flight turn's watch to this run so a previously
-      // abandoned run's late events cannot mark it seen.
-      if (runtime.sdkSilenceWatch && runtime.sdkSilenceWatch.runId === null) {
-        runtime.sdkSilenceWatch.runId = event.runId;
-      }
-      runtime.currentModelId = event.modelSdkId ?? runtime.currentModelId;
-      // The run echoes the model this runtime sent. A switch made while the
-      // turn was starting is already on the session and waits for the
-      // turn-end rebuild; syncing the echo here would put the old model back.
-      if (event.modelSdkId && !runtime.pendingModelSwitchReset) {
-        syncCursorSessionDescriptor(managed, event.modelSdkId);
-      }
-      persistChatState(managed);
-    };
-    runtime.sdk.bridge.onRunResult = (_result, meta) => {
-      // Deliberately does not touch the silence watch: `run_result` is the run
-      // ending, not progress. Disarming here made the transport-error result
-      // branch unreachable, because the watch was always "seen" by the time the
-      // send settled. The send settling clears the watch on its own.
-      if (meta?.errorCode) {
-        logger.warn("agent_chat.cursor_sdk_run_error", {
-          sessionId: managed.session.id,
-          runId: meta.runId ?? null,
-          agentId: meta.agentId ?? null,
-          sdkRequestId: meta.sdkRequestId ?? meta.errorDetail?.requestId ?? null,
-          errorCode: meta.errorCode,
-          errorDetail: meta.errorDetail ?? null,
-        });
-      }
-      if (meta?.runtime === "cloud" && meta.runId) {
-        runtime.cloudRuns.delete(meta.runId);
-        if (runtime.activeCloudRunId === meta.runId) runtime.activeCloudRunId = null;
-        // A Cursor Cloud run reports no goal: a goal asked for stays "sent".
-        managed.goalPromptPending = null;
-        persistChatState(managed);
-        return;
-      }
-      if (runtime.sdkControlBuffer) {
-        logger.warn("agent_chat.cursor_control_incomplete_at_run_end", {
-          sessionId: managed.session.id,
-          bytes: runtime.sdkControlBuffer.length,
-        });
-        runtime.sdkControlBuffer = null;
-      }
-      if (meta?.goal !== undefined && managed.runtime === runtime) applyCursorSdkGoal(managed, meta.goal);
-      persistChatState(managed);
-    };
-    runtime.sdk.bridge.onRunStatus = (event, meta) => {
-      if (!managed.runtime || managed.runtime !== runtime) return;
-      // Cloud-only by construction: the worker posts `run_status` from the
-      // cloud run's status subscription and nowhere else.
-      if (meta?.runtime !== "cloud") return;
-      const cloudStatus = (() => {
-        const lower = event.status.toLowerCase();
-        if (lower === "creating" || lower === "running" || lower === "finished" || lower === "error" || lower === "cancelled" || lower === "expired") {
-          return lower as AgentChatCloudRunStatus;
-        }
-        return null;
-      })();
-      if (!cloudStatus) return;
-      if (cloudStatus === "creating" || cloudStatus === "running" || cloudStatus === "finished") return;
-      const turnId = runtime.cloudRuns.get(event.runId)?.turnId
-        ?? runtime.activeTurnId
-        ?? "";
-      emitChatEvent(managed, {
-        type: "cloud_status",
-        turnId,
-        runId: event.runId,
-        status: cloudStatus,
-      });
-    };
-    runtime.sdk.bridge.onCloudArtifact = () => {
-      // Cloud artifacts are surfaced via post-run materialization (see materializeCloudArtifacts).
-    };
-    // The SDK retrying a dropped connection is the agent still working: it keeps
-    // the quiet watchdog's card away and says so in the activity row.
-    runtime.sdk.bridge.onConnectionState = (event) => {
-      if (!managed.runtime || managed.runtime !== runtime) return;
-      const turnId = runtime.activeTurnId;
-      if (!turnId) return;
-      if (event.state === "reconnecting") {
-        emitLiveOnlyChatEvent(managed, {
-          type: "activity",
-          activity: "working",
-          providerRetry: true,
-          detail: formatProviderRetryActivityDetail({
-            provider: "cursor",
-            cause: "transport",
-            phase: "reconnecting",
-            attempt: event.attempt ?? null,
-          }),
-          turnId,
-        });
-        return;
-      }
-      quietTurns.activity(managed.session.id, turnId);
-      emitLiveOnlyChatEvent(managed, {
-        type: "activity",
-        activity: "working",
-        detail: CURSOR_SDK_WORKING_ACTIVITY_DETAIL,
-        turnId,
-      });
-    };
-    runtime.sdk.bridge.onEvent = (event, meta) => {
-      if (!managed.runtime || managed.runtime !== runtime) return;
-      const isCloud = meta?.runtime === "cloud";
-      // The worker started this turn without inline MCP servers the Cursor team
-      // policy blocked. Not stream activity: the run has not streamed yet.
-      const eventRecord = asRecord(event);
-      if (eventRecord?.type === CURSOR_SDK_INLINE_MCP_OMITTED_EVENT) {
-        const known = managed.cursorSdkBlockedInlineMcpServers ?? [];
-        const fresh = (Array.isArray(eventRecord.servers) ? eventRecord.servers : [])
-          .filter((name): name is string => typeof name === "string" && name.length > 0 && !known.includes(name));
-        if (!fresh.length) return;
-        managed.cursorSdkBlockedInlineMcpServers = [...known, ...fresh];
-        logger.warn("agent_chat.cursor_sdk_inline_mcp_blocked", {
-          sessionId: managed.session.id,
-          servers: fresh,
-        });
-        emitChatEvent(managed, {
-          type: "system_notice",
-          noticeKind: "warning",
-          severity: "warning",
-          message: cursorInlineMcpOmittedNotice(fresh, CTO_MCP_SERVER_NAME),
-          ...(runtime.activeTurnId ? { turnId: runtime.activeTurnId } : {}),
-        });
-        return;
-      }
-      if (!isCloud && !isCursorSdkTerminalErrorEvent(event)) {
-        noteCursorSdkStreamActivity(runtime, runtime.activeTurnId, meta?.runId ?? null);
-      }
-      const turnId = isCloud
-        ? (runtime.cloudRuns.get(meta?.runId ?? "")?.turnId ?? runtime.activeTurnId ?? "")
-        : (runtime.activeTurnId ?? "");
-      // An expired access token is ADE's problem, not the user's: swallow the
-      // raw "Cursor run failed: Authentication error …" card here and let the
-      // turn body either recover silently or surface the plain-English copy
-      // once. Recorded rather than dropped, because the settled run result does
-      // not always carry the same detail.
-      const staleTokenFailure = !isCloud && turnId && isCursorSdkTerminalErrorEvent(event)
-        ? readCursorSdkStaleTokenFailure(event, turnId)
-        : null;
-      if (staleTokenFailure) {
-        runtime.sdkStaleTokenFailure = staleTokenFailure;
-        logger.warn("agent_chat.cursor_sdk_stale_token_detected", {
-          sessionId: managed.session.id,
-          turnId,
-          agentId: runtime.sdkAgentId,
-          runId: meta?.runId ?? null,
-          requestId: staleTokenFailure.requestId ?? null,
-        });
-        return;
-      }
-      // A rate limit's reset, recorded before its error event arms the
-      // auto-continue (`usageLimitResetAtMs`).
-      const errorDetail = asRecord(asRecord(event)?.adeErrorDetail);
-      if (errorDetail) {
-        const resetAtMs = cursorSdkRateLimitResetAtMs({
-          retryAfterMs: typeof errorDetail.retryAfterMs === "number" ? errorDetail.retryAfterMs : undefined,
-          rateLimitReset: typeof errorDetail.rateLimitReset === "number" ? errorDetail.rateLimitReset : undefined,
-        });
-        if (resetAtMs != null) runtime.usageLimitResetAt = new Date(resetAtMs).toISOString();
-      }
-      const events = mapCursorSdkMessageToChatEvents(event, {
-        turnId,
-        cwd: managed.laneWorktreePath,
-        runtime: isCloud ? "cloud" : "local",
-        ...(meta?.runId ? { runId: meta.runId } : {}),
-        state: runtime.eventMapperState,
-      });
-      for (const ev of events) {
-        if (ev.type === "context_usage" && ev.usage.maxTokens > 0) {
-          runtime.eventMapperState.contextWindow = ev.usage.maxTokens;
-          runtime.eventMapperState.lastContextTokens = ev.usage.totalTokens;
-        }
-        if (!isCloud && turnId && ev.type === "error" && !cursorFailureOffersResume(ev)) {
-          runtime.failureWithoutResumeTurnId = turnId;
-          if (managed.cursorResumableTurn?.turnId === turnId) delete managed.cursorResumableTurn;
-        }
-        if (!isCloud && turnId) noteCursorSdkVisibleOutput(runtime, turnId, meta?.runId ?? null, ev.type);
-        if (isCloud && meta?.runId && ev.type === "subagent_started") {
-          const helperRuns = cursorCloudHelperRunsOf(managed.session.id);
-          for (const id of [ev.taskId, ev.agentId]) {
-            if (id) helperRuns.runIdsByHelper.set(id, (helperRuns.runIdsByHelper.get(id) ?? new Set()).add(meta.runId));
-          }
-          // A late start can open a helper of a run already looked at.
-          helperRuns.lookedAt = null;
-        }
-        emitCursorSdkMappedEvent(managed, runtime, ev);
-      }
-    };
-    /** Show one approval card and wait for its answer. */
-    const askCursorPermission = (
-      itemId: string,
-      waiter: Omit<CursorPermissionWaiter, "resolve">,
-      event: Parameters<typeof emitPendingInputRequest>[2],
-    ): Promise<CursorSdkHookDecision> => new Promise((outerResolve) => {
-      runtime.permissionWaiters.set(itemId, {
-        ...waiter,
-        resolve: (decision) => {
-          runtime.permissionWaiters.delete(itemId);
-          outerResolve(decision);
-        },
-      });
-      // The shared emit attaches the card's descriptor (agentCard) and
-      // refuses the card when nobody can answer it.
-      emitPendingInputRequest(managed, waiter.pendingInputRequest, event);
-    });
-    runtime.sdk.bridge.onHookRequest = async (req) => {
-      // A tool-approval request can sit unanswered for minutes, but it is proof
-      // the agent thread is alive — the watchdog must not rotate underneath it.
-      noteCursorSdkStreamActivity(runtime, runtime.activeTurnId, null);
-      if (!managed.runtime || managed.runtime !== runtime) {
-        return denyCursorHook("Cursor tool approval is no longer active.");
-      }
-      const policy = runtime.sdkPolicy ?? resolveCursorSdkPolicy(managed.session);
-      const hostPermissionPolicy = managed.session.permissionPolicy ?? null;
-      const daexOwnedMcpServers = new Set<string>([
-        ...(canAutoApproveDaexOwnMcpServer(managed, CTO_MCP_SERVER_NAME) ? [CTO_MCP_SERVER_NAME] : []),
-        ...(canAutoApproveDaexOwnMcpServer(managed, DAEX_APPS_MCP_SERVER_NAME, {
-          readOnly: policy.approvalPolicy === "read-only",
-        }) ? [DAEX_APPS_MCP_SERVER_NAME] : []),
-      ]);
-      const preflight = evaluateCursorSdkHook({
-        request: req,
-        policy,
-        laneRoot: managed.laneWorktreePath,
-        projectRoot,
-        sessionAllowedTools: runtime.sdkApprovedTools,
-        userHomeDir: resolveCursorSdkUserHome(),
-        daexOwnedMcpServers,
-        hostPermissionPolicy,
-      });
-      if (preflight === "allow") return allowCursorCall(req, policy);
-      if (preflight === "deny") {
-        return denyCursorHook(req.reason ?? "DAEX denied this Cursor tool call.");
-      }
-      // A host that denies by fallback shows no card, so the call would wait for an answer that never comes.
-      if (hostPermissionPolicy?.fallback === "deny") {
-        return evaluatePermissionPolicy(hostPermissionPolicy, { toolName: req.toolName, provider: "cursor" }) === "allow"
-          ? allowCursorCall(req, policy)
-          : denyCursorHook(`${BRAND.NAME} permission policy denied this Cursor tool call.`);
-      }
-
-      const itemId = req.id || randomUUID();
-      return askCursorPermission(itemId, {
-        toolName: req.toolName,
-        sessionGrantKey: cursorSdkSessionApprovalKey(req),
-        deleteKey: cursorDeleteKeyOfHook(req),
-        pendingInputRequest: buildCursorSdkPendingInputRequest(itemId, req, runtime.activeTurnId ?? null),
-      }, {
-        kind: "tool_call",
-        description: req.summary || req.title || "Cursor SDK permission required",
-        detail: { cursorSdk: true, hook: req, policy },
-      });
-    };
-    // Cursor's own check stopped a call that the hook above had allowed, and
-    // asks a person (`local.onToolApproval`, Agent mode only).
-    runtime.sdk.bridge.onToolApproval = async (req): Promise<CursorSdkToolApprovalDecision> => {
-      noteCursorSdkStreamActivity(runtime, runtime.activeTurnId, null);
-      if (!managed.runtime || managed.runtime !== runtime) {
-        return { kind: "rejected", reason: "Cursor tool approval is no longer active." };
-      }
-      // A run keeps the handler it started with, and the person can change the
-      // chat's access while it works: the access they have now decides.
-      const { approvalPolicy } = runtime.sdkPolicy ?? resolveCursorSdkPolicy(managed.session);
-      if (approvalPolicy === "never") return { kind: "approved" };
-      if (approvalPolicy === "read-only") {
-        return { kind: "rejected", reason: "This chat is read-only (plan/ask). Present the plan before making changes." };
-      }
-      const deleteKey = cursorDeleteKeyOfApproval(req);
-      if (deleteKey && runtime.sdkAllowedDeletes.delete(deleteKey)) return { kind: "approved" };
-      // A host that denies by fallback shows no card, and its policy is no answer to Cursor's reason.
-      if (managed.session.permissionPolicy?.fallback === "deny") {
-        return { kind: "rejected", reason: `${BRAND.NAME} permission policy denied this Cursor tool call.` };
-      }
-      const card = buildCursorToolApprovalCard(req, runtime.activeTurnId ?? null);
-      if (!card) return { kind: "rejected", reason: `${BRAND.NAME} cannot ask about this kind of Cursor tool call yet.` };
-      const answer = await askCursorPermission(req.id, {
-        toolName: card.toolName,
-        sessionGrantKey: null,
-        pendingInputRequest: card.request,
-      }, { kind: card.eventKind, detail: { cursorSdk: true } });
-      return answer.permission === "allow"
-        ? { kind: "approved" }
-        : { kind: "rejected", reason: answer.agent_message ?? `${BRAND.NAME} denied this Cursor tool call.` };
-    };
-    /** Close a card nobody can answer any more; Cursor has already treated the call as denied. */
-    const retireCursorPermission = (itemId: string, reason: string): void => {
-      const waiter = runtime.permissionWaiters.get(itemId);
-      if (!waiter) return;
-      logger.warn("agent_chat.cursor_permission_hook_abandoned", {
-        sessionId: managed.session.id,
-        itemId,
-        toolName: waiter.toolName,
-      });
-      // The waiter's resolve removes it from `permissionWaiters`.
-      cancelCursorPermissionWaiter(waiter, reason);
-      emitPendingInputResolved(managed, {
-        itemId,
-        decision: "cancel",
-        turnId: runtime.activeTurnId ?? null,
-        questions: [],
-      });
-    };
-    // The run ended, was cancelled, or its worker died with the card open.
-    runtime.sdk.bridge.onToolApprovalAbandoned = (itemId) => {
-      retireCursorPermission(itemId, "The Cursor run ended before anyone answered.");
-    };
-    // The gate hook stopped waiting (its deadline passed, or Cursor killed it),
-    // and Cursor has already treated the call as denied. Retire the card, or
-    // the session keeps reporting a pending permission no answer can reach.
-    runtime.sdk.bridge.onHookAbandoned = (itemId) => {
-      retireCursorPermission(itemId, "The Cursor tool hook stopped waiting for DAEX's approval.");
-    };
-    // An MCP server needs the person to open a link (@cursor/sdk 1.5.5+
-    // `onMcpElicitation`, link-only). The shared MCP card, which waits for the
-    // person even in a full-access chat. Cursor retries the tool call the
-    // moment it gets `accept`, so the card says to finish on the page first.
-    const cursorMcpElicitationItemId = (requestId: string): string => `mcp-elicitation:cursor:${requestId}`;
-    runtime.sdk.bridge.onMcpElicitation = async (req) => {
-      noteCursorSdkStreamActivity(runtime, runtime.activeTurnId, null);
-      if (!managed.runtime || managed.runtime !== runtime) return "cancel";
-      const serverName = req.serverName.trim() || "MCP server";
-      const asked = req.message.trim() || `${serverName} asks you to open a link.`;
-      const host = req.host.trim();
-      const { answer } = await askMcpElicitation(managed, buildMcpElicitationCard({
-        source: "cursor",
-        itemId: cursorMcpElicitationItemId(req.id),
-        serverName,
-        mode: "url",
-        message: `${asked}\n\n${host ? `Opens ${host}. ` : ""}Cursor retries the tool when you allow it, so finish on that page first.`,
-        serverMessage: req.message.trim() || null,
-        retriesOnAccept: true,
-        url: req.url,
-        turnId: runtime.activeTurnId ?? null,
-      }));
-      return answer.action;
-    };
-    // The run ended, was cancelled, or its worker died first: Cursor already
-    // has its answer (`cancel`), so retire the card with a cancelled receipt.
-    runtime.sdk.bridge.onMcpElicitationAbandoned = (requestId) => {
-      cancelLocalPendingInput(managed, cursorMcpElicitationItemId(requestId));
-    };
-  };
-
-  /**
-   * The chat's Cursor, opened when it is not open. A caller joins the start that runs. Only a stopped start gets a new
-   * one beside it, so a Stop always reaches the one start that can still open something.
-   */
-  const ensureCursorSdkRuntime = (managed: ManagedChatSession): Promise<CursorRuntime> => {
-    const running = cursorStarts.get(managed);
-    if (running?.promise && !running.stopped) return running.promise;
-    const start: CursorStart = { stopped: cursorRuntimeSetupInterruptRequested.get(managed) === true, promise: null };
-    cursorRuntimeSetupInterruptRequested.delete(managed);
-    cursorStarts.set(managed, start);
-    const isCurrent = (): boolean => cursorStarts.get(managed) === start;
-    const run = async (): Promise<CursorRuntime> => {
-      try {
-        for (;;) {
-          const runtime = await openCursorSdkRuntime(managed, start);
-          if (runtime) return runtime;
-        }
-      } catch (error) {
-        // A newer start, an open runtime or the chat's new provider can already use these servers.
-        if (isCurrent() && !managed.runtime && managed.session.provider === "cursor") closeHttpMcpServers(managed);
-        throw error;
-      } finally {
-        if (isCurrent()) cursorStarts.delete(managed);
-      }
-    };
-    start.promise = run();
-    return start.promise;
-  };
-
-  /** One try of a start. Null when the chat changed in a wait and the start must begin again. */
-  const openCursorSdkRuntime = async (managed: ManagedChatSession, start: CursorStart): Promise<CursorRuntime | null> => {
-    const launchModelSdkId = resolveCursorRuntimeModelSdkId(managed.session);
-    /** For after each wait of this start: a chat that was stopped, ended or left Cursor in that time opens nothing. */
-    const assertStillCursorChat = (): void => {
-      if (managed.closed || managed.deleted) {
-        closeHttpMcpServers(managed);
-        throw new Error(CURSOR_CLOSED_IN_START);
-      }
-      if (start.stopped || managed.session.provider !== "cursor") throw new Error(CURSOR_START_STOPPED);
-    };
-    await assertCursorChatModelCanUseSdk({
-      modelRef: launchModelSdkId,
-      descriptor: resolveSessionModelDescriptor(managed.session),
-    });
-    const launchModelParams = await resolveCursorSdkLocalModelParams(managed, launchModelSdkId);
-    // Both wait for Cursor's list. A switch that came in that time stays: open on its model, or not at all.
-    assertStillCursorChat();
-    if (resolveCursorRuntimeModelSdkId(managed.session) !== launchModelSdkId) return null;
-    // Read after those waits: the person can take the chat out of Full access while they last.
-    const policy = resolveCursorSdkPolicy(managed.session);
-    const poolKey = cursorSdkPoolKeyFor(managed, policy, launchModelSdkId, launchModelParams);
-    const shouldSyncSessionModel = managed.session.model !== launchModelSdkId || !managed.session.modelId;
-    if (shouldSyncSessionModel) {
-      syncCursorSessionDescriptor(managed, launchModelSdkId);
-      persistChatState(managed);
-    }
-    const startModelSdkId = resolveCursorRuntimeModelSdkId(managed.session);
-    /**
-     * Whether the chat's model or access changed in a wait of this start. A worker answers calls by the access it
-     * starts with, and an update reaches only a runtime that is open, so such a start begins again. So does one whose
-     * MCP servers a teardown closed.
-     */
-    const startIsOutdated = (): boolean => {
-      assertStillCursorChat();
-      const changed = teardownEpoch !== runtimeTeardownEpoch(managed)
-        || resolveCursorRuntimeModelSdkId(managed.session) !== startModelSdkId
-        || cursorSdkPoolKeyFor(managed, resolveCursorSdkPolicy(managed.session), launchModelSdkId, launchModelParams) !== poolKey;
-      if (changed) logger.info("agent_chat.cursor_sdk_start_outdated", { sessionId: managed.session.id });
-      return changed;
-    };
-
-    if (managed.runtime?.kind === "cursor") {
-      const existing = managed.runtime;
-      if (existing.poolKey === poolKey) {
-        if (!isCursorSdkRuntimeProcessAlive(existing)) {
-          logger.warn("agent_chat.cursor_sdk_dead_runtime_reacquire", {
-            sessionId: managed.session.id,
-            poolKey,
-            exitCode: existing.sdk.process.exitCode,
-            killed: existing.sdk.process.killed,
-            connected: existing.sdk.process.connected,
-          });
-          teardownRuntime(managed, "pool_compaction");
-        } else {
-          existing.sdkPolicy = policy;
-          existing.currentModeId = resolveCursorDisplayModeId(managed.session, policy);
-          existing.currentModelId = launchModelSdkId;
-          existing.configOptions = cursorSdkConfigOptions(launchModelSdkId, managed.session.cursorConfigValues);
-          wireCursorSdkBridgeHandlers(managed, existing);
-          syncCursorModeSnapshot(managed, existing);
-          return existing;
-        }
-      }
-      if (managed.runtime?.kind === "cursor") teardownRuntime(managed, "handle_close");
-    } else if (managed.runtime) {
-      teardownRuntime(managed, "handle_close");
-    }
-
-    // After the teardowns above: they are this start's own.
-    const teardownEpoch = runtimeTeardownEpoch(managed);
-    runtimeBudget.enforce(managed.session.id);
-
-    const apiKey = getCursorSdkApiKey();
-    if (!apiKey) {
-      throw new Error(
-        "Cursor SDK chat requires a Cursor API key. Add a Cursor key in Settings > Providers or set CURSOR_API_KEY.",
-      );
-    }
-
-    // These inline servers are additive. Caller-injected servers (ADE SDK
-    // embedders) are additive too, and land first so an ADE lease can never be
-    // shadowed by a caller reusing its name. Strict mode rides a trimmed
-    // `local.settingSources`; see CALLER_MCP_SUPPORT.cursor for the residual
-    // (user-layer servers). The leases and the user's servers do not depend
-    // on each other, so they are prepared at the same time.
-    const leasesReady = ensureHttpMcpLeases(managed);
-    const userServersReady = chatUserMcp.prepareProviderServers(chatMcpTarget(managed));
-    // Both end before a failure of one closes the leases: a lease that opens later would stay open.
-    await Promise.allSettled([leasesReady, userServersReady]);
-    const cursorMcpLeases = await leasesReady;
-    await userServersReady;
-    if (startIsOutdated()) return null;
-    const cursorCallerMcpServers = await providerMcpServers(managed);
-    if (startIsOutdated()) return null;
-    const cursorMcpServerConfig = cursorMcpLeases.length || cursorCallerMcpServers
-      ? {
-        ...(cursorCallerMcpServers ? callerMcpServersToInlineRecord(cursorCallerMcpServers) : {}),
-        ...Object.fromEntries(cursorMcpLeases.map((lease) => [
-          lease.serverName,
-          { type: "http" as const, url: lease.url, ...(lease.headers ? { headers: lease.headers } : {}) },
-        ])),
-      }
-      : undefined;
-
-    const persisted = readPersistedState(managed.session.id);
-    const persistedCursorSdkAgentId =
-      persisted?.cursorSdkAgentProtocolVersion === CURSOR_SDK_AGENT_PROTOCOL_VERSION
-        ? persisted.cursorSdkAgentId ?? null
-        : null;
-    // Read but do not consume: if `acquireCursorSdkConnection` throws, the
-    // rotation intent must survive, or the next send resumes the wedged agent
-    // and stalls for another full watchdog period. The durable mirror covers
-    // the restart case, where the WeakMap is gone but the wedged agent id was
-    // persisted by the recycle's teardown.
-    const persistedRotationPreviousAgentId =
-      managed.cursorSdkPendingRotationPreviousAgentId
-      ?? persisted?.cursorSdkPendingRotationPreviousAgentId
-      ?? null;
-    const forcedAgentRotation = cursorSdkForcedAgentRotation.get(managed)
-      ?? (persistedRotationPreviousAgentId ? { previousAgentId: persistedRotationPreviousAgentId } : null);
-    // A forced rotation is the whole point of the recovery: resuming the
-    // persisted id would land back in the wedged thread.
-    const resumeCursorSdkAgentId = forcedAgentRotation ? null : persistedCursorSdkAgentId;
-    let acquired: Awaited<ReturnType<typeof acquireCursorSdkConnection>> | null = null;
-    let outdated = false;
-    let recoveredMissingCursorSdkAgentId: string | null = null;
-    const cursorRuntimeEnv = buildAgentRuntimeEnv(managed);
-    const cursorActivityRuntime = resolveSessionActivityRuntime(
-      managed.session,
-      policy.chatMode === "agent",
-    );
-    // Cursor's own skill discovery. ADE copies the bundled catalog into a
-    // private shim laid out the way Cursor scans (`.agents/skills/<name>/
-    // SKILL.md`) and passes that root as an extra workspace dir, instead of
-    // relying on `ADE_AGENT_SKILLS_DIRS` — which Cursor never reads — plus a
-    // prompt pointer. The env var stays on the worker env as the fallback for
-    // every session this declines (personal chats, orchestration leads, and any
-    // launch where the shim could not be written).
-    const cursorAgentSkills = await resolveCursorAgentSkillDirsAsync({
-      personalSession: adeSkillCatalogFor(managed.session) === "none",
-      settingSources: cursorSdkSettingSources(policy),
-      skillRoots: existingAgentSkillRoots(cursorRuntimeEnv),
-      shimRoot: cursorAgentSkillShimRoot({ laneWorktreePath: managed.laneWorktreePath }),
-    });
-    if (startIsOutdated()) return null;
-    logSkillDelivery(managed, {
-      mechanism: "cursor-workspace-dirs",
-      rootCount: cursorAgentSkills.rootCount,
-      delivered: cursorAgentSkills.delivered,
-      skillCount: cursorAgentSkills.skillCount,
-      ...(cursorAgentSkills.reason ? { reason: cursorAgentSkills.reason } : {}),
-    });
-    const acquireArgs = {
-      poolKey,
-      stateKey: cursorSdkStateKeyFor(managed),
-      projectRoot,
-      workspacePath: managed.laneWorktreePath,
-      baseEnv: cursorRuntimeEnv,
-      modelSdkId: launchModelSdkId,
-      ...(launchModelParams?.length ? { modelParams: launchModelParams } : {}),
-      apiKey,
-      agentId: resumeCursorSdkAgentId,
-      agentName: manualSessionTitleForRuntime(managed),
-      sessionId: managed.session.id,
-      policy,
-      hasHostPermissionPolicy: Boolean(managed.session.permissionPolicy),
-      ...(cursorActivityRuntime
-        ? { activityRuntimeSocketPath: cursorActivityRuntime.runtimeSocketPath }
-        : {}),
-      ...(cursorMcpServerConfig ? { mcpServers: cursorMcpServerConfig } : {}),
-      ...(cursorAgentSkills.dirs.length ? { agentSkillDirs: cursorAgentSkills.dirs } : {}),
-      logger,
-    };
-    try {
-      try {
-        acquired = await acquireCursorSdkConnection(acquireArgs);
-      } catch (error) {
-        if (!resumeCursorSdkAgentId || !isCursorSdkAgentNotFoundError(error)) throw error;
-        recoveredMissingCursorSdkAgentId = resumeCursorSdkAgentId;
-        logger.warn("agent_chat.cursor_sdk_resume_agent_missing_recovering", {
-          sessionId: managed.session.id,
-          previousAgentId: persistedCursorSdkAgentId,
-          error: readErrorMessage(error),
-        });
-        outdated = startIsOutdated();
-        if (!outdated) {
-          acquired = await acquireCursorSdkConnection({
-            ...acquireArgs,
-            agentId: null,
-          });
-        }
-      }
-      if (acquired) reportProviderRuntimeReady("cursor");
-      outdated = startIsOutdated();
-    } catch (error) {
-      // No runtime has this connection yet, also when the chat has another runtime.
-      if (acquired) releaseCursorSdkConnection(poolKey, acquired.generation);
-      const errorMessage = readErrorMessage(error);
-      if (
-        errorMessage !== CURSOR_START_STOPPED
-        && errorMessage !== CURSOR_CLOSED_IN_START
-      ) {
-        if (isCursorRuntimeAuthError(error)) {
-          reportProviderRuntimeAuthFailure("cursor", CURSOR_RUNTIME_AUTH_ERROR);
-        } else {
-          reportChatProviderFailure(managed, "cursor", errorMessage);
-        }
-      }
-      throw error;
-    }
-    if (outdated || !acquired) {
-      if (acquired) releaseCursorSdkConnection(poolKey, acquired.generation);
-      return null;
-    }
-    // The rotation took effect — only now is the intent spent.
-    if (forcedAgentRotation) {
-      cursorSdkForcedAgentRotation.delete(managed);
-      delete managed.cursorSdkPendingRotationPreviousAgentId;
-      // A rotation opens a brand-new agent, which by definition holds no stale
-      // run: the pending expiry dies with the agent it referred to.
-      managed.cursorSdkForceExpireNextSend = false;
-    }
-    const pooled = acquired.pooled;
-    const nextCursorSdkAgentId = pooled.agentId?.trim() || null;
-    let cursorThreadWasReplaced = false;
-    if (forcedAgentRotation && nextCursorSdkAgentId) {
-      const previousAgentId = forcedAgentRotation.previousAgentId ?? persistedCursorSdkAgentId;
-      stageCursorSdkAgentRotationRecovery(managed, previousAgentId ?? "(unknown)", nextCursorSdkAgentId);
-      cursorThreadWasReplaced = true;
-      logger.warn("agent_chat.cursor_sdk_agent_recreated_after_forced_rotation", {
-        sessionId: managed.session.id,
-        previousAgentId: previousAgentId ?? null,
-        nextAgentId: nextCursorSdkAgentId,
-      });
-    } else if (recoveredMissingCursorSdkAgentId && nextCursorSdkAgentId) {
-      stageCursorSdkAgentRotationRecovery(managed, recoveredMissingCursorSdkAgentId, nextCursorSdkAgentId);
-      cursorThreadWasReplaced = true;
-      logger.warn("agent_chat.cursor_sdk_agent_recreated_after_missing_resume", {
-        sessionId: managed.session.id,
-        previousAgentId: recoveredMissingCursorSdkAgentId,
-        nextAgentId: nextCursorSdkAgentId,
-      });
-    } else if (
-      persistedCursorSdkAgentId
-      && nextCursorSdkAgentId
-      && nextCursorSdkAgentId !== persistedCursorSdkAgentId
-    ) {
-      stageCursorSdkAgentRotationRecovery(managed, persistedCursorSdkAgentId, nextCursorSdkAgentId);
-      cursorThreadWasReplaced = true;
-      logger.warn("agent_chat.cursor_sdk_agent_rotated_after_resume", {
-        sessionId: managed.session.id,
-        previousAgentId: persistedCursorSdkAgentId,
-        nextAgentId: nextCursorSdkAgentId,
-      });
-    }
-    if (cursorThreadWasReplaced) {
-      rearmDeliveredDirectiveEpochForNewThread(managed);
-    }
-    const rt: CursorRuntime = {
-      kind: "cursor",
-      poolKey,
-      poolGeneration: acquired.generation,
-      sdk: pooled,
-      sdkAgentId: nextCursorSdkAgentId,
-      sdkRunId: pooled.runId,
-      sdkPolicy: policy,
-      sdkApprovedTools: new Set(),
-      sdkAllowedDeletes: new Set(),
-      sdkControlBuffer: null,
-      activeTurnId: null,
-      busy: false,
-      interrupted: false,
-      modelSdkId: launchModelSdkId,
-      modelConfigId: null,
-      currentModelId: launchModelSdkId,
-      availableModelIds: [launchModelSdkId],
-      dispatchingSteerIds: new Set(),
-      pendingSteers: [],
-      permissionWaiters: new Map(),
-      modeConfigId: null,
-      currentModeId: resolveCursorDisplayModeId(managed.session, policy),
-      availableModeIds: [...CURSOR_AVAILABLE_MODE_IDS],
-      defaultModeId: "agent",
-      configOptions: cursorSdkConfigOptions(launchModelSdkId, managed.session.cursorConfigValues),
-      cloudRuns: new Map(),
-      activeCloudRunId: null,
-      sdkSilenceWatch: null,
-      eventMapperState: createCursorSdkEventMapperState(),
-    };
-    managed.runtime = rt;
-    wireCursorSdkBridgeHandlers(managed, rt);
-    syncCursorModeSnapshot(managed, rt);
-    persistChatState(managed);
-    logger.info("agent_chat.cursor_transport_selected", {
-      sessionId: managed.session.id,
-      transport: "sdk",
-      approvalPolicy: approvalPolicyLabel(policy.approvalPolicy),
-      model: launchModelSdkId,
-      ...(launchModelParams?.length ? { modelParams: cursorModelParamsForLog(launchModelParams) } : {}),
-    });
-    return rt;
-  };
-
-  /**
-   * Recycle a wedged Cursor agent thread: stop whatever is still nominally
-   * running, evict the pooled worker (its process is alive but useless), drop
-   * the live runtime, and arm a forced rotation so the next
-   * `ensureCursorSdkRuntime` opens a brand-new agent seeded with the full
-   * transcript replay via `stageCursorSdkAgentRotationRecovery`.
-   *
-   * Silence-watch teardown and pending-approval cancellation are left to
-   * `teardownRuntime`'s cursor branch rather than duplicated here.
-   *
-   * @param options.preserveAgentId keep the current `cursorSdkAgentId` so the
-   * fresh worker resumes the same thread instead of rotating to a new agent.
-   * Only correct when the thread itself is healthy and the worker is not — the
-   * expired-access-token case.
-   *
-   * @returns the queued steers lifted off the dying runtime. They are attached
-   * to nothing once this resolves, so the caller must settle every one of them
-   * — re-queue onto a live runtime, or cancel with a notice.
-   */
-  const recycleCursorSdkAgentThread = async (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    reason: CursorSdkRecycleReason,
-    options: { preserveAgentId?: boolean } = {},
-  ): Promise<QueuedSteer[]> => {
-    // Bounded: the pool's `request()` only rejects once the worker is disposed,
-    // which happens below — an unbounded await here would hang in exactly the
-    // situation this path exists to unstick.
-    await Promise.race([
-      runtime.sdk.cancel().catch(() => {
-        // The thread is already unresponsive; the dispose below is the real stop.
-      }),
-      sleepMs(CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS),
-    ]);
-    // Poison BEFORE teardown: teardown only releases this session's lease, and
-    // a refcount decrement would leave the poisoned worker alive for a sibling
-    // lease on the same pool key.
-    const poisoned = poisonCursorSdkConnection(runtime.poolKey, runtime.poolGeneration);
-    logger.warn("agent_chat.cursor_sdk_worker_poisoned", {
-      sessionId: managed.session.id,
-      poolKey: runtime.poolKey,
-      reason,
-      previousAgentId: runtime.sdkAgentId,
-      // False when the entry was already gone or had been replaced by a newer
-      // generation — the teardown below is then the only thing left to do.
-      poisoned,
-    });
-    if (managed.runtime !== runtime) return [];
-    // Arm the rotation only on the branch that actually tears the runtime down.
-    // Otherwise the flag would sit unconsumed and later rotate a healthy agent
-    // out from under an unrelated turn, with a bogus recovery preamble.
-    //
-    // `preserveAgentId` skips it entirely: an expired access token kills the
-    // worker, not the thread, so the fresh worker resumes the same agent id and
-    // the conversation survives intact — no rotation, no continuity preamble.
-    if (options.preserveAgentId !== true) {
-      cursorSdkForcedAgentRotation.set(managed, { previousAgentId: runtime.sdkAgentId });
-      if (runtime.sdkAgentId) managed.cursorSdkPendingRotationPreviousAgentId = runtime.sdkAgentId;
-    }
-    // Cursor steers live on the runtime object (only a load reads the saved
-    // queue back), so the rebuilt runtime starts empty. Lift them off before
-    // teardown and hand them back, so a message the user typed during the
-    // outage is re-queued on the fresh runtime rather than dropped with its
-    // chip stuck on "queued".
-    const carriedSteers = runtime.pendingSteers.splice(0);
-    teardownRuntime(managed, "pool_compaction", {
-      cursorPermissionWaiterReason:
-        "Cursor tool approval was cancelled because the Cursor session was recycled.",
-    });
-    return carriedSteers;
-  };
-
-  /**
-   * Push text into the live local Cursor run through `Run.steer()`.
-   *
-   * Never throws. Only `complete_delivered` transfers ownership to the turn;
-   * every other result — the turn refused it, the run has no steer channel, or
-   * the worker call failed — leaves the caller responsible for sending it
-   * another way. A thrown error here would lose a message the user already
-   * typed, which is a worse failure than a late delivery.
-   *
-   * Deliberately NOT bounded by a timeout, which is the opposite of what the
-   * usual "never await the pool unbounded" rule would suggest. Verified against
-   * the 1.0.31 bundle: `Run.steer()` submits the injection to the agent BEFORE
-   * it waits for the ack, and when the server answers `queued` the SDK maps
-   * that to `confirm_steering`, CLEARS its own 15s ack timer, and waits for the
-   * turn to actually consume or drop the message. On a long turn that wait is
-   * long — and correct, because the message really is sitting in that turn.
-   *
-   * So a timeout here cannot be made safe at any value. Firing while the
-   * injection is accepted makes the caller queue a second copy that the turn
-   * then also delivers: the user's message goes twice. Firing when it was never
-   * accepted gains nothing the SDK's own 15s timer does not already give.
-   *
-   * The await is bounded in practice by the turn itself: the SDK wraps each run
-   * in a `finally` that resolves every outstanding injection waiter with
-   * `revert_to_followup`, so a `confirm_steering` that never delivers still
-   * settles when the turn ends. A dead worker settles it too — the pool's
-   * `child.on("exit")` rejects every pending request, which lands in the catch
-   * below. What is left is a run that never ends at all, and that turn is
-   * already hung with or without this call; the user's Stop aborts it and the
-   * SDK's `finally` then drains the waiters.
-   */
-  const cursorSdkSteerText = async (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    text: string,
-  ): Promise<CursorSdkSteerOutcome> => {
-    try {
-      // A Cursor Cloud run is steered by its run id (SDK 1.5.2 `steerRun`).
-      const cloudRunId = cursorSessionRunsInCloud(managed.session) ? runtime.activeCloudRunId : null;
-      const { outcome } = await runtime.sdk.steer(text, cloudRunId);
-      logger.info("agent_chat.cursor_sdk_steer", {
-        sessionId: managed.session.id,
-        turnId: runtime.activeTurnId,
-        outcome,
-      });
-      return outcome;
-    } catch (error) {
-      logger.warn("agent_chat.cursor_sdk_steer_failed", {
-        sessionId: managed.session.id,
-        turnId: runtime.activeTurnId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return "revert_to_followup";
-    }
-  };
-
   /**
    * One line explaining that an inline send became an ordinary message.
    *
@@ -86704,7 +83448,7 @@ export function createAgentChatService(args: {
   const emitInlineSteerFallbackNotice = (
     managed: ManagedChatSession,
     runtime: { activeTurnId: string | null },
-    refusal?: CursorInlineSteerRefusal,
+    refusal?: InlineSteerRefusal,
   ): void => {
     const message = refusal?.kind === "attachments"
       ? `${refusal.imagesOnly ? "Images" : "Attachments"} can't join the running turn, so this message will send as a new message after it ends.`
@@ -86722,7 +83466,7 @@ export function createAgentChatService(args: {
    * path and every restore path emits this one shape, so a failed promotion can
    * never render a different bubble than the delivery it is undoing.
    *
-   * - `accepted`: shown before an inline steer (Cursor, OpenCode, Pi) awaits
+   * - `accepted`: shown before an inline steer (OpenCode, Pi) awaits
    *   its provider, so the message is on screen ("Steering…") while the turn
    *   decides. Cursor's `Run.steer()` stays pending until the turn actually
    *   reads the message, which can be many seconds; showing nothing until then
@@ -86815,105 +83559,6 @@ export function createAgentChatService(args: {
     if (row?.shown !== "accepted") return;
     (managed.cancelledInFlightSteerIds ??= new Set()).add(steer.steerId);
     failAcceptedSteerRow(managed, steer, row.turnId);
-  };
-
-  /**
-   * Show one staged Cursor row in the transcript as queued.
-   *
-   * Used by the staging path and by the drain's restore-on-throw, so the two
-   * cannot describe the same row differently — they already had, with `text`
-   * holding submitted text in one and visible text in the other. Cursor's
-   * convention is the visible text IN `text` (a `displayText` only beside
-   * review comments); one emitter still owns the event shape, so this only
-   * maps the row to it.
-   */
-  const emitQueuedCursorSteerRow = (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    row: QueuedSteer,
-  ): void => {
-    const { displayText, ...rest } = row;
-    emitSteerUserRow(
-      managed,
-      { ...rest, ...visibleRowWithReview(row.text, displayText ?? row.text) },
-      "queued",
-      runtime.activeTurnId ?? undefined,
-    );
-  };
-
-  /**
-   * `delivered`: the run took ownership and the row reads `inline`.
-   * `declined`: refused before the SDK was asked; no row was emitted for it.
-   * `refused`: the SDK was asked and did not take it. The row already reads
-   * `accepted`, so the caller must move it on — stage it (`queued`), send it as
-   * its own turn (`delivered`), or drop it (`failed`).
-   */
-  type CursorInlineSteerResult = "delivered" | "declined" | "refused";
-
-  /**
-   * Try to fold one message into the live Cursor run. `delivered` only when
-   * the run took ownership of it; the caller owns every other outcome.
-   *
-   * Both inline dispatch paths — a fresh send during a turn, and the promotion
-   * of an already staged row — go through here, so the refusal rules and the
-   * transcript row cannot drift apart. `onDelivered` carries the bookkeeping
-   * that differs between them, the same shape `dispatchClaudeSteerMessage` uses.
-   *
-   * Every refusal states its own reason at the guard that applies it.
-   *
-   * After the await, a recycled runtime is a refusal here — not the caller's
-   * problem. Recycle copies `pendingSteers` onto the replacement; claiming
-   * delivery on the dying run would emit `inline` and drop the only surviving
-   * copy. `steer()` then restages onto that replacement; `dispatchSteer` leaves
-   * the copied row staged.
-   *
-   * The row reads `accepted` before the await (see `emitSteerUserRow`).
-   */
-  const tryCursorInlineSteer = async (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-    row: QueuedSteer,
-    onDelivered?: () => void,
-  ): Promise<CursorInlineSteerResult> => {
-    // `Run.steer(text)` is text-only (`activeTurnInlineCarriesAttachments`).
-    if (row.attachments.length || row.contextAttachments.length || row.resolvedAttachments.length) {
-      return "declined";
-    }
-    // Per-message overrides cannot ride a text-only channel either. No caller
-    // pairs them with an inline dispatch today; this keeps the next one from
-    // losing them silently.
-    if (rowHasPerMessageOverrides(row)) {
-      return "declined";
-    }
-    // A Cursor Cloud run is steered by its run id (SDK 1.5.2). Before the run
-    // has reported its id there is nothing to steer yet. An account without
-    // cloud steering refuses at the SDK (`unsupported`), and the caller stages
-    // the message with the usual fallback notice.
-    if (cursorSessionRunsInCloud(managed.session) && !runtime.activeCloudRunId) return "declined";
-    if (managed.closed || managed.runtime !== runtime || !runtime.busy) return "declined";
-
-    emitSteerUserRow(managed, row, "accepted", runtime.activeTurnId ?? undefined);
-    persistChatState(managed);
-    const outcome = await cursorSdkSteerText(managed, runtime, row.text);
-
-    // Recycle during the await copies `pendingSteers` onto a replacement
-    // runtime and kills this one. An ack from the dying run is not ownership
-    // on the session that remains: treat it as a refusal so the caller keeps
-    // (or restages) the only surviving copy. Emitting `inline` here would also
-    // retire the chip for a message the replacement turn never saw.
-    if (outcome !== "complete_delivered" || managed.runtime !== runtime) return "refused";
-
-    // The run took the text, so the caller's bookkeeping runs even if the
-    // session closed meanwhile. Skipping it there would leave a delivered row
-    // on `pendingSteers`, which `persistChatState` carries forward — the
-    // message would be sent again on reopen.
-    onDelivered?.();
-    // Still emitted on an ended session: the row already reads `accepted`, and
-    // leaving it there would show "Steering…" forever on reopen.
-    if (managed.deleted) return "delivered";
-    emitSteerUserRow(managed, row, "inline", runtime.activeTurnId ?? undefined);
-    persistChatState(managed);
-    return "delivered";
   };
 
   /**
@@ -87152,7 +83797,7 @@ export function createAgentChatService(args: {
    * Returns the steerId it drained, or null when it declined — wrong runtime,
    * a live turn, a dispatch already in flight, an empty queue, or a throw.
    *
-   * Cursor and OpenCode drain `pendingSteers` only inside a live turn's tail.
+   * OpenCode drain `pendingSteers` only inside a live turn's tail.
    * So a row that lands on the queue AFTER that boundary has already passed —
    * which is the common shape of a refused inline steer, since the turn
    * refusing the message is often the turn ending — would wait for the user to
@@ -87172,13 +83817,12 @@ export function createAgentChatService(args: {
    */
   const drainQueueHeadIfIdle = async (
     managed: ManagedChatSession,
-    runtime: CursorRuntime | DroidRuntime,
+    runtime: DroidRuntime,
     restoreRow: (row: QueuedSteer) => void,
     logKey: string,
   ): Promise<string | null> => {
     if (managed.closed || managed.runtime !== runtime) return null;
     if (runtime.busy || runtime.activeTurnId) return null;
-    if (runtime.kind === "cursor" && runtime.dispatchingSteerIds.size) return null;
     // `deliverNextQueuedSteer` shifts the head, so the row has to be read first.
     const head = runtime.pendingSteers[0];
     if (!head) return null;
@@ -87224,913 +83868,6 @@ export function createAgentChatService(args: {
     }
   };
 
-  const drainCursorQueueHeadIfIdle = (
-    managed: ManagedChatSession,
-    runtime: CursorRuntime,
-  ): Promise<string | null> => drainQueueHeadIfIdle(
-    managed,
-    runtime,
-    (row) => emitQueuedCursorSteerRow(managed, runtime, row),
-    "agent_chat.cursor_sdk_idle_queue_drain_failed",
-  );
-
-  /**
-   * Last resort for steers lifted off a recycled runtime that will never be
-   * delivered — the re-send was interrupted or could not start. They are
-   * already detached from every runtime, so this only has to clear the chip
-   * and say something true about why.
-   */
-  const cancelCarriedCursorSteers = (
-    managed: ManagedChatSession,
-    turnId: string,
-    steers: QueuedSteer[],
-  ): void => {
-    for (const steer of steers) {
-      if (!claimSteerSettlement(managed, steer.steerId)) continue;
-      settleCancelledSteerRow(managed, steer);
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        steerId: steer.steerId,
-        message: `Queued message cancelled because ${BRAND.NAME} recycled the Cursor session — resend it if still needed.`,
-        turnId,
-      });
-    }
-  };
-
-  type CursorSdkTurnArgs = {
-    /** ADE's `/compact`: run Cursor's summarize, send no prompt, and never recycle the thread. */
-    compactOnly?: boolean;
-    promptText: string;
-    userText?: string;
-    displayText: string;
-    attachments: AgentChatFileRef[];
-    contextAttachments: AgentChatContextAttachment[];
-    resolvedAttachments: ResolvedAgentChatFileRef[];
-    metadata?: AgentChatEventMetadata | null | undefined;
-    laneDirectiveKey?: string | null;
-    turnId?: string;
-    /**
-     * The steer this turn sends as its own turn: a queued message delivered at
-     * the turn boundary (`deliverNextQueuedSteer`), or a refused inline steer
-     * (`sendRefusedSteerAsOwnTurn`). The user message is written on that id as
-     * `delivered`, so the steer's `queued` or `accepted` row settles instead of
-     * leaving a second bubble beside it. Every provider's turn takes it.
-     */
-    steerId?: string;
-    optimisticCursorTurnStart?: boolean;
-    onDispatched?: () => void;
-    onBackendDispatched?: () => void;
-    /**
-     * `resume_turn`: continue this interrupted turn with `agent.resumeTurn()`
-     * instead of sending `promptText`, on the agent `resumeAgentId` only. The
-     * turn's start (no user message, `resumedFromTurnId` on its `started`) is
-     * emitted once Cursor starts the run; until then nothing is shown, so a
-     * refusal settles as `resume_refused` with no trace in the chat.
-     */
-    resumeOfTurnId?: string;
-    resumeAgentId?: string;
-  };
-
-  /**
-   * Returned instead of recursing when an attempt decides the Cursor thread is
-   * unusable. Carries everything the wrapper needs to recycle and re-send, and
-   * — critically — is produced *before* any error/status/done emission, so the
-   * turn is reported exactly once no matter which attempt settles it.
-   */
-  type CursorSdkTurnOutcome =
-    | { kind: "settled" }
-    /** A resume Cursor refused, or that failed before its run started. Nothing was emitted. */
-    | { kind: "resume_refused"; code: string; message: string; interrupted?: boolean }
-    | {
-        kind: "recover";
-        reason: CursorSdkRecycleReason;
-        runtime: CursorRuntime;
-        turn: CursorTurnRef;
-        consumedTurnContext: ConsumedTurnContextPrefix | null;
-        resolveDispatch: (() => void) | null;
-        /**
-         * True when the failed attempt had already emitted visible output —
-         * assistant text, reasoning, a tool call — not merely any stream frame.
-         * Only `stale_token` can reach recovery in that state (a token can
-         * expire an hour into a working turn), and it changes what the re-send
-         * says: pick up where the run was cut off rather than repeat the whole
-         * prompt. Asking a run that produced nothing to "continue" would name a
-         * last completed step that does not exist.
-         */
-        sawVisibleOutput: boolean;
-      };
-
-  /** Identity of one Cursor turn, for the terminal-event emitters. */
-  type CursorTurnRef = { turnId: string; turnModel: string; turnModelId: string | undefined };
-  type CursorChatErrorClassification = ReturnType<typeof classifyCursorSdkChatError>;
-
-  /**
-   * Classifies a failed Cursor turn, overriding the generic classifier for the
-   * silent-run sentinel (whose message is ADE's own copy, not the SDK's).
-   */
-  const classifyCursorTurnFailure = (
-    managed: ManagedChatSession,
-    error: unknown,
-  ): CursorChatErrorClassification => {
-    const modelDisplayName =
-      resolveSessionModelDescriptor(managed.session)?.displayName ?? managed.session.model;
-    return classifyCursorSdkChatError(error, { modelDisplayName });
-  };
-
-  /** The failed terminal triple, shared by the wrapper and the attempt body. */
-  const emitCursorTurnFailed = (
-    managed: ManagedChatSession,
-    turn: CursorTurnRef,
-    classified: CursorChatErrorClassification,
-  ): void => {
-    emitChatEvent(managed, {
-      type: "error",
-      message: classified.message,
-      ...(classified.detail ? { detail: classified.detail } : {}),
-      errorInfo: classified.errorInfo,
-      turnId: turn.turnId,
-    });
-    emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId: turn.turnId });
-    emitChatEvent(managed, {
-      type: "done",
-      turnId: turn.turnId,
-      status: "failed",
-      model: turn.turnModel,
-      ...(turn.turnModelId ? { modelId: turn.turnModelId } : {}),
-    });
-  };
-
-  /** The interrupted terminal pair, shared by the wrapper and the attempt body. */
-  const emitCursorTurnInterrupted = (managed: ManagedChatSession, turn: CursorTurnRef): void => {
-    emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId: turn.turnId });
-    emitChatEvent(managed, {
-      type: "done",
-      turnId: turn.turnId,
-      status: "interrupted",
-      model: turn.turnModel,
-      ...(turn.turnModelId ? { modelId: turn.turnModelId } : {}),
-    });
-  };
-
-  /**
-   * The end of a Cursor run (local or cloud) a same-provider model switch
-   * waited for (`updateSession` defers it while Cursor is busy): the runtime
-   * goes now, and the next send opens one on the new model. A runtime the
-   * chat no longer has releases its own worker, or that worker outlives the
-   * switch; a teardown that did reach it cleared the flag, so this never
-   * releases twice. Called after the run cleared `busy`.
-   */
-  const settleDeferredCursorSwitch = (managed: ManagedChatSession, runtime: CursorRuntime): void => {
-    if (runtime.pendingModelSwitchReset !== true) return;
-    runtime.pendingModelSwitchReset = false;
-    if (managed.runtime === runtime) {
-      if (managed.closed) return;
-      teardownRuntime(managed, "model_switch");
-      refreshReconstructionContext(managed);
-      return;
-    }
-    clearCursorSdkSilenceWatch(runtime);
-    releaseCursorSdkConnection(runtime.poolKey, runtime.poolGeneration);
-  };
-
-  const runCursorSdkTurnOnce = async (
-    managed: ManagedChatSession,
-    args: CursorSdkTurnArgs & {
-      /**
-       * Set on the single automatic re-send after a thread recycle. Caps
-       * recovery at one attempt per user turn — a second failure surfaces to
-       * the user instead of looping.
-       */
-      cursorRecoveryAttempt?: boolean;
-
-    },
-  ): Promise<CursorSdkTurnOutcome> => {
-    const stopsBefore = managed.requestedStops;
-    const runtime = await ensureCursorSdkRuntime(managed);
-    // A Stop while DAEX checked the model of a ready Cursor: the turn below would clear that mark.
-    if (!args.resumeOfTurnId && managed.requestedStops !== stopsBefore) throw new Error(CURSOR_START_STOPPED);
-    const validation = validateSessionReadyForTurn(managed);
-    if (!validation.ready) {
-      throw new Error(validation.reason);
-    }
-
-    const resumeOfTurnId = args.resumeOfTurnId?.trim() || null;
-    // A turn that started while this runtime was being opened came first.
-    if (resumeOfTurnId && (runtime.busy || managed.cursorResumableTurn?.turnId !== resumeOfTurnId)) {
-      return { kind: "resume_refused", code: "resume_superseded", message: "Another Cursor turn started first." };
-    }
-    // A rotation (a recycle, a forced new agent) left the interrupted turn on
-    // an agent this chat no longer runs: there is nothing here to resume.
-    if (resumeOfTurnId && (!runtime.sdkAgentId || runtime.sdkAgentId !== args.resumeAgentId)) {
-      return {
-        kind: "resume_refused",
-        code: "resume_agent_changed",
-        message: "This chat moved to a new Cursor agent since the turn stopped.",
-      };
-    }
-    // Every turn supersedes the interrupted one it would have resumed. A resume
-    // that never starts its run gives it back.
-    const supersededResumableTurn = managed.cursorResumableTurn;
-    if (managed.cursorResumableTurn) delete managed.cursorResumableTurn;
-    /** A resume whose run never started showed nothing: give the turn back and let the caller decide. */
-    const resumeNotStarted = (code: string, message: string): CursorSdkTurnOutcome => {
-      if (runtime.pendingDispatchAck?.turnId === turnId) runtime.pendingDispatchAck = undefined;
-      if (!managed.cursorResumableTurn && supersededResumableTurn) managed.cursorResumableTurn = supersededResumableTurn;
-      return { kind: "resume_refused", code, message, interrupted: runtime.interrupted };
-    };
-
-    const turnId = args.turnId ?? randomUUID();
-    const turnModel = managed.session.model;
-    const turnModelId = managed.session.modelId;
-    // A resume's caller cleared it when it reserved the chat, so a Stop during
-    // the runtime's setup still counts.
-    if (!resumeOfTurnId) runtime.interrupted = false;
-    runtime.busy = true;
-    // Never let a previous turn's swallowed auth failure decide this one.
-    runtime.sdkStaleTokenFailure = null;
-    runtime.activeTurnId = turnId;
-    runtime.sdkPolicy = resolveCursorSdkPolicy(managed.session);
-    setSessionActive(managed);
-
-    const displayText = args.displayText.trim();
-    const userText = args.userText?.trim().length ? args.userText.trim() : displayText;
-    /** A resume's run started, and with it the turn's visible start. */
-    let resumeStarted = false;
-    if (resumeOfTurnId) {
-      // The resume sends no message; its start waits for Cursor's run below.
-    } else if (!args.optimisticCursorTurnStart) {
-      emitPreparedUserMessage(managed, {
-        text: userText,
-        displayText,
-        attachments: args.attachments,
-        contextAttachments: args.contextAttachments,
-        metadata: args.metadata,
-        turnId,
-        ...(args.steerId ? { steerId: args.steerId } : {}),
-        laneDirectiveKey: args.laneDirectiveKey,
-        onDispatched: args.onDispatched,
-      });
-      emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
-      captureTurnBeforeSha(managed);
-      // Callers that pre-render the turn start emit their own activity; a
-      // second one here double-rendered the indicator and, on the recovery
-      // re-send, restarted it mid-turn.
-      emitChatEvent(managed, {
-        type: "activity",
-        ...initialTurnActivity(managed.session),
-        turnId,
-      });
-    } else {
-      restoreUsageLimitHeldSteers(managed);
-    }
-
-    let shouldDeliverQueuedSteer = false;
-    // Kept so a thread recycle can restage each consumed bucket on the rotated
-    // agent instead of flattening replay + continuity into one string.
-    let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
-    /** Set just before the prompt goes to Cursor: a failure before it never reached Cursor. */
-    let promptSent = false;
-    let cursorLaneGuidance: string | null = null;
-    const compactOnly = args.compactOnly === true;
-    /**
-     * How the turn ended, for `resume_turn`. The record exists only once Cursor
-     * started this turn's run (`onRunStarted`, as `worker_exit`); a stop or a
-     * failure that offers a resume keeps it with its reason, anything else
-     * drops it. A compaction never has one: `resumeTurn` refuses a summarize.
-     */
-    const settleResumableTurn = (reason: CursorResumableTurn["reason"] | null): void => {
-      if (runtime.resumableRunTurnId === turnId) runtime.resumableRunTurnId = null;
-      const record = managed.cursorResumableTurn;
-      if (record?.turnId !== turnId) return;
-      const offered = reason !== null && !(reason !== "stopped" && runtime.failureWithoutResumeTurnId === turnId);
-      if (offered) managed.cursorResumableTurn = { ...record, reason, at: nowIso() };
-      else delete managed.cursorResumableTurn;
-    };
-    try {
-      // The model params do not depend on the prompt, so their catalog lookup
-      // runs while the prompt is built below.
-      const modelSelection = startCursorSdkLocalSelection(managed, runtime.modelSdkId);
-      let composed = args.promptText;
-      // Consumes the pending transcript replay and the continuity context in
-      // one shot; the parts are kept so a thread recycle can restage each
-      // bucket rather than losing them with the abandoned prompt.
-      const policy = runtime.sdkPolicy ?? resolveCursorSdkPolicy(managed.session);
-      // A compaction sends no prompt, so all of its framing waits for the next
-      // real turn. Neither does a resume: the framing stays staged for the next
-      // turn that sends one.
-      if (!compactOnly && !resumeOfTurnId) {
-        const pendingTurnContext = consumePendingTurnContextPrefix(managed, false);
-        consumedTurnContext = pendingTurnContext;
-        if (pendingTurnContext?.composed) {
-          composed = `${pendingTurnContext.composed}\n\n${composed}`;
-        }
-        const modeDirective = buildCursorSdkModeDirective(managed, policy);
-        if (modeDirective) {
-          composed = `${modeDirective}\n\n${composed}`;
-        }
-        if (isPersonalSession(managed.session)) {
-          const injected = resolvePersonalPromptFor(
-            managed.session,
-            managed.laneWorktreePath,
-            buildSessionActivityGuidance(managed.session, policy.chatMode === "agent"),
-          );
-          if (injected.length) {
-            composed = `${injected}\n\n${composed}`;
-          }
-        } else {
-          // Cursor's framing and ADE's `## ADE` block, once per Cursor agent
-          // (see laneGuidanceKey). The old "first send for this lane" check
-          // compared against the send's lane key, which is null on every later
-          // turn, so both rode every turn.
-          cursorLaneGuidance = undeliveredLaneGuidance(
-            managed,
-            runtime.sdkAgentId,
-            [
-              await buildCursorSdkInjectedSystemPrompt({
-                runtime: "local",
-                laneWorktreePath: managed.laneWorktreePath,
-              }),
-              buildAdeGuidanceForLane(
-                managed.laneWorktreePath,
-                managed.session,
-                spawnSelfReportOpts(managed.session),
-              ),
-            ].filter((part) => part.trim().length > 0).join("\n\n"),
-          );
-          if (cursorLaneGuidance) {
-            composed = `${cursorLaneGuidance}\n\n${composed}`;
-          }
-        }
-      }
-
-      const { promptText, images } = await buildCursorWorkerPrompt(composed, args.resolvedAttachments);
-
-      const modelParams = await resolveCursorSdkLocalModelParams(managed, runtime.modelSdkId, {
-        announce: true,
-        selection: modelSelection,
-      });
-      persistChatState(managed);
-      logger.info("agent_chat.cursor_prompt_start", {
-        sessionId: managed.session.id,
-        turnId,
-        model: managed.session.model,
-        modelSdkId: runtime.modelSdkId,
-        ...(modelParams?.length ? { modelParams: cursorModelParamsForLog(modelParams) } : {}),
-        mode: resolveCursorDisplayModeId(managed.session, policy),
-        approvalPolicy: approvalPolicyLabel(policy.approvalPolicy),
-        fullAuto: policy.fullAuto,
-        transport: "sdk",
-        imageCount: images.length,
-      });
-
-      if (args.onDispatched) {
-        args.onDispatched();
-        args.onDispatched = undefined;
-      }
-      if (resumeOfTurnId) {
-        // Cursor's `run_started` (the bridge resolves this ack) is the resume
-        // taking: only now does the turn show, ahead of the run's first event.
-        const notify = args.onBackendDispatched;
-        args.onBackendDispatched = undefined;
-        runtime.pendingDispatchAck = {
-          turnId,
-          resolve: () => {
-            resumeStarted = true;
-            emitChatEvent(managed, { type: "status", turnStatus: "started", turnId, resumedFromTurnId: resumeOfTurnId });
-            emitChatEvent(managed, { type: "activity", ...initialTurnActivity(managed.session), turnId });
-            notify?.();
-          },
-        };
-      } else if (args.onBackendDispatched) {
-        runtime.pendingDispatchAck = { turnId, resolve: args.onBackendDispatched };
-        args.onBackendDispatched = undefined;
-      }
-
-      // At most one automatic recovery per user turn — attempt 2 runs with this
-      // flag set, so a second failure surfaces to the user.
-      const canRecoverCursorThread = (reason: CursorSdkRecycleReason): boolean =>
-        args.cursorRecoveryAttempt !== true
-        // A resume has no prompt to re-send; its failure leaves it resumable.
-        && !resumeOfTurnId
-        // The other recoveries rotate to a new agent, which has nothing to compact.
-        && (!compactOnly || reason === "stale_token")
-        && !managed.closed
-        && !runtime.interrupted
-        && managed.runtime === runtime;
-      const cursorRecoverySentinel = (
-        reason: CursorSdkRecycleReason,
-        sawVisibleOutput = false,
-      ): CursorSdkTurnOutcome => {
-        const pendingAck = runtime.pendingDispatchAck?.turnId === turnId ? runtime.pendingDispatchAck : null;
-        if (pendingAck) runtime.pendingDispatchAck = undefined;
-        return {
-          kind: "recover",
-          reason,
-          sawVisibleOutput,
-          runtime,
-          turn: { turnId, turnModel, turnModelId },
-          consumedTurnContext,
-          resolveDispatch: pendingAck?.resolve ?? null,
-        };
-      };
-
-      // Stopped while the prompt was being prepared: the worker had no send to
-      // cancel, so nothing goes to Cursor. Checked before the one-shot expiry
-      // flag is consumed, which then waits for a send that reaches Cursor.
-      if (runtime.interrupted) {
-        if (resumeOfTurnId) return resumeNotStarted("resume_failed", "Stopped before Cursor picked the turn up.");
-        throw cursorSendNotSubmittedError();
-      }
-      // Consume the one-shot expiry flag before dispatch so it cannot survive a
-      // failed send into the turn after it. The durable copy is cleared with it.
-      // A compaction cannot expire a run, so it leaves the flag for the next send.
-      const forceExpireActiveRun = !compactOnly
-        && !resumeOfTurnId
-        && (args.cursorRecoveryAttempt === true || managed.cursorSdkForceExpireNextSend === true);
-      const consumedForceExpireFlag = forceExpireActiveRun && managed.cursorSdkForceExpireNextSend === true;
-      if (consumedForceExpireFlag) {
-        managed.cursorSdkForceExpireNextSend = false;
-        persistChatState(managed);
-      }
-
-      const silenceWatch = armCursorSdkSilenceWatch(runtime, turnId);
-      promptSent = true;
-      if (!compactOnly) runtime.resumableRunTurnId = turnId;
-      const sendPromise = runtime.sdk.sendPrompt({
-        promptText,
-        ...(images.length ? { images } : {}),
-        modelSdkId: runtime.modelSdkId,
-        ...(modelParams?.length ? { modelParams } : {}),
-        // Set only when ADE deliberately abandoned the previous run (recovery
-        // re-send, or a send after settlement dismissal). A normal send must
-        // never do this — it would discard a turn still genuinely working.
-        ...(forceExpireActiveRun ? { forceExpireActiveRun: true } : {}),
-        ...(compactOnly ? { summarize: true } : {}),
-        ...(resumeOfTurnId ? { resumeTurn: true } : {}),
-        // The recovery re-send is a distinct message to Cursor: a mid-turn
-        // stale-token "continue" lands on the *same* resumed agent, where
-        // reusing the first attempt's key could be deduped away into a silent
-        // no-op. A verbatim re-send never reaches that thread: before any
-        // output the recovery rotates to a new agent (the wrapper), because
-        // the first run may already have recorded the prompt there and
-        // `forceExpireActiveRun` does not take it back out.
-        idempotencyKey: args.cursorRecoveryAttempt === true
-          ? `${cursorLocalIdempotencyKey(managed, turnId)}:recovery`
-          : cursorLocalIdempotencyKey(managed, turnId),
-        mode: cursorSdkModeForPolicy(policy),
-        ...(managed.cursorSdkBlockedInlineMcpServers?.length
-          ? { skipInlineMcpServers: [...managed.cursorSdkBlockedInlineMcpServers] }
-          : {}),
-      });
-      let result: unknown;
-      try {
-        result = await sendPromise;
-      } catch (error) {
-        clearCursorSdkSilenceWatch(runtime, turnId);
-        // Unlike the transport branch, a stale token recovers even after the
-        // run streamed output: the token ages out roughly an hour in, so the
-        // common shape is a turn cut off mid-work. Checked before `transport`
-        // because the two signatures are disjoint by construction (this text
-        // classifies as `auth`, never `network`) and this one is the narrower.
-        const staleToken = isCursorSdkStaleTokenError(error);
-        const transport = !staleToken && !silenceWatch.seen && isCursorSdkTransportError(error);
-        const recoveryReason: CursorSdkRecycleReason | null = staleToken
-          ? "stale_token"
-          : transport ? "transport_error" : null;
-        if (recoveryReason && canRecoverCursorThread(recoveryReason)) {
-          return cursorRecoverySentinel(recoveryReason, silenceWatch.sawVisibleOutput);
-        }
-        throw error;
-      }
-      clearCursorSdkSilenceWatch(runtime, turnId);
-      // Stopped before Cursor started the resumed run: the worker started nothing.
-      if (resumeOfTurnId && !resumeStarted) {
-        return resumeNotStarted("resume_failed", "The resume ended before Cursor started it.");
-      }
-      // The worker took a Stop before it submitted anything: nothing reached
-      // Cursor, so the expiry this send consumed is still owed.
-      if (readCursorSdkNotSubmitted(result)) {
-        promptSent = false;
-        if (consumedForceExpireFlag) managed.cursorSdkForceExpireNextSend = true;
-        throw cursorSendNotSubmittedError();
-      }
-      // An expired token usually arrives as the run's own terminal error rather
-      // than a thrown send: the bridge swallowed the raw card and parked the
-      // detail here, and the settled result echoes it. Either way the worker is
-      // now permanently unauthenticated, so the turn cannot continue on it.
-      const staleTokenFailure = takeCursorSdkStaleTokenFailure(runtime, turnId);
-      if (staleTokenFailure || isCursorSdkStaleTokenResult(result)) {
-        if (canRecoverCursorThread("stale_token")) return cursorRecoverySentinel("stale_token", silenceWatch.sawVisibleOutput);
-        // Recovery already spent (or the session went away): surface it once,
-        // in plain English, through the shared failure classifier.
-        throw cursorSdkStaleTokenError(staleTokenFailure ?? {
-          turnId,
-          message: readErrorMessage(asRecord(result)?.error)
-            || CURSOR_SDK_STALE_ACCESS_TOKEN_TEXT,
-        });
-      }
-      if (!silenceWatch.seen && isCursorSdkTransportErrorResult(result) && canRecoverCursorThread("transport_error")) {
-        // The run failed on the wire before emitting anything: recycling and
-        // re-sending cannot duplicate visible output.
-        return cursorRecoverySentinel("transport_error");
-      }
-      if (runtime.pendingDispatchAck?.turnId === turnId) {
-        const pendingDispatchAck = runtime.pendingDispatchAck;
-        runtime.pendingDispatchAck = undefined;
-        pendingDispatchAck.resolve();
-      }
-      // A teardown (a move to another provider) ended this turn and gave the
-      // chat away: the run's result settles nothing.
-      if (managed.runtime !== runtime) return { kind: "settled" };
-
-      persistDeliveredLaneDirectiveKey(managed, args.laneDirectiveKey);
-      // Here, not when the send resolves: a stale-token or transport recovery
-      // above re-sends this same prompt, framing included.
-      if (cursorLaneGuidance) markLaneGuidanceDelivered(managed, runtime.sdkAgentId, cursorLaneGuidance);
-      void emitTurnDiffSummaryIfChanged(managed, turnId);
-
-      const resultRecord = asRecord(result);
-      const resultStatus = typeof resultRecord?.status === "string" ? resultRecord.status : "";
-      adoptRuntimeSessionTitle(managed, resultRecord, "cursor_sdk_run_result");
-      const compactSkipped = compactOnly ? readCursorSdkCompactSkipped(result) : null;
-      if (compactSkipped) {
-        emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: CURSOR_COMPACT_SKIPPED_NOTICE[compactSkipped], turnId });
-      } else if (compactOnly) {
-        // The summarize call's own usage measures the chat before it shrank.
-        delete runtime.eventMapperState.lastContextTokens;
-      }
-      let doneEvent = mapCursorSdkRunResultToDoneEvent(result, {
-        turnId,
-        model: turnModel,
-        ...(turnModelId ? { modelId: turnModelId } : {}),
-      });
-      if (runtime.eventMapperState.lastContextTokens != null) {
-        doneEvent = { ...doneEvent, usage: { ...doneEvent.usage, contextTokens: runtime.eventMapperState.lastContextTokens, contextWindow: runtime.eventMapperState.contextWindow } };
-      }
-      // A skipped compaction ran nothing, so the last run's usage is not its own.
-      const localAgentId = compactSkipped ? null : runtime.sdkAgentId;
-      if (localAgentId) {
-        doneEvent = await fetchAndApplyCursorUsage({
-          managed,
-          agentId: localAgentId,
-          turnId,
-          runtime: "local",
-          done: doneEvent,
-        });
-        // The usage read can take seconds; a teardown in that time ended
-        // this turn and gave the chat away.
-        if (managed.runtime !== runtime) return { kind: "settled" };
-      }
-      // The record settles after the turn's terminal events, so a Resume
-      // offer (`turn_resumable`, announced on the next save) lands after them.
-      if (runtime.interrupted || resultStatus === "cancelled") {
-        markSessionIdleWithFreshCache(managed);
-        cancelQueuedSteers(managed, runtime, "interrupted");
-        // A Stop that kept the queue runs it next (`keepQueueThroughStop`).
-        if (takeQueueKeptByStop(runtime)) shouldDeliverQueuedSteer = true;
-        emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
-        emitChatEvent(managed, { ...doneEvent, status: "interrupted" });
-        settleResumableTurn("stopped");
-      } else if (resultStatus === "error" || doneEvent.status === "failed") {
-        // The run's own error, beside the one its stream reported (onEvent),
-        // classified the way a thrown failure is.
-        const resultError = readErrorMessage(resultRecord?.error);
-        if (resultError && !cursorFailureOffersResume(classifyCursorTurnFailure(managed, new Error(resultError)))) {
-          runtime.failureWithoutResumeTurnId = turnId;
-        }
-        markSessionIdleWithFreshCache(managed);
-        // A failed compaction says nothing about the messages queued behind it,
-        // so they still go, with the full chat.
-        if (compactOnly) shouldDeliverQueuedSteer = runtime.pendingSteers.length > 0;
-        else cancelQueuedSteers(managed, runtime, "failed");
-        emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
-        emitChatEvent(managed, doneEvent);
-        settleResumableTurn("failed");
-      } else {
-        settleResumableTurn(null);
-        markSessionIdleWithFreshCache(managed);
-        emitChatEvent(managed, { type: "status", turnStatus: "completed", turnId });
-        emitChatEvent(managed, doneEvent);
-        shouldDeliverQueuedSteer = runtime.pendingSteers.length > 0;
-      }
-
-      persistChatState(managed);
-    } catch (error) {
-      // A resume that never started a run showed nothing: the caller falls back.
-      if (resumeOfTurnId && !resumeStarted) {
-        return resumeNotStarted(cursorSdkResumeRefusalCode(error) ?? "resume_failed", readErrorMessage(error));
-      }
-      // `args.onBackendDispatched` is cleared the moment the ack is registered,
-      // so the second disjunct covers exactly the pre-registration window — a
-      // throw from prompt composition or the send call itself.
-      const failedBeforeDispatch =
-        runtime.pendingDispatchAck?.turnId === turnId || args.onBackendDispatched != null;
-      if (failedBeforeDispatch) runtime.pendingDispatchAck = undefined;
-      // A turn that never reached Cursor (it failed before the send, or Cursor
-      // never acked it) gives back what it took from the staged context (the
-      // replay of a switch, the continuity sections), so the next send
-      // carries them again.
-      if ((failedBeforeDispatch || !promptSent) && consumedTurnContext) {
-        restoreConsumedTurnContext(managed, consumedTurnContext);
-      }
-      // A teardown (a move to another provider) already ended this turn and
-      // gave the chat away: nothing here may settle the chat's new turn.
-      const ownsChat = managed.runtime === runtime;
-      if (ownsChat) markSessionIdleWithFreshCache(managed);
-      settleOpenCards(managed, {
-        reason: "turn_failed",
-        runtime,
-        providerReason: "Cursor tool approval was cancelled because the turn failed.",
-      });
-      if (ownsChat) {
-        const classified = runtime.interrupted ? null : classifyCursorTurnFailure(managed, error);
-        if (classified && !cursorFailureOffersResume(classified)) runtime.failureWithoutResumeTurnId = turnId;
-        const resumableReason = runtime.interrupted
-          ? "stopped" as const
-          : isCursorSdkWorkerExitText(readErrorMessage(error)) ? "worker_exit" as const : "failed" as const;
-        // Also when a Stop is what ended the worker.
-        if (resumableReason === "worker_exit" || !isCursorSdkPooledAlive(runtime.sdk)) {
-          closeRowsOfEndedProcess(managed, runtime, { cause: "runtime_exit", atRest: false });
-        }
-        if (classified) holdQueueIfUsageLimitFailure(managed, classified);
-        cancelQueuedSteers(managed, runtime, runtime.interrupted ? "interrupted" : "failed");
-        // A Stop that kept the queue runs it next (`keepQueueThroughStop`).
-        if (takeQueueKeptByStop(runtime) && runtime.interrupted) shouldDeliverQueuedSteer = true;
-        void emitTurnDiffSummaryIfChanged(managed, turnId);
-
-        if (!classified) {
-          emitCursorTurnInterrupted(managed, { turnId, turnModel, turnModelId });
-        } else {
-          emitCursorTurnFailed(managed, { turnId, turnModel, turnModelId }, classified);
-        }
-        // After the terminal events: the Resume offer follows them.
-        settleResumableTurn(resumableReason);
-        persistChatState(managed);
-      }
-      // The terminal set for this turn has now been emitted; the tag stops the
-      // dispatch-failure path from reporting the same turn a second time.
-      if (failedBeforeDispatch) {
-        markCursorTurnReported(error);
-        // A Stop that kept the queue still runs it; this runs after `finally`
-        // frees the runtime.
-        if (shouldDeliverQueuedSteer && !managed.closed) {
-          void Promise.resolve().then(() => deliverNextQueuedSteer(managed, runtime)).catch((deliverError: unknown) => {
-            logger.warn("agent_chat.cursor_sdk_deliver_queued_steer_failed", {
-              sessionId: managed.session.id,
-              error: deliverError instanceof Error ? deliverError.message : String(deliverError),
-            });
-          });
-        }
-        throw error;
-      }
-    } finally {
-      clearCursorSdkSilenceWatch(runtime, turnId);
-      runtime.busy = false;
-      runtime.activeTurnId = null;
-      if (managed.runtime === runtime && managed.session.status === "active") {
-        setSessionIdle(managed);
-      }
-      settleDeferredCursorSwitch(managed, runtime);
-    }
-
-    if (!managed.closed && shouldDeliverQueuedSteer) {
-      try {
-        await deliverNextQueuedSteer(managed, runtime);
-      } catch (error) {
-        logger.warn("agent_chat.cursor_sdk_deliver_queued_steer_failed", {
-          sessionId: managed.session.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-    return { kind: "settled" };
-  };
-
-  /**
-   * True when the user asked to stop while ADE was recycling a wedged Cursor
-   * thread. The old runtime object is not enough: `interrupt()` writes to
-   * whatever `managed.runtime` currently is, and during the recycle window that
-   * is either the (already detached) previous runtime or nothing at all — in
-   * which case the interrupt lands on the session-scoped setup marker instead.
-   */
-  const cursorRecycleInterrupted = (
-    managed: ManagedChatSession,
-    previousRuntime: CursorRuntime,
-  ): boolean =>
-    managed.closed
-    || previousRuntime.interrupted
-    || cursorRuntimeSetupInterruptRequested.get(managed) === true;
-
-  /**
-   * One user turn, with at most one automatic recovery attempt.
-   *
-   * Attempt 1 runs to completion — including its `finally` — before any
-   * recovery work starts, and it yields a sentinel rather than emitting
-   * anything when it wants to be retried. That ordering is what guarantees a
-   * single set of error/status/done events per turn: the previous shape
-   * recursed from inside attempt 1's `try`, so a failing re-send emitted a
-   * terminal set, then attempt 1's own `catch` emitted a second set for the
-   * same turnId and swallowed the rethrow — leaving `awaitBackendDispatch`
-   * callers (cross-machine handoff, steer replay) waiting forever.
-   */
-  const runCursorSdkTurnWithRecovery = async (
-    managed: ManagedChatSession,
-    args: CursorSdkTurnArgs,
-  ): Promise<void> => {
-    const first = await runCursorSdkTurnOnce(managed, args);
-    if (first.kind !== "recover") return;
-
-    const { runtime, turn } = first;
-    const { turnId } = turn;
-    // `resumedMidTurn`: the token died after real output. The prompt was
-    // delivered and partly executed, so attempt 2 asks Cursor to continue on
-    // the same agent (resumed in a fresh worker) rather than replaying it.
-    //
-    // Before any output the prompt is re-sent verbatim, and the first run may
-    // already have recorded it in the thread: resuming that thread would leave
-    // it there twice. So that re-send goes to a new agent, re-seeded the way a
-    // transport recycle is. A compaction re-sends no prompt and keeps its
-    // agent (a new one would have nothing to compact).
-    const staleToken = first.reason === "stale_token";
-    const resumedMidTurn = staleToken && first.sawVisibleOutput;
-    const preserveAgentId = staleToken && (resumedMidTurn || args.compactOnly === true);
-    logger.warn("agent_chat.cursor_sdk_thread_recycling", {
-      sessionId: managed.session.id,
-      turnId,
-      reason: first.reason,
-      previousAgentId: runtime.sdkAgentId,
-      preservedAgentId: preserveAgentId,
-      resumedMidTurn,
-    });
-    // Restage each consumed bucket on the rotated agent. Flattening both into
-    // pendingReconstructionContext would wrap the verbatim replay in a
-    // continuity header and double-wrap the continuity half on the next consume.
-    //
-    // Skipped for a mid-turn token refresh: the thread is resumed intact and the
-    // model already received this context, so restaging would replay it twice.
-    if (first.consumedTurnContext && !resumedMidTurn) restoreConsumedTurnContext(managed, first.consumedTurnContext);
-
-    const carriedSteers = await recycleCursorSdkAgentThread(managed, runtime, first.reason, {
-      preserveAgentId,
-    });
-
-    // Re-checked after the recycle, not before it: cancelling the wedged run
-    // and tearing the worker down is exactly when a user is most likely to hit
-    // Stop, and a re-send then would resurrect a turn they abandoned.
-    if (cursorRecycleInterrupted(managed, runtime)) {
-      cursorRuntimeSetupInterruptRequested.delete(managed);
-      markSessionIdleWithFreshCache(managed);
-      cancelCarriedCursorSteers(managed, turnId, carriedSteers);
-      emitCursorTurnInterrupted(managed, turn);
-      persistChatState(managed);
-      // The prompt did reach the backend on attempt 1, so callers waiting on
-      // dispatch are released rather than left hanging.
-      first.resolveDispatch?.();
-      return;
-    }
-
-    // Emitted only once the re-send is actually going to happen — announcing it
-    // before the interrupt re-check promised a resend that never came.
-    //
-    // A token refresh caught before any output is invisible by design: nothing
-    // reached the user, so there is nothing to explain. Only the mid-turn case
-    // says anything, because the reply visibly stopped and then continues.
-    if (staleToken) {
-      logger.info("agent_chat.cursor_sdk_stale_token_recovered", {
-        sessionId: managed.session.id,
-        turnId,
-        agentId: runtime.sdkAgentId,
-        resumedMidTurn,
-      });
-      if (resumedMidTurn) {
-        emitLiveOnlyChatEvent(managed, {
-          type: "activity",
-          activity: "working",
-          providerRetry: true,
-          detail: formatProviderRetryActivityDetail({
-            provider: "cursor",
-            cause: "transport",
-            phase: "reconnecting",
-          }),
-          turnId,
-        });
-      }
-    } else {
-      emitLiveOnlyChatEvent(managed, {
-        type: "activity",
-        activity: "working",
-        providerRetry: true,
-        detail: formatProviderRetryActivityDetail({
-          provider: "cursor",
-          cause: "transport",
-          phase: "reconnecting",
-        }),
-        turnId,
-      });
-    }
-
-    const { onDispatched: _dispatchedOnAttemptOne, onBackendDispatched: _ackOnAttemptOne, ...retryArgs } = args;
-    let requeuedOn: CursorRuntime | null = null;
-    try {
-      if (carriedSteers.length) {
-        // Re-queue before attempt 2 runs, so its own tail sees a non-empty
-        // queue and delivers them exactly the way an uninterrupted turn would.
-        const rebuilt = await ensureCursorSdkRuntime(managed);
-        rebuilt.pendingSteers.push(...carriedSteers);
-        requeuedOn = rebuilt;
-      }
-      await runCursorSdkTurnOnce(managed, {
-        ...retryArgs,
-        // Mid-turn token refresh: the resumed thread already holds the prompt
-        // and everything the model did with it, so re-sending it verbatim would
-        // make Cursor start the same work twice. Attachments rode along with
-        // the original message and are dropped for the same reason.
-        ...(resumedMidTurn
-          ? {
-              promptText: CURSOR_SDK_STALE_TOKEN_CONTINUATION,
-              displayText: CURSOR_SDK_STALE_TOKEN_CONTINUATION,
-              userText: CURSOR_SDK_STALE_TOKEN_CONTINUATION,
-              attachments: [],
-              contextAttachments: [],
-              resolvedAttachments: [],
-            }
-          : {}),
-        turnId,
-        // The user bubble, turn-started status, activity and before-SHA all
-        // landed on attempt 1; the re-send must not duplicate them.
-        optimisticCursorTurnStart: true,
-        cursorRecoveryAttempt: true,
-        ...(first.resolveDispatch ? { onBackendDispatched: first.resolveDispatch } : {}),
-      });
-    } catch (error) {
-      // Attempt 2 can fail before its own try block — `ensureCursorSdkRuntime`
-      // forks a brand-new worker here, so a fork/auth failure lands exactly
-      // now. Callers differ in what they do with the rejection (only the
-      // prepared-send path reports it; steer delivery and control followups
-      // just log), so the terminal set is guaranteed here instead.
-      if (!isCursorTurnAlreadyReported(error)) {
-        markSessionIdleWithFreshCache(managed);
-        if (readErrorMessage(error) === CURSOR_START_STOPPED) emitCursorTurnInterrupted(managed, turn);
-        else emitCursorTurnFailed(managed, turn, classifyCursorTurnFailure(managed, error));
-        persistChatState(managed);
-        markCursorTurnReported(error);
-      }
-      // Deliberately not resolved here: the only caller that plumbs a dispatch
-      // acknowledgement (the prepared-send path) rejects it from this rethrow,
-      // and resolving first would latch it as success. Steer delivery and
-      // control followups pass no acknowledgement at all, so the terminal set
-      // above is the whole contract for them.
-      throw error;
-    } finally {
-      // Settle the carried steers unless they are still sitting on the
-      // session's live runtime, where the attempt's own paths own them (deliver
-      // on success, cancel on failure). A recycle or a failed re-acquire
-      // detaches that runtime, which is exactly when nothing else can reach
-      // them. In `finally` rather than `catch` because an attempt that reports
-      // its own failure resolves instead of rethrowing whenever the caller
-      // plumbed no backend acknowledgement.
-      //
-      // The identity check also fires on benign runtime swaps — a deferred
-      // model-switch teardown, a nested turn recycling — where these steers
-      // were already delivered or already settled. Per-steerId idempotency
-      // makes that a no-op rather than a contradictory second notice.
-      if (carriedSteers.length && (!requeuedOn || managed.runtime !== requeuedOn)) {
-        cancelCarriedCursorSteers(managed, turnId, carriedSteers);
-      }
-    }
-  };
-
-  const runCursorSdkTurn = async (
-    managed: ManagedChatSession,
-    args: CursorSdkTurnArgs,
-  ): Promise<void> => {
-    try {
-      await runCursorSdkTurnWithRecovery(managed, args);
-    } catch (error) {
-      // Stopped during the start: the shown turn ends as stopped, with no error card.
-      if (args.turnId && args.optimisticCursorTurnStart && readErrorMessage(error) === CURSOR_START_STOPPED
-        && !isCursorTurnAlreadyReported(error)) {
-        setSessionIdle(managed);
-        emitCursorTurnInterrupted(managed, {
-          turnId: args.turnId,
-          turnModel: managed.session.model,
-          turnModelId: managed.session.modelId,
-        });
-        persistChatState(managed);
-        markCursorTurnReported(error);
-      }
-      throw error;
-    } finally {
-      // A compaction that was skipped or failed early draws no divider, and
-      // Compact first would sit out its whole wait for one.
-      if (args.compactOnly) settleCompactionWaiters(managed.session.id);
-    }
-  };
-
-  const CURSOR_CLOUD_ARTIFACT_MAX_BYTES = 10 * 1024 * 1024;
-  const CURSOR_CLOUD_ARTIFACT_DIR = "cursor-cloud-artifacts";
-
   const detectLaneGitRemoteUrl = async (laneRoot: string): Promise<string | null> => {
     try {
       const result = await runGit(["remote", "get-url", "origin"], {
@@ -88157,1531 +83894,6 @@ export function createAgentChatService(args: {
     return segments.join("/");
   };
 
-  const cloudArtifactsDirFor = (managed: ManagedChatSession, agentId: string, runId: string): string =>
-    path.join(
-      resolveLaneAdeDir(managed.laneWorktreePath),
-      "cache",
-      CURSOR_CLOUD_ARTIFACT_DIR,
-      agentId,
-      runId,
-    );
-
-  const materializeCloudArtifacts = async (
-    managed: ManagedChatSession,
-    args: { agentId: string; runId: string; turnId: string; apiKey: string },
-  ): Promise<void> => {
-    let artifacts: CursorSdkCloudArtifactDescriptor[];
-    try {
-      artifacts = await runCursorSdkCloudRequest<CursorSdkCloudArtifactDescriptor[]>({
-        projectRoot,
-        workspacePath: managed.laneWorktreePath,
-        apiKey: args.apiKey,
-        type: "cloud.artifacts.list",
-        payload: { agentId: args.agentId },
-        logger,
-      });
-    } catch (error) {
-      logger.warn("agent_chat.cursor_cloud_artifacts_list_failed", {
-        sessionId: managed.session.id,
-        agentId: args.agentId,
-        runId: args.runId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return;
-    }
-    if (!Array.isArray(artifacts) || !artifacts.length) return;
-
-    const destDir = cloudArtifactsDirFor(managed, args.agentId, args.runId);
-    // Keep one navigable card per run while retaining the legacy per-file chips.
-    const proofCardId = `cloud-artifacts:${args.runId}`;
-    const pulledRows: AdeCardRow[] = [];
-    const emitProofCard = async (state: "live" | "terminal"): Promise<void> => {
-      if (!pulledRows.length) return;
-      const first = pulledRows[0]!;
-      try {
-        await emitAdeCard({
-          sessionId: managed.session.id,
-          card: {
-            cardId: proofCardId,
-            variant: "proof_artifact",
-            state,
-            title: state === "live" ? "Pulling cloud artifacts" : "Cloud artifacts pulled",
-            subtitle: args.runId,
-            metrics: [
-              { label: pulledRows.length === 1 ? "file" : "files", value: String(pulledRows.length), tone: "accent" },
-            ],
-            rows: pulledRows.slice(-5),
-            navTarget: first.detail
-              ? { kind: "file", path: first.detail, laneId: managed.session.laneId ?? null }
-              : null,
-            fallbackText: `${pulledRows.length} cloud artifact${pulledRows.length === 1 ? "" : "s"} pulled into the lane`,
-            turnId: args.turnId,
-          },
-        });
-      } catch (error) {
-        logger.warn("agent_chat.ade_card_emit_failed", {
-          sessionId: managed.session.id,
-          cardId: proofCardId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    };
-
-    for (const descriptor of artifacts) {
-      if (typeof descriptor?.sizeBytes === "number" && descriptor.sizeBytes > CURSOR_CLOUD_ARTIFACT_MAX_BYTES) {
-        logger.info("agent_chat.cursor_cloud_artifact_skipped_large", {
-          sessionId: managed.session.id,
-          path: descriptor.path,
-          sizeBytes: descriptor.sizeBytes,
-        });
-        continue;
-      }
-      const safeRel = sanitizeArtifactRelativePath(descriptor?.path ?? "");
-      if (!safeRel) {
-        logger.warn("agent_chat.cursor_cloud_artifact_unsafe_path", {
-          sessionId: managed.session.id,
-          path: descriptor?.path,
-        });
-        continue;
-      }
-      const destPath = path.join(destDir, safeRel);
-      try {
-        const download = await runCursorSdkCloudRequest<CursorSdkCloudArtifactDownloadResult>({
-          projectRoot,
-          workspacePath: managed.laneWorktreePath,
-          apiKey: args.apiKey,
-          type: "cloud.artifacts.download",
-          payload: { agentId: args.agentId, path: descriptor.path },
-          logger,
-        });
-        const buffer = Buffer.from(download.contents, "base64");
-        if (buffer.byteLength > CURSOR_CLOUD_ARTIFACT_MAX_BYTES) {
-          logger.info("agent_chat.cursor_cloud_artifact_skipped_large_after_download", {
-            sessionId: managed.session.id,
-            path: descriptor.path,
-            sizeBytes: buffer.byteLength,
-          });
-          continue;
-        }
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        fs.writeFileSync(destPath, buffer);
-        const lanePath = path.relative(managed.laneWorktreePath, destPath);
-        emitChatEvent(managed, {
-          type: "cloud_artifact",
-          turnId: args.turnId,
-          itemId: `cursor-cloud-artifact-${args.runId}-${safeRel}`,
-          agentId: args.agentId,
-          runId: args.runId,
-          path: descriptor.path,
-          lanePath,
-          ...(download.mimeType ? { mimeType: download.mimeType } : {}),
-          sizeBytes: buffer.byteLength,
-        });
-        pulledRows.push({
-          icon: "file",
-          text: safeRel.split(/[\\/]/).pop() || safeRel,
-          detail: lanePath,
-          tone: "neutral",
-        });
-        await emitProofCard("live");
-      } catch (error) {
-        logger.warn("agent_chat.cursor_cloud_artifact_download_failed", {
-          sessionId: managed.session.id,
-          agentId: args.agentId,
-          runId: args.runId,
-          path: descriptor?.path,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-    await emitProofCard("terminal");
-  };
-
-  const CURSOR_GET_USAGE_TIMEOUT_MS = 12_000;
-
-  const fetchAndApplyCursorUsage = async (args: {
-    managed: ManagedChatSession;
-    agentId: string;
-    runId?: string | null;
-    turnId: string;
-    runtime: "local" | "cloud";
-    done: Extract<AgentChatEvent, { type: "done" }>;
-  }): Promise<Extract<AgentChatEvent, { type: "done" }>> => {
-    const apiKey = getCursorSdkApiKey();
-    if (!apiKey) return args.done;
-    try {
-      const raw = await Promise.race([
-        runCursorSdkCloudRequest({
-          projectRoot,
-          workspacePath: args.managed.laneWorktreePath || projectRoot,
-          apiKey,
-          type: "agent.getUsage",
-          payload: {
-            agentId: args.agentId,
-            ...(args.runtime === "cloud" && args.runId?.trim() ? { runId: args.runId.trim() } : {}),
-          },
-          logger,
-        }),
-        new Promise<never>((_, reject) => {
-          setTimeout(() => reject(new Error("Cursor getUsage timed out.")), CURSOR_GET_USAGE_TIMEOUT_MS);
-        }),
-      ]);
-      const snapshot = selectCursorAgentTurnUsage(raw, {
-        agentId: args.agentId,
-        runId: args.runtime === "cloud" ? args.runId : null,
-      });
-      const tokensEvent = mapCursorAgentUsageToTokensEvent(snapshot, {
-        turnId: args.turnId,
-        runtime: args.runtime,
-        ...(snapshot.runId || args.runId ? { itemId: snapshot.runId ?? args.runId ?? undefined } : {}),
-      });
-      if (tokensEvent) emitChatEvent(args.managed, tokensEvent);
-      if (db) {
-        const billed = mapCursorAgentUsageToTokenEntry(snapshot, { projectPath: projectRoot });
-        if (billed) recordCursorBilledUsage(db, billed);
-      }
-      const usage = {
-        ...(snapshot.inputTokens != null ? { inputTokens: snapshot.inputTokens } : {}),
-        ...(snapshot.outputTokens != null ? { outputTokens: snapshot.outputTokens } : {}),
-        ...(snapshot.cacheReadTokens != null ? { cacheReadTokens: snapshot.cacheReadTokens } : {}),
-        ...(snapshot.cacheWriteTokens != null ? { cacheCreationTokens: snapshot.cacheWriteTokens } : {}),
-        ...(snapshot.reasoningTokens != null ? { reasoningTokens: snapshot.reasoningTokens } : {}),
-      };
-      if (Object.keys(usage).length === 0) return args.done;
-      return { ...args.done, usage: { ...args.done.usage, ...usage } };
-    } catch (error) {
-      logger.warn("agent_chat.cursor_get_usage_failed", {
-        sessionId: args.managed.session.id,
-        agentId: args.agentId,
-        runId: args.runId ?? null,
-        runtime: args.runtime,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return args.done;
-    }
-  };
-
-  const resolveCloudRepoUrl = async (
-    managed: ManagedChatSession,
-    overrides: AgentChatCloudOverrides | undefined,
-  ): Promise<string> => {
-    const direct = overrides?.repoUrl?.trim();
-    if (direct) return direct;
-    const remote = await detectLaneGitRemoteUrl(managed.laneWorktreePath);
-    if (!remote) {
-      throw new Error(
-        "Cursor Cloud requires a repo URL. Configure a git remote on the lane or pass cloudOverrides.repoUrl.",
-      );
-    }
-    return remote;
-  };
-
-  const runCursorCloudTurn = async (
-    managed: ManagedChatSession,
-    args: {
-      promptText: string;
-      userText?: string;
-      displayText: string;
-      attachments: AgentChatFileRef[];
-      contextAttachments: AgentChatContextAttachment[];
-      resolvedAttachments: ResolvedAgentChatFileRef[];
-      metadata?: AgentChatEventMetadata | null | undefined;
-      laneDirectiveKey?: string | null;
-      turnId?: string;
-      optimisticCursorTurnStart?: boolean;
-      onDispatched?: () => void;
-      onBackendDispatched?: () => void;
-      /** Caller-supplied stable key for direct cloud actions; normal sends derive it below. */
-      idempotencyKey?: string | null;
-      cloudOverrides?: AgentChatCloudOverrides;
-    },
-  ): Promise<{ runId: string; status: string }> => {
-    const runtime = await ensureCursorSdkRuntime(managed);
-    const validation = validateSessionReadyForTurn(managed);
-    if (!validation.ready) throw new Error(validation.reason);
-
-    const apiKey = getCursorSdkApiKey();
-    if (!apiKey) {
-      throw new Error(
-        "Cursor Cloud requires a Cursor API key. Add a Cursor key in Settings > Providers or set CURSOR_API_KEY.",
-      );
-    }
-
-    const turnId = args.turnId ?? randomUUID();
-    // The model this run is sent on. A switch made while it runs lands on the
-    // session at once, but it does not name the model that ran this turn.
-    const turnModel = managed.session.model;
-    const turnModelId = managed.session.modelId;
-    runtime.interrupted = false;
-    runtime.busy = true;
-    runtime.activeTurnId = turnId;
-    runtime.sdkPolicy = resolveCursorSdkPolicy(managed.session);
-    setSessionActive(managed);
-
-    const displayText = args.displayText.trim();
-    const userText = args.userText?.trim().length ? args.userText.trim() : displayText;
-    if (!args.optimisticCursorTurnStart) {
-      emitPreparedUserMessage(managed, {
-        text: userText,
-        displayText,
-        attachments: args.attachments,
-        contextAttachments: args.contextAttachments,
-        metadata: args.metadata,
-        turnId,
-        laneDirectiveKey: args.laneDirectiveKey,
-        onDispatched: args.onDispatched,
-      });
-      emitChatEvent(managed, { type: "status", turnStatus: "started", turnId });
-      captureTurnBeforeSha(managed);
-      // Callers that pre-render the turn start emit their own activity.
-      emitChatEvent(managed, {
-        type: "activity",
-        ...initialTurnActivity(managed.session),
-        turnId,
-        runtime: "cloud",
-      });
-    } else {
-      restoreUsageLimitHeldSteers(managed);
-    }
-
-    const isFollowUp = Boolean(managed.session.cursorCloudAgentId);
-    const cloudOperation: "create" | "followup" = isFollowUp ? "followup" : "create";
-    const cloudRequestFingerprint = cursorCloudRequestFingerprint(
-      managed,
-      cloudOperation,
-      args.promptText,
-      args.cloudOverrides,
-    );
-    const pendingRequest = managed.cursorCloudPendingRequest;
-    const retainedPendingRequest = pendingRequest
-      && pendingRequest.operation === cloudOperation
-      && pendingRequest.fingerprint === cloudRequestFingerprint
-      ? pendingRequest
-      : null;
-    const cloudIdempotencyKey = args.idempotencyKey?.trim()
-      || retainedPendingRequest?.idempotencyKey
-      || cursorCloudIdempotencyKey(managed, turnId, cloudOperation);
-    const cloudRequestTurnId = retainedPendingRequest?.turnId ?? turnId;
-    managed.cursorCloudPendingRequest = {
-      turnId: cloudRequestTurnId,
-      operation: cloudOperation,
-      idempotencyKey: cloudIdempotencyKey,
-      fingerprint: cloudRequestFingerprint,
-    };
-    // Persist before the network call. If the host dies after Cursor accepts
-    // the run but before ADE receives the response, the next send reuses this
-    // exact key instead of creating a duplicate run.
-    persistChatState(managed);
-    let cloudComposed = args.promptText;
-    if (!isFollowUp) {
-      // A personal chat gets the neutral prompt in the cloud, `assistant` or
-      // not: the assistant prompt describes this machine (its shell, working
-      // directory, skill roots and `ade` CLI), none of which a Cursor cloud VM
-      // has. The local Cursor path above uses `resolvePersonalPromptFor`.
-      const injected = isPersonalSession(managed.session)
-        ? resolvePersonalSystemPrompt(managed.session)
-        : await buildCursorSdkInjectedSystemPrompt({
-            runtime: "cloud",
-            laneWorktreePath: managed.laneWorktreePath,
-          });
-      if (injected.length) {
-        cloudComposed = `${injected}\n\n${cloudComposed}`;
-      }
-    }
-    const { promptText, images } = await buildCursorWorkerPrompt(cloudComposed, args.resolvedAttachments);
-
-    persistChatState(managed);
-
-    if (args.onDispatched) {
-      args.onDispatched();
-      args.onDispatched = undefined;
-    }
-    if (args.onBackendDispatched) {
-      runtime.pendingDispatchAck = { turnId, resolve: args.onBackendDispatched };
-      args.onBackendDispatched = undefined;
-    }
-
-    let runStartedAgentId: string | null = managed.session.cursorCloudAgentId ?? null;
-    let runStartedRunId: string | null = null;
-    let turnStatus = "running";
-    let completedRunId: string | null = null;
-    try {
-      let result: unknown;
-      const sdkMode = cursorSdkModeForPolicy(runtime.sdkPolicy ?? resolveCursorSdkPolicy(managed.session));
-      const modelParams = runtime.modelSdkId
-        ? await resolveCursorCloudModelParams(managed, runtime.modelSdkId, apiKey, cloudOperation)
-        : undefined;
-      logger.info("agent_chat.cursor_cloud_prompt_start", {
-        sessionId: managed.session.id,
-        turnId,
-        isFollowUp,
-        hasAgentId: Boolean(managed.session.cursorCloudAgentId),
-        ...(runtime.modelSdkId ? { modelSdkId: runtime.modelSdkId } : {}),
-        ...(modelParams?.length ? { modelParams: cursorModelParamsForLog(modelParams) } : {}),
-        imageCount: images.length,
-      });
-      if (isFollowUp && managed.session.cursorCloudAgentId) {
-        const payload: CursorSdkCloudFollowupPayload = {
-          apiKey,
-          agentId: managed.session.cursorCloudAgentId,
-          promptText,
-          ...(images.length ? { images } : {}),
-          idempotencyKey: cloudIdempotencyKey,
-          mode: sdkMode,
-          ...(runtime.modelSdkId ? { modelSdkId: runtime.modelSdkId } : {}),
-          ...(modelParams?.length ? { modelParams } : {}),
-        };
-        result = await runtime.sdk.request<CursorSdkCloudRunStartedResult & { result?: unknown }>(
-          "cloud.followup",
-          payload,
-        );
-      } else {
-        const repoUrl = await resolveCloudRepoUrl(managed, args.cloudOverrides);
-        let linearIssueId = args.cloudOverrides?.linearIssueId?.trim() || null;
-        if (!linearIssueId) {
-          try {
-            const summary = await laneService.getSummary(managed.session.laneId);
-            linearIssueId = summary?.linearIssue?.identifier?.trim() || null;
-          } catch {
-            linearIssueId = null;
-          }
-        }
-        if (!linearIssueId) {
-          try {
-            const links = laneService.listLinearIssuesForSession?.({ chatSessionId: managed.session.id }) ?? [];
-            linearIssueId = links[0]?.issue?.identifier?.trim() || null;
-          } catch {
-            linearIssueId = null;
-          }
-        }
-        const launch = resolveCursorCloudCreateCloudExtras({
-          projectRoot,
-          db: db ? { get: db.get, all: db.all } : null,
-          projectConfigService,
-          sessionId: managed.session.id,
-          laneId: managed.session.laneId,
-          linearIssueId,
-          secretNames: args.cloudOverrides?.secretNames,
-          rememberSecretNames: args.cloudOverrides?.rememberSecretNames === true,
-        });
-        const payload: CursorSdkCloudSendStreamPayload = {
-          apiKey,
-          promptText,
-          ...(images.length ? { images } : {}),
-          repoUrl,
-          idempotencyKey: cloudIdempotencyKey,
-          mode: sdkMode,
-          sessionId: launch.sessionId,
-          laneId: launch.laneId,
-          projectId: launch.projectId,
-          linearIssueId: launch.linearIssueId,
-          ...(Object.keys(launch.envVars).length > 0 ? { envVars: launch.envVars } : {}),
-          ...(runtime.modelSdkId ? { modelSdkId: runtime.modelSdkId } : {}),
-          ...(modelParams?.length ? { modelParams } : {}),
-          ...(args.cloudOverrides?.startingRef ? { startingRef: args.cloudOverrides.startingRef } : {}),
-          ...(args.cloudOverrides?.prUrl !== undefined ? { prUrl: args.cloudOverrides.prUrl } : {}),
-          ...(args.cloudOverrides?.workOnCurrentBranch !== undefined
-            ? { workOnCurrentBranch: args.cloudOverrides.workOnCurrentBranch }
-            : {}),
-          ...(args.cloudOverrides?.autoCreatePR !== undefined
-            ? { autoCreatePR: args.cloudOverrides.autoCreatePR }
-            : {}),
-          ...(args.cloudOverrides?.skipReviewerRequest !== undefined
-            ? { skipReviewerRequest: args.cloudOverrides.skipReviewerRequest }
-            : {}),
-        };
-        result = await runtime.sdk.request<CursorSdkCloudRunStartedResult & { result?: unknown }>(
-          "cloud.send.stream",
-          payload,
-        );
-      }
-      // Cursor accepted the request. Keep the key only through this commit
-      // point; processing the returned run is local bookkeeping and must not
-      // cause a retry to replay a completed remote send.
-      if (managed.cursorCloudPendingRequest?.idempotencyKey === cloudIdempotencyKey) {
-        managed.cursorCloudPendingRequest = null;
-        persistChatState(managed);
-      }
-      if (runtime.pendingDispatchAck?.turnId === turnId) {
-        const pendingDispatchAck = runtime.pendingDispatchAck;
-        runtime.pendingDispatchAck = undefined;
-        pendingDispatchAck.resolve();
-      }
-      // A teardown (a move to another provider) ended this turn and gave the
-      // chat away: the run's result settles nothing.
-      if (managed.runtime !== runtime) {
-        turnStatus = "interrupted";
-        return { runId: completedRunId ?? "", status: turnStatus };
-      }
-
-      const startedRecord = (result && typeof result === "object" ? result as Record<string, unknown> : {});
-      runStartedAgentId = typeof startedRecord.agentId === "string"
-        ? startedRecord.agentId
-        : runStartedAgentId;
-      runStartedRunId = typeof startedRecord.runId === "string" ? startedRecord.runId : null;
-      completedRunId = runStartedRunId;
-      const innerResult = "result" in startedRecord ? startedRecord.result : startedRecord;
-      const resultRecord = asRecord(innerResult) ?? asRecord(startedRecord) ?? null;
-      const resultStatus = typeof resultRecord?.status === "string" ? resultRecord.status : "";
-      adoptCursorCloudSessionTitle(managed, startedRecord, "cursor_cloud_agent_info");
-
-      if (runStartedAgentId) {
-        managed.session.cursorCloudAgentId = runStartedAgentId;
-        if (!managed.session.cursorPromotedTurnId) {
-          managed.session.cursorPromotedTurnId = turnId;
-        }
-        managed.session.cursorRuntime = "cloud";
-      }
-
-      const doneEvent = mapCursorSdkRunResultToDoneEvent(innerResult ?? startedRecord, {
-        turnId,
-        model: turnModel,
-        ...(turnModelId ? { modelId: turnModelId } : {}),
-        runtime: "cloud",
-      });
-      let doneEventTagged: Extract<AgentChatEvent, { type: "done" }> = {
-        ...doneEvent,
-      };
-      if (runStartedAgentId) {
-        doneEventTagged = await fetchAndApplyCursorUsage({
-          managed,
-          agentId: runStartedAgentId,
-          runId: runStartedRunId,
-          turnId,
-          runtime: "cloud",
-          done: doneEventTagged,
-        });
-        // The usage read can take seconds; a teardown in that time ended
-        // this turn and gave the chat away.
-        if (managed.runtime !== runtime) {
-          turnStatus = "interrupted";
-          return { runId: completedRunId ?? "", status: turnStatus };
-        }
-      }
-
-      if (runtime.interrupted || resultStatus === "cancelled") {
-        turnStatus = "interrupted";
-        markSessionIdleWithFreshCache(managed);
-        cancelQueuedSteers(managed, runtime, "interrupted");
-        // A cloud run's end starts no queued row, so a kept queue waits.
-        takeQueueKeptByStop(runtime);
-        emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
-        emitChatEvent(managed, { ...doneEventTagged, status: "interrupted" });
-      } else if (resultStatus === "error" || doneEvent.status === "failed") {
-        turnStatus = "failed";
-        markSessionIdleWithFreshCache(managed);
-        cancelQueuedSteers(managed, runtime, "failed");
-        emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
-        emitChatEvent(managed, doneEventTagged);
-      } else {
-        turnStatus = "completed";
-        markSessionIdleWithFreshCache(managed);
-        emitChatEvent(managed, { type: "status", turnStatus: "completed", turnId });
-        emitChatEvent(managed, doneEventTagged);
-        if (runStartedAgentId && runStartedRunId) {
-          void materializeCloudArtifacts(managed, {
-            agentId: runStartedAgentId,
-            runId: runStartedRunId,
-            turnId,
-            apiKey,
-          }).catch(() => undefined);
-        }
-      }
-
-      persistChatState(managed);
-    } catch (error) {
-      turnStatus = runtime.interrupted ? "interrupted" : "failed";
-      const failedBeforeDispatch = runtime.pendingDispatchAck?.turnId === turnId;
-      if (failedBeforeDispatch) runtime.pendingDispatchAck = undefined;
-      // A teardown (a move to another provider) already ended this turn and
-      // gave the chat away: nothing here may settle the chat's new turn.
-      // The tag keeps the send path from reporting the turn again, on a chat
-      // the new provider may own by now.
-      if (managed.runtime !== runtime) {
-        if (failedBeforeDispatch) {
-          markCursorTurnReported(error);
-          throw error;
-        }
-        return { runId: completedRunId ?? "", status: turnStatus };
-      }
-      markSessionIdleWithFreshCache(managed);
-      if (!runtime.interrupted) {
-        holdQueueIfUsageLimitFailure(managed, classifyCursorSdkChatError(error, { cloud: true }));
-      }
-      cancelQueuedSteers(managed, runtime, runtime.interrupted ? "interrupted" : "failed");
-      takeQueueKeptByStop(runtime);
-
-      if (runtime.interrupted) {
-        emitChatEvent(managed, { type: "status", turnStatus: "interrupted", turnId });
-        emitChatEvent(managed, {
-          type: "done",
-          turnId,
-          status: "interrupted",
-          model: turnModel,
-          ...(turnModelId ? { modelId: turnModelId } : {}),
-        });
-      } else {
-        const classified = classifyCursorSdkChatError(error, {
-          cloud: true,
-          modelDisplayName: resolveSessionModelDescriptor(managed.session)?.displayName ?? managed.session.model,
-        });
-        const msg = classified.message;
-        emitChatEvent(managed, {
-          type: "error",
-          message: msg,
-          ...(classified.detail ? { detail: classified.detail } : {}),
-          errorInfo: classified.errorInfo,
-          turnId,
-        });
-        emitChatEvent(managed, { type: "status", turnStatus: "failed", turnId });
-        emitChatEvent(managed, {
-          type: "done",
-          turnId,
-          status: "failed",
-          model: turnModel,
-          ...(turnModelId ? { modelId: turnModelId } : {}),
-        });
-      }
-      persistChatState(managed);
-      // This turn's terminal set is out; the tag stops a second report.
-      if (failedBeforeDispatch) {
-        markCursorTurnReported(error);
-        throw error;
-      }
-    } finally {
-      runtime.busy = false;
-      runtime.activeTurnId = null;
-      // Still set: the worker lost this run without a result, and says no more of it.
-      if (runtime.activeCloudRunId) runtime.cloudRuns.delete(runtime.activeCloudRunId);
-      runtime.activeCloudRunId = null;
-      if (managed.runtime === runtime && managed.session.status === "active") {
-        setSessionIdle(managed);
-      }
-      settleDeferredCursorSwitch(managed, runtime);
-    }
-    return { runId: completedRunId ?? "", status: turnStatus };
-  };
-
-  const cancelCursorCloudRun = async (args: {
-    agentId: string;
-    runId: string;
-  }): Promise<void> => {
-    const apiKey = getCursorSdkApiKey();
-    if (!apiKey) throw new Error("Cursor Cloud cancel requires a Cursor API key.");
-
-    // First try cancelling on the live session worker (most likely to have the run handle).
-    for (const [, managed] of managedSessions) {
-      if (managed.runtime?.kind !== "cursor") continue;
-      const rt = managed.runtime;
-      if (!rt.cloudRuns.has(args.runId)) continue;
-      try {
-        await rt.sdk.request("cloud.run.cancel", {
-          apiKey,
-          agentId: args.agentId,
-          runId: args.runId,
-        });
-        return;
-      } catch (error) {
-        logger.warn("agent_chat.cursor_cloud_cancel_via_session_failed", {
-          sessionId: managed.session.id,
-          agentId: args.agentId,
-          runId: args.runId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-
-    await runCursorSdkCloudRequest({
-      projectRoot,
-      workspacePath: projectRoot,
-      apiKey,
-      type: "cloud.run.cancel",
-      payload: { agentId: args.agentId, runId: args.runId },
-      logger,
-    });
-  };
-
-  const cursorCloudFollowUp = async (args: {
-    agentId: string;
-    prompt: string;
-    idempotencyKey?: string | null;
-    modelId?: string | null;
-    serviceTier?: CursorCloudServiceTier | null;
-  }): Promise<{ runId: string; status: string }> => {
-    const trimmedAgent = args.agentId.trim();
-    const trimmedPrompt = args.prompt.trim();
-    if (!trimmedAgent) throw new Error("Cursor cloud agent id is required.");
-    if (!trimmedPrompt) throw new Error("Prompt is required.");
-
-    const matched = (() => {
-      for (const [, managed] of managedSessions) {
-        if (managed.session.cursorCloudAgentId === trimmedAgent) return managed;
-      }
-      return null;
-    })();
-    if (!matched) {
-      throw new Error(
-        `No active chat session is associated with cloud agent '${trimmedAgent}'. Open the session before sending a follow-up.`,
-      );
-    }
-    const apiKey = getCursorSdkApiKey();
-    if (!apiKey) throw new Error("Cursor Cloud follow-up requires a Cursor API key.");
-
-    if (args.serviceTier !== undefined) {
-      matched.session.cursorCloudServiceTier = normalizeCursorCloudServiceTier(args.serviceTier);
-      persistChatState(matched);
-    }
-
-    return runCursorCloudTurn(matched, {
-      promptText: trimmedPrompt,
-      displayText: trimmedPrompt,
-      attachments: [],
-      contextAttachments: [],
-      resolvedAttachments: [],
-      ...(args.idempotencyKey?.trim() ? { idempotencyKey: args.idempotencyKey.trim() } : {}),
-    });
-  };
-
-  const handleCursorCloudStatusChange = async (
-    record: CursorCloudIngressEventRecord,
-  ): Promise<void> => {
-    const agentId = record.agentId.trim();
-    if (!agentId) return;
-    const statusUpper = record.status.trim().toUpperCase();
-    const cloudStatus = ((): AgentChatCloudRunStatus | null => {
-      const lower = record.status.trim().toLowerCase();
-      if (
-        lower === "creating"
-        || lower === "running"
-        || lower === "finished"
-        || lower === "error"
-        || lower === "cancelled"
-        || lower === "expired"
-      ) {
-        return lower;
-      }
-      return null;
-    })();
-
-    let managed: ManagedChatSession | null = null;
-    for (const candidate of managedSessions.values()) {
-      if (candidate.session.cursorCloudAgentId === agentId) {
-        managed = candidate;
-        break;
-      }
-    }
-    if (!managed) {
-      const rows = sessionService.list({ toolTypes: ["cursor"], limit: 500 });
-      for (const row of rows) {
-        if (!isChatToolType(row.toolType)) continue;
-        const persisted = readPersistedState(row.id);
-        if (persisted?.cursorCloudAgentId !== agentId) continue;
-        try {
-          managed = ensureManagedSession(row.id);
-        } catch (error) {
-          logger.warn("agent_chat.cursor_cloud_session_wake_failed", {
-            sessionId: row.id,
-            agentId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        break;
-      }
-    }
-    if (!managed) {
-      logger.info("agent_chat.cursor_cloud_status_unmatched", {
-        agentId,
-        status: record.status,
-        eventId: record.eventId,
-      });
-      return;
-    }
-
-    const turnId = managed.session.cursorPromotedTurnId
-      ?? (managed.runtime?.kind === "cursor" ? managed.runtime.activeTurnId : null)
-      ?? "";
-    let runId = managed.runtime?.kind === "cursor" ? (managed.runtime.activeCloudRunId ?? "") : "";
-    const apiKey = getCursorSdkApiKey();
-    if (!runId && apiKey) {
-      try {
-        const runs = await runCursorSdkCloudRequest<{
-          items?: Array<{ runId?: string; id?: string }>;
-        }>({
-          projectRoot,
-          workspacePath: managed.laneWorktreePath || projectRoot,
-          apiKey,
-          type: "cloud.runs.list",
-          payload: { agentId, limit: 1 },
-          logger,
-        });
-        const latest = Array.isArray(runs?.items) ? runs.items[0] : null;
-        runId = typeof latest?.runId === "string" && latest.runId.trim()
-          ? latest.runId.trim()
-          : typeof latest?.id === "string" && latest.id.trim()
-            ? latest.id.trim()
-            : "";
-      } catch (error) {
-        logger.warn("agent_chat.cursor_cloud_runs_list_failed", {
-          sessionId: managed.session.id,
-          agentId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-
-    if (cloudStatus && (cloudStatus === "error" || cloudStatus === "cancelled" || cloudStatus === "expired" || record.prUrl)) {
-      emitChatEvent(managed, {
-        type: "cloud_status",
-        turnId,
-        runId: runId || record.eventId,
-        status: cloudStatus,
-        detail: record.summary,
-        ...(record.branchName ? { gitBranch: record.branchName } : {}),
-        ...(record.prUrl ? { prUrl: record.prUrl } : {}),
-      });
-    }
-
-    if (statusUpper === "FINISHED" && apiKey && runId) {
-      void attachAndHydrateCursorCloudChat({
-        managed,
-        agentId,
-        workspacePath: managed.laneWorktreePath || projectRoot,
-        apiKey,
-      }).catch(() => undefined);
-      void materializeCloudArtifacts(managed, {
-        agentId,
-        runId,
-        turnId,
-        apiKey,
-      }).catch(() => undefined);
-      void fetchAndApplyCursorUsage({
-        managed,
-        agentId,
-        runId,
-        turnId,
-        runtime: "cloud",
-        done: {
-          type: "done",
-          turnId,
-          status: "completed",
-          model: managed.session.model,
-          ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
-          runtime: "cloud",
-        },
-      }).catch(() => undefined);
-    }
-
-    if (statusUpper !== "FINISHED") {
-      persistChatState(managed);
-      return;
-    }
-
-    const laneId = managed.session.laneId?.trim() || "";
-    const worktree = managed.laneWorktreePath?.trim() || "";
-    const branchName = record.branchName?.replace(/^refs\/heads\//, "").trim() || "";
-    if (!laneId) {
-      logger.info("agent_chat.cursor_cloud_fetch_skipped", {
-        sessionId: managed.session.id,
-        agentId,
-        reason: "no_lane",
-      });
-      persistChatState(managed);
-      return;
-    }
-    if (!worktree) {
-      logger.info("agent_chat.cursor_cloud_fetch_skipped", {
-        sessionId: managed.session.id,
-        agentId,
-        laneId,
-        reason: "no_worktree",
-      });
-      persistChatState(managed);
-      return;
-    }
-    if (!branchName) {
-      logger.info("agent_chat.cursor_cloud_fetch_skipped", {
-        sessionId: managed.session.id,
-        agentId,
-        laneId,
-        reason: "no_branch",
-      });
-      persistChatState(managed);
-      return;
-    }
-    const checked = await runGit(["check-ref-format", "--branch", branchName], {
-      cwd: worktree,
-      timeoutMs: 8_000,
-    });
-    if (checked.exitCode !== 0) {
-      logger.info("agent_chat.cursor_cloud_fetch_skipped", {
-        sessionId: managed.session.id,
-        agentId,
-        laneId,
-        branchName,
-        reason: "invalid_branch",
-      });
-      persistChatState(managed);
-      return;
-    }
-    const fetch = await runGitWithGithubAuthFallback(["fetch", "origin", branchName], {
-      cwd: worktree,
-      timeoutMs: 60_000,
-    });
-    if (fetch.exitCode !== 0) {
-      logger.warn("agent_chat.cursor_cloud_fetch_failed", {
-        sessionId: managed.session.id,
-        agentId,
-        laneId,
-        branchName,
-        error: redactGitOutput(fetch.stderr.trim()) || "unknown Git error",
-      });
-    } else {
-      logger.info("agent_chat.cursor_cloud_branch_fetched", {
-        sessionId: managed.session.id,
-        agentId,
-        laneId,
-        branchName,
-      });
-    }
-    persistChatState(managed);
-  };
-
-  /**
-   * Hydrate a freshly-created session's chat-event store from a cloud
-   * agent's prior conversation. Each emitted event is tagged
-   * `runtime: "cloud"` so the renderer knows it came from cloud.
-   *
-   * SDK 1.0.27 returns `{ type: "agentConversationTurn", turn: { userMessage, steps } }`
-   * (and `shellConversationTurn`). Older flattened `{ type: "agent" | "shell" }`
-   * payloads are still accepted.
-   */
-  const hydrateCursorCloudConversationEvents = (
-    managed: ManagedChatSession,
-    conversation: unknown,
-    meta: { turnId: string },
-  ): boolean => {
-    const turns = flattenCloudConversationMessages(conversation);
-    if (!turns.length) return false;
-    const existingFingerprints = transcriptCloudFingerprints([
-      ...(eventHistoryBySession.get(managed.session.id) ?? []),
-      ...readTranscriptEnvelopes(managed),
-    ]);
-    let turnCounter = 0;
-    const nextTurnId = () => `${meta.turnId}-t${++turnCounter}`;
-    let emittedVisible = false;
-
-    for (const rawTurn of turns) {
-      const unwrapped = unwrapCloudConversationTurn(rawTurn);
-      if (!unwrapped) continue;
-      const fingerprint = cloudTurnFingerprint(unwrapped);
-      if (fingerprint && fingerprintAlreadyHydrated(existingFingerprints, fingerprint)) continue;
-      if (fingerprint) existingFingerprints.add(fingerprint);
-      const turnId = nextTurnId();
-
-      if (unwrapped.kind === "shell") {
-        emittedVisible = true;
-        const combined = [unwrapped.stdout, unwrapped.stderr].filter(Boolean).join("\n").trim();
-        emitChatEvent(managed, {
-          type: "command",
-          command: unwrapped.command,
-          cwd: unwrapped.cwd ?? managed.laneWorktreePath,
-          output: combined,
-          itemId: `cursor-cloud-shell-${turnCounter}`,
-          turnId,
-          status: unwrapped.exitCode == null ? "running" : unwrapped.exitCode === 0 ? "completed" : "failed",
-          ...(unwrapped.exitCode != null ? { exitCode: unwrapped.exitCode } : {}),
-          runtime: "cloud",
-        });
-        continue;
-      }
-
-      if (unwrapped.userText) {
-        emittedVisible = true;
-        emitChatEvent(managed, {
-          type: "user_message",
-          text: unwrapped.userText,
-          turnId,
-          runtime: "cloud",
-        });
-      }
-
-      for (const rawStep of unwrapped.steps) {
-        const step = asRecord(rawStep);
-        if (!step) continue;
-        const stepType = typeof step.type === "string" ? step.type : "";
-
-        if (stepType === "assistantMessage") {
-          const text = readCloudTextField(step.message);
-          if (!text) continue;
-          emittedVisible = true;
-          emitChatEvent(managed, { type: "text", text, turnId, runtime: "cloud" });
-          continue;
-        }
-
-        if (stepType === "thinkingMessage" || stepType === "thinking") {
-          const text = readCloudTextField(step.message);
-          if (!text) continue;
-          emitChatEvent(managed, { type: "reasoning", text, turnId, runtime: "cloud" });
-          continue;
-        }
-
-        if (stepType === "toolCall") {
-          const message = asRecord(step.message);
-          const toolType = typeof message?.type === "string" ? message.type : "tool";
-          const toolArgs = message?.args ?? null;
-          const result = asRecord(message?.result);
-          const status = typeof result?.status === "string" ? result.status : "running";
-          const itemId = typeof step.id === "string" ? step.id : `cursor-cloud-tool-${turnCounter}-${stepType}`;
-
-          if (toolType === "shell") {
-            const argsRecord = asRecord(toolArgs);
-            const command = typeof argsRecord?.command === "string" ? argsRecord.command : "";
-            const value = asRecord(result?.value);
-            const stdout = typeof value?.stdout === "string" ? value.stdout : "";
-            const stderr = typeof value?.stderr === "string" ? value.stderr : "";
-            const exitCode = typeof value?.exitCode === "number" ? value.exitCode : null;
-            const combined = [stdout, stderr].filter(Boolean).join("\n").trim();
-            emitChatEvent(managed, {
-              type: "command",
-              command,
-              cwd: managed.laneWorktreePath,
-              output: combined,
-              itemId,
-              turnId,
-              status: status === "success" ? "completed" : status === "error" || status === "failure" ? "failed" : "running",
-              ...(exitCode != null ? { exitCode } : {}),
-              runtime: "cloud",
-            });
-            continue;
-          }
-
-          if (status === "running" || status === "pending") {
-            emitChatEvent(managed, {
-              type: "tool_call",
-              tool: toolType,
-              args: toolArgs,
-              itemId,
-              turnId,
-              runtime: "cloud",
-            });
-          } else {
-            emitChatEvent(managed, {
-              type: "tool_result",
-              tool: toolType,
-              result: result?.value ?? result ?? null,
-              itemId,
-              turnId,
-              status: status === "success" ? "completed" : "failed",
-              runtime: "cloud",
-            });
-          }
-        }
-      }
-    }
-
-    if (!emittedVisible) {
-      logger.warn("agent_chat.cursor_cloud_hydrate_empty", {
-        sessionId: managed.session.id,
-        turnCount: turns.length,
-        sampleTypes: turns.slice(0, 4).map((raw) => {
-          const record = asRecord(raw);
-          return typeof record?.type === "string" ? record.type : typeof raw;
-        }),
-      });
-    }
-    return emittedVisible;
-  };
-
-  /**
-   * What closing a session's cloud helpers needs, per session id: the runs
-   * each helper worked in, and the run list last looked at.
-   */
-  const cursorCloudHelperRuns = new Map<string, { runIdsByHelper: Map<string, Set<string>>; lookedAt: string | null }>();
-  const cursorCloudHelperRunsOf = (sessionId: string) => {
-    let entry = cursorCloudHelperRuns.get(sessionId);
-    if (!entry) cursorCloudHelperRuns.set(sessionId, entry = { runIdsByHelper: new Map(), lookedAt: null });
-    return entry;
-  };
-
-  /**
-   * A cloud helper still open when all its runs are over ended with them. How
-   * it ended is not said, because a run's record names no helper; its own
-   * result still counts whenever it comes. `runs` is newest first.
-   */
-  const closeHelpersOfEndedCloudRuns = (managed: ManagedChatSession, runs: CursorCloudLatestRun[]): void => {
-    if (runs.length === 0) return;
-    const helperRuns = cursorCloudHelperRunsOf(managed.session.id);
-    const runGoesOn = new Map(runs.map((run) => [run.runId, !run.status || isCloudRunStillLive(run.status)]));
-    // Not listed: too old for the list, or the one this chat follows now and newer than it.
-    const followed = managed.runtime?.kind === "cursor" ? managed.runtime.activeCloudRunId : null;
-    if (followed && !runGoesOn.has(followed)) runGoesOn.set(followed, true);
-    const lookAt = JSON.stringify([...runGoesOn]);
-    if (helperRuns.lookedAt === lookAt) return;
-    // One heard of only in the chat's file is from before this process: over once the newest run is.
-    const goesOn = (event: { taskId: string; agentId?: string }): boolean => {
-      const known = [event.taskId, event.agentId]
-        .flatMap((id) => [...((id && helperRuns.runIdsByHelper.get(id)) || [])]);
-      return (known.length > 0 ? known : [runs[0]!.runId]).some((runId) => runGoesOn.get(runId) ?? false);
-    };
-    const saved = readFullTranscriptEnvelopesForSessionId(managed.session.id);
-    // Only cloud helpers: the chat can hold another agent's by now. With the
-    // newest events, which may not have reached the file yet.
-    const helperEvents = mergeEnvelopeStreams(saved, eventHistoryBySession.get(managed.session.id) ?? [])
-      .filter(({ event }) => event.type === "subagent_result"
-        || ((event.type === "subagent_started" || event.type === "subagent_progress")
-          && (event as { runtime?: AgentChatRuntime }).runtime === "cloud"
-          && !goesOn(event)));
-    staleRunSweep.terminalizeStaleRowsForSession(
-      managed,
-      { stopSource: "system", stopReason: CHAT_STOP_REASON_PROVIDER_ENDED_TURN },
-      helperEvents,
-    );
-    // A chat file that could not be read is read again at the next refresh.
-    if (saved.length > 0) helperRuns.lookedAt = lookAt;
-  };
-
-  const cursorCloudHydrateInFlight = new Set<string>();
-  const cursorCloudHydratedRunIds = new Map<string, Set<string>>();
-  /** When this session last read its agent's remote name, per session id. */
-  const cursorCloudRemoteNameReadAt = new Map<string, number>();
-  /** Empty conversation reads of a terminal run, per session id and run id. */
-  const cursorCloudEmptyRunReads = new Map<string, Map<string, number>>();
-  /** Event-driven name reads made while the title was still a default, per session id. */
-  const cursorCloudPlaceholderNameReads = new Map<string, number>();
-  /** The run whose model this session last adopted, per session id. */
-  const cursorCloudModelAdoptedRunIds = new Map<string, string>();
-
-  /**
-   * Forget one session's cloud hydration state.
-   *
-   * `cursorCloudHydrateInFlight` is deliberately absent: that marker has to
-   * survive a teardown until the request it guards settles.
-   */
-  const forgetCursorCloudHydrationState = (sessionId: string): void => {
-    cursorCloudHydratedRunIds.delete(sessionId);
-    cursorCloudRemoteNameReadAt.delete(sessionId);
-    cursorCloudEmptyRunReads.delete(sessionId);
-    cursorCloudHelperRuns.delete(sessionId);
-    cursorCloudPlaceholderNameReads.delete(sessionId);
-    cursorCloudModelAdoptedRunIds.delete(sessionId);
-  };
-
-  /** Forget every session's cloud hydration state, for a whole-service dispose. */
-  const clearAllCursorCloudHydrationState = (): void => {
-    cursorCloudHydrateInFlight.clear();
-    cursorCloudHydratedRunIds.clear();
-    cursorCloudRemoteNameReadAt.clear();
-    cursorCloudEmptyRunReads.clear();
-    cursorCloudHelperRuns.clear();
-    cursorCloudPlaceholderNameReads.clear();
-    cursorCloudModelAdoptedRunIds.clear();
-  };
-
-  type CursorCloudLatestRun = {
-    runId: string;
-    status: string;
-    modelSdkId: string | null;
-  };
-
-  const readCursorCloudRuns = async (args: {
-    agentId: string;
-    workspacePath: string;
-    apiKey: string;
-    limit?: number;
-  }): Promise<CursorCloudLatestRun[]> => {
-    const runs = await runCursorSdkCloudRequest<unknown>({
-      projectRoot,
-      workspacePath: args.workspacePath,
-      apiKey: args.apiKey,
-      type: "cloud.runs.list",
-      payload: { agentId: args.agentId, limit: args.limit ?? 8 },
-      logger,
-    });
-    return cloudRunsFromList(runs);
-  };
-
-  const fetchCursorCloudRunConversation = async (args: {
-    agentId: string;
-    runId: string;
-    workspacePath: string;
-    apiKey: string;
-  }): Promise<unknown> => runCursorSdkCloudRequest<unknown>({
-    projectRoot,
-    workspacePath: args.workspacePath,
-    apiKey: args.apiKey,
-    type: "cloud.run.conversation",
-    payload: { agentId: args.agentId, runId: args.runId },
-    logger,
-  });
-
-  const attachAndHydrateCursorCloudChat = async (args: {
-    managed: ManagedChatSession;
-    agentId: string;
-    workspacePath: string;
-    apiKey: string;
-  }): Promise<boolean> => {
-    const { managed, agentId, workspacePath, apiKey } = args;
-    if (cursorCloudHydrateInFlight.has(managed.session.id)) return false;
-    cursorCloudHydrateInFlight.add(managed.session.id);
-    const hydrateTurnId = randomUUID();
-    let emittedVisible = false;
-    try {
-      // Cursor owns the agent name. Read it on the first hydrate of a session
-      // and then at most once a minute: a watched mirror ticks every three
-      // seconds during an active run, and a rename on cursor.com is not worth
-      // twenty extra API calls a minute per chat.
-      const readRemoteName = async (): Promise<void> => {
-        // Stamped before the request, so a failing read is rate-limited too.
-        cursorCloudRemoteNameReadAt.set(managed.session.id, Date.now());
-        try {
-          const remoteAgent = await runCursorSdkCloudRequest<unknown>({
-            projectRoot,
-            workspacePath,
-            apiKey,
-            type: "cloud.agent.get",
-            payload: { agentId },
-            logger,
-          });
-          const remoteName = extractRuntimeTitle(remoteAgent);
-          if (remoteName) adoptCursorCloudSessionTitle(managed, remoteName, "cursor_cloud_agent");
-        } catch (error) {
-          logger.warn("agent_chat.cursor_cloud_agent_info_failed", {
-            sessionId: managed.session.id,
-            agentId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      };
-      const lastRemoteNameReadAt = cursorCloudRemoteNameReadAt.get(managed.session.id);
-      if (
-        lastRemoteNameReadAt === undefined
-        || Date.now() - lastRemoteNameReadAt >= CURSOR_CLOUD_REMOTE_NAME_READ_TTL_MS
-      ) {
-        await readRemoteName();
-      }
-      let runs: CursorCloudLatestRun[] = [];
-      const conversationByRunId = new Map<string, unknown>();
-      for (let attempt = 0; attempt < CURSOR_CLOUD_CONVERSATION_RETRY_ATTEMPTS; attempt += 1) {
-        try {
-          runs = await readCursorCloudRuns({ agentId, workspacePath, apiKey });
-        } catch (error) {
-          logger.warn("agent_chat.cursor_cloud_open_chat_runs_failed", {
-            sessionId: managed.session.id,
-            agentId,
-            attempt,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        const hydrated = cursorCloudHydratedRunIds.get(managed.session.id) ?? new Set<string>();
-        const runsToFetch = runs.filter((run) => (
-          isCloudRunStillLive(run.status) || !hydrated.has(run.runId)
-        ));
-        for (const run of runsToFetch) {
-          try {
-            conversationByRunId.set(
-              run.runId,
-              await fetchCursorCloudRunConversation({
-                agentId,
-                runId: run.runId,
-                workspacePath,
-                apiKey,
-              }),
-            );
-          } catch (error) {
-            logger.warn("agent_chat.cursor_cloud_open_chat_conversation_failed", {
-              sessionId: managed.session.id,
-              agentId,
-              runId: run.runId,
-              attempt,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        }
-        const latestRun = runs[0] ?? null;
-        const latestConversation = latestRun ? conversationByRunId.get(latestRun.runId) : null;
-        if (cloudConversationHasTurns(latestConversation) || !isCloudRunStillLive(latestRun?.status)) {
-          break;
-        }
-        await sleepMs(CURSOR_CLOUD_CONVERSATION_RETRY_MS);
-      }
-
-      const latestRun = runs[0] ?? null;
-      // Adopt a run's model once, when that run is new to this chat (the first
-      // attach, or a run started here or on cursor.com). The mirror watch
-      // re-reads the same run every few seconds; adopting it each time put the
-      // previous run's model back over a model the user had just picked.
-      if (latestRun?.modelSdkId && cursorCloudModelAdoptedRunIds.get(managed.session.id) !== latestRun.runId) {
-        cursorCloudModelAdoptedRunIds.set(managed.session.id, latestRun.runId);
-        syncCursorSessionDescriptor(managed, latestRun.modelSdkId, { adopted: true });
-      }
-
-      const hydrated = cursorCloudHydratedRunIds.get(managed.session.id) ?? new Set<string>();
-      const hydratedBefore = new Set(hydrated);
-      const emptyReads = cursorCloudEmptyRunReads.get(managed.session.id) ?? new Map<string, number>();
-      for (const run of [...runs].reverse()) {
-        const conversation = conversationByRunId.get(run.runId);
-        if (!conversation) continue;
-        const hasConversationTurns = cloudConversationHasTurns(conversation);
-        if (hasConversationTurns && hydrateCursorCloudConversationEvents(managed, conversation, { turnId: hydrateTurnId })) {
-          emittedVisible = true;
-        }
-        if (isCloudRunStillLive(run.status)) continue;
-        // Do not permanently mark an empty or unrecognised response as
-        // hydrated on the first read. Cursor can return a run before its
-        // conversation is materialized, and the next presence-gated refresh
-        // must be allowed to fetch it again once the VM has produced the
-        // transcript. Bound that retry: a terminal run that reads empty a few
-        // times in a row (an ERROR run with no visible turns never gets one)
-        // would otherwise be refetched on every mirror tick forever.
-        if (hasConversationTurns) {
-          hydrated.add(run.runId);
-          emptyReads.delete(run.runId);
-          continue;
-        }
-        const attempts = (emptyReads.get(run.runId) ?? 0) + 1;
-        if (attempts >= CURSOR_CLOUD_EMPTY_TERMINAL_READ_LIMIT) {
-          hydrated.add(run.runId);
-          emptyReads.delete(run.runId);
-        } else {
-          emptyReads.set(run.runId, attempts);
-        }
-      }
-      cursorCloudHydratedRunIds.set(managed.session.id, hydrated);
-      cursorCloudEmptyRunReads.set(managed.session.id, emptyReads);
-
-      // Cursor names the agent shortly after its first run produces output,
-      // which is usually after the read above. No polling: while the ADE title
-      // is still a default, re-read the name only on the tick that yields the
-      // first visible turn or sees a run reach a terminal status, and stop
-      // after a few attempts. The TTL rule above still applies afterwards.
-      const runReachedTerminalThisPass = runs.some((run) => (
-        !isCloudRunStillLive(run.status) && !hydratedBefore.has(run.runId) && hydrated.has(run.runId)
-      ));
-      if (
-        (emittedVisible || runReachedTerminalThisPass)
-        && sessionTitleIsDefault(managed)
-      ) {
-        const placeholderReads = cursorCloudPlaceholderNameReads.get(managed.session.id) ?? 0;
-        if (placeholderReads < CURSOR_CLOUD_PLACEHOLDER_NAME_READ_LIMIT) {
-          cursorCloudPlaceholderNameReads.set(managed.session.id, placeholderReads + 1);
-          await readRemoteName();
-        }
-      }
-
-      closeHelpersOfEndedCloudRuns(managed, runs);
-
-      if (emittedVisible) {
-        flushBufferedReasoning(managed);
-        flushBufferedText(managed);
-        if (!isCloudRunStillLive(latestRun?.status)) {
-          emitChatEvent(managed, {
-            type: "done",
-            turnId: hydrateTurnId,
-            status: "completed",
-            runtime: "cloud",
-            ...(managed.session.model ? { model: managed.session.model } : {}),
-            ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
-          });
-        }
-        persistChatState(managed);
-      }
-
-      const existingRuntime = managed.runtime?.kind === "cursor" ? managed.runtime : null;
-      const alreadyAttached = Boolean(
-        latestRun?.runId
-        && existingRuntime?.activeCloudRunId === latestRun.runId
-        && existingRuntime.cloudRuns.has(latestRun.runId),
-      );
-      if (managed && latestRun?.runId && isCloudRunStillLive(latestRun.status) && !alreadyAttached) {
-        try {
-          const runtime = await ensureCursorSdkRuntime(managed);
-          runtime.cloudRuns.set(latestRun.runId, {
-            agentId,
-            runId: latestRun.runId,
-            turnId: hydrateTurnId,
-            modelSdkId: latestRun.modelSdkId ?? null,
-          });
-          runtime.activeCloudRunId = latestRun.runId;
-          runtime.activeTurnId = hydrateTurnId;
-          void runtime.sdk.request("cloud.run.attach", {
-            apiKey,
-            agentId,
-            runId: latestRun.runId,
-          }).catch((error) => {
-            logger.warn("agent_chat.cursor_cloud_attach_failed", {
-              sessionId: managed.session.id,
-              agentId,
-              runId: latestRun.runId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-            if (managed.runtime?.kind !== "cursor") return;
-            releaseCursorCloudAttachLease(managed.runtime, {
-              runId: latestRun.runId,
-              turnId: hydrateTurnId,
-            });
-          });
-        } catch (error) {
-          logger.warn("agent_chat.cursor_cloud_open_chat_attach_setup_failed", {
-            sessionId: managed.session.id,
-            agentId,
-            runId: latestRun.runId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-
-      if (latestRun?.runId) {
-        void materializeCloudArtifacts(managed, {
-          agentId,
-          runId: latestRun.runId,
-          turnId: hydrateTurnId,
-          apiKey,
-        }).catch(() => undefined);
-      }
-      return emittedVisible;
-    } finally {
-      cursorCloudHydrateInFlight.delete(managed.session.id);
-    }
-  };
-
-  const resolveManagedCursorCloudSession = (sessionId: string): ManagedChatSession | null => {
-    const existing = managedSessions.get(sessionId);
-    if (existing) return existing;
-    try {
-      return sessionService.get(sessionId) ? ensureManagedSession(sessionId) : null;
-    } catch {
-      return null;
-    }
-  };
-
-  const refreshWatchedCursorCloudMirror = async (
-    sessionId: string,
-  ): Promise<CursorCloudMirrorRefreshResult> => {
-    const managed = resolveManagedCursorCloudSession(sessionId);
-    if (!managed) return "skipped";
-    const agentId = managed.session.cursorCloudAgentId?.trim();
-    if (!agentId) return "skipped";
-    if (cursorCloudHydrateInFlight.has(managed.session.id)) return "skipped";
-    if (managed.runtime?.kind === "cursor" && managed.runtime.activeCloudRunId) return "skipped";
-    const apiKey = getCursorSdkApiKey();
-    if (!apiKey) return "skipped";
-    try {
-      const emitted = await attachAndHydrateCursorCloudChat({
-        managed,
-        agentId,
-        workspacePath: managed.laneWorktreePath || projectRoot,
-        apiKey,
-      });
-      return emitted ? "new" : "unchanged";
-    } catch (error) {
-      logger.warn("agent_chat.cursor_cloud_mirror_watch_failed", {
-        sessionId: managed.session.id,
-        agentId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return "skipped";
-    }
-  };
-
-  const cursorCloudMirror = createCursorCloudMirrorWatch({
-    refresh: refreshWatchedCursorCloudMirror,
-  });
-  const watchCursorCloudMirror = cursorCloudMirror.watch;
-  const clearCursorCloudMirrorWatches = cursorCloudMirror.clearAll;
-
-  const openCursorCloudChat = async (args: {
-    cloudAgentId: string;
-    laneId: string;
-    sessionId?: string | null;
-    modelId?: string | null;
-    reasoningEffort?: string | null;
-    fastMode?: boolean | null;
-    serviceTier?: CursorCloudServiceTier | null;
-  }): Promise<{ sessionId: string; session: AgentChatSession }> => {
-    const trimmedAgent = args.cloudAgentId.trim();
-    const trimmedLane = args.laneId.trim();
-    if (!trimmedAgent) throw new Error("Cursor cloud agent id is required.");
-    if (!trimmedLane) throw new Error("Lane id is required.");
-
-    const apiKey = getCursorSdkApiKey();
-    if (!apiKey) throw new Error("Cursor Cloud chat requires a Cursor API key.");
-
-    const laneInfo = (() => {
-      try {
-        return laneService.getLaneBaseAndBranch(trimmedLane);
-      } catch {
-        return null;
-      }
-    })();
-    if (!laneInfo) throw new Error(`Lane '${trimmedLane}' was not found.`);
-    const laneRoot = laneInfo.worktreePath;
-
-    const requestedId = args.sessionId?.trim() || "";
-    let managed: ManagedChatSession | null = null;
-    if (requestedId) {
-      try {
-        managed = managedSessions.get(requestedId)
-          ?? (sessionService.get(requestedId) ? ensureManagedSession(requestedId) : null);
-      } catch {
-        managed = null;
-      }
-    }
-    if (!managed) {
-      for (const candidate of managedSessions.values()) {
-        if (candidate.session.cursorCloudAgentId === trimmedAgent) {
-          managed = candidate;
-          break;
-        }
-      }
-    }
-
-    const existedBefore = Boolean(managed);
-    if (!managed) {
-      const requestedModel = typeof args.modelId === "string" ? args.modelId.trim() : "";
-      const sdkId = requestedModel.replace(/^cursor\//, "") || "composer-2";
-      const created = await createSession({
-        laneId: trimmedLane,
-        provider: "cursor",
-        model: sdkId,
-        modelId: `cursor/${sdkId}`,
-        ...(args.reasoningEffort !== undefined ? { reasoningEffort: args.reasoningEffort } : {}),
-        ...(args.fastMode !== undefined && args.fastMode !== null ? { fastMode: args.fastMode } : {}),
-        ...(args.serviceTier !== undefined ? { cursorCloudServiceTier: args.serviceTier } : {}),
-        ...(requestedId ? { sessionId: requestedId } : {}),
-      });
-      managed = managedSessions.get(created.id) ?? null;
-    }
-    if (!managed) throw new Error("Could not open a Cursor Cloud chat session.");
-
-    managed.session.cursorCloudAgentId = trimmedAgent;
-    managed.session.cursorRuntime = "cloud";
-    if (args.serviceTier !== undefined) {
-      managed.session.cursorCloudServiceTier = normalizeCursorCloudServiceTier(args.serviceTier);
-    }
-    persistChatState(managed);
-
-    // New launches return the ADE session immediately so the renderer can
-    // leave the draft pane; the launcher pre-assigns the session id, so "new"
-    // means the session did not exist before this call, not that no id was
-    // given. Reopening an existing empty cloud chat waits for hydrate so
-    // Retry/backfill does not time out on a fire-and-forget fetch.
-    const hydratePromise = attachAndHydrateCursorCloudChat({
-      managed,
-      agentId: trimmedAgent,
-      workspacePath: laneRoot,
-      apiKey,
-    }).catch((error) => {
-      logger.warn("agent_chat.cursor_cloud_open_chat_hydrate_failed", {
-        sessionId: managed.session.id,
-        agentId: trimmedAgent,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      if (existedBefore) throw error;
-    });
-    if (existedBefore) await hydratePromise;
-
-    return { sessionId: managed.session.id, session: managed.session };
-  };
 
   // ------------------------------------------------------------------
   // Devin Cloud (ACP relay)
@@ -91222,8 +85434,6 @@ export function createAgentChatService(args: {
     } catch (error) {
       emitSteerUserRow(managed, row, "failed", runningTurnId);
       persistChatState(managed);
-      // The row already says it failed; a failed `done` would end the running turn.
-      markCursorTurnReported(error);
       throw error;
     }
     logger.info("agent_chat.send_queued_behind_active_turn", { sessionId: managed.session.id, provider: "copilot" });
@@ -91354,7 +85564,6 @@ export function createAgentChatService(args: {
     promptText: string; userText?: string; displayText: string; attachments: AgentChatFileRef[];
     contextAttachments: AgentChatContextAttachment[]; resolvedAttachments: ResolvedAgentChatFileRef[];
     metadata?: AgentChatEventMetadata | null; laneDirectiveKey?: string | null; turnId?: string;
-    /** See `CursorSdkTurnArgs.steerId`. */
     steerId?: string;
     onDispatched?: () => void; onBackendDispatched?: () => void;
   }): Promise<"not_sent" | void> => {
@@ -91484,7 +85693,6 @@ export function createAgentChatService(args: {
       // The shown turn ends here with the error, and the send still fails:
       // the marker keeps the send path from reporting the turn a second time.
       emitManagedSendFailure(managed, error, turnId);
-      markCursorTurnReported(error);
       throw error;
     }
     // Stopped during the start: the Stop ended the turn, so nothing is sent.
@@ -91883,7 +86091,6 @@ export function createAgentChatService(args: {
       laneDirectiveKey?: string | null;
       turnId?: string;
       optimisticDroidTurnStart?: boolean;
-      /** See `CursorSdkTurnArgs.steerId`. */
       steerId?: string;
       onDispatched?: () => void;
       onBackendDispatched?: () => void;
@@ -92240,7 +86447,7 @@ export function createAgentChatService(args: {
     managed.rewindPointIds ?? readPersistedState(managed.session.id)?.rewindPointIds ?? {};
 
   const executePreparedSendMessage = async (prepared: PreparedSendMessage): Promise<void> => {
-    const shownFirst = prepared.optimisticCodexTurnStart || prepared.optimisticCursorTurnStart || prepared.optimisticDroidTurnStart;
+    const shownFirst = prepared.optimisticCodexTurnStart || prepared.optimisticDroidTurnStart;
     const trace: DispatchTrace = {
       sessionId: prepared.sessionId,
       turn: shownFirst ? turnEnds.openTurn(prepared.sessionId, prepared.turnId ?? null) : null,
@@ -92266,8 +86473,8 @@ export function createAgentChatService(args: {
     const { managed } = prepared;
     const turnId = prepared.turnId ?? randomUUID();
     // The Stop left its mark for the start that does not come: the next one is not stopped.
-    for (const marks of [cursorRuntimeSetupInterruptRequested, droidRuntimeSetupInterruptRequested, piRuntimeSetupInterruptRequested]) marks.delete(managed);
-    if (prepared.optimisticCursorTurnStart || prepared.optimisticDroidTurnStart) {
+    for (const marks of [ droidRuntimeSetupInterruptRequested, piRuntimeSetupInterruptRequested]) marks.delete(managed);
+    if (prepared.optimisticDroidTurnStart) {
       setSessionIdle(managed);
       prepared.onDispatched?.();
     } else {
@@ -92294,7 +86501,6 @@ export function createAgentChatService(args: {
     persistChatState(managed);
     if (!prepared.onBackendDispatched) return;
     const error = new AdeExpectedError("Stopped before the turn started. Send again to continue.", "user");
-    markCursorTurnReported(error);
     throw error;
   };
 
@@ -92319,7 +86525,6 @@ export function createAgentChatService(args: {
       onDispatched,
       onBackendDispatched,
       turnId,
-      optimisticCursorTurnStart,
       optimisticDroidTurnStart,
       optimisticCodexTurnStart,
     } = prepared;
@@ -92339,10 +86544,10 @@ export function createAgentChatService(args: {
     });
     const stopsBefore = managed.requestedStops;
     const loginOutcome = loginGate ? await loginGate : null;
-    if (loginGate && managed.requestedStops !== stopsBefore && (loginLines || optimisticCursorTurnStart || optimisticDroidTurnStart)) {
+    if (loginGate && managed.requestedStops !== stopsBefore && (loginLines || optimisticDroidTurnStart)) {
       return endSendStoppedAtSignIn(prepared);
     }
-    if (loginGate && !prepared.optimisticCodexTurnStart && !prepared.optimisticCursorTurnStart && !prepared.optimisticDroidTurnStart) {
+    if (loginGate && !prepared.optimisticCodexTurnStart && !prepared.optimisticDroidTurnStart) {
       assertChildNoteReady(managed, metadata);
     }
     for (const notice of loginLines ? loginOutcome?.notices ?? [] : []) {
@@ -92485,7 +86690,6 @@ export function createAgentChatService(args: {
           // The shown turn ends here with the error, and the send still fails:
           // the marker keeps the send path from reporting the turn a second time.
           emitManagedSendFailure(managed, error, shownId);
-          markCursorTurnReported(error);
           throw error;
         }
         if (shownEarly) shownTurnId = shownId;
@@ -92514,60 +86718,6 @@ export function createAgentChatService(args: {
         providerSlashCommand,
         ...(steerId ? { steerId } : {}),
         ...(shownTurnId ? { shownTurnId } : {}),
-        onDispatched,
-        onBackendDispatched,
-      });
-      markEpochDirectivesDelivered();
-      return;
-    }
-
-    if (managed.session.provider === "cursor") {
-      const chatConfig = resolveChatConfig();
-      if (reasoningEffort !== undefined || sessionPresetTiers?.length) {
-        managed.session.reasoningEffort = applySessionPresetReasoningEffort("cursor", reasoningEffort, { nullClears: true });
-      }
-      managed.session.opencodePermissionMode = resolveSessionOpenCodePermissionMode(
-        managed.session,
-        chatConfig.opencodePermissionMode,
-      );
-      managed.session.permissionMode = syncLegacyPermissionMode(managed.session) ?? managed.session.permissionMode;
-      recordTurnReasoningEffort(managed);
-      if (effectiveCursorRuntime(managed, prepared.runtime) === "cloud") {
-        await runCursorCloudTurn(managed, {
-          promptText,
-          userText: submittedText,
-          displayText: visibleText,
-          attachments,
-          contextAttachments,
-          resolvedAttachments,
-          metadata,
-          laneDirectiveKey,
-          turnId,
-          optimisticCursorTurnStart,
-          onDispatched,
-          onBackendDispatched,
-          ...(prepared.cloudOverrides ? { cloudOverrides: prepared.cloudOverrides } : {}),
-        });
-        markEpochDirectivesDelivered();
-        return;
-      }
-      const compactOnly = isManualCompactCommand(submittedText);
-      if (compactOnly && manualCompactInstructions(submittedText)) {
-        emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: "Cursor compaction ignores custom instructions." });
-      }
-      await runCursorSdkTurn(managed, {
-        ...(compactOnly ? { compactOnly: true } : {}),
-        promptText,
-        userText: submittedText,
-        displayText: visibleText,
-        attachments,
-        contextAttachments,
-        resolvedAttachments,
-        metadata,
-        laneDirectiveKey,
-        turnId,
-        ...(steerId ? { steerId } : {}),
-        optimisticCursorTurnStart,
         onDispatched,
         onBackendDispatched,
       });
@@ -93378,27 +87528,10 @@ export function createAgentChatService(args: {
       });
       return;
     }
-    // `/goal …` to an agent with no `/goal` command (Cursor: its model owns
-    // the goal, `goals.askModel`) goes through DAEX's goal path, which asks
-    // the model in words. Typed, or added by the composer's Goal chip.
-    // Attachments go with the goal prompt.
-    const goalCommand = !options?.preparedMessage ? askModelGoalCommand(managed.session.provider, args) : null;
-    const goalOp = goalCommand ? goalOpForCommand(goalCommand, managed.session.chatGoal) : null;
-    if (goalCommand && goalOp) {
-      await controlGoal(
-        goalOp,
-        { sessionId: args.sessionId, ...(goalCommand.kind === "set" ? { objective: goalCommand.objective } : {}) },
-        {
-          ...(args.attachments?.length ? { attachments: args.attachments } : {}),
-          ...(args.contextAttachments?.length ? { contextAttachments: args.contextAttachments } : {}),
-        },
-      );
-      return;
-    }
     args = withSideChatRole(managed, args);
     // `/ade:ade-browser` and `/ade-browser` (saved prompts, automations, habit)
     // name skills that are `daex:daex-browser` / `daex-browser` now, unless a
-    // project or user skill, or a Claude or Cursor custom command
+    // project or user skill, or a Claude custom command
     // (`commands/<name>.md`), still carries the old name. Checked only when
     // the message opens with an old bundled name.
     if (!options?.preparedMessage && typeof args.text === "string") {
@@ -93435,12 +87568,7 @@ export function createAgentChatService(args: {
       // Pending input includes Claude's native resume_return, which owns its
       // send; never combine it with ADE's pill.
       if (args.compactFirst === true && compactFirstSupportedProvider(managed.session.provider) && !isManualCompactCommand(args.text) && isIdleForCompactFirst(managed)) {
-        // Cursor answers `/compact` only on local chats; otherwise the text
-        // would reach the model as a literal prompt, so the brain refuses the
-        // same way the client hides the offer. OpenCode's is a server call
-        // (`session.compact`) every chat has.
-        const runnable = managed.session.provider !== "cursor" || cursorRuntimeCanCompact(managed.session.cursorRuntime);
-        const offer = runnable ? compactFirstOffer(await compactFirstArgs(managed)) : null;
+        const offer = compactFirstOffer(await compactFirstArgs(managed));
         // Checked again: a turn may have started while the history loaded.
         if (offer && isIdleForCompactFirst(managed)) {
           if (managed.session.provider === "claude") {
@@ -93456,26 +87584,15 @@ export function createAgentChatService(args: {
           }
         }
       }
-      // Behind a running compaction the message joins the queue, like any
-      // message sent during a turn, so this call returns at once instead of
-      // waiting out the compaction. After an inline compaction the same routing
-      // covers the sliver between "the chat is idle" and this send: a turn that
-      // started in that moment takes the message as a steer instead of
-      // refusing it.
-      // A Cursor compaction is a turn, so one that outlasts the wait would
-      // refuse the send. The message queues behind it and lands once it ends.
-      const queuedBehindCursorCompaction = compactFirstInline === "failed"
-        && managed.session.provider === "cursor"
-        && !isIdleForCompactFirst(managed);
       const result = await sendMessageWithoutReview(
         reviewed.args,
-        compactFirst || compactFirstInline === "completed" || queuedBehindCursorCompaction ? { ...options, routeActiveToSteer: true } : options,
+        compactFirst || compactFirstInline === "completed" ? { ...options, routeActiveToSteer: true } : options,
       );
       // Rerouted into a steer the queue refused: nothing was delivered.
       if (isDroppedSteer(result)) reviewed.restore();
       else if (reviewed.block && result && result.queued) rememberQueuedSteerReview(result.steerId, reviewed.block, reviewed.restore);
       if (compactFirst) void settleCompactFirstTurn(managed, compactFirst, Boolean(result && result.queued));
-      else if (compactFirstInline === "failed" && !queuedBehindCursorCompaction) emitCompactFirstFallbackNotice(managed);
+      else if (compactFirstInline === "failed") emitCompactFirstFallbackNotice(managed);
       return result;
     } catch (error) {
       reviewed.restore();
@@ -94069,22 +88186,10 @@ export function createAgentChatService(args: {
       return;
     }
 
-    if (
-      prepared.managed.session.provider === "cursor"
-      && isManualCompactCommand(prepared.submittedText)
-      && !cursorRuntimeCanCompact(effectiveCursorRuntime(prepared.managed, prepared.runtime))
-    ) {
-      throw new Error("Cursor Cloud agents compact on their own. /compact only works in local Cursor chats.");
-    }
-
-    if (prepared.managed.session.provider === "cursor" || prepared.managed.session.provider === "droid") {
+    if (prepared.managed.session.provider === "droid") {
       const turnId = randomUUID();
       prepared.turnId = turnId;
-      if (prepared.managed.session.provider === "cursor") {
-        prepared.optimisticCursorTurnStart = true;
-        // A Stop of the turn before this one.
-        cursorRuntimeSetupInterruptRequested.delete(prepared.managed);
-      } else {
+      {
         prepared.optimisticDroidTurnStart = true;
       }
       emitChatEvent(prepared.managed, {
@@ -94195,8 +88300,7 @@ export function createAgentChatService(args: {
       const { managed } = prepared;
       if (!dispatchPromise && !serviceDisposed && !managed.closed && !managed.deleted
         && managed.requestedStops === stopsBeforeStart && !turnsShownBeforeRuntime.get(prepared.sessionId)?.stopped
-        && !(error instanceof ChildNoteDeferred) && !(error instanceof CodexResumeStoppedError)
-        && !isCursorTurnAlreadyReported(error) && !turnEnds.turnOfFailure(error, prepared.sessionId)?.done) {
+        && !(error instanceof ChildNoteDeferred) && !(error instanceof CodexResumeStoppedError) && !turnEnds.turnOfFailure(error, prepared.sessionId)?.done) {
         reportDetachedDispatch(error, managed.session.provider);
       }
       logger.warn("agent_chat.turn_dispatch_failed", {
@@ -94391,14 +88495,6 @@ export function createAgentChatService(args: {
     // A steer feeds a turn too: refused before the thread comments are taken.
     const refusedTurn = turnStartRefusal?.() ?? null;
     if (refusedTurn) throw new Error(refusedTurn);
-    // A goal change for an agent whose model owns the goal (Cursor) is a
-    // prompt DAEX sends between turns; as a steer the model would get the
-    // bare `/goal …` text it has no command for.
-    const steeredGoal = askModelGoalCommand(managedSessions.get(steerArgs.sessionId)?.session.provider, steerArgs);
-    if (steeredGoal && steeredGoal.kind !== "show") {
-      const label = providerDisplayLabel(managedSessions.get(steerArgs.sessionId)?.session.provider ?? "", "This agent");
-      throw new AdeExpectedError(`${label} takes goal changes between turns. Send the goal when this turn ends.`, "user");
-    }
     const reviewed = takeThreadReviewForSend(steerArgs);
     try {
       const result = await steerWithOptionsWithoutReview(reviewed.args, options);
@@ -94759,8 +88855,7 @@ export function createAgentChatService(args: {
       // where the provider takes a non-interrupting steer; otherwise leave the
       // batch pending and let the turn's end reschedule it.
       const canFoldIntoRunningTurn = liveTurnActive
-        && supportsActiveTurnDispatchMode(managed.session.provider, "inline")
-        && !cursorSessionRunsInCloud(managed.session);
+        && supportsActiveTurnDispatchMode(managed.session.provider, "inline");
       if (liveTurnActive && !canFoldIntoRunningTurn) return;
       const batch = liveFeedback.pending.slice();
       liveFeedback.pending = [];
@@ -94906,6 +89001,9 @@ export function createAgentChatService(args: {
     assertChatNotMovedAway(steerArgs.sessionId, "steer");
     assertChatNotMovingAway(steerArgs.sessionId, "steer");
     assertNoRerunInFlight(managedSessions.get(steerArgs.sessionId));
+    if (ensureManagedSession(steerArgs.sessionId).session.provider === "cursor") {
+      throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
+    }
     assertPlainPromptText(steerArgs);
     const refuseIfChatEnded = chatEndCheck(managedSessions.get(steerArgs.sessionId));
     await assertCtoHomeHere(steerArgs.sessionId);
@@ -94988,7 +89086,6 @@ export function createAgentChatService(args: {
       ?? (managed.session.identityKey === "cto"
         ? activeTurnDispatchModes(managed.session.provider).find((entry) => (
             entry !== "queue"
-            && !(entry === "inline" && cursorSessionRunsInCloud(managed.session))
           )) as AgentChatDispatchSteerMode | undefined
         : undefined);
     // One guard against the canonical per-provider table, rather than the rules
@@ -95314,177 +89411,6 @@ export function createAgentChatService(args: {
       return { steerId, queued: false };
     }
 
-    if (managed.session.provider === "cursor") {
-      if (managed.runtime?.kind === "cursor" && managed.runtime.busy) {
-        // A steer reaches the model as text; `/compact` is an action on the idle chat.
-        if (isManualCompactCommand(trimmed)) throw turnInFlightError(COMPACT_BLOCKED_TURN_ACTIVE);
-        // Reassignable: a refused inline steer can discover that a recycle
-        // rotated the runtime, and the message must be staged on the live one.
-        let rt = managed.runtime;
-        // Interrupt & continue: stop the live run, wait for it to settle, then
-        // resend on the same agent. Nothing is staged, so this never enters the
-        // pending-steer queue.
-        if (dispatchMode === "interrupt") {
-          await interruptAndContinueTurn(managed, {
-            sessionId,
-            text: trimmed,
-            ...(displayText != null && displayText !== trimmed ? { displayText } : {}),
-            attachments,
-            contextAttachments,
-            metadata,
-            // Per-message overrides ride the redirect, exactly as they would on
-            // a staged steer delivered at the turn boundary.
-            reasoningEffort,
-            executionMode,
-            interactionMode,
-            mentionsAlreadyExpanded: true,
-            pastedPromptAlreadyMaterialized: true,
-          });
-          return { steerId, queued: false };
-        }
-        // `Run.steer()` into the live local run (a cloud run never reaches
-        // inline: the CTO's mode pick skips it there).
-        const midTask = midTaskSend(dispatchMode === "inline");
-        const preparedSteer = prepareSendMessage({
-          sessionId,
-          text: midTask.text,
-          displayText: midTask.displayText,
-          attachments,
-          contextAttachments,
-          metadata: midTask.metadata,
-          allowPendingInput: options?.allowPendingInput,
-          allowActiveSession: true,
-        });
-        if (!preparedSteer) {
-          return { steerId, queued: false };
-        }
-        // Inline: fold the message into the live run. Only a delivered outcome
-        // returns here; every other outcome falls through to the staging code
-        // below, so the message is queued exactly as it would have been without
-        // an inline attempt. Nothing is lost and nothing is sent twice.
-        // Built once: the same row is offered to the live run and, if refused,
-        // staged as-is. Two literals would drift, and they already had.
-        const queuedRow: QueuedSteer = {
-          steerId,
-          uuid: randomUUID(),
-          text: preparedSteer.submittedText,
-          ...(preparedSteer.visibleText !== preparedSteer.submittedText
-            ? { displayText: preparedSteer.visibleText }
-            : {}),
-          attachments: preparedSteer.attachments,
-          contextAttachments: preparedSteer.contextAttachments,
-          resolvedAttachments: preparedSteer.resolvedAttachments,
-          ...(preparedSteer.metadata ? { metadata: preparedSteer.metadata } : {}),
-          ...(reasoningEffort != null ? { reasoningEffort } : {}),
-          ...(executionMode ? { executionMode } : {}),
-          ...(interactionMode ? { interactionMode } : {}),
-        };
-        let inlineRefused = false;
-        // Set once the refused row reads `accepted`, so every exit below moves
-        // that row on instead of leaving it "Steering…". Same as OpenCode's.
-        let refusedRow: QueuedSteer | null = null;
-        if (dispatchMode === "inline") {
-          const result = await tryCursorInlineSteer(
-            managed,
-            rt,
-            queuedRow,
-            () => {
-              preparedSteer.onDispatched?.();
-              options?.onAcceptedDispatch?.();
-              // Deliberately NOT persistDeliveredLaneDirectiveKey. The inline
-              // channel sends `submittedText`, not the composed `promptText`
-              // that carries the lane-worktree directive, so recording it as
-              // delivered would suppress it on the next real send and leave the
-              // agent never told which worktree it is in.
-              // `dispatchClaudeSteerMessage` omits it for the same reason.
-            },
-          );
-          if (result === "delivered") {
-            if (midTask.wrapped) grantCtoMidTaskReply(managed);
-            return { steerId, queued: false };
-          }
-          inlineRefused = true;
-          // Staged for the next turn, it is no longer mid-task: the plain words.
-          if (midTask.wrapped) {
-            queuedRow.text = trimmed;
-            if (queuedRow.metadata) {
-              const { ctoMidTask: _midTask, ...plainMetadata } = queuedRow.metadata;
-              queuedRow.metadata = plainMetadata;
-            }
-          }
-          if (result === "refused") refusedRow = queuedRow;
-          // `tryCursorInlineSteer` awaits the worker, so the runtime can be
-          // recycled while the steer is in flight. Staging onto a detached
-          // runtime's array strands the message where nothing drains it.
-          // A closed session has no runtime and no owner: `executePreparedSendMessage`
-          // would call `ensureCursorSdkRuntime` BEFORE it validates, acquiring a
-          // fresh pooled worker that nothing will ever release, because the
-          // managed session is already out of the registry. On Windows that
-          // leaked db handle also blocks the runtime directory cleanup.
-          refuseAfterStop(refusedRow, managed.closed);
-          if (managed.runtime !== rt) {
-            const current = managed.runtime;
-            // A recycle re-sends carried steers on the rotated agent, so a BUSY
-            // replacement is the normal post-recycle state. Staging onto it
-            // reaches the right queue and the right drain; sending would throw
-            // "Turn already active" and lose the message entirely.
-            if (current?.kind === "cursor" && current.busy) {
-              rt = current;
-            } else if (refusedRow) {
-              await sendRefusedSteerAsOwnTurn(managed, preparedSteer, refusedRow, options?.onAcceptedDispatch);
-              return { steerId, queued: false };
-            } else {
-              await startSteeredTurn(preparedSteer, options?.onAcceptedDispatch);
-              return { steerId, queued: false };
-            }
-          }
-        }
-        if (pendingSteerCount(managed, rt) >= MAX_PENDING_STEERS) {
-          logger.warn("agent_chat.steer_queue_full", { sessionId, queueSize: rt.pendingSteers.length });
-          if (refusedRow) failAcceptedSteerRow(managed, refusedRow, rt.activeTurnId ?? undefined);
-          emitChatEvent(managed, {
-            type: "system_notice",
-            noticeKind: "info",
-            message: "Steer dropped — the queue is full. Wait for the current turn to finish.",
-            turnId: rt.activeTurnId ?? undefined,
-          });
-          return { steerId, queued: false, reason: "queue_full" };
-        }
-        // Emitted only once the message is genuinely going to be queued. Above
-        // the queue-full guard it would promise a delivery that never happens.
-        if (inlineRefused) emitInlineSteerFallbackNotice(managed, rt, cursorInlineSteerRefusalFor(queuedRow));
-        rt.pendingSteers.push(queuedRow);
-        emitQueuedCursorSteerRow(managed, rt, queuedRow);
-        emitChatEvent(managed, {
-          type: "system_notice",
-          noticeKind: "info",
-          steerId,
-          message: "Message queued — will be sent when the current turn completes.",
-          turnId: rt.activeTurnId ?? undefined,
-        });
-        persistChatState(managed);
-        // `queued` has to follow what the drain actually did: reporting a
-        // message as queued after it went out as its own turn is the same lie
-        // `dispatchSteer` takes care to avoid.
-        const flushed = inlineRefused ? await drainCursorQueueHeadIfIdle(managed, rt) : null;
-        return { steerId, queued: flushed !== steerId };
-      }
-      const preparedSteer = prepareSendMessage({
-        sessionId,
-        text: trimmed,
-        displayText: displayText ?? trimmed,
-        attachments,
-        contextAttachments,
-        metadata,
-        allowPendingInput: options?.allowPendingInput,
-      });
-      if (!preparedSteer) {
-        return { steerId, queued: false };
-      }
-      await startSteeredTurn(preparedSteer, options?.onAcceptedDispatch);
-      return { steerId, queued: false };
-    }
-
     if (managed.session.provider === "muse") {
       if (managed.runtime?.kind === "muse" && (managed.runtime.busy || managed.session.status === "active")) {
         const rt = managed.runtime;
@@ -95756,7 +89682,7 @@ export function createAgentChatService(args: {
         // streams into the running loop (`addUserMessage`, droid-sdk 0.11).
         // Text only: one with files or chips waits for the turn's end, as does
         // one Droid refused or one whose turn just ended.
-        const inlineRefusal = cursorInlineSteerRefusalFor(preparedSteer);
+        const inlineRefusal = inlineSteerRefusalFor(preparedSteer);
         const carriesFiles = inlineRefusal.kind === "attachments";
         let refusedRow: SteerUserRowFields | null = null;
         if (dispatchMode === "inline" && !carriesFiles) {
@@ -96395,7 +90321,6 @@ export function createAgentChatService(args: {
     const waitsForProviderDispatch =
       (
         managed.session.provider === "opencode"
-        || managed.session.provider === "cursor"
         || managed.session.provider === "droid"
         || managed.session.provider === "pi"
         || managed.session.provider === "muse"
@@ -96433,17 +90358,7 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Mid-turn redirect for the providers that have no inline steer channel
-   * (Cursor, Droid). The Cursor SDK exposes no way to push a message into a
-   * live run, so "interrupt & continue" is cancel + resend on the same agent:
-   * the SDK's local agent store keeps the thread, so the resend continues the
-   * same conversation with no context injection.
-   *
-   * Only Cursor's redirect softens the stop. Cursor uses `stop_only` and arms
-   * `preserveQueuedSteersOnInterrupt`, so anything the user had already queued
-   * survives and is delivered after the redirect turn completes. Every other
-   * provider keeps the pre-existing `stop_and_clear` contract for
-   * `interrupt-replace`, which clears the queue.
+   * Interrupt and resend on the same chat when the provider has no inline steer channel.
    */
   const replaceRunningTurn = async (
     managed: ManagedChatSession,
@@ -96470,38 +90385,12 @@ export function createAgentChatService(args: {
       onRedirectAccepted?: () => void;
     },
   ): Promise<void> => {
-    const runtime = managed.runtime;
-    const preserveQueuedSteers = managed.session.provider === "cursor";
-    const queueOwner = preserveQueuedSteers && runtime?.kind === "cursor" ? runtime : null;
-    // Armed until consumed, not for the duration of this call: the cancel this
-    // protects against happens later, inside the interrupted turn's own tail
-    // (`cancelQueuedSteers`), not inside `interrupt()` — which is why it is a
-    // runtime flag rather than an `interrupt()` parameter. A blanket `finally`
-    // would disarm it while the turn is still stopping (the settle wait can
-    // time out with the run still live) and the user's other queued messages
-    // would then be wiped by exactly the stop this call issued.
-    const armedHere = Boolean(queueOwner && !queueOwner.preserveQueuedSteersOnInterrupt);
-    // The stop below is DAEX's own and counts as none. One that someone asks for from here on ends the redirect too.
     const queueClearsAtStart = queueClearsOf(args.sessionId);
-    if (armedHere && queueOwner) queueOwner.preserveQueuedSteersOnInterrupt = true;
-    try {
-      await interrupt({ sessionId: args.sessionId, mode: preserveQueuedSteers ? "stop_only" : "stop_and_clear" });
-    } catch (error) {
-      // The stop never reached the runtime, so no cancel will come for it.
-      // Disarm rather than leaving the flag to swallow an unrelated interrupt's
-      // cancel later.
-      if (armedHere && queueOwner) queueOwner.preserveQueuedSteersOnInterrupt = false;
-      throw error;
-    }
+    await interrupt({ sessionId: args.sessionId, mode: "stop_and_clear" });
     await waitForHostedTurnToSettleAfterInterrupt(managed, args.sessionId);
-    // Settled, so the turn's tail has already run `cancelQueuedSteers` and
-    // consumed the flag; this is the no-op that closes the case where it did
-    // not (nothing queued, or a runtime that never reached its tail).
-    if (armedHere && queueOwner) queueOwner.preserveQueuedSteersOnInterrupt = false;
     logger.info("agent_chat.interrupt_and_continue", {
       sessionId: args.sessionId,
       provider: managed.session.provider,
-      preservedQueuedSteers: queueOwner?.pendingSteers.length ?? 0,
     });
     const sendArgs: AgentChatSendArgs = {
       sessionId: args.sessionId,
@@ -96536,7 +90425,7 @@ export function createAgentChatService(args: {
     args: Parameters<typeof replaceRunningTurn>[1],
   ): Promise<void> => {
     const runtime = managed.runtime;
-    if (!runtime || managed.session.provider === "cursor" || runtime.kind === "opencode" || !("pendingSteers" in runtime)) {
+    if (!runtime || runtime.kind === "opencode" || !("pendingSteers" in runtime)) {
       await replaceRunningTurn(managed, args);
       return;
     }
@@ -97076,32 +90965,18 @@ export function createAgentChatService(args: {
       ((normalizedKind === "auto" || (normalizedKind === "wake" && !wakeNeedsQueue))
         && activeTarget);
     if (steerTarget) {
-      // A Cursor CLOUD run's inline steer is refused by accounts without cloud
-      // steering, so its table default ("inline") could degrade to a queued
-      // message on every mid-turn send. Interrupt is what auto meant there
-      // before inline existed, and it always works — but a spawn notification
-      // never earns a cancel of the running cloud agent, so that case queues
-      // instead.
-      //
-      // The renderer offers a person inline on cloud too (a refusal there is
-      // stated and staged). A programmatic caller has no menu to fall back to,
-      // so this path keeps the behavior it had before cloud steering.
-      const cursorCloud = cursorSessionRunsInCloud(managed.session);
       const usesProviderDefault = normalizedKind === "auto" || ctoIdentityTarget;
       let dispatchMode: ActiveTurnSendMode;
       if (isSpawnCompletion) {
         // Never into a Lead's running turn: it would cut the reply it is
         // writing. The batcher holds reports for it; this covers one that
         // raced a turn's start, and a child's question.
-        dispatchMode = !cursorCloud
-          && !getSessionLead(sessionId)
+        dispatchMode = !getSessionLead(sessionId)
           && supportsActiveTurnDispatchMode(managed.session.provider, "inline")
           ? "inline"
           : "queue";
       } else if (!usesProviderDefault) {
         dispatchMode = "queue";
-      } else if (cursorCloud) {
-        dispatchMode = "interrupt";
       } else {
         dispatchMode = defaultActiveTurnDispatchMode(managed.session.provider);
       }
@@ -97623,7 +91498,7 @@ export function createAgentChatService(args: {
     // An inline dispatch owns the row across the network await and sends the
     // text it read at call time. Editing it mid-flight would make the
     // transcript show text the agent never received. Checked BEFORE the queue
-    // lookup: Cursor and OpenCode splice the row out before that await, so an
+    // lookup: OpenCode splice the row out before that await, so an
     // in-flight id is absent from the queue by design.
     if (isSteerDispatchInFlight(runtime, steerId)) {
       throw new Error("This message is already being dispatched.");
@@ -98262,6 +92137,7 @@ export function createAgentChatService(args: {
       throw new Error(`Unsupported steer dispatch mode: ${String(mode)}`);
     }
     const managed = ensureManagedSession(sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
     assertContinuityDispatchAllowed(managed);
     // One guard against the canonical per-provider table (shared/types/chat.ts)
     // instead of a per-provider ladder: queue-only providers reject both modes
@@ -98327,142 +92203,6 @@ export function createAgentChatService(args: {
         row.delivery = "steer";
         emitSteerUserRow(managed, row, "accepted", runtime.activeTurnId ?? undefined);
         persistChatState(managed);
-      }
-      return { dispatchedAt: Date.now() };
-    }
-    // Cursor: a staged row can be promoted into the live run (inline) or into
-    // the interrupt-and-continue redirect.
-    if (runtime.kind === "cursor") {
-      const cursorQueue = runtime.pendingSteers;
-      const cursorIdx = cursorQueue.findIndex((s) => s.steerId === steerId);
-      if (cursorIdx === -1) return { dispatchedAt: null };
-      // Inline: fold the staged row into the live run without cancelling it.
-      // The row only leaves the queue on a delivered outcome; any other outcome
-      // leaves it staged and its chip visible, so the turn boundary still
-      // delivers it. That keeps this promotion safe to retry.
-      if (mode === "inline") {
-        if (runtime.dispatchingSteerIds.has(steerId)) {
-          throw new Error("This queued Cursor message is already being dispatched.");
-        }
-        const staged = cursorQueue[cursorIdx];
-        // Held across the whole attempt so the turn boundary cannot drain this
-        // row underneath the steer. Released in `finally`, before the flush
-        // below, because `drainCursorQueueHeadIfIdle` refuses to run while any
-        // dispatch is marked in flight.
-        runtime.dispatchingSteerIds.add(steerId);
-        let result: CursorInlineSteerResult;
-        try {
-          result = await tryCursorInlineSteer(
-            managed,
-            runtime,
-            staged,
-            () => {
-              // Re-find the row: the turn boundary may have drained the queue
-              // while the steer was in flight, and splicing a stale index would
-              // evict a different message.
-              const acceptedIdx = cursorQueue.findIndex((entry) => entry.steerId === steerId);
-              if (acceptedIdx >= 0) cursorQueue.splice(acceptedIdx, 1);
-              claimSteerSettlement(managed, steerId);
-            },
-          );
-        } finally {
-          runtime.dispatchingSteerIds.delete(steerId);
-        }
-        const cancelledInFlight = managed.cancelledInFlightSteerIds?.delete(steerId) === true;
-        if (result === "delivered") return { dispatchedAt: Date.now() };
-        if (result === "refused") {
-          // Looked up on the session's live queue, not the captured one: a
-          // recycle during the await carries the row onto the replacement.
-          const live = !managed.closed && managed.runtime?.kind === "cursor" ? managed.runtime : null;
-          const stillStaged = live?.pendingSteers.find((entry) => entry.steerId === steerId);
-          if (!live || !stillStaged) {
-            // Off the queue, but a replacement runtime's drain or cancel may
-            // have taken it meanwhile; that path owns its row (and took it out
-            // of `acceptedSteerRows`). A drain sent it; a cancel failed it, so
-            // it went nowhere. Still listed means nothing will send this
-            // message, so the row fails rather than promising a new message
-            // that never comes.
-            if (cancelledInFlight) return { dispatchedAt: null, reason: "dropped" };
-            if (!managed.acceptedSteerRows?.has(steerId)) return { dispatchedAt: null };
-            failAcceptedSteerRow(managed, staged, undefined);
-            return { dispatchedAt: null, reason: "dropped" };
-          }
-          // Still staged: the row reads queued again, so its chip returns.
-          emitQueuedCursorSteerRow(managed, live, stillStaged);
-        }
-        emitInlineSteerFallbackNotice(managed, runtime, cursorInlineSteerRefusalFor(staged));
-        persistChatState(managed);
-        // The row is still staged and Cursor only drains at a turn boundary. If
-        // that boundary already passed while the steer was in flight, nothing
-        // would ever pick this row up.
-        const flushed = await drainCursorQueueHeadIfIdle(managed, runtime);
-        // Reported as dispatched when the flush sent THIS row: telling the
-        // caller otherwise would have iOS show a queued status for a
-        // message already on its way.
-        //
-        // Reaching the non-null branch needs the turn boundary to fire while
-        // this dispatch holds `dispatchingSteerIds` — the boundary then declines
-        // and the flush below inherits the row. That interleaving is real but
-        // not reproducible on demand, so it carries no test; the `null` branch
-        // is covered.
-        return flushed === steerId ? { dispatchedAt: Date.now() } : { dispatchedAt: null };
-      }
-      const [promoted] = cursorQueue.splice(cursorIdx, 1);
-      claimSteerSettlement(managed, steerId);
-      const acceptedRow = takeAcceptedSteerRow(managed, steerId);
-      // The staged row is resolved by this notice; without it the chip would
-      // stay parked in the composer's staging area after the redirect.
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        steerId,
-        message: "Delivering your queued message...",
-        turnId: runtime.activeTurnId ?? undefined,
-      });
-      persistChatState(managed);
-      // Held across the whole redirect: the parent turn can complete on its own
-      // while the interrupt is settling, and its tail must not shift the NEXT
-      // staged row off the queue into a turn this redirect then cancels.
-      runtime.dispatchingSteerIds.add(steerId);
-      try {
-        await interruptAndContinueTurn(managed, {
-          sessionId,
-          text: promoted.text,
-          ...(promoted.displayText != null && promoted.displayText !== promoted.text
-            ? { displayText: promoted.displayText }
-            : {}),
-          attachments: promoted.attachments,
-          contextAttachments: promoted.contextAttachments,
-          ...(promoted.metadata ? { metadata: promoted.metadata } : {}),
-          // The staged row's per-message overrides, the same ones
-          // deliverNextQueuedSteer would apply at the turn boundary.
-          reasoningEffort: promoted.reasoningEffort,
-          executionMode: promoted.executionMode,
-          interactionMode: promoted.interactionMode,
-          // Staged text was expanded when it entered the queue.
-          mentionsAlreadyExpanded: true,
-          pastedPromptAlreadyMaterialized: true,
-        });
-      } catch (error) {
-        // Put the row back so the user's message is never silently lost. After a Stop nothing may run it later.
-        if (stoppedBeforeMessage(error)) failAcceptedSteerRow(managed, promoted, undefined);
-        else if (!cursorQueue.some((entry) => entry.steerId === steerId)) {
-          cursorQueue.splice(Math.min(cursorIdx, cursorQueue.length), 0, promoted);
-          reopenSteerSettlement(managed, steerId);
-          restoreAcceptedSteerRow(managed, steerId, acceptedRow);
-          emitSteerUserRow(managed, promoted, "queued", runtime.activeTurnId ?? undefined);
-          persistChatState(managed);
-        }
-        logger.warn("agent_chat.dispatch_steer_failed", {
-          sessionId,
-          steerId,
-          mode,
-          provider: "cursor",
-          error: error instanceof Error ? error.message : String(error),
-        });
-        throw error;
-      } finally {
-        runtime.dispatchingSteerIds.delete(steerId);
       }
       return { dispatchedAt: Date.now() };
     }
@@ -99035,6 +92775,7 @@ export function createAgentChatService(args: {
     afterTurn = false,
   }: AgentChatRestartSessionArgs): Promise<AgentChatRestartSessionResult> => {
     const managed = ensureManagedSession(sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
     if (managed.deleted) throw new Error("This chat was deleted.");
     const midTurn = sessionTurnRunning(managed);
     if (midTurn && afterTurn && !stopFirst) {
@@ -99393,57 +93134,6 @@ export function createAgentChatService(args: {
       return result;
     }
 
-    if (managed.runtime?.kind === "cursor") {
-      const rt = managed.runtime;
-      rt.interrupted = true;
-      // Before the cancel: the stopped turn's end reads it.
-      if (!stopModeClearsQueue(mode)) keepQueueThroughStop(rt);
-      // An interrupted turn is not a wedged thread: drop its stream watch
-      // before cancelling so no recovery reads it as one.
-      clearCursorSdkSilenceWatch(rt);
-      const activeCloudRunId = rt.activeCloudRunId;
-      if (activeCloudRunId && managed.session.cursorCloudAgentId) {
-        const apiKey = getCursorSdkApiKey();
-        if (apiKey) {
-          try {
-            await rt.sdk.request("cloud.run.cancel", {
-              apiKey,
-              agentId: managed.session.cursorCloudAgentId,
-              runId: activeCloudRunId,
-            });
-          } catch (error) {
-            logger.warn("agent_chat.cursor_cloud_cancel_failed", {
-              sessionId: managed.session.id,
-              agentId: managed.session.cursorCloudAgentId,
-              runId: activeCloudRunId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        }
-      } else {
-        // Bounded like `recycleCursorSdkAgentThread`: a wedged thread never
-        // answers the cancel, and an unbounded await would hang Stop, Restart
-        // session and the quiet card's Restart behind it.
-        const cancelled = await Promise.race([
-          rt.sdk.cancel().then(() => true, () => true),
-          sleepMs(CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS).then(() => false),
-        ]);
-        if (!cancelled) {
-          logger.warn("agent_chat.cursor_cancel_timed_out", {
-            sessionId: managed.session.id,
-            timeoutMs: CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS,
-          });
-        }
-      }
-      settleOpenCards(managed, {
-        reason: "stop",
-        runtime: rt,
-        providerReason: "Cursor tool approval was cancelled because the turn was interrupted.",
-      });
-      if (stopModeClearsQueue(mode)) cancelQueuedSteers(managed, rt, "interrupted");
-      return result;
-    }
-
     if (managed.runtime?.kind === "pi") {
       const rt = managed.runtime;
       rt.interrupted = true;
@@ -99623,18 +93313,6 @@ export function createAgentChatService(args: {
 
     if (managed.session.provider === "droid") {
       droidRuntimeSetupInterruptRequested.set(managed, true);
-      if (stopModeClearsQueue(mode)) {
-        cancelQueuedSteers(managed, { pendingSteers: [], activeTurnId: null }, "interrupted");
-      }
-      persistChatState(managed);
-      return result;
-    }
-
-    if (managed.session.provider === "cursor") {
-      const start = cursorStarts.get(managed);
-      if (start) start.stopped = true;
-      // The turn has no start yet, or its thread is replaced now. An idle chat has nothing to stop: its next message runs.
-      else if (managed.session.status === "active") cursorRuntimeSetupInterruptRequested.set(managed, true);
       if (stopModeClearsQueue(mode)) {
         cancelQueuedSteers(managed, { pendingSteers: [], activeTurnId: null }, "interrupted");
       }
@@ -100029,6 +93707,7 @@ export function createAgentChatService(args: {
     assertChatRuntimeOwnedHere(sessionId, "resume");
 
     let managed = ensureManagedSession(sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
 
     // Identity-pinned sessions (CTO + worker agents) must always run on the
     // canonical primary lane. If a persisted row points at a foreign lane
@@ -100147,12 +93826,6 @@ export function createAgentChatService(args: {
       managed.session.permissionMode = syncLegacyPermissionMode(managed.session) ?? managed.session.permissionMode;
       enforceManagedLocalHarnessPermissionMode(managed);
       sessionService.setResumeCommand(sessionId, `chat:${acpRuntime.provider}:${sessionId}`);
-    } else if (managed.session.provider === "cursor") {
-      await ensureCursorSdkRuntime(managed);
-      managed.session.opencodePermissionMode = persisted?.opencodePermissionMode ?? managed.session.opencodePermissionMode;
-      managed.session.permissionMode = syncLegacyPermissionMode(managed.session) ?? managed.session.permissionMode;
-      enforceManagedLocalHarnessPermissionMode(managed);
-      sessionService.setResumeCommand(sessionId, `chat:cursor:${sessionId}`);
     } else if (managed.session.provider === "droid") {
       await ensureDroidRuntime(managed);
     } else if (managed.session.provider === "copilot") {
@@ -100323,6 +93996,7 @@ export function createAgentChatService(args: {
     continuityRecoveryInFlight.add(sessionId);
     try {
     const managed = ensureManagedSession(sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
     const recovery = managed.session.continuityRecovery;
     if (recovery?.state !== "required") {
       return { ok: false, mode: args.mode, reason: "not_required" };
@@ -100384,8 +94058,6 @@ export function createAgentChatService(args: {
         droidPermissionMode: managed.session.droidPermissionMode,
       copilotPermissionMode: managed.session.copilotPermissionMode,
         devinPermissionMode: managed.session.devinPermissionMode,
-        cursorModeId: managed.session.cursorModeId,
-        cursorConfigValues: managed.session.cursorConfigValues,
         surface: managed.session.surface,
         requestedCwd: managed.session.requestedCwd ?? undefined,
         recoveredFromSessionId: sessionId,
@@ -100541,7 +94213,7 @@ export function createAgentChatService(args: {
     }
 
     // Only Codex and Claude rebuild from a history capsule; other providers
-    // (Cursor, OpenCode, Copilot, Antigravity) either refresh a scout in place
+    // (OpenCode, Copilot, Antigravity) either refresh a scout in place
     // or report unsupported before touching disk checks, capsule, or directives.
     if (managed.session.provider !== "codex" && managed.session.provider !== "claude") {
       return ctoRecoversContinuityInPlace(managed.session)
@@ -100834,179 +94506,6 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * `resume_turn` (ADE-350): continue an interrupted local Cursor turn (Stop, a
-   * failed run, a dead worker) from its last saved step with
-   * `agent.resumeTurn()`, as a new turn linked to it (`resumedFromTurnId`). The
-   * interrupted turn's transcript is left as it is. When Cursor refuses (it
-   * saved nothing, the turn finished, the run was sent with options the resume
-   * lacks, the agent is busy or changed), DAEX asks the agent to pick up the
-   * user's last request instead, as the quiet card's Restart does, on the same
-   * agent. Returns once the resumed run or the re-ask has started.
-   *
-   * The resumed turn is an ordinary turn from there: messages sent meanwhile
-   * queue or steer into it, the quiet watchdog watches it, its own Stop or
-   * failure makes it resumable in turn.
-   */
-  const resumeInterruptedCursorTurn = async (
-    managed: ManagedChatSession,
-    { sessionId, turnId, action }: AgentChatRecoverTurnArgs,
-  ): Promise<AgentChatRecoverTurnResult> => {
-    const interruptedTurnId = turnId.trim();
-    if (!interruptedTurnId) throw new AdeExpectedError("Resuming a turn requires a turn id.", "user");
-    assertChatRuntimeOwnedHere(sessionId, "resume a turn in");
-    if (managed.session.provider !== "cursor") {
-      throw new AdeExpectedError(`${providerDisplayLabel(managed.session.provider, "The agent")} turns cannot be resumed.`, "user");
-    }
-    if (effectiveCursorRuntime(managed, null) === "cloud") {
-      throw new AdeExpectedError("Cursor Cloud turns cannot be resumed.", "user");
-    }
-    const resumable = managed.cursorResumableTurn;
-    if (!resumable || resumable.turnId !== interruptedTurnId) {
-      // A later turn started, or this one never reached Cursor: a stale card, not a fault.
-      throw staleTurnError("This Cursor turn can no longer be resumed.");
-    }
-    if (sessionTurnRunning(managed)) {
-      throw new AdeExpectedError("Cursor is working on another turn.", "user");
-    }
-    // A resume is a new turn: the same gates as a rerun. A refusal leaves the
-    // turn resumable for later.
-    const diskDecision = diskPressureMonitor?.canPerform("chat_turn");
-    if (diskDecision && !diskDecision.allowed) throw new AdeExpectedError(diskDecision.message, "user");
-    const refusedTurn = turnStartRefusal?.() ?? null;
-    if (refusedTurn) throw new AdeExpectedError(refusedTurn, "user");
-    const capRefusal = await spendCap.refuse(managed, null);
-    if (capRefusal) throw new AdeExpectedError(capRefusal, "user");
-    // The cap check yielded: a turn may have started meanwhile.
-    if (sessionTurnRunning(managed) || managed.cursorResumableTurn?.turnId !== interruptedTurnId) {
-      throw staleTurnError("This Cursor turn can no longer be resumed.");
-    }
-    return await quietTurnHandler.runRecovery(sessionId, interruptedTurnId, "This Cursor turn is already being resumed.", async () => {
-      const emit = (state: TurnRecoveryState, message: string): void => {
-        quietTurnHandler.emitTurnRecovery(managed, { turnId: interruptedTurnId, state, message, automatic: false, action: "resume_turn" });
-        persistChatState(managed);
-      };
-      // A chat that rested through a restart loads ended: reopen it and its
-      // row the way a send does, or the worker setup sees a closed chat.
-      reopenSessionRowForThisProcess(sessionId);
-      if (managed.session.status === "ended") {
-        setSessionIdle(managed);
-        managed.closed = false;
-        managed.endedNotified = false;
-        refreshReconstructionContext(managed);
-      }
-      // Reserve the chat before the runtime opens: a send in the meantime is
-      // queued behind the resume instead of starting a turn beside it, and a
-      // Stop lands on this attempt (the stopped turn's flag is cleared first).
-      setSessionActive(managed);
-      if (managed.runtime?.kind === "cursor" && !managed.runtime.busy) managed.runtime.interrupted = false;
-      captureTurnBeforeSha(managed);
-      /** The resume never started: hand the chat back, and run a queue a Stop kept. */
-      const releaseChat = (): void => {
-        const rt = managed.runtime;
-        if (rt?.kind === "cursor" && rt.busy) return;
-        if (managed.session.status === "active") setSessionIdle(managed);
-        if (rt?.kind === "cursor" && rt.interrupted && takeQueueKeptByStop(rt) && !managed.closed) {
-          void deliverNextQueuedSteer(managed, rt).catch((error: unknown) => {
-            logger.warn("agent_chat.cursor_sdk_deliver_queued_steer_failed", {
-              sessionId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-        }
-      };
-      emit("recovering", "Resuming Cursor's interrupted turn.");
-      const resumedTurnId = randomUUID();
-      let markStarted!: () => void;
-      const started = new Promise<"started">((resolve) => {
-        markStarted = () => resolve("started");
-      });
-      const turn = runCursorSdkTurnOnce(managed, {
-        resumeOfTurnId: interruptedTurnId,
-        resumeAgentId: resumable.agentId,
-        promptText: "",
-        displayText: "",
-        attachments: [],
-        contextAttachments: [],
-        resolvedAttachments: [],
-        turnId: resumedTurnId,
-        onBackendDispatched: () => markStarted(),
-      });
-      let first: "started" | CursorSdkTurnOutcome;
-      try {
-        first = await Promise.race([started, turn]);
-      } catch (error) {
-        // The runtime could not open, or a Stop ended its setup; the turn stays resumable.
-        const stopped = cursorRuntimeSetupInterruptRequested.get(managed) === true
-          || readErrorMessage(error) === CURSOR_START_STOPPED;
-        cursorRuntimeSetupInterruptRequested.delete(managed);
-        releaseChat();
-        const message = stopped ? "Stopped before Cursor picked the turn up." : readErrorMessage(error);
-        emit("failed", message);
-        if (stopped) throw new AdeExpectedError(message, "user");
-        throw error;
-      }
-      if (first !== "started") releaseChat();
-      if (first === "started") {
-        // The turn runs on; its own end settles it.
-        void turn.catch((error) => {
-          logger.warn("agent_chat.cursor_resume_turn_failed", {
-            sessionId,
-            turnId: resumedTurnId,
-            resumedFromTurnId: interruptedTurnId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-        logger.info("agent_chat.cursor_resume_turn_started", {
-          sessionId,
-          turnId: resumedTurnId,
-          resumedFromTurnId: interruptedTurnId,
-          reason: resumable.reason,
-        });
-        emit("recovered", "Cursor picked the turn up where it stopped.");
-        onTurnResumed?.({ provider: "cursor", outcome: "completed" });
-        return {
-          action,
-          turnId: interruptedTurnId,
-          status: "resumed",
-          resume: { mode: "continued", turnId: resumedTurnId },
-        };
-      }
-      const refusal = first.kind === "resume_refused" ? first.code : "resume_failed";
-      if (refusal === "resume_superseded") {
-        emit("failed", "Another Cursor turn started first.");
-        throw staleTurnError("This Cursor turn can no longer be resumed.");
-      }
-      // Stopped before Cursor took the resume: no fallback, and it stays resumable.
-      if (first.kind === "resume_refused" && first.interrupted) {
-        emit("failed", "Stopped before Cursor picked the turn up.");
-        throw new AdeExpectedError("Stopped before Cursor picked the turn up.", "user");
-      }
-      logger.info("agent_chat.cursor_resume_turn_refused", {
-        sessionId,
-        turnId: interruptedTurnId,
-        reason: resumable.reason,
-        refusal,
-        ...(first.kind === "resume_refused" ? { message: first.message } : {}),
-      });
-      try {
-        await sendMessage({
-          sessionId,
-          text: INTERRUPTED_TURN_REASK_TEXT,
-          // ADE's words on the user's click: an ADE row, not their bubble.
-          metadata: { hostContinuation: { reason: "interrupted_turn_recovery" } },
-        // Reported once Cursor took it: a Stop before that rejects it.
-        }, { awaitBackendDispatch: true });
-      } catch (error) {
-        emit("failed", error instanceof Error ? error.message : String(error));
-        throw error;
-      }
-      emit("recovered", "Cursor couldn't continue the turn where it stopped, so it was asked to pick up your last request.");
-      onTurnResumed?.({ provider: "cursor", outcome: "re_asked" });
-      return { action, turnId: interruptedTurnId, status: "resumed", resume: { mode: "re_asked", refusal } };
-    });
-  };
-
-  /**
    * The quiet card's actions, for every provider (`chatQuietTurn.ts`). Codex
    * keeps its own restart (`recoverCodexTurn`: interrupt, restart the
    * app-server, resume the thread, Codex's queue held until the resumed turn
@@ -101016,7 +94515,9 @@ export function createAgentChatService(args: {
     args: AgentChatRecoverTurnArgs,
   ): Promise<AgentChatRecoverTurnResult> => {
     assertChatNotMovedAway(args.sessionId, "recover_turn");
-    return await quietTurnHandler.recoverTurn(ensureManagedSession(args.sessionId), args);
+    const managed = ensureManagedSession(args.sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
+    return await quietTurnHandler.recoverTurn(managed, args);
   };
 
   /**
@@ -101286,7 +94787,6 @@ export function createAgentChatService(args: {
           if (typeof approval === "string" && approval.trim().length) return approval;
           break;
         }
-        case "cursor":
         case "droid": {
           const permission = runtime.permissionWaiters.keys().next().value;
           if (typeof permission === "string" && permission.trim().length) return permission;
@@ -101544,13 +95044,11 @@ export function createAgentChatService(args: {
       ?? resolveModelIdFromStoredValue(fallbackModel, provider)
       ?? (provider === "opencode" || provider === "pi"
         ? (provider === "pi" ? getDynamicPiModelDescriptors()[0]?.id : restoredOpenCodeModelId(liveSession ?? persisted))
-        : provider === "cursor"
-          ? DEFAULT_CURSOR_DESCRIPTOR?.id
-          : provider === "droid"
+        : (provider === "droid"
             ? DEFAULT_DROID_DESCRIPTOR?.id
           : provider === "muse"
             ? getDefaultModelDescriptor("muse")?.id
-          : undefined);
+          : undefined));
     const model = provider === "opencode" || provider === "pi" ? (hydratedModelId ?? fallbackModel) : fallbackModel;
     return { model, hydratedModelId };
   };
@@ -101698,7 +95196,7 @@ export function createAgentChatService(args: {
         ?? persisted?.sdkSessionId
         ?? null
       : null;
-    // Live provider waiters (including Cursor/Droid) stay `awaitingInput: true`
+    // Live provider waiters (including Droid) stay `awaitingInput: true`
     // even if no transcript item id resolves yet. Without a live waiter, a
     // restart-preserved wait only clears once a complete, successful transcript
     // read confirms no unresolved blocking card remains — never on a read error
@@ -101749,10 +95247,11 @@ export function createAgentChatService(args: {
     if (!pendingInputItemId && mirroredChildCard) {
       pendingInputItemId = mirroredChildCard.itemId ?? mirroredChildCard.requestId ?? null;
     }
-    const sessionHasPendingInput = liveHasPendingInput
+    if (provider === "cursor") pendingInputItemId = null;
+    const sessionHasPendingInput = provider !== "cursor" && (liveHasPendingInput
       || Boolean(pendingInputItemId)
       || Boolean(openDeviceCard)
-      || (loadedOrPersistedAwaiting && !verifiedNoTranscriptCard);
+      || (loadedOrPersistedAwaiting && !verifiedNoTranscriptCard));
     if (
       !readOnly
       && verifiedNoTranscriptCard
@@ -101863,16 +95362,6 @@ export function createAgentChatService(args: {
       scheduledWork.find(isPendingAutoResumeScheduledWork),
     );
     const usageLimitParkedUntil = usageLimitParkedUntilMirror(usageLimitResume);
-    // Preserve an explicit null from the live session instead of falling back
-    // to an older persisted native mode. The distinction matters to clients:
-    // Cursor's mode is nullable because null means the user cleared the native
-    // selection, not that the summary omitted it.
-    const summaryCursorModeId = liveSession?.cursorModeId !== undefined
-      ? liveSession.cursorModeId
-      : persisted?.cursorModeId;
-    const summaryCursorModeSnapshot = summaryCursorModeId === null
-      ? undefined
-      : liveSession?.cursorModeSnapshot ?? persisted?.cursorModeSnapshot;
     const summaryMcpServers = liveSession?.mcpServers ?? persisted?.mcpServers;
     const crossMachineMove = scope.crossMachineMove(row.id)?.record ?? null;
     const crossMachineBatchApproval = scope.crossMachineBatchApproval(row.id);
@@ -101904,7 +95393,6 @@ export function createAgentChatService(args: {
       // Every OpenCode chat compacts (`session.compact`); still sent, for a
       // client that reads it per chat (iOS).
       ...(provider === "opencode" ? { manualCompactAvailable: true } : {}),
-      ...(provider === "cursor" ? { manualCompactAvailable: cursorRuntimeCanCompact(liveSession?.cursorRuntime ?? persisted?.cursorRuntime) } : {}),
       ...(compactFirstSupportedProvider(provider)
         ? {
             compactionIdleMode: compactionIdleModeFor({ provider, instanceId: liveSession?.instanceId ?? persisted?.instanceId }, scope),
@@ -101993,16 +95481,6 @@ export function createAgentChatService(args: {
       ...(provider === "devin" && (liveSession?.devinPermissionMode || persisted?.devinPermissionMode)
         ? { devinPermissionMode: liveSession?.devinPermissionMode ?? persisted?.devinPermissionMode }
         : {}),
-      ...(summaryCursorModeSnapshot
-        ? { cursorModeSnapshot: summaryCursorModeSnapshot }
-        : {}),
-      ...(summaryCursorModeId !== undefined
-        ? { cursorModeId: summaryCursorModeId ?? null }
-        : {}),
-      ...(summaryCursorModeId === null ? { cursorModeIdWasCleared: true } : {}),
-      ...(liveSession?.cursorConfigValues || persisted?.cursorConfigValues
-        ? { cursorConfigValues: liveSession?.cursorConfigValues ?? persisted?.cursorConfigValues }
-        : {}),
       // The summary is the only view of a chat an external embedder ever sees:
       // `personalChats.call` create/getSummary/list all return this, never the
       // live session object. Omitting the MCP fields here persisted the
@@ -102027,15 +95505,6 @@ export function createAgentChatService(args: {
       // its policy but not its capability report still reports the persisted
       // one.
       ...mergeHostSessionConfig(liveSession, persisted),
-      ...(liveSession?.cursorCloudAgentId || persisted?.cursorCloudAgentId
-        ? { cursorCloudAgentId: liveSession?.cursorCloudAgentId ?? persisted?.cursorCloudAgentId }
-        : {}),
-      ...(liveSession?.cursorRuntime || persisted?.cursorRuntime
-        ? { cursorRuntime: liveSession?.cursorRuntime ?? persisted?.cursorRuntime }
-        : {}),
-      ...(liveSession?.cursorPromotedTurnId || persisted?.cursorPromotedTurnId
-        ? { cursorPromotedTurnId: liveSession?.cursorPromotedTurnId ?? persisted?.cursorPromotedTurnId }
-        : {}),
       ...(liveSession?.devinSessionId || persisted?.devinSessionId
         ? { devinSessionId: liveSession?.devinSessionId ?? persisted?.devinSessionId }
         : {}),
@@ -102044,9 +95513,6 @@ export function createAgentChatService(args: {
         : {}),
       ...(liveSession?.devinCloud || persisted?.devinCloud
         ? { devinCloud: liveSession?.devinCloud ?? persisted?.devinCloud }
-        : {}),
-      ...(liveSession?.cursorCloudServiceTier !== undefined || persisted?.cursorCloudServiceTier !== undefined
-        ? { cursorCloudServiceTier: liveSession?.cursorCloudServiceTier ?? persisted?.cursorCloudServiceTier }
         : {}),
       ...(liveSession?.permissionMode || persisted?.permissionMode
         ? { permissionMode: liveSession?.permissionMode ?? persisted?.permissionMode }
@@ -102147,8 +95613,6 @@ export function createAgentChatService(args: {
           // Nor does it say anything about work in the provider's cloud.
           : runsOnProviderComputers({
             provider,
-            cursorRuntime: liveSession?.cursorRuntime ?? persisted?.cursorRuntime,
-            cursorCloudAgentId: liveSession?.cursorCloudAgentId ?? persisted?.cursorCloudAgentId,
             devinCloud: liveSession?.devinCloud ?? persisted?.devinCloud,
           })
             ? {}
@@ -104240,6 +97704,9 @@ export function createAgentChatService(args: {
     const normalizedSessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
     if (!normalizedSessionId) throw new Error("Agent session id is required.");
     const row = sessionService.get(normalizedSessionId);
+    if (row?.toolType === "cursor") {
+      throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
+    }
     if (!row || !isSchedulableAgentSession(row)) {
       throw new Error(`Agent session '${normalizedSessionId}' was not found.`);
     }
@@ -105374,6 +98841,9 @@ export function createAgentChatService(args: {
     const normalizedSessionId = sessionId.trim();
     if (!normalizedSessionId) throw new Error("Agent session id is required.");
     const row = sessionService.get(normalizedSessionId);
+    if (row?.toolType === "cursor") {
+      throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
+    }
     if (!row || !isSchedulableAgentSession(row)) {
       throw new Error(`Agent session '${normalizedSessionId}' was not found.`);
     }
@@ -105932,7 +99402,6 @@ export function createAgentChatService(args: {
     transcriptPendingInputScanCache.delete(sessionId);
     clearTranscriptReadErrorsForSession(sessionId);
     resolvedTranscriptPathBySession.delete(sessionId);
-    forgetCursorCloudHydrationState(sessionId);
     forgetDevinCloudAttentionState(sessionId);
   };
 
@@ -107741,7 +101210,7 @@ export function createAgentChatService(args: {
    * Give the CTO a new provider-side thread and keep the ADE session.
    *
    * The ADE transcript is the conversation of record; the provider thread
-   * (Claude SDK session, Codex thread, Cursor agent, OpenCode/Copilot/Pi/Muse
+   * (Claude SDK session, Codex thread, OpenCode/Copilot/Pi/Muse
    * session) is only the model's working copy of it. This tears the runtime
    * down with a reason that keeps no resume state, forgets every pointer that
    * could resume the old thread (in memory and on disk, both copies of the
@@ -107762,9 +101231,6 @@ export function createAgentChatService(args: {
     }
     if (managed.closed || managed.deleted) return { refreshed: false, reason: "The CTO chat is closed." };
     if (managed.ctoRefreshInFlight) return { refreshed: false, reason: "A refresh is already running.", retryable: true };
-    if (cursorSessionRunsInCloud(managed.session)) {
-      return { refreshed: false, reason: "A CTO running on Cursor Cloud keeps its cloud agent." };
-    }
     // An overflowed thread cannot take the wake either: it is refreshed at once.
     if (ctoThreadIsBusy(managed) || (reason !== "overflow" && ctoWakeAhead(managed))) {
       managed.ctoRefreshPending ??= reason;
@@ -107860,7 +101326,6 @@ export function createAgentChatService(args: {
   const readProviderModelsHere = (provider: AgentChatProvider): Promise<AgentChatModelInfo[]> => getAvailableModels({
     provider,
     activateRuntime: MODEL_LIST_NEEDS_RUNTIME.has(provider),
-    ...(provider === "cursor" ? { cursorSource: "sdk" as const } : {}),
   });
 
   /** A chat's own backup models at a usage limit (`chatFallbackChainEngine.ts`). */
@@ -108135,7 +101600,7 @@ export function createAgentChatService(args: {
         for (const [itemId, pending] of runtime.pendingApprovals) {
           rememberPendingItem(itemId, pending.request.turnId);
         }
-      } else if (runtime?.kind === "cursor" || runtime?.kind === "droid") {
+      } else if (runtime?.kind === "droid") {
         for (const itemId of runtime.permissionWaiters.keys()) {
           rememberPendingItem(itemId, runtime.activeTurnId);
         }
@@ -108185,23 +101650,6 @@ export function createAgentChatService(args: {
         runtime.pendingApprovals.clear();
         runtime.pendingForms.clear();
         finishOpenCodeTurn(managed, runtime, { status: "interrupted" });
-      } else if (runtime?.kind === "cursor") {
-        for (const waiter of runtime.permissionWaiters.values()) {
-          cancelCursorPermissionWaiter(waiter, "Cursor input was dismissed because the session was settled.");
-        }
-        runtime.permissionWaiters.clear();
-        clearCursorSdkSilenceWatch(runtime);
-        // The interrupt above is best-effort and its failure is only logged, so
-        // clearing `busy` here can leave a run still registered as active on the
-        // Cursor agent. Always arm the one-shot expiry: interrupt may already
-        // have dropped ADE's busy flag while the agent-side run is still live,
-        // and the next send must expire that run rather than bounce as busy.
-        // Settlement is a deliberate abandonment, unlike a normal send, which
-        // must never kill a turn that is genuinely still working.
-        managed.cursorSdkForceExpireNextSend = true;
-        runtime.busy = false;
-        runtime.activeTurnId = null;
-        runtime.activeCloudRunId = null;
       } else if (runtime?.kind === "droid") {
         for (const waiter of runtime.permissionWaiters.values()) {
           cancelDroidPermissionWaiter(waiter, "Droid input was dismissed because the session was settled.");
@@ -109001,41 +102449,6 @@ export function createAgentChatService(args: {
       return;
     }
 
-    const cursorRuntime = managed.runtime?.kind === "cursor" ? managed.runtime : null;
-    if (cursorRuntime) {
-      const pending = cursorRuntime.permissionWaiters.get(itemId);
-      if (!pending) {
-        // Missing waiter is a benign race (e.g. the Cursor turn already
-        // resolved or was cancelled before the user responded), but the card
-        // the user just clicked still needs a receipt or it comes back.
-        // Warn, not debug: this no longer passes silently — it writes a durable
-        // receipt and paints a notice, so it needs a log that explains one.
-        logger.warn("agent_chat.cursor_permission_waiter_missing", {
-          sessionId,
-          itemId,
-          decision: resolvedDecision,
-        });
-        await settleUnclaimedPendingInput(managed, itemId, resolvedDecision, { answers, responseText, byPerson });
-        return;
-      }
-      const verdict = mapChatDecisionToCursorSdkHook(resolvedDecision, pending.pendingInputRequest, { answers, responseText });
-      cursorRuntime.permissionWaiters.delete(itemId);
-      if (verdict.decision === "accept_for_session" && pending.sessionGrantKey) {
-        cursorRuntime.sdkApprovedTools.add(pending.sessionGrantKey);
-      }
-      if (verdict.hook.permission === "allow" && pending.deleteKey) {
-        cursorRuntime.sdkAllowedDeletes.add(pending.deleteKey);
-      }
-      pending.resolve(verdict.hook);
-      emitPendingInputResolved(managed, {
-        itemId,
-        decision: verdict.decision,
-        turnId: cursorRuntime.activeTurnId ?? null,
-        questions: [],
-      });
-      return;
-    }
-
     if (managed.runtime?.kind === "droid") {
       const pending = managed.runtime.permissionWaiters.get(itemId);
       if (!pending) {
@@ -109810,8 +103223,8 @@ export function createAgentChatService(args: {
   let providerModelReads = { generation: providerModelsGeneration(), models: new Map<string, AgentChatModelInfo[]>() };
   let publishedModelsGeneration = -1;
   /** One entry per read that lists different models: Cursor's differ by source. */
-  const providerModelReadKey = (provider: ModelProviderGroup, cursorSource?: AgentChatCursorModelSource): string =>
-    provider === "cursor" ? `cursor:${cursorSource ?? "all"}` : provider;
+  const providerModelReadKey = (provider: ModelProviderGroup): string =>
+    (provider);
   // A newly applied model manifest can add, hide, or re-default models, so the
   // cached catalog is stale until the next rebuild — served once more while a
   // background refresh picks up the change, never rebuilt on the caller.
@@ -109872,62 +103285,28 @@ export function createAgentChatService(args: {
       ? MODEL_CATALOG_LOCAL_REFRESH_TTL_MS
       : MODEL_CATALOG_REFRESH_TTL_MS;
 
-  // Cursor freshness is tracked per discovery source: an SDK-scoped refresh
-  // only proves the SDK rows are current, so it must not mark the CLI surface
-  // fresh (a later Work-tab CLI picker would otherwise skip its force probe
-  // for the TTL and miss CLI-only model/auth changes), and vice versa.
-  const cursorCatalogSourceRefreshedAt = new Map<"sdk" | "cli", number>();
-  const cursorSourcesFor = (cursorSource?: AgentChatCursorModelSource): ("sdk" | "cli")[] =>
-    cursorSource === "sdk" ? ["sdk"] : cursorSource === "cli" ? ["cli"] : ["sdk", "cli"];
-
   const markModelCatalogProviderFresh = (
     refreshProvider: AgentChatModelCatalogRefreshProvider,
     refreshedAt: number,
-    cursorSource?: AgentChatCursorModelSource,
   ): void => {
-    if (refreshProvider === "cursor") {
-      for (const source of cursorSourcesFor(cursorSource)) {
-        cursorCatalogSourceRefreshedAt.set(source, refreshedAt);
-      }
-      return;
-    }
     modelCatalogProviderRefreshedAt.set(refreshProvider, refreshedAt);
   };
 
   const modelCatalogContainsRefreshProvider = (
     catalog: AgentChatModelCatalog,
     provider: AgentChatModelCatalogRefreshProvider,
-    cursorSource?: AgentChatCursorModelSource,
   ): boolean => {
     return (catalog.groups ?? []).some((group) => {
       const groupMatches = group.key === provider;
       if (!groupMatches) return false;
-      // A cursor-flavored check must see rows the requesting surface can run:
-      // an SDK-only refresh must not satisfy a CLI-surface staleness probe.
-      if (provider === "cursor" && (cursorSource === "sdk" || cursorSource === "cli")) {
-        return (group.providers ?? []).some((entry) =>
-          (entry.subsections ?? []).some((subsection) =>
-            (subsection.models ?? []).some((model) => model.cursorAvailability?.[cursorSource] === true)));
-      }
       return (group.providers ?? []).some((entry) => entry.modelCount > 0);
     });
   };
 
   const isModelCatalogRefreshStale = (
     refreshProvider?: AgentChatModelCatalogRefreshProvider,
-    cursorSource?: AgentChatCursorModelSource,
   ): boolean => {
     if (!modelCatalogCache || modelCatalogManifestStale || modelCatalogInputsChanged()) return true;
-    if (refreshProvider === "cursor") {
-      if (!modelCatalogContainsRefreshProvider(modelCatalogCache, refreshProvider, cursorSource)) return true;
-      // Stale unless every source the request covers was itself refreshed
-      // within the TTL — an "all" request needs both sdk and cli fresh.
-      const ttl = modelCatalogRefreshTtlMs(refreshProvider);
-      return cursorSourcesFor(cursorSource).some((source) => {
-        const refreshedAt = cursorCatalogSourceRefreshedAt.get(source);
-        return !refreshedAt || Date.now() - refreshedAt > ttl;
-      });
-    }
     if (refreshProvider) {
       if (refreshProvider === "codex" && !modelCatalogContainsRefreshProvider(modelCatalogCache, "codex")) return true;
       if (refreshProvider === "copilot" && (copilotCatalogChanged() || !modelCatalogContainsRefreshProvider(modelCatalogCache, "copilot"))) return true;
@@ -109951,13 +103330,12 @@ export function createAgentChatService(args: {
     catalog: AgentChatModelCatalog,
     refreshProvider: AgentChatModelCatalogRefreshProvider,
     copilotProbedLive: boolean,
-    cursorSource?: AgentChatCursorModelSource,
   ): boolean => {
     if (refreshProvider === "copilot") {
       return copilotProbedLive && modelCatalogContainsRefreshProvider(catalog, "copilot");
     }
-    if (refreshProvider !== "cursor" && refreshProvider !== "codex") return true;
-    return modelCatalogContainsRefreshProvider(catalog, refreshProvider, cursorSource);
+    if (refreshProvider !== "codex") return true;
+    return modelCatalogContainsRefreshProvider(catalog, refreshProvider);
   };
 
   /** Read OpenCode's provider inventory (cached unless `force`), local models included. */
@@ -110127,7 +103505,6 @@ export function createAgentChatService(args: {
     activateRuntime?: boolean;
     /** The person asked for this provider again (Refresh): check a cached "not signed in" too. */
     recheckAuth?: boolean;
-    cursorSource?: AgentChatCursorModelSource;
   }): Promise<AgentChatModelInfo[]> => {
     const provider = args.provider;
     if (provider === "codex") {
@@ -110136,82 +103513,6 @@ export function createAgentChatService(args: {
     }
     if (provider === "claude") {
       return listClaudeModelsFromSdk();
-    }
-
-    if (provider === "cursor") {
-      const apiKey = getCursorSdkApiKey();
-      try {
-        const auth = await detectAuth();
-        const cursorCli = auth.find((entry) =>
-          entry.type === "cli-subscription" && entry.cli === "cursor" && entry.authenticated !== false,
-        );
-        // ADE's pinned Cursor CLI, only once it is on this machine: a model
-        // list never starts its download.
-        const cursorCliPath = cursorCli ? resolvePinnedCursorAgentCli()?.command ?? null : null;
-        // Probe only the source the requesting surface runs models through —
-        // chat surfaces use the SDK (~300ms), CLI lane drafts use the CLI
-        // (a process spawn that can take seconds). The other source serves
-        // last-known-good rows and revalidates in the background, so a chat
-        // picker refresh never waits on a CLI spawn.
-        const cursorSource = args.cursorSource ?? "all";
-        const probeCli = args.activateRuntime === true && cursorSource !== "sdk";
-        const probeSdk = args.activateRuntime === true && cursorSource !== "cli";
-        const [cliDescriptors, sdkDescriptors] = await Promise.all([
-          cursorCliPath
-            ? discoverCursorCliModelDescriptors(cursorCliPath, {
-                mode: probeCli ? "probe" : "cached-or-fallback",
-              }).catch(() => [])
-            : Promise.resolve([]),
-          apiKey
-            ? discoverCursorSdkModelDescriptors(apiKey, {
-                mode: probeSdk ? "probe" : "cached-or-fallback",
-              }).catch(() => [])
-            : Promise.resolve([]),
-        ]);
-        const merged = mergeCursorModelDescriptorSources({ cliDescriptors, sdkDescriptors });
-        // Honor the requested source in the RETURNED set, not just in probing.
-        // A surface that runs Cursor through one runtime must not be offered
-        // models only the other runtime can run — selecting one would later
-        // throw in assertCursorChatModelCanUseSdk (or the CLI equivalent). The
-        // skipped source still annotates availability on dual-capable rows;
-        // only rows exclusive to the skipped source are dropped. "all" returns
-        // the union. Surfaces that don't filter client-side (some TUI/mobile
-        // paths) rely on this.
-        const ordered = cursorSource === "sdk"
-          ? merged.filter((d) => d.cursorAvailability?.sdk === true)
-          : cursorSource === "cli"
-            ? merged.filter((d) => d.cursorAvailability?.cli === true)
-            : merged;
-        const preferred = pickDefaultCursorDescriptorFromCliList(ordered);
-        return ordered.map((d) => ({
-          id: d.id,
-          displayName: d.displayName,
-          description: `${d.displayName} (${
-            d.cursorAvailability?.cli && d.cursorAvailability?.sdk
-              ? "Cursor CLI + chat"
-              : d.cursorAvailability?.cli
-                ? "Cursor CLI"
-                : "Cursor chat"
-          })`,
-          isDefault: preferred ? d.id === preferred.id : false,
-          reasoningEfforts: d.reasoningTiers?.map((tier) => ({
-            effort: tier,
-            description: `${tier} reasoning`,
-          })) ?? [],
-          modelId: d.id,
-          family: d.family,
-          supportsReasoning: d.capabilities.reasoning,
-          supportsTools: d.capabilities.tools,
-          ...(d.serviceTiers?.length ? { serviceTiers: d.serviceTiers } : {}),
-          color: d.color,
-          ...(d.aliases?.length ? { aliases: d.aliases } : {}),
-          ...(d.cursorAvailability ? { cursorAvailability: d.cursorAvailability } : {}),
-          ...(d.cursorCliVariants?.length ? { cursorCliVariants: d.cursorCliVariants } : {}),
-          ...(d.cursorMaxModeOnly ? { cursorMaxModeOnly: true } : {}),
-        }));
-      } catch {
-        return [];
-      }
     }
 
     if (provider === "droid") {
@@ -110492,7 +103793,6 @@ export function createAgentChatService(args: {
   const aggregateModelProviders = [
     "claude",
     "codex",
-    "cursor",
     "pi",
     "muse",
     "copilot",
@@ -110518,12 +103818,10 @@ export function createAgentChatService(args: {
     provider,
     activateRuntime,
     recheckAuth,
-    cursorSource,
   }: {
     provider?: AgentChatProvider;
     activateRuntime?: boolean;
     recheckAuth?: boolean;
-    cursorSource?: AgentChatCursorModelSource;
   } = {}): Promise<{ models: AgentChatModelInfo[]; copilotLive: boolean }> => {
     const requestedProvider = provider?.trim() ? provider : undefined;
     // The one gate for every model read. The aggregate branch below recurses
@@ -110534,7 +103832,7 @@ export function createAgentChatService(args: {
     // Codex always starts the same probe. Share its retry across callers so an
     // older discovery cannot finish last and erase a newly restored catalog.
     const requestKey = requestedProvider === "codex" ? "codex"
-      : `${requestedProvider ?? "all"}:${activateRuntime === true ? (recheckAuth === true ? "recheck" : "active") : "passive"}:${cursorSource ?? "all"}`;
+      : `${requestedProvider ?? "all"}:${activateRuntime === true ? (recheckAuth === true ? "recheck" : "active") : "passive"}`;
     const existingRequest = availableModelsRequests.get(requestKey);
     if (existingRequest) {
       return existingRequest;
@@ -110543,14 +103841,13 @@ export function createAgentChatService(args: {
     const request: Promise<{ models: AgentChatModelInfo[]; copilotLive: boolean }> = requestedProvider === "copilot"
       ? loadCopilotAvailableModels({ activateRuntime, recheckAuth })
       : requestedProvider
-        ? loadAvailableModels({ provider: requestedProvider, activateRuntime, recheckAuth, cursorSource })
+        ? loadAvailableModels({ provider: requestedProvider, activateRuntime, recheckAuth, })
             .then((models) => ({ models, copilotLive: false }))
         : Promise.all(
             aggregateModelProviders.map((catalogProvider) =>
               getAvailableModelsWithMeta({
                 provider: catalogProvider,
                 activateRuntime,
-                ...(catalogProvider === "cursor" && cursorSource ? { cursorSource } : {}),
               }).catch(() => ({ models: [] as AgentChatModelInfo[], copilotLive: false })),
             ),
           ).then((results) => ({
@@ -110571,7 +103868,6 @@ export function createAgentChatService(args: {
     provider?: AgentChatProvider;
     activateRuntime?: boolean;
     recheckAuth?: boolean;
-    cursorSource?: AgentChatCursorModelSource;
   } = {}): Promise<AgentChatModelInfo[]> => (await getAvailableModelsWithMeta(args)).models;
 
   const modelCatalogRequestKey = (catalogArgs?: AgentChatModelCatalogArgs): string => {
@@ -110580,7 +103876,7 @@ export function createAgentChatService(args: {
     const userRefresh = catalogArgs?.userRefresh === true && refreshProvider ? ":user" : "";
     // Rechecking a computer can overlap a build started by unchecking it.
     // The new login must not join that earlier catalog request.
-    return `${mode}:${refreshProvider ?? "all"}:${catalogArgs?.cursorSource ?? "all"}${userRefresh}:${providerModelsGeneration()}`;
+    return `${mode}:${refreshProvider ?? "all"}${userRefresh}:${providerModelsGeneration()}`;
   };
 
   const buildModelCatalog = async (catalogArgs?: AgentChatModelCatalogArgs): Promise<AgentChatModelCatalog> => {
@@ -110620,7 +103916,6 @@ export function createAgentChatService(args: {
     const catalogProviders: ModelProviderGroup[] = ([
       "claude",
       "codex",
-      "cursor",
       "pi",
       "copilot",
       "grok",
@@ -110640,8 +103935,7 @@ export function createAgentChatService(args: {
             return await getAvailableModelsWithMeta({
               provider,
               activateRuntime:
-                (provider === "cursor" && shouldRefreshProvider("cursor"))
-                || (provider === "droid" && shouldRefreshProvider("droid"))
+                (provider === "droid" && shouldRefreshProvider("droid"))
                 || (provider === "muse" && shouldRefreshProvider("muse"))
                 || (provider === "copilot" && shouldRefreshProvider("copilot"))
                 || (provider === "pi" && shouldRefreshPi)
@@ -110653,16 +103947,13 @@ export function createAgentChatService(args: {
                 && catalogArgs?.userRefresh === true
                 ? { recheckAuth: true }
                 : {}),
-              ...(provider === "cursor" && catalogArgs?.cursorSource
-                ? { cursorSource: catalogArgs.cursorSource }
-                : {}),
             });
           } catch {
             return { models: [] as AgentChatModelInfo[], copilotLive: false };
           }
         })();
         // Recorded as it lands, so the map holds the last read to complete.
-        latestProviderModelReads.set(providerModelReadKey(provider, catalogArgs?.cursorSource), read.models);
+        latestProviderModelReads.set(providerModelReadKey(provider), read.models);
         return { provider, models: read.models, copilotLive: read.copilotLive };
       }),
     );
@@ -110696,7 +103987,7 @@ export function createAgentChatService(args: {
     // provider that listed models takes its rows again from the registry now:
     // whichever build publishes last carries the newest lists for that login.
     const latestRead = (provider: ModelProviderGroup): AgentChatModelInfo[] =>
-      latestProviderModelReads.get(providerModelReadKey(provider, catalogArgs?.cursorSource)) ?? [];
+      latestProviderModelReads.get(providerModelReadKey(provider)) ?? [];
     // Qwen's settings are the one await left (they name its models), so they
     // are read first. Everything after is taken with no await before the
     // publish below: the latest completed read of every provider and each
@@ -110708,7 +103999,7 @@ export function createAgentChatService(args: {
     // No awaits from here through publication. A later login may already
     // have published a different set of enabled providers while we waited.
     if (modelCatalogCache && publishedModelsGeneration > modelsGenerationAtStart) {
-      return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale(refreshProvider, catalogArgs?.cursorSource));
+      return withModelCatalogStaleFlag(modelCatalogCache, isModelCatalogRefreshStale(refreshProvider));
     }
     const modelsByProvider = readModelsByProvider.map(({ provider }) => {
       const models = latestRead(provider);
@@ -110751,9 +104042,6 @@ export function createAgentChatService(args: {
               : {}),
           ...(info.cyberAccessPrograms !== undefined ? { cyberAccessPrograms: info.cyberAccessPrograms } : {}),
           ...(info.daybreakAvailability !== undefined ? { daybreakAvailability: info.daybreakAvailability } : {}),
-          ...(info.cursorAvailability ? { cursorAvailability: info.cursorAvailability } : descriptor.cursorAvailability ? { cursorAvailability: descriptor.cursorAvailability } : {}),
-          ...(info.cursorCliVariants?.length ? { cursorCliVariants: info.cursorCliVariants } : descriptor.cursorCliVariants?.length ? { cursorCliVariants: descriptor.cursorCliVariants } : {}),
-          ...(info.cursorMaxModeOnly ?? descriptor.cursorMaxModeOnly ? { cursorMaxModeOnly: true } : {}),
         };
         descriptors.push(patched);
         const providerKey = provider === "pi" ? patched.piProviderId ?? patched.family : patched.family;
@@ -110947,17 +104235,6 @@ export function createAgentChatService(args: {
                   ? { daybreakAvailability: entry.info.daybreakAvailability }
                   : {}),
                 color: descriptor.color,
-                ...(entry?.info.cursorAvailability
-                  ? { cursorAvailability: entry.info.cursorAvailability }
-                  : descriptor.cursorAvailability
-                    ? { cursorAvailability: descriptor.cursorAvailability }
-                    : {}),
-                ...(entry?.info.cursorCliVariants?.length
-                  ? { cursorCliVariants: entry.info.cursorCliVariants }
-                  : descriptor.cursorCliVariants?.length
-                    ? { cursorCliVariants: descriptor.cursorCliVariants }
-                    : {}),
-                ...(entry?.info.cursorMaxModeOnly ?? descriptor.cursorMaxModeOnly ? { cursorMaxModeOnly: true } : {}),
                 ...(descriptor.apiConnectionName ? {
                   apiConnectionName: descriptor.apiConnectionName, apiKeyTested: descriptor.apiKeyTested,
                 } : {}),
@@ -111005,8 +104282,8 @@ export function createAgentChatService(args: {
       modelCatalogAskedAgents = true;
       const refreshedAt = Date.now();
       for (const provider of providersToMark) {
-        if (shouldMarkModelCatalogProviderFresh(catalog, provider, copilotProbedLive, catalogArgs?.cursorSource)) {
-          markModelCatalogProviderFresh(provider, refreshedAt, catalogArgs?.cursorSource);
+        if (shouldMarkModelCatalogProviderFresh(catalog, provider, copilotProbedLive)) {
+          markModelCatalogProviderFresh(provider, refreshedAt);
         }
       }
     }
@@ -111047,12 +104324,11 @@ export function createAgentChatService(args: {
     refreshModelManifestIfStale();
     const mode = catalogArgs?.mode ?? "refresh-stale";
     if (mode === "refresh-stale" && modelCatalogCache) {
-      const stale = isModelCatalogRefreshStale(catalogArgs?.refreshProvider, catalogArgs?.cursorSource);
+      const stale = isModelCatalogRefreshStale(catalogArgs?.refreshProvider);
       if (stale) {
         scheduleModelCatalogRefresh({
           mode: "force",
           ...(catalogArgs?.refreshProvider ? { refreshProvider: catalogArgs.refreshProvider } : {}),
-          ...(catalogArgs?.cursorSource ? { cursorSource: catalogArgs.cursorSource } : {}),
         });
       }
       return withModelCatalogStaleFlag(modelCatalogCache, stale);
@@ -111133,23 +104409,6 @@ export function createAgentChatService(args: {
           // thread/archive not supported or already archived — ignore
         }
       }
-    }
-
-    if (managed.runtime?.kind === "cursor") {
-      managed.runtime.interrupted = true;
-      cancelQueuedSteers(managed, managed.runtime, "disposed");
-      // A deleting lane retires the worker after closing its chats. Never
-      // wait indefinitely for a wedged worker to acknowledge cancellation.
-      const runtime = managed.runtime;
-      try {
-        await withTimeout(runtime.sdk.cancel(), CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS, "Cursor cancel timed out");
-      } catch (error) {
-        logger.warn("agent_chat.cursor_dispose_cancel_failed", { sessionId, error: getErrorMessage(error) });
-      }
-      for (const [, waiter] of runtime.permissionWaiters) {
-        cancelCursorPermissionWaiter(waiter, "Cursor tool approval was cancelled because the session was disposed.");
-      }
-      runtime.permissionWaiters.clear();
     }
 
     if (managed.runtime?.kind === "droid") {
@@ -111236,7 +104495,7 @@ export function createAgentChatService(args: {
     rememberCli: (input) => deletedChats.rememberCli(input),
     // Only a turn the CLI itself reports running (Claude's hooks, Copilot's,
     // OSC 7501) holds an archive's stop, and its turn end stops it. A CLI with
-    // no such signal (Cursor, Pi, ...: the screen guess, which a spinner keeps
+    // no such signal (Pi, ...: the screen guess, which a spinner keeps
     // "busy" and whose turn end never fires) stops at once, as does one at its
     // prompt or waiting on the person. Without terminals there is nothing to stop.
     midTurn: (sessionId) => {
@@ -111569,7 +104828,6 @@ export function createAgentChatService(args: {
       scheduleChangedAt.delete(trimmedSessionId);
       clearAcceptedStartWatch(trimmedSessionId);
       claudePluginUi.end(trimmedSessionId);
-      forgetCursorCloudHydrationState(trimmedSessionId);
       forgetDevinCloudAttentionState(trimmedSessionId);
     } else {
       clearSubagentSnapshots(trimmedSessionId);
@@ -111891,8 +105149,6 @@ export function createAgentChatService(args: {
     unsubscribeCliChildTurnStarted?.();
     settleAllCliTurnWaiters();
     cliCardInputs.cancelAll();
-    clearCursorCloudMirrorWatches();
-    clearAllCursorCloudHydrationState();
     clearAllDevinCloudAttentionState();
     scheduledWorkScheduler?.dispose();
     draftScheduler.stop();
@@ -113383,12 +106639,6 @@ export function createAgentChatService(args: {
         descriptor = row;
       }
     }
-    if (nextProvider === "cursor") {
-      await assertCursorChatModelCanUseSdk({
-        modelRef: descriptor.providerModelId,
-        descriptor,
-      });
-    }
     return {
       descriptor,
       nextProvider,
@@ -113453,7 +106703,7 @@ export function createAgentChatService(args: {
   const plainFieldsSetBy = (update: AgentChatUpdateSessionArgs): UpdateField[] => [
     ...(Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && !NOT_PLAIN_FIELDS.has(field)),
     ...(update.title !== undefined ? ["manuallyNamed" as const] : []),
-    ...((update.fastMode ?? update.codexFastMode ?? update.fastTier) !== undefined || foldLegacyCursorFastConfigValue(undefined, update.cursorConfigValues).folded
+    ...((update.fastMode ?? update.codexFastMode ?? update.fastTier) !== undefined
       ? ["fastMode" as const, "codexFastMode" as const] : []),
     // Fast off ends the tier. Fast on keeps the one that the chat has.
     ...((update.fastMode ?? update.codexFastMode) === false ? ["fastTier" as const] : []),
@@ -113462,12 +106712,9 @@ export function createAgentChatService(args: {
   const withoutNewerFields = (update: AgentChatUpdateSessionArgs, updateNumber: number, fields: ReadonlyMap<UpdateField, number>): AgentChatUpdateSessionArgs => {
     const isNewer = (field: UpdateField): boolean => (fields.get(field) ?? 0) > updateNumber;
     const replaced = (Object.keys(update) as UpdateField[]).filter((field) => update[field] !== undefined && isNewer(field));
-    const cursor = foldLegacyCursorFastConfigValue(undefined, update.cursorConfigValues);
-    const dropsCursorFast = cursor.folded && isNewer("fastMode");
-    if (!replaced.length && !dropsCursorFast) return update;
+    if (!replaced.length) return update;
     return {
       ...update,
-      ...(dropsCursorFast ? { cursorConfigValues: cursor.configValues ?? null } : {}),
       ...Object.fromEntries(replaced.map((field) => [field, undefined])),
     };
   };
@@ -113591,7 +106838,6 @@ export function createAgentChatService(args: {
       reasoningEffort,
       fastMode: requestedFastModeArg,
       fastTier: requestedFastTier,
-      cursorCloudServiceTier: requestedCursorCloudServiceTier,
       codexDaybreak: requestedCodexDaybreak,
       codexFastMode: requestedLegacyFastModeArg,
       interactionMode,
@@ -113605,8 +106851,6 @@ export function createAgentChatService(args: {
       copilotContextTier,
       copilotAutoTier,
       musePermissionMode: requestedMusePermissionModeArg,
-      cursorModeId,
-      cursorConfigValues: requestedCursorConfigValuesArg,
       acpPermissionMode: requestedAcpPermissionMode,
       devinPermissionMode: requestedDevinPermissionModeArg,
       permissionMode,
@@ -113617,17 +106861,9 @@ export function createAgentChatService(args: {
       attachmentRoots: requestedAttachmentRoots,
       runtimeActor,
     } = update;
-    // Cursor's Fast toggle sent as a model option by an older client becomes
-    // the chat's Fast tier; an option record left empty by the fold clears.
-    const foldedCursorFast = foldLegacyCursorFastConfigValue(
-      requestedFastModeArg ?? requestedLegacyFastModeArg,
-      requestedCursorConfigValuesArg,
-    );
-    const fastMode = foldedCursorFast.fastMode;
-    const cursorConfigValues = foldedCursorFast.folded
-      ? foldedCursorFast.configValues ?? null
-      : requestedCursorConfigValuesArg;
+    const fastMode = requestedFastModeArg ?? requestedLegacyFastModeArg;
     const managed = ensureManagedSession(sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
     if (update.openCodeReconnect !== undefined) return reconnectOpenCodeChat(managed, update);
     if (reconnectingOpenCode.has(sessionId)) throw new AdeExpectedError("Wait for OpenCode to reconnect.", "user");
     const openCodeVersion = update.connectionKeyVersion;
@@ -113739,7 +106975,6 @@ export function createAgentChatService(args: {
       droidPermissionMode,
       copilotPermissionMode,
       musePermissionMode: requestedMusePermissionModeArg,
-      cursorModeId,
       acpPermissionMode: requestedAcpPermissionMode,
       devinPermissionMode: isAgentChatDevinPermissionMode(requestedDevinPermissionModeArg)
         ? requestedDevinPermissionModeArg
@@ -113790,9 +107025,6 @@ export function createAgentChatService(args: {
       acpPermissionMode: requestedAcpPermissionMode,
     });
     assertPermissionCeiling();
-    if (cursorOwnsSessionName(managed.session.cursorCloudAgentId) && (title !== undefined || manuallyNamed !== undefined)) {
-      throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
-    }
     const assertNoCompetingChange = (): void => {
       // A reconfigure can restart the provider under the rerun's rollback.
       if (
@@ -114027,11 +107259,8 @@ export function createAgentChatService(args: {
         if (policy.expectedChain !== undefined) throw new FallbackChainMoveSupersededError();
         throw new AdeExpectedError(`This chat's settings changed while ${BRAND.NAME} checked the model. Pick the model again if you still want it.`, "user");
       }
-      // The switch would stop a turn or a compaction that started. Between two Cursor models the turn goes on, and
-      // the fallback chain still moves, as it does with no wait.
-      const stopsWork = requestedModel.nextProvider === "cursor"
-        ? managed.session.provider !== "cursor"
-        : requestedPreset !== null || isAcpChatProvider(requestedModel.nextProvider);
+      // Check whether the switch would stop work that started during the wait.
+      const stopsWork = (requestedPreset !== null || isAcpChatProvider(requestedModel.nextProvider));
       const turnStarted = (managed.session.status === "active" && lastTurnStartedAtBySession.get(sessionId) !== turnBefore)
         || (!busyBefore && runtimeMidTurn(managed))
         // Pi's `/compact` starts no turn, and the turn before it can end in the same wait.
@@ -114089,8 +107318,6 @@ export function createAgentChatService(args: {
       || opencodePermissionMode !== undefined
       || droidPermissionMode !== undefined
       || requestedMusePermissionModeArg !== undefined
-      || cursorModeId !== undefined
-      || cursorConfigValues !== undefined
       || requestedAcpPermissionMode !== undefined
       || requestedDevinPermissionModeArg !== undefined;
     let modelHandoff: AgentChatModelHandoff | null = null;
@@ -114141,7 +107368,7 @@ export function createAgentChatService(args: {
       assertCallerMcpSuitsProvider(managed, requestedModel.nextProvider);
     }
     // The chain's own move commits nothing once a newer save or a model
-    // change overtook it (the checks above can wait on the Cursor SDK).
+    // change overtook it.
     assertExpectedFallbackChain();
 
     const { providerChanged, sameModel, route, restoredCredentialId, clearingCredential } = switchRoute(requestedModel);
@@ -114450,40 +107677,20 @@ export function createAgentChatService(args: {
       // Droid and the ACP agents open an empty session when they cannot), as
       // after a move back.
       const keepsThreadAcrossSwitch = modelChanged && !providerChanged && !launchRouteChanged && !leavesCredential;
-      const keptThread = keepsThreadAcrossSwitch && !(managed.runtime?.kind === "cursor" && managed.runtime.busy)
+      const keptThread = keepsThreadAcrossSwitch
         ? savedProviderThread(managed)
         : null;
       if (keptThread) armKeptThreadCheck(managed, managed.session.provider, keptThread.ref);
       if (managed.runtime && modelChanged && !liveCodexSettings && !liveMuseSettings && !liveCopilotSettings) {
-        // A busy Cursor run on the same provider finishes its turn and resets
-        // after. A move to another provider stops it now, as every other
-        // provider is stopped: left running, it went on editing the worktree
-        // and settling a chat that was no longer Cursor's.
-        if (managed.runtime.kind === "cursor" && managed.runtime.busy && !providerChanged) {
-          managed.runtime.pendingModelSwitchReset = true;
-        } else {
-          // A kept thread is resumed by the next runtime on the new model, as
-          // it already is when no runtime was live at the switch. Dropping it
-          // left OpenCode, Droid, Copilot, Pi and the ACP agents with a new,
-          // empty thread and only the short conversation tail.
-          teardownRuntime(managed, "model_switch", keepsThreadAcrossSwitch ? { keepProviderThread: true } : undefined);
-          rebuildTurnContext = true;
-        }
+        // The next runtime resumes the thread on the new model when supported.
+        teardownRuntime(managed, "model_switch", keepsThreadAcrossSwitch ? { keepProviderThread: true } : undefined);
+        rebuildTurnContext = true;
       }
       if (modelChanged) {
         managed.runtimeTitleAdopted = false;
-        // Service tiers are model-specific. A model switch is a hard reset of
-        // the cloud speed choice; the next request must opt in again.
-        delete managed.session.cursorCloudServiceTier;
       }
 
       const currentTitle = sessionService.get(sessionId)?.title ?? null;
-      if (providerChanged) {
-        // A move away ends the turn that waits for Cursor, as it ends one that runs. The way back starts afresh.
-        const cursorStart = cursorStarts.get(managed);
-        if (cursorStart) cursorStart.stopped = true;
-        cursorRuntimeSetupInterruptRequested.delete(managed);
-      }
       managed.session.provider = nextProvider;
       // A Copilot model switch keeps its GitHub identity only on the same login route.
       if (nextProvider !== "copilot" || managed.session.presetId || managed.session.credentialId) {
@@ -114552,6 +107759,7 @@ export function createAgentChatService(args: {
         || (previousProvider === "copilot" && launchRouteChanged)
         || (previousProvider === "opencode" && launchRouteChanged)
         || (previousProvider === "antigravity" && launchRouteChanged)
+        || (previousProvider === "grok" && launchRouteChanged)
         || (previousProvider === "claude" && launchRouteChanged)
         || (previousProvider === "codex" && !liveCodexSettings && launchRouteChanged);
       if (freshThread) {
@@ -114944,10 +108152,7 @@ export function createAgentChatService(args: {
     // Fast is a tier of one model, not a chat-wide preference. A switch keeps
     // it only when the new model has a fast tier. Left on across a model
     // without one, it sat hidden (no chip) and came back the moment the chat
-    // reached a fast-capable model the user never turned it on for. Unknown is
-    // not "unsupported": a Cursor model the catalog in memory cannot answer for
-    // keeps it (the switch never waits on a fetch), and the send-time resolver
-    // still applies it only where Cursor has a tier.
+    // reached a fast-capable model the user never turned it on for.
     // Ultrafast is offered per model. A switch keeps it only when this update
     // asks for it (the picker read the new model's catalog) or the new model is
     // known to offer it; otherwise it would be sent to a model without the
@@ -114968,9 +108173,6 @@ export function createAgentChatService(args: {
           modelId: managed.session.modelId ?? managed.session.model,
         });
       }
-    }
-    if (requestedCursorCloudServiceTier !== undefined) {
-      managed.session.cursorCloudServiceTier = normalizeCursorCloudServiceTier(requestedCursorCloudServiceTier);
     }
     if (requestedAutoContinueAtUsageLimit !== undefined) {
       if (requestedAutoContinueAtUsageLimit === false) {
@@ -115126,28 +108328,6 @@ export function createAgentChatService(args: {
       managed.session.devinPermissionMode = requestedDevinPermissionMode;
     }
 
-    if (cursorModeId !== undefined && !permissionsPinned) {
-      managed.session.cursorModeId = typeof cursorModeId === "string"
-        ? (cursorModeId.trim() || null)
-        : null;
-    }
-
-    if (cursorConfigValues !== undefined) {
-      managed.session.cursorConfigValues = normalizeCursorConfigValueRecord(cursorConfigValues);
-      if (!managed.session.cursorConfigValues) {
-        delete managed.session.cursorConfigValues;
-      }
-      // The values ride the next run's model params (resolved per send); the
-      // snapshot only has to show the new choice.
-      if (managed.runtime?.kind === "cursor") {
-        managed.runtime.configOptions = cursorSdkConfigOptions(
-          managed.runtime.modelSdkId,
-          managed.session.cursorConfigValues,
-        );
-        syncCursorModeSnapshot(managed, managed.runtime);
-      }
-    }
-
     // A Droid or Muse mode sent without the generic word replaces the stored
     // word before normalizing, so a stale `plan` cannot put the chat back in
     // plan mode. The agent check above ran the same rebuild.
@@ -115236,16 +108416,6 @@ export function createAgentChatService(args: {
         await applyMuseSessionSettings(managed, managed.runtime);
         endMuseOwnWorkWithTools(managed);
       }
-      if (
-        managed.runtime?.kind === "cursor"
-        && (
-          permissionMode !== undefined
-          || opencodePermissionMode !== undefined
-          || cursorModeId !== undefined
-        )
-      ) {
-        await syncLiveCursorSdkPolicy(managed, managed.runtime, "session_update");
-      }
     }
 
     if (isAcpChatProvider(managed.session.provider) && !permissionsPinned) {
@@ -115321,13 +108491,6 @@ export function createAgentChatService(args: {
         ...(managed.session.droidPermissionMode !== undefined ? { droidPermissionMode: managed.session.droidPermissionMode } : {}),
         ...(managed.session.musePermissionMode !== undefined ? { musePermissionMode: managed.session.musePermissionMode } : {}),
         ...(managed.session.devinPermissionMode !== undefined ? { devinPermissionMode: managed.session.devinPermissionMode } : {}),
-        ...(cursorModeId !== undefined || permissionMode !== undefined || managed.session.cursorModeId != null
-          ? { cursorModeId: managed.session.cursorModeId ?? null }
-          : {}),
-        ...(managed.session.cursorModeSnapshot ? { cursorModeSnapshot: managed.session.cursorModeSnapshot } : {}),
-        ...(cursorConfigValues !== undefined || managed.session.cursorConfigValues != null
-          ? { cursorConfigValues: managed.session.cursorConfigValues ?? null }
-          : {}),
         ...(managed.session.acpPermissionMode !== undefined
           ? { acpPermissionMode: managed.session.acpPermissionMode }
           : {}),
@@ -115497,7 +108660,7 @@ export function createAgentChatService(args: {
   const LAUNCH_DEFAULT_UPDATE_FIELDS: ReadonlyArray<keyof AgentChatUpdateSessionArgs> = [
     "modelId", "reasoningEffort", "fastMode", "codexFastMode", "interactionMode", "permissionMode",
     "claudePermissionMode", "codexApprovalPolicy", "codexSandbox", "codexConfigSource",
-    "opencodePermissionMode", "droidPermissionMode", "copilotPermissionMode", "musePermissionMode", "cursorModeId", "cursorConfigValues", "acpPermissionMode", "devinPermissionMode",
+    "opencodePermissionMode", "droidPermissionMode", "copilotPermissionMode", "musePermissionMode", "acpPermissionMode", "devinPermissionMode",
   ] as const;
 
   /** The public update: a person changing a chat's settings also moves the machine defaults. */
@@ -115605,18 +108768,15 @@ export function createAgentChatService(args: {
         }
         return;
       }
-      case "cursor":
-        await ensureCursorSdkRuntime(managed);
-        return;
       default:
         return;
     }
   };
 
-  const draftWarmupSupported = (managed: ManagedChatSession, cursorRuntime: AgentChatRuntime | null | undefined): boolean => {
+  const draftWarmupSupported = (managed: ManagedChatSession): boolean => {
     const provider = managed.session.provider;
     if (provider === "claude" || provider === "codex") return true;
-    return provider === "cursor" && effectiveCursorRuntime(managed, cursorRuntime) === "local";
+    return false;
   };
 
   /**
@@ -115631,7 +108791,7 @@ export function createAgentChatService(args: {
   const prewarmDraft = async (
     args: AgentChatPrewarmDraftArgs,
   ): Promise<AgentChatPrewarmDraftResult> => {
-    const { cursorRuntime, ...createArgs } = args;
+    const { ...createArgs } = args;
     const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
     if (!DRAFT_WARMUP_SESSION_ID_RE.test(sessionId)) {
       throw new Error("invalid_argument: prewarmDraft needs the draft's reserved chat id (a UUID).");
@@ -115695,7 +108855,7 @@ export function createAgentChatService(args: {
       }
       // The draft changed model, mode or lane: the old warm runtime is wrong now.
       if (existing) releaseDraftWarmup(sessionId, "settings_changed");
-      if (!draftWarmupSupported(resolved, cursorRuntime)) {
+      if (!draftWarmupSupported(resolved)) {
         return { warming: false, reason: "provider_not_supported" };
       }
       while (draftWarmups.size >= MAX_DRAFT_WARMUPS) {
@@ -115785,22 +108945,9 @@ export function createAgentChatService(args: {
     refreshManagedLaneLaunchContext(managed, { purpose: "warm this chat" });
 
     if (!descriptor) return;
-
-    const isCursorSdk = descriptor.family === "cursor";
     const isDroidCli = descriptor.family === "factory" && descriptor.isCliWrapped;
     const isAnthropicCli = descriptor.family === "anthropic" && descriptor.isCliWrapped;
-    if (!isAnthropicCli && !isCursorSdk && !isDroidCli) return;
-
-    if (isCursorSdk) {
-      if (managed.session.provider !== "cursor") return;
-      if (managed.session.modelId !== descriptor.id) return;
-      if (managed.session.status === "active") return;
-      if (managed.runtime && managed.runtime.kind !== "cursor") return;
-      if (managed.runtime?.kind === "cursor" && managed.runtime.busy) return;
-      await ensureCursorSdkRuntime(managed);
-      persistChatState(managed);
-      return;
-    }
+    if (!isAnthropicCli && !isDroidCli) return;
 
     if (isDroidCli) {
       if (managed.session.provider !== "droid") return;
@@ -115902,10 +109049,9 @@ export function createAgentChatService(args: {
     // `/compact` is DAEX's own command wherever the chat can compact (the
     // profile's `compaction` row), so the menu lists it even when the agent
     // does not (OpenCode lists none; Droid's runs through droid-sdk). A chat
-    // that compacts only on some chats lists it from the agent's own list,
-    // except Cursor, whose local chats do and Cursor Cloud does not.
+    // that compacts only on some chats lists it from the agent's own list.
     const compactListed = providerSupportsManualCompact(provider)
-      && (provider === "cursor" ? cursorRuntimeCanCompact(managed?.session.cursorRuntime) : !manualCompactDependsOnChat(provider));
+      && !manualCompactDependsOnChat(provider);
     const localCommands: AgentChatSlashCommand[] = provider === "claude" || provider === "codex"
       ? []
       : [
@@ -115996,17 +109142,6 @@ export function createAgentChatService(args: {
         ? []
         : (await filesystemBackedCommands()).filter(isVisibleCodexSlashCommand);
       return mergeSlashCommands([promptCommands, CODEX_BUILT_IN_SLASH_COMMANDS, dynamicCommands]);
-    }
-
-    if (provider === "cursor") {
-      const cursorCommands: AgentChatSlashCommand[] = (await discoverCursorSlashCommandsAsync(laneWorktreePath))
-        .map((cmd) => ({
-          name: cmd.name,
-          description: cmd.description,
-          argumentHint: cmd.argumentHint,
-          source: "sdk" as const,
-        }));
-      return mergeSlashCommands([cursorCommands, localCommands]);
     }
 
     if (isAcpChatProvider(provider)) {
@@ -117112,16 +110247,15 @@ export function createAgentChatService(args: {
       }
     }
 
-    // Codex/Cursor: walk `eventHistoryBySession` and surface every event
+    // Codex: walk `eventHistoryBySession` and surface every event
     // tagged with the subagent's taskId/agentId. We accept the branch when
-    // EITHER the live runtime is codex/cursor OR the persisted session is
-    // codex/cursor (runtime may be idle when a chat is opened from history,
+    // EITHER the live runtime is codex OR the persisted session is
+    // codex (runtime may be idle when a chat is opened from history,
     // but the events were buffered when the runtime was live and are still
     // sufficient to reconstruct the subagent transcript).
     const treatAsCodexLike =
       runtimeKind === "codex"
-      || runtimeKind === "cursor"
-      || (runtimeKind === null && (provider === "codex" || provider === "cursor"));
+      || (runtimeKind === null && (provider === "codex"));
 
     const codexManaged = managed?.runtime?.kind === "codex" ? managed : null;
     const codexRuntime = codexManaged?.runtime?.kind === "codex" ? codexManaged.runtime : null;
@@ -117173,15 +110307,11 @@ export function createAgentChatService(args: {
 
     if (treatAsCodexLike) {
       const envelopes = eventHistoryBySession.get(normalizedSessionId) ?? [];
-      const isCursorSession = runtimeKind === "cursor" || provider === "cursor";
       const matched: AgentChatSubagentTranscriptMessage[] = [];
       const metadata = provider === "codex" ? codexSubagentMetadataForThread(codexRuntime, normalizedAgentId) : null;
       for (const envelope of envelopes) {
         const event = envelope.event as Record<string, unknown> & { type: string };
-        const matchesRequestedSubagent = isCursorSession
-          ? [event.agentId, event.taskId].some((candidate) =>
-              candidate === normalizedAgentId || (normalizedTaskId !== null && candidate === normalizedTaskId))
-          : event.taskId === normalizedAgentId;
+        const matchesRequestedSubagent = (event.taskId === normalizedAgentId);
         if (!matchesRequestedSubagent) continue;
         const text = (() => {
           if (typeof event.summary === "string" && event.summary.length) return event.summary;
@@ -118483,7 +111613,7 @@ export function createAgentChatService(args: {
 
   /**
    * DAEX's files-only rewind, for an agent that cannot go back in its own
-   * conversation (Cursor's SDK, Kimi's and Antigravity's ACP servers): the
+   * conversation (Kimi's and Antigravity's ACP servers): the
    * files the chat's turns changed from this message on go back to how they
    * were when each turn began (`planGitFileRewind`), and the agent keeps every
    * message. The dialog and the notice both say so, and nothing marks the
@@ -118933,22 +112063,6 @@ export function createAgentChatService(args: {
   };
 
   /**
-   * Cursor's SDK (1.5.2) cannot resume or fork an agent at an earlier run, so
-   * a local chat gets the files-only rewind. A Cursor Cloud chat works on
-   * Cursor's computer: none of its turns changed this worktree.
-   */
-  const rewindCursorChat: RewindStrategy = async (managed, messageId, dryRun) => {
-    if (cursorSessionRunsInCloud(managed.session)) {
-      return rewindRefused(
-        `This Cursor Cloud chat works on Cursor's computer, not in this worktree, so ${BRAND.NAME} has no file changes here to undo.`,
-        dryRun,
-        { conversationRollback: false },
-      );
-    }
-    return rewindFilesOnly(managed, messageId, dryRun, "Cursor");
-  };
-
-  /**
    * An ACP agent with no checkpoints of its own (Kimi, Antigravity) gets the
    * files-only rewind. Devin Cloud works on Devin's computer, so it keeps the
    * dialect's refusal: nothing here to restore. Every other ACP chat goes
@@ -119019,7 +112133,6 @@ export function createAgentChatService(args: {
   const REWIND_STRATEGIES = {
     claude: rewindClaudeChat,
     codex: rewindCodexChat,
-    cursor: rewindCursorChat,
     droid: rewindDroidChat,
     opencode: rewindOpenCodeChat,
     pi: rewindPiChat,
@@ -119034,6 +112147,7 @@ export function createAgentChatService(args: {
 
   const rewindFilesForProvider = async ({ sessionId, userMessageId, dryRun = false }: AgentChatRewindFilesArgs): Promise<AgentChatRewindFilesResult> => {
     const managed = ensureManagedSession(sessionId);
+    if (managed.session.provider === "cursor") throw new AdeExpectedError("This chat is read-only. Fork it to continue in Grok Build.", "user");
     assertNoRerunInFlight(managed);
     const messageId = userMessageId.trim();
     if (!messageId.length) {
@@ -119724,7 +112838,7 @@ export function createAgentChatService(args: {
   /**
    * An MCP server's elicitation on the shared card path (`mcpElicitation.ts`
    * builds the card), for every provider whose host callback can wait on it:
-   * Claude, Copilot, Cursor and the ACP agents. Codex answers its own JSON-RPC request
+   * Claude, Copilot, the ACP agents. Codex answers its own JSON-RPC request
    * from `runtime.approvals` instead, with the same card and translation.
    *
    * A host policy that refuses whatever it is not told to allow has no one
@@ -120260,8 +113374,6 @@ export function createAgentChatService(args: {
   const controlGoal = async (
     op: ChatGoalOp,
     args: AgentChatGoalArgs,
-    /** A typed `/goal` message's own attachments, for an agent that is asked in words (Cursor). */
-    sent: Pick<AgentChatSendArgs, "attachments" | "contextAttachments"> = {},
   ): Promise<ChatGoal | null> => {
     const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
     if (!sessionId) throw new Error(`Goal ${op} requires a sessionId.`);
@@ -120363,50 +113475,6 @@ export function createAgentChatService(args: {
       // and says so with `<!-- GOAL_CANCELLED -->`, which settles the record
       // (`settleAntigravityGoalOnTurnEnd`).
       await sendMessage({ sessionId, text: ANTIGRAVITY_GOAL_STOP_MESSAGE });
-      return recorded();
-    }
-    if (goals.askModel) {
-      // The model owns the goal (Cursor's `create_goal` / `update_goal`), so
-      // each change is a prompt; the provider's goal read after the run
-      // settles the record (`applyCursorSdkGoal`).
-      const current = chatGoalIsLive(managed.session.chatGoal) ? managed.session.chatGoal : null;
-      if (op !== "set" && !current) throw new Error(`This ${label} chat has no goal.`);
-      if (current && !current.statusReported) {
-        // The provider never reported this goal: there is none on its side to
-        // change. Clear drops DAEX's record; edit sends a fresh set.
-        if (op === "clear") {
-          managed.goalPromptPending = null;
-          applyChatGoal(managed, null);
-          return null;
-        }
-        if (op === "pause" || op === "resume") {
-          throw new Error(`${label} hasn't reported this goal, so ${BRAND.NAME} can't ${op} it.`);
-        }
-      }
-      if (op === "clear" && current?.status === "reached") {
-        // Finished on the provider's side already; only the card is left.
-        applyChatGoal(managed, null);
-        return null;
-      }
-      const promptOp: ChatGoalOp = op === "edit" && !current?.statusReported ? "set" : op;
-      managed.goalPromptPending = promptOp;
-      if (promptOp === "set" || promptOp === "edit") {
-        applyChatGoal(managed, { objective, status: "active", updatedAt: Date.now(), statusReported: false });
-      }
-      const undo = () => {
-        managed.goalPromptPending = null;
-        applyChatGoal(managed, current);
-      };
-      const acceptedBefore = managed.acceptedSends ?? 0;
-      try {
-        await sendMessage({ sessionId, text: goalRequestPrompt(promptOp, objective), ...sent });
-      } catch (error) {
-        undo();
-        throw error;
-      }
-      // A refused send (disk full, signed out, spend cap) shows its own
-      // notice and returns; the goal it carried was never asked for.
-      if ((managed.acceptedSends ?? 0) === acceptedBefore) undo();
       return recorded();
     }
     await sendMessage({ sessionId, text: goalCommandText(op, objective) });
@@ -121470,26 +114538,14 @@ ${schedule.prompt}`
       const descriptor = getModelById(modelId);
       if (!descriptor) return null;
       const provider = resolveProviderGroupForModel(descriptor);
-      // A Cursor registry id alone produces a synthetic descriptor without
-      // the SDK parameters. Use the actual model list the person picked from.
-      if (provider === "cursor") {
-        const sdk = cursorModelForMention(descriptor.providerModelId || descriptor.shortId);
-        if (sdk) return {
-          displayName: sdk.displayName || descriptor.displayName,
-          provider,
-          reasoningTiers: sdk.reasoningTiers ?? [],
-        };
-      }
       const listed = providerModelReads.generation === providerModelsGeneration()
-        ? (provider === "cursor" ? ["cursor:sdk", "cursor:all"] : [provider])
-          .map(key => providerModelReads.models.get(key)?.find(row => row.id === modelId || row.modelId === modelId))
-          .find(row => row && (provider !== "cursor" || row.cursorAvailability?.sdk))
+        ? providerModelReads.models.get(provider)?.find(row => row.id === modelId || row.modelId === modelId)
         : null;
       return {
         displayName: listed?.displayName || descriptor.displayName,
         provider,
         reasoningTiers: listed?.reasoningEfforts?.map(option => option.effort)
-          ?? descriptor.reasoningTiers ?? (provider === "cursor" ? null : []),
+          ?? descriptor.reasoningTiers ?? [],
       };
     },
   });
@@ -121506,7 +114562,6 @@ ${schedule.prompt}`
     // Cursor by its SDK list, the one its chats run. Claude's list is whole without asking an agent.
     const asked = [
       ...modelCatalogProviderRefreshedAt.keys(),
-      ...(cursorCatalogSourceRefreshedAt.has("sdk") ? ["cursor"] : []),
       ...(providerIsDisabled("claude") ? [] : ["claude"]),
     ].sort();
     return { groups, mayLackSome: !modelCatalogAskedAgents, asked };
@@ -121688,17 +114743,6 @@ ${schedule.prompt}`
             text: buildDroidFraming(preview),
           };
         }
-        case "cursor":
-          perTurn = buildCursorSdkModeDirective(preview, resolveCursorSdkPolicy(session));
-          return {
-            label: `${BRAND.NAME} lane guidance`,
-            timing: "chat-start",
-            detail: "Put before the first message of each Cursor agent.",
-            text: [
-              await buildCursorSdkInjectedSystemPrompt({ runtime: "local", laneWorktreePath: cwd }),
-              buildAdeGuidanceForLane(cwd, session, spawnSelfReportOpts(session)),
-            ].filter((part) => part.trim().length > 0).join("\n\n"),
-          };
         default:
           // Muse and the ACP agents have only the user turn: the guidance rides
           // the first message of each provider session.
@@ -122472,6 +115516,12 @@ ${schedule.prompt}`
           throw new AdeExpectedError("The selected Gemini API key is unavailable. Test or replace it first.", "user");
         }
         return;
+      }
+      if (credentialId && provider === "grok") {
+        const key = newChatKeySummary("xai");
+        if (key?.source !== "store" || key.rejectedAt || key.baseUrl) {
+          throw new AdeExpectedError("The selected xAI API key is unavailable. Test or replace it first.", "user");
+        }
       }
       if (presetId || credentialId) {
         const plan = resolveLaunchBrain(sessionHarnessSelection({ provider, presetId, credentialId: credentialId || undefined, mode: "chat", model: modelId }), { writeConfig: false });
@@ -123531,11 +116581,6 @@ ${schedule.prompt}`
       githubService,
       linearIssueTracker,
     }),
-    cancelCursorCloudRun,
-    cursorCloudFollowUp,
-    handleCursorCloudStatusChange,
-    openCursorCloudChat,
-    watchCursorCloudMirror,
     openDevinCloudChat,
     subscribeToEvents(callback: (event: AgentChatEventEnvelope) => void) {
       eventSubscribers.add(callback);

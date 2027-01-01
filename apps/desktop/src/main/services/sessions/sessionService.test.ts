@@ -1734,7 +1734,6 @@ describe("sessionService resume metadata", () => {
     const freshToolTypes = [
       "claude",
       "codex",
-      "cursor-cli",
       "droid",
       "opencode",
       "claude-orchestrated",
@@ -2252,7 +2251,7 @@ describe("sessionService resume metadata", () => {
         throw new Error("listener failed");
       },
     });
-    const toolTypes = { chat: "claude-chat", subagent: "claude-chat", "cursor-chat": "cursor", shell: "shell", "shell-turned-legacy": "shell" } as const;
+    const toolTypes = { chat: "claude-chat", subagent: "claude-chat", "grok-chat": "grok-chat", shell: "shell", "shell-turned-legacy": "shell" } as const;
     for (const [sessionId, toolType] of Object.entries(toolTypes)) {
       service.create({
         sessionId,
@@ -2270,10 +2269,10 @@ describe("sessionService resume metadata", () => {
     db.run(
       "update terminal_sessions set tool_type = 'other', resume_command = 'chat:claude:legacy-1' where id = 'shell-turned-legacy'",
     );
-    expect(await service.settleSessions(["chat", "cursor-chat", "shell"])).toEqual(["chat", "cursor-chat", "shell", "subagent"]);
+    expect(await service.settleSessions(["chat", "grok-chat", "shell"])).toEqual(["chat", "grok-chat", "shell", "subagent"]);
     expect(reported).toEqual([
       { sessionId: "chat", laneId: "lane-1", provider: "claude" },
-      { sessionId: "cursor-chat", laneId: "lane-1", provider: "cursor" },
+      { sessionId: "grok-chat", laneId: "lane-1", provider: "grok" },
     ]);
     expect(await service.settleSessions(["shell-turned-legacy"])).toEqual(["shell-turned-legacy"]);
     expect(reported.at(-1)).toEqual({ sessionId: "shell-turned-legacy", laneId: "lane-1", provider: "claude" });
@@ -3231,5 +3230,62 @@ describe("deleteTerminalSessionWithRuntimeCleanup", () => {
       sessionService,
       ptyService,
     })).toThrow("Use the chat delete flow instead.");
+
+    const archivedCursor = makeServices(makeSession({ toolType: "cursor" }));
+    expect(() => deleteTerminalSessionWithRuntimeCleanup({
+      sessionId: "session-1",
+      sessionService: archivedCursor.sessionService,
+      ptyService: archivedCursor.ptyService,
+    })).toThrow("Use the chat delete flow instead.");
+  });
+
+  it("classifies historical Cursor chats as read-only chat rows across sessionService and spawn nesting", async () => {
+    const { chatToolProvider, isChatToolType, isLiveChatToolType } = await import("../../../shared/sessionSpawnNesting");
+    const { createDefaultLeadConfig } = await import("../../../shared/lead");
+    expect(isChatToolType("cursor")).toBe(true);
+    expect(isLiveChatToolType("cursor")).toBe(false);
+    expect(chatToolProvider("cursor")).toBe("cursor");
+
+    const projectRoot = makeProjectRoot("ade-cursor-history-");
+    const db = await openFreshKvDb(path.join(projectRoot, ".ade", "ade.db"), createLogger() as any);
+    try {
+      insertProjectGraph(db);
+      const sessionService = createSessionService({ db });
+      sessionService.create({
+        sessionId: "cursor-chat-1",
+        laneId: "lane-1",
+        ptyId: null,
+        tracked: true,
+        title: "Old Cursor chat",
+        startedAt: "2026-03-17T00:00:00.000Z",
+        transcriptPath: "/tmp/cursor-chat-1.log",
+        toolType: "cursor",
+        resumeCommand: "chat:cursor:cursor-chat-1",
+      });
+      sessionService.end({
+        sessionId: "cursor-chat-1",
+        endedAt: "2026-03-17T00:01:00.000Z",
+        exitCode: 0,
+        status: "completed",
+      });
+      // Legacy tool_type='other' row with chat:cursor: resume command normalizes to 'cursor'.
+      db.run(
+        `insert into terminal_sessions(
+          id, lane_id, title, tool_type, resume_command, status, started_at, last_output_at
+        ) values (?, ?, ?, ?, ?, ?, ?, ?)`,
+        ["cursor-legacy-2", "lane-1", "Legacy Cursor", "other", "chat:cursor:cursor-legacy-2", "completed", "2026-03-17T00:00:00.000Z", "2026-03-17T00:00:00.000Z"],
+      );
+      expect(sessionService.get("cursor-chat-1")?.toolType).toBe("cursor");
+      expect(sessionService.get("cursor-legacy-2")?.toolType).toBe("cursor");
+      expect(sessionService.list({ laneId: "lane-1", toolTypes: ["cursor"] }).map((row) => row.id).sort()).toEqual([
+        "cursor-chat-1",
+        "cursor-legacy-2",
+      ]);
+      expect(sessionService.listMissingSpawnLineageSessionIds()).toEqual(expect.arrayContaining(["cursor-chat-1"]));
+      expect(sessionService.setLead("cursor-chat-1", createDefaultLeadConfig())).toBeNull();
+    } finally {
+      db.close();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
   });
 });

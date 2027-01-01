@@ -265,7 +265,7 @@ at one event per hour. These limits apply before the shared process budget.
 | `brain_failure` | Full `serve` startup (up to 2 seconds to flush), sync initialization, paired RPC, commands, file requests and host/peer apply. Optional `detail_code`. | 12/hour |
 | `brain_failure` | Chat persistence, dispatch and launch, account publishing, settings/vault/password sync, Cloud save/restore, lane share moves, provider registry, proxy and wipe. | 8/hour, 20/day and 3/day per fingerprint |
 | `brain_failure` | `cloud_memory_guard` after 2 confirmed chat process kills in 10 minutes or `cloud_idle_sleep` after 3 qualifying failures in 30 minutes. | 1 per guard per 24 hours |
-| `child_failure` | The parent reports stage `child_exit` in area `brain` for capture, transcription, simulator, PTY and idle Cursor, Droid or Pi workers. Embedded hosts skip this path. | 9/hour |
+| `child_failure` | The parent reports stage `child_exit` in area `brain` for capture, transcription, simulator, PTY and idle Droid or Pi workers. Embedded hosts skip this path. | 9/hour |
 | `desktop_failure` | `crsqlite` and `crr` degradation on supported packaged hosts, autosave and sync, project moves and publishing, account settings/vault, scenes and Cloud operations. Depending on stage, inspect `reason`, `outcome`, `trigger`, `retry`, `route` or `operation`. Account settings/vault also report the pool mode observed at failure time as `runtime_mode` (`primary`, `isolated`, `app_fallback`) and `cause` (`domain_unavailable`, `project_registration`, `connection`, `brain_reply`, `other`). | 12/hour |
 | `desktop_failure` | Managed Copilot model discovery defects recurring across the 15-minute backoff. A protocol mismatch qualifies immediately. | 4/hour and 1/day per fingerprint |
 | `update_failure`, `desktop_failure` | Update download, verification, install, handoff, recovery and ownership (`last_step`, `retry`), login and background service failures (`install_step` for service installation). | 8/hour shared |
@@ -754,24 +754,13 @@ chat service (`handleClaudeModelFallback`, through `onModelFallback`) with the
 coarse provider family only, never the models or the chat. The same one-hour
 dedupe allows at most two an hour.
 
-**Turn resume.** A user resuming an interrupted turn (`chat.recoverTurn`
-`resume_turn`, Cursor local chats) is `ade_feature_used` with `feature:
-"chat"`, `action: "turn_resumed"` and `outcome` `completed` (the provider
-continued the turn from its last saved step) or `re_asked` (it refused, and
-DAEX asked the agent to pick up the last request). Captured in the chat
-service through `onTurnResumed`, with the coarse provider family only, never
-the chat, the turn or why it stopped. One event per resume (a local-only
-per-attempt dedupe key), so the continued-to-re-asked ratio is real; each is a
-person's click, under the existing `ade_feature_used` daily budget.
-
 **Turn-health actions.** A user acting on a quiet or stalled turn's card is
 `ade_feature_used` with `feature: "chat"` and `action` `turn_restarted`
 (Restart), `turn_kept_waiting` (Keep waiting), `turn_nudged` or
 `turn_retried` (Codex's Send nudge and Retry same server), with `outcome`
 `completed` or `failed`. Captured once per click in the quiet-turn handler
 (`chatQuietTurn.ts`, through `onTurnRecovered`) when the action ends, with the
-coarse provider family only, never the chat, the turn or the message; Resume
-reports as `turn_resumed` instead. The card shows at most once per silence, so
+coarse provider family only, never the chat, the turn or the message. The card shows at most once per silence, so
 the volume stays far under the `ade_feature_used` daily budget.
 
 **Copilot session recovery.** A person answering the card shown when Copilot

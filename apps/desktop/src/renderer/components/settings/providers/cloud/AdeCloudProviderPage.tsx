@@ -19,11 +19,11 @@ import { COLORS, SANS_FONT, outlineButton } from "../../../lanes/laneDesignToken
 import { NoticeBadge } from "../../../ui/notice/NoticeParts";
 import { showToast } from "../../../app/toast/toastStore";
 import { SettingsTextField } from "../../primitives";
-import { useAccountProviderKeys, WHOLE_CLOUD_PLACE } from "../keys/useAccountProviderKeys";
+import { hasAccountKeySheet, type NativeKeySettingsProvider, useAccountProviderKeys, WHOLE_CLOUD_PLACE } from "../keys/useAccountProviderKeys";
 import { CloudHarnessKeys, CloudProviderKeys } from "./CloudProviderKeys";
 import { isKeyCardHarness } from "../accounts/ConnectionRows";
 import { ProviderHero } from "../ProviderHero";
-import { isMachineFirstSettingsProvider, type MachineFirstSettingsProvider } from "../providerPageModel";
+
 import { providerBrand, providerThemeVars } from "../providerBrand";
 import { CliSignInSheet, agentCliSignInSupported } from "../CliSignInSheet";
 import { TerminalSignInSheet } from "../TerminalSignInSheet";
@@ -268,7 +268,7 @@ export function AdeCloudProviderPage({
         </section>
       )}
 
-      {isMachineFirstSettingsProvider(provider) ? (
+      {hasAccountKeySheet(provider) ? (
         <AccountKeySection key={provider} provider={provider} onChanged={signIns.refreshAccount} />
       ) : keyRow ? (
         <SavedKeyRow
@@ -366,8 +366,8 @@ function NoSignInRow({ text, action }: { text: string; action: ProviderTileActio
   );
 }
 
-/** Claude Code, Codex and Antigravity: the account's one key, for DAEX Cloud and any computer the person picks. */
-function AccountKeySection({ provider, onChanged }: { provider: MachineFirstSettingsProvider; onChanged: () => void }) {
+/** The account’s shared key, for DAEX Cloud and any computer the person picks. */
+function AccountKeySection({ provider, onChanged }: { provider: NativeKeySettingsProvider; onChanged: () => void }) {
   // This computer answers for the account, through its own IPC (no pin).
   const keys = useAccountProviderKeys({ provider, pin: null, place: WHOLE_CLOUD_PLACE });
   return <CloudProviderKeys keys={keys} onChanged={onChanged} />;

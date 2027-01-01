@@ -40,7 +40,6 @@ import {
   resolveTrackedCliUserMcp,
   syncAntigravityTerminalMcp,
   syncLaneTerminalMcp,
-  writeCursorMcpPlugin,
   openCodeTerminalMcpServers,
   trackedCliTakesMcpServers,
   writeDroidLaunchSettingsWithMcp,
@@ -208,6 +207,8 @@ import { buildAdeRuntimeSocketEnv } from "../../../shared/adeCliGuidance";
 import { cloudCliNeedsOriginalRoute, harnessPreflightEnv, resolveLaunchBrain, routeConfigHomeId } from "../chat/harnessPresetLaunch";
 import { credentialConfigHome, routeConfigHome } from "../chat/harnessPresetConfigHomes";
 import { credentialStoreProviderForHarness } from "../../../shared/harnessCredentialProviders";
+import { stripCompetingGrokEnv, withoutGrokCloudKeys } from "../../../shared/grokSupervision";
+import { grokSignedOutFallback } from "../ai/grokKeyFallback";
 import { prepareHarnessLaunch } from "../chat/harnessLaunchPrepare";
 import {
   admitNewCliConnection, assertLegacyRouteHome, assertNativeCliKeyCurrent, prepareTrackedCliPreset,
@@ -226,7 +227,6 @@ import {
 import { claudeProjectSlugForCwd } from "../externalSessions/discoveryUtils";
 import { qwenConversationNeverWritten } from "../externalSessions/discoverQwen";
 import { discoverPiSessions } from "../externalSessions/discoverPi";
-import { cursorCliChatIdsCreatedBetween } from "../externalSessions/discoverCursor";
 import { droidProjectSlugForCwd, droidSessionAfterClears } from "../externalSessions/discoverDroid";
 import { readKimiWorkspaceRoots } from "../externalSessions/discoverKimi";
 import { adeHarnessConfigHomes, providerConfigHomeDirs, routeHomeLaunchEnv } from "../externalSessions/adeConfigHomes";
@@ -460,7 +460,7 @@ const CLI_USER_TITLE_TOOL_TYPES = new Set<TerminalToolType>(
  * ("Reply with only the word pineapple. Pineapple"), so it keeps the person's
  * prompt too.
  */
-const CLI_RUNTIME_WINDOW_TITLE_TOOL_TYPES = new Set<TerminalToolType>(["claude", "codex", "cursor-cli", "droid", "pi", "muse"]);
+const CLI_RUNTIME_WINDOW_TITLE_TOOL_TYPES = new Set<TerminalToolType>(["claude", "codex", "droid", "pi", "muse"]);
 
 function shouldScheduleOutputSnippetTitle(tool: TerminalToolType | null): boolean {
   if (!tool || tool === "shell") return false;
@@ -598,8 +598,8 @@ const AGENT_CLI_LINE_SUBMIT_KEY = "\r";
 /** Enter after typed text, for a CLI with no paste-burst detector (`agentCliSubmitDelayMs`). */
 const AGENT_CLI_SUBMIT_DELAY_MS = 25;
 /**
- * Enter after a bracketed paste, for every CLI but Codex (its own 180 ms) and
- * Cursor: a paste can take the CLI longer to take in than typed text, and an
+ * Enter after a bracketed paste, for every CLI but Codex (its own 180 ms).
+ * A paste can take the CLI longer to take in than typed text, and an
  * Enter that comes too soon can land in the paste.
  */
 const AGENT_CLI_PASTE_SUBMIT_DELAY_MS = 100;
@@ -621,7 +621,6 @@ const CODEX_CLI_PASTE_LAND_TIMEOUT_MS = 15_000;
 /** How long Codex may take to clear its composer after the Enter, per attempt. */
 const CODEX_CLI_PASTE_SUBMIT_CONFIRM_MS = 5_000;
 const CODEX_CLI_PASTE_POLL_MS = 25;
-const CURSOR_CLI_PASTE_SUBMIT_DELAY_MS = 500;
 const AGENT_CLI_READY_TIMEOUT_MS = 20_000;
 /**
  * How long a launch's typed first message waits for the CLI's prompt. Long on
@@ -959,7 +958,7 @@ function isCliPlaceholderTitle(title: string | null | undefined, toolType: Termi
   if (toolType === "codex") return normalized === "codex" || normalized === "codex cli" || normalized === "codex session";
   if (toolType === "claude") return normalized === "claude" || normalized === "claude cli" || normalized === "claude session" || normalized === "claude code";
   if (normalized === "terminal") return true;
-  // Any other CLI: the tab title its launch profile opens with ("Grok CLI"),
+  // Any other CLI: the tab title its launch profile opens with ("Grok Build"),
   // or the bare vendor name its own window title shows ("OpenCode").
   const profile = toolType ? launchProfileForTerminalSession({ toolType, resumeMetadata: null }) : null;
   if (profile == null || profile === "shell") return false;
@@ -2139,8 +2138,6 @@ function pinnedCliProviderForLaunch(
   const own = pinnedCliProviderForToolType(toolType);
   const candidates = own ? [own] : toolType == null || toolType === "shell" ? PINNED_CLI_PROVIDERS : [];
   for (const provider of candidates) {
-    // Every name counts in a shell too: the chat's sign-in card can start
-    // Cursor's login as `agent login`, its legacy name.
     if (launchNamesProviderCli(parts, pinnedCliBinaries(provider))) return provider;
   }
   return null;
@@ -2411,7 +2408,6 @@ function normalizeToolType(raw: unknown): TerminalToolType | null {
     "shell",
     "claude",
     "codex",
-    "cursor-cli",
     "droid",
     "opencode",
     "pi",
@@ -2603,7 +2599,6 @@ function buildInitialResumeMetadata(args: {
   const trackedProvider = providerFromTool(args.toolType);
   const isClaude = isClaudeTrackedCliToolType(args.toolType);
   const isCodex = args.toolType === "codex" || args.toolType === "codex-orchestrated";
-  const isCursor = args.toolType === "cursor-cli";
   const isDroid = args.toolType === "droid";
   const isOpenCode = args.toolType === "opencode" || args.toolType === "opencode-orchestrated";
   const isPi = args.toolType === "pi" || args.toolType === "pi-chat";
@@ -2615,7 +2610,7 @@ function buildInitialResumeMetadata(args: {
   const initialTargetId = preAssignedId ?? parsedTargetId;
 
   if (parsedLaunch) {
-    const provider = trackedProvider;
+    const provider = parsedResume?.provider ?? trackedProvider;
     if (!provider) return null;
     return {
       provider,
@@ -2630,9 +2625,6 @@ function buildInitialResumeMetadata(args: {
   }
   if (isCodex) {
     return { provider: "codex", targetKind: "thread", targetId: null, launch: {} };
-  }
-  if (isCursor) {
-    return { provider: "cursor", targetKind: "session", targetId: null, launch: {} };
   }
   if (isDroid) {
     return { provider: "droid", targetKind: "session", targetId: null, launch: {} };
@@ -2885,11 +2877,6 @@ function hasProviderStorageBackfillEvidence(provider: TerminalResumeProvider, te
     // Muse draws `Muse Code <version>` above its composer on every start and
     // resume (1.4.7). A terminal that never got past that has no session.
     return /\bMuse Code \d+\.\d+/u.test(visible);
-  }
-  if (provider === "cursor") {
-    // Cursor draws "ctrl+c to stop" only while a turn runs (2026.10.16 through
-    // 2026.12.23). A terminal that never sent a message has no chat to resume.
-    return normalized.includes("ctrl+c to stop");
   }
   if (provider === "opencode") {
     if (
@@ -3279,7 +3266,7 @@ function directCliSessionPreset(
 ): string | null {
   const metadata = session.resumeMetadata;
   if (![session.presetId, metadata?.presetId, metadata?.launch?.presetId].some(isConnectionRoute)) return null;
-  const provider = providerFromTool(session.toolType) ?? metadata?.provider;
+  const provider = metadata?.provider ?? providerFromTool(session.toolType);
   if (!metadata || !provider || session.instanceId != null || session.credentialId != null
     || (session.presetId != null && session.presetId !== (metadata.launch?.presetId ?? metadata.presetId))) {
     throw new AdeExpectedError("The saved CLI connection is inconsistent. Choose it again.", "user");
@@ -3304,7 +3291,7 @@ function savedNativeCliKey(session: TerminalSessionSummary | null) {
   if (!session) return;
   const metadata = session.resumeMetadata;
   if (!metadata || (metadata.connectionKeyVersion === undefined && metadata.launch?.connectionKeyVersion === undefined)
-    || (metadata.provider !== "claude" && metadata.provider !== "codex" && metadata.provider !== "antigravity")) return;
+    || (metadata.provider !== "claude" && metadata.provider !== "codex" && metadata.provider !== "antigravity" && metadata.provider !== "grok")) return;
   if (providerFromTool(session.toolType) !== metadata.provider || session.instanceId != null || session.presetId != null
     || (session.credentialId != null && session.credentialId !== "default")) {
     throw new AdeExpectedError("The saved CLI key is inconsistent. Choose the key again.", "user");
@@ -4306,7 +4293,7 @@ export function createPtyService({
    */
   const trackVendorFirstRunPrompt = (entry: PtyEntry, options: { trailing?: boolean } = {}): boolean => {
     if (!entry.tracked || entry.disposed || !entry.cliTurn || entry.signInHold) return false;
-    const provider = providerFromTool(entry.toolTypeHint);
+    const provider = sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint);
     if (!hasVendorFirstRunPrompts(provider)) return false;
     if (entry.cliTurnSeenThisLaunch === true && !entry.vendorPromptMessage) return false;
     if (cliTurnInProgress(entry)) return false;
@@ -4377,7 +4364,7 @@ export function createPtyService({
    */
   const raiseLaunchDialogAttention = (entry: PtyEntry): boolean => {
     if (!entry.tracked) return false;
-    const provider = providerFromTool(entry.toolTypeHint);
+    const provider = sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint);
     if (!provider || !launchDialogVisible(entry, provider)) return false;
     // Still answering it: not the person's question yet.
     if (answeringLaunchDialog(entry, provider)) return true;
@@ -4405,9 +4392,9 @@ export function createPtyService({
   const launchDialogAnswerer = createLaunchDialogAnswerer<PtyEntry>({
     logger,
     trackedProvider: (entry) => (entry.tracked && isTrackedAgentCliToolType(entry.toolTypeHint)
-      ? providerFromTool(entry.toolTypeHint)
+      ? (sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint))
       : null),
-    provider: (entry) => providerFromTool(entry.toolTypeHint),
+    provider: (entry) => sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint),
     firstRunVisible: (entry, provider) => antigravityFirstRunVisible(entry, provider),
     readScreen: (entry) => agentCliReadinessText(entry),
     promptReady: (provider, raw) => providerReadyMarkerVisible(provider, raw) || providerLaunchReadyMarkerVisible(provider, raw),
@@ -4963,13 +4950,17 @@ export function createPtyService({
     } | null | undefined,
   ): string[] => {
     // One model, as for chats (sessionNaming.ts): the cheap helper for a
-    // Claude, Codex, or Cursor CLI, else the model the CLI launched with
+    // Claude or Codex CLI, else the model the CLI launched with
     // (its launch config holds it in the CLI's own words; a row from before
     // that was recorded names it only in its resume line), else a model the
     // account is known to have (`buildCliHelperModelCandidates`). Never a
     // default a plan can lock: Devin's Adaptive answered "Upgrade to Pro"
     // (live pass 20).
-    const provider = providerFromTool(session?.toolType ?? null);
+    // A plain terminal can carry resume metadata for its summary and still
+    // titles from the model it launched with, not a CLI helper.
+    const provider = session?.toolType
+      ? (session.resumeMetadata?.provider ?? providerFromTool(session.toolType))
+      : null;
     // A terminal with no agent CLI type runs the model its launch named.
     if (!provider) return uniqueCliModelIds(session?.resumeMetadata?.launch?.model?.trim() || undefined);
     const resumeLineModel = session?.resumeCommand?.trim()
@@ -5586,7 +5577,7 @@ export function createPtyService({
     // which no NTFS volume can hold. Claude's own rule, read off this machine's
     // `~/.claude/projects` (`C--Users-arul2-Documents-Programming-ADE`), turns
     // every non-alphanumeric character into `-` without collapsing runs or
-    // trimming. Cursor and Droid each escape differently; reuse the one that
+    // trimming. Droid each escape differently; reuse the one that
     // already encodes Claude's rule rather than generalise across vendors.
     return path.join(configHome, "projects", claudeProjectSlugForCwd(cwd));
   }
@@ -6231,20 +6222,6 @@ export function createPtyService({
     scheduleNextAttempt();
   };
 
-  /**
-   * A lane's Cursor terminal rows, read once per `ensureResumeTargets` batch
-   * (one query per lane, not per session) and only by the chats-folder
-   * fallback. Without a batch (close, dispose, resume) it is read per call.
-   */
-  type CursorBackfillBatch = { cursorSessionsByLane: Map<string, TerminalSessionSummary[]> };
-  const cursorSessionsForLane = (laneId: string, batch?: CursorBackfillBatch): TerminalSessionSummary[] => {
-    const cached = batch?.cursorSessionsByLane.get(laneId);
-    if (cached) return cached;
-    const rows = sessionService.list({ laneId, toolTypes: ["cursor-cli"], limit: null });
-    batch?.cursorSessionsByLane.set(laneId, rows);
-    return rows;
-  };
-
   const tryBackfillResumeTarget = async (
     sessionId: string,
     preferredToolType: TerminalToolType | null,
@@ -6252,7 +6229,6 @@ export function createPtyService({
     sessionCwd?: string | null,
     sessionEnv?: NodeJS.ProcessEnv | null,
     knownSession?: TerminalSessionSummary | null,
-    cursorBatch?: CursorBackfillBatch,
   ): Promise<boolean> => {
     const session = knownSession !== undefined ? knownSession : sessionService.get(sessionId);
     if (!session?.tracked) return false;
@@ -6314,7 +6290,7 @@ export function createPtyService({
 
     // Strategy 2: Read the session/thread ID from the CLI's local storage
     const cwd = sessionCwd ?? resolveSessionRunCwd(session);
-    const effectiveProvider = providerFromTool(effectiveToolType);
+    const effectiveProvider = session.resumeMetadata?.provider ?? providerFromTool(effectiveToolType);
     const hasStorageBackfillEvidence = effectiveProvider
       ? hasProviderStorageBackfillEvidence(effectiveProvider, transcript)
       : false;
@@ -6441,71 +6417,6 @@ export function createPtyService({
           museSessionId: museSession.id,
         });
         return true;
-      }
-    }
-
-    // Cursor with no exit hint in the transcript (closed or killed before it
-    // printed one): its chats folder, by this terminal's cwd and run window.
-    // A wrong chat is worse than no resume, so it adopts only when
-    //  1. this terminal ran a turn (the evidence gate: no message, no chat);
-    //  2. no other Cursor terminal of this lane overlaps the window without a
-    //     captured id (running, or ended uncaptured): Cursor prints its id only
-    //     on exit, so that terminal's chat looks unowned here;
-    //  3. exactly one chat is left once ids other terminals own are removed.
-    if (effectiveToolType === "cursor-cli" && cwd && hasStorageBackfillEvidence) {
-      const startMs = Date.parse(session.startedAt);
-      const endMs = session.endedAt ? Date.parse(session.endedAt) : Date.now();
-      if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
-        const windowStartMs = startMs - 5_000;
-        const windowEndMs = endMs + 5_000;
-        const adopted = new Set<string>();
-        let contestedBy: string | null = null;
-        for (const other of cursorSessionsForLane(session.laneId, cursorBatch)) {
-          if (other.id === sessionId) continue;
-          const targetId = resumeTargetIdForProvider(other, "cursor");
-          if (targetId) {
-            adopted.add(targetId.toLowerCase());
-            continue;
-          }
-          const otherStartMs = Date.parse(other.startedAt);
-          const otherEndMs = other.endedAt ? Date.parse(other.endedAt) : Date.now();
-          // An unreadable time cannot be ruled out, so it counts as overlapping.
-          if (
-            !Number.isFinite(otherStartMs)
-            || !Number.isFinite(otherEndMs)
-            || (otherStartMs <= windowEndMs && otherEndMs >= windowStartMs)
-          ) {
-            contestedBy = other.id;
-            break;
-          }
-        }
-        const ids = contestedBy
-          ? []
-          : cursorCliChatIdsCreatedBetween({
-            cwd: path.resolve(cwd),
-            startMs: windowStartMs,
-            endMs: windowEndMs,
-          }).filter((id) => !adopted.has(id.toLowerCase()));
-        if (contestedBy) {
-          logger.info("pty.resume_target_cursor_chats_contested", { sessionId, reason, otherSessionId: contestedBy });
-        }
-        if (ids.length === 1) {
-          missingResumeTargetBackfillFailures.delete(sessionId);
-          sessionService.setResumeCommand(sessionId, buildTrackedCliResumeCommand({
-            provider: "cursor",
-            targetKind: "session",
-            targetId: ids[0]!,
-            launch: {},
-          }));
-          logger.info("pty.resume_target_backfilled", {
-            sessionId,
-            toolType: effectiveToolType,
-            reason,
-            source: "cursor-chats",
-            cursorChatId: ids[0],
-          });
-          return true;
-        }
       }
     }
 
@@ -8194,7 +8105,7 @@ export function createPtyService({
     const sentLine = menuKey ? null : noteCliPromptTyping(entry, data, inputSource);
     noteCliActivityInput(turn, entry, inputSource, data, sentLine, () => {
       if (entry.signInHold || entry.vendorPromptMessage || entry.cliDeviceSignInShown) return null;
-      const provider = providerFromTool(entry.toolTypeHint);
+      const provider = sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint);
       const screen = agentCliReadinessText(entry);
       if (vendorQuestionOnScreen(entry, provider, screen)
         || (provider && (launchDialogVisible(entry, provider) || signedOutScreenIn(provider, screen)))) return null;
@@ -8202,8 +8113,8 @@ export function createPtyService({
     }, Date.now());
     // An Enter while the CLI waits answers its menu; that is no prompt.
     if (sentLine != null && before !== "needs-input") noteSentPromptForSubtitle(entry, sentLine, before);
-    // Copilot, Grok and Cursor go on working after Esc; Ctrl-C stops their turn.
-    const interruptKey = isAgentCliInterruptWrite(providerFromTool(entry.toolTypeHint), data ?? "");
+    // Copilot and Grok Build go on working after Esc; Ctrl-C stops their turn.
+    const interruptKey = isAgentCliInterruptWrite(sessionService.get(entry.sessionId)?.resumeMetadata?.provider ?? providerFromTool(entry.toolTypeHint), data ?? "");
     if (interruptKey && before === "working") entry.cliTurnInterruptKeyAt = Date.now();
     if (isHookCliTurnSource(turn.source) && typeof data === "string" && data.length > 0) {
       const interrupt = data === "\x1b" || data === "\x03";
@@ -8774,25 +8685,6 @@ export function createPtyService({
       if (text.includes("❯")) return true;
       return claudeInputBoxVisible(text);
     }
-    if (provider === "cursor") {
-      const lastBlockerIndex = lastIndexOfAny(normalized, [
-        "workspace trust required",
-        "do you trust the content of this directory",
-        "login required",
-        "authentication required",
-        "not authenticated",
-        "please log in",
-        "sign in",
-        "update available",
-        "update required",
-      ]);
-      const lastReadyPromptIndex = Math.max(
-        normalized.lastIndexOf("plan, search, build anything"),
-        normalized.lastIndexOf("use /skills"),
-        normalized.lastIndexOf("add a follow-up"),
-      );
-      return lastReadyPromptIndex >= 0 && lastReadyPromptIndex > lastBlockerIndex;
-    }
     if (provider === "pi") {
       // Pi 1.7.0 opens with "Trust project folder?" and its selector ("↑↓
       // navigate enter select …"). The dialog's own text says "pi", one of the
@@ -9027,7 +8919,7 @@ export function createPtyService({
    * ("Trust this folder?", "2. Exit without trusting"), Devin 3000.15.14 ("Do
    * you trust the authors of this directory?", captured), Antigravity 1.5.19
    * ("Yes, I trust this folder", "Do you trust the contents of this
-   * project?"), Claude 0.3.332 ("Quick safety check"), Cursor, Muse and Grok
+   * project?"), Claude 0.3.332 ("Quick safety check"), Muse and Grok
    * come from the pinned builds. Antigravity's first-run wizard (1.5.20: its
    * sign-in screen first, captured, which DAEX does not answer; then "Choose
    * your color scheme:", captured, and "Terms of Service & Data Use", from
@@ -9035,7 +8927,6 @@ export function createPtyService({
    */
   const LAUNCH_DIALOG_SCREENS: Partial<Record<TerminalResumeProvider, readonly string[]>> = {
     claude: ["quick safety check: is this a project you created or one you trust"],
-    cursor: ["workspace trust required"],
     muse: ["do you trust this workspace?"],
     grok: ["do you trust the contents of this directory?"],
     copilot: ["confirm folder trust", "do you trust the files in this folder"],
@@ -9152,7 +9043,7 @@ export function createPtyService({
       if (entry.refusedSubmit) {
         const row = sessionService.get(entry.sessionId);
         if (original && entry.signInRelaunchMode === "fresh" && row && !resumeTargetIdForProvider(row, entry.refusedSubmit.provider)) {
-          // Cursor can refuse a prompt before assigning a chat id. Reopen
+          // If sign-in interrupted the first prompt, reopen
           // this fresh launch, never the provider's most recent conversation.
           const created = await service.create({
             ...original, sessionId: entry.sessionId, allowNewSessionId: true, freshRun: true,
@@ -9483,7 +9374,6 @@ export function createPtyService({
    * CLI but Codex, which waits for its composer instead (`submitCodexPaste`).
    */
   const agentCliSubmitDelayMs = (provider: TerminalResumeProvider | null, pasted: boolean): number => {
-    if (provider === "cursor") return CURSOR_CLI_PASTE_SUBMIT_DELAY_MS;
     if (pasted || agentCliAlwaysPastes(provider)) return AGENT_CLI_PASTE_SUBMIT_DELAY_MS;
     if (provider && AGENT_CLI_PASTE_BURST_PROVIDERS.has(provider)) return AGENT_CLI_PASTE_BURST_SUBMIT_DELAY_MS;
     return AGENT_CLI_SUBMIT_DELAY_MS;
@@ -9732,9 +9622,7 @@ export function createPtyService({
       }
       return throwMissingResumeTarget();
     }
-    // Cursor included: without a captured chat id the only fallback is
-    // `cursor-agent --continue`, which reopens the most recent chat — not
-    // necessarily this terminal's.
+    // Resuming the provider's most recent chat could reopen another terminal's session.
     if (!storedResumeTargetId) {
       throwMissingResumeTarget();
     }
@@ -10137,11 +10025,9 @@ export function createPtyService({
       ...(userMcp ? { userMcp } : {}),
       ...(freshSession ? { freshSession: true } : {}),
     };
-    const metadataOverrides = provider === "cursor"
-      ? { ...baseOverrides, prompt: null }
-      : provider === "codex"
+    const metadataOverrides = (provider === "codex"
         ? { ...baseOverrides, codexComputerUse }
-        : baseOverrides;
+        : baseOverrides);
     const metadataResumeCommand = metadata
       ? buildTrackedCliResumeCommand(metadata, metadataOverrides)
       : null;
@@ -10151,7 +10037,7 @@ export function createPtyService({
     const command = provider === "codex" && rawResumeCommand
       ? withCodexNoAltScreen(rawResumeCommand)
       : rawResumeCommand;
-    let promptAtLaunch = Boolean(prompt && metadataResumeCommand && provider !== "cursor");
+    let promptAtLaunch = Boolean(prompt && metadataResumeCommand);
     const launch = (() => {
       if (metadata && (isConnectionRoute(trackedCliResumePresetId(metadata)) || savedNativeCliKey(session)) && process.platform !== "win32") {
         return buildTrackedCliResumeLaunchCommand(metadata, metadataOverrides, { platform: process.platform });
@@ -10162,11 +10048,15 @@ export function createPtyService({
         // needs the builder's env: the Claude-import kill switch and the config
         // overlay that keeps `-m` out of `~/.grok/config.toml`. A resumed Droid
         // needs the settings its line writes, for DAEX's MCP servers.
-        const rebuilt = metadata?.provider === "grok" || metadata?.provider === "droid"
-          ? buildTrackedCliResumeLaunchCommand(metadata, metadataOverrides, { platform: process.platform })
+        const grokResume = metadata?.provider === "grok" || /^grok(?:\s|$)/i.test(command.trim());
+        const resumeMeta = grokResume && metadata && metadata.provider !== "grok"
+          ? { ...metadata, provider: "grok" as const }
+          : metadata;
+        const rebuilt = resumeMeta && (grokResume || resumeMeta.provider === "droid")
+          ? buildTrackedCliResumeLaunchCommand(resumeMeta, metadataOverrides, { platform: process.platform })
           : null;
         const legacy = legacyResumeLaunch(command, metadata ? rebuilt?.droidSettings ?? null : legacyDroidLaunchLineSettings(command));
-        const grokEnv = metadata?.provider === "grok" ? rebuilt?.env : undefined;
+        const grokEnv = grokResume ? rebuilt?.env : undefined;
         return grokEnv ? { ...legacy, env: { ...(legacy.env ?? {}), ...grokEnv } } : legacy;
       }
 
@@ -10515,8 +10405,6 @@ export function createPtyService({
           .map((sessionId) => (typeof sessionId === "string" ? sessionId.trim() : ""))
           .filter((sessionId) => sessionId.length > 0),
       ));
-      // Cursor's chats-folder fallback reads each lane's Cursor rows once here.
-      const cursorBatch: CursorBackfillBatch = { cursorSessionsByLane: new Map() };
       for (const sessionId of uniqueSessionIds) {
         try {
           const session = sessionService.get(sessionId);
@@ -10532,7 +10420,7 @@ export function createPtyService({
               // the lane runtime env is unavailable.
             }
           }
-          await tryBackfillResumeTarget(sessionId, null, "session-list", undefined, sessionEnv, session, cursorBatch);
+          await tryBackfillResumeTarget(sessionId, null, "session-list", undefined, sessionEnv, session);
         } catch (err) {
           logger.warn("pty.resume_target_backfill_failed", {
             sessionId,
@@ -10619,6 +10507,36 @@ export function createPtyService({
         logger.warn("pty.claude_root_full_access_downgraded", { laneId: args.laneId });
         runtimeCliLaunch = { ...runtimeCliLaunch, permissionMode: "edit" };
       }
+      // A shell a chat or terminal on another machine runs in its work copy
+      // here (`pty.create` with `remoteWork`, owned by `remote:<device>:<chat>`
+      // or `remote:<device>:terminal`). Its row sits in the primary lane, but
+      // the primary lane's ports and host name are not the copy's. The copy is
+      // keyed by the whole owner id, as the work copy service keys it.
+      const workCopyOwnerId = args.allowExternalCwd && chatSessionId && parseForeignCallerSessionId(chatSessionId)
+        ? chatSessionId
+        : null;
+      const workCopyShell = workCopyOwnerId != null;
+      // Choose a local fallback before materializing the launch. Both the
+      // terminal and its resume record must carry the same isolated key home
+      // and revision. A raw command, import, agent spawn or resume never adopts a new key.
+      let fallbackLaneEnv: Record<string, string> | undefined;
+      let implicitGrokKeyFallback = false;
+      if (runtimeCliLaunch?.provider === "grok" && !internal.restoringCli && !signInRelaunch
+        && !args.resumeMetadata && !(args.sessionId && sessionService.get(args.sessionId))
+        && !runtimeCliLaunch.disableAutomaticApiKey && !runtimeCliLaunch.presetId && !runtimeCliLaunch.credentialId
+        && !runtimeCliLaunch.instanceId && !runtimeCliLaunch.connectionKeyVersion && !runtimeCliLaunch.cloudKeyVersion
+        && !args.inheritedUnattended && !runtimeCliLaunch.inheritedUnattended
+        && !args.automationId && !args.automationRunId && args.surface !== "automation"
+        && !runtimeCliLaunch.automationId && !runtimeCliLaunch.automationRunId && runtimeCliLaunch.surface !== "automation"
+        && !args.spawnLineage && args.launchedBy !== "agent" && !args.launchedBySessionId) {
+        fallbackLaneEnv = workCopyShell ? {} : (await getLaneRuntimeEnv?.(laneId)) ?? {};
+        const version = await grokSignedOutFallback({ ...process.env, ...fallbackLaneEnv, ...args.env });
+        if (version) {
+          implicitGrokKeyFallback = true;
+          runtimeCliLaunch = { ...runtimeCliLaunch, credentialId: "default", connectionKeyVersion: version };
+          args = { ...args, runtimeCliLaunch };
+        }
+      }
       const selection = runtimeCliLaunch ? trackedCliSelection(runtimeCliLaunch) : null;
       const requestedGithubUserId = savedCopilotAccount(runtimeCliLaunch);
       if (requestedGithubUserId !== undefined && runtimeCliLaunch?.provider !== "copilot") {
@@ -10689,8 +10607,12 @@ export function createPtyService({
         if (args.runtimeCliLaunch && !internal.restoringCli && !signInRelaunch
           && !(args.sessionId && sessionService.get(args.sessionId))) {
           // A named GitHub account is an explicit choice, not today's default.
-          connectionAdmission = await admitNewCliConnection(requestedGithubUserId === undefined
-            ? args.runtimeCliLaunch : { ...args.runtimeCliLaunch, disableAutomaticApiKey: true }, selection.instanceId);
+          connectionAdmission = await admitNewCliConnection(
+            requestedGithubUserId === undefined
+              ? args.runtimeCliLaunch : { ...args.runtimeCliLaunch, disableAutomaticApiKey: true },
+            selection.instanceId,
+            implicitGrokKeyFallback ? { implicitKeyFallback: true } : undefined,
+          );
         }
       }
       const runtimeUserMcp = selection
@@ -10837,17 +10759,8 @@ export function createPtyService({
         };
       }
 
-      // A shell a chat or terminal on another machine runs in its work copy
-      // here (`pty.create` with `remoteWork`, owned by `remote:<device>:<chat>`
-      // or `remote:<device>:terminal`). Its row sits in the primary lane, but
-      // the primary lane's ports and host name are not the copy's. The copy is
-      // keyed by the whole owner id, as the work copy service keys it.
-      const workCopyOwnerId = args.allowExternalCwd && chatSessionId && parseForeignCallerSessionId(chatSessionId)
-        ? chatSessionId
-        : null;
-      const workCopyShell = workCopyOwnerId != null;
-      const preflightLaneEnv = automated && guardedProviders.length && !workCopyShell
-        ? (await getLaneRuntimeEnv?.(laneId)) ?? {} : undefined;
+      const preflightLaneEnv = fallbackLaneEnv ?? (automated && guardedProviders.length && !workCopyShell
+        ? (await getLaneRuntimeEnv?.(laneId)) ?? {} : undefined);
       if (automated && guardedProviders.length) await checkRoute({ ...process.env, ...preflightLaneEnv, ...effectiveArgs.env });
       const ptyId = randomUUID();
       const sessionId = existingSession?.id ?? (requestedSessionId || randomUUID());
@@ -10856,7 +10769,7 @@ export function createPtyService({
       const tracked = existingSession?.tracked ?? args.tracked !== false;
       const toolTypeHint = normalizeToolType(args.toolType ?? existingSession?.toolType ?? null);
       const saved = existingSession?.resumeMetadata;
-      const cliProvider = providerFromTool(toolTypeHint);
+      const cliProvider = metadata?.provider ?? providerFromTool(toolTypeHint);
       const newCli = !existingSession && !internal.restoringCli && !signInRelaunch;
       const routeSelection = selection ?? (metadata ? resumeSelection(metadata.provider, metadata)
         : newCli && cliProvider ? trackedCliSelection({ provider: cliProvider }) : null);
@@ -11005,7 +10918,8 @@ export function createPtyService({
       const launchAssignProvider = tracked && (!existingSession || freshSignInRelaunch)
         ? (isClaudeTrackedCliToolType(toolTypeHint)
           ? "claude" as const
-          : isPreassignedSessionIdProvider(toolTypeHint) ? toolTypeHint : null)
+          : isPreassignedSessionIdProvider(toolTypeHint) ? toolTypeHint
+          : (null))
         : null;
       let launchAssignedSessionId: string | null = null;
       if (launchAssignProvider) {
@@ -11052,7 +10966,7 @@ export function createPtyService({
           toolType: toolTypeHint,
           startupCommand: requestedStartupCommand,
         });
-      if (selection?.disableAutomaticApiKey && (initialResumeMetadata?.provider === "antigravity" || initialResumeMetadata?.provider === "copilot")) {
+      if (selection?.disableAutomaticApiKey && (initialResumeMetadata?.provider === "antigravity" || initialResumeMetadata?.provider === "copilot" || initialResumeMetadata?.provider === "grok")) {
         initialResumeMetadata = {
           ...initialResumeMetadata,
           launch: { ...initialResumeMetadata.launch, disableAutomaticApiKey: true },
@@ -11166,7 +11080,8 @@ export function createPtyService({
         }
       }
       let initialResumeCommand = (freshSignInRelaunch ? null : existingSession?.resumeCommand)
-        ?? (requestedResumeMetadata ? buildTrackedCliResumeCommand(requestedResumeMetadata) : defaultResumeCommandForTool(toolTypeHint));
+        ?? (requestedResumeMetadata ? buildTrackedCliResumeCommand(requestedResumeMetadata) : defaultResumeCommandForTool(toolTypeHint))
+        ?? null;
       if (freshSignInRelaunch && existingSession) {
         sessionService.updateMeta({ sessionId, resumeCommand: initialResumeCommand, resumeMetadata: initialResumeMetadata });
       }
@@ -11397,12 +11312,16 @@ export function createPtyService({
       // A parent's route, auth descriptor or DAEX alias must never supply a
       // second credential. Restore only the validated plan after alias folding.
       if (directEnv) {
+        if (native?.provider === "grok" || cliProvider === "grok") stripCompetingGrokEnv(mergedLaunchEnv);
         for (const name of Object.keys(mergedLaunchEnv)) {
           if (/^(?:ADE_(?:PRESET_(?:OPENAI_)?API_KEY|ROUTE_SESSION_ID)|CLAUDE_CODE_(?:OAUTH_TOKEN|API_KEY)(?:_FD)?|ANTHROPIC_(?:API_KEY|AUTH_TOKEN|CUSTOM_HEADERS)|(?:OPENAI|CODEX)_API_KEY)$/i.test(name)
             || (native && /^OPENAI_BASE_URL$/i.test(name))
             || Object.hasOwn(directEnv, name.toUpperCase())) delete mergedLaunchEnv[name];
         }
         Object.assign(mergedLaunchEnv, directEnv);
+      } else if (cliProvider === "grok" && runtimeLaunchPresetId && effectiveArgs.env?.GROK_HOME) {
+        stripCompetingGrokEnv(mergedLaunchEnv);
+        Object.assign(mergedLaunchEnv, effectiveArgs.env);
       }
       const baseLaunchEnv = stripHostRuntimeEnv(mergedLaunchEnv);
       if (explicitNoColor && !explicitForceColor) {
@@ -11479,6 +11398,9 @@ export function createPtyService({
           ?? trackedCliResumeCredentialId(initialResumeMetadata)
           ?? undefined;
         Object.assign(launchEnv, museCredentialEnv(launchEnv, museCredentialId));
+      }
+      if (initialResumeMetadata?.provider === "grok" || toolTypeHint === "grok") {
+        launchEnv = withoutGrokCloudKeys(launchEnv);
       }
       if (toolTypeHint === "antigravity") {
         // agy reports its turn state over OSC 7501 only after a terminal
@@ -11900,7 +11822,9 @@ export function createPtyService({
         // the vendor's trust entry for this launch's own config home, and the
         // per-run flags, added to the bare launch so a fresh start, a resume
         // and a typed fallback line all carry them. Never blocks the spawn.
-        const trustProvider = isTrackedAgentCliToolType(toolTypeHint) ? providerFromTool(toolTypeHint) : null;
+        const trustProvider = isTrackedAgentCliToolType(toolTypeHint)
+          ? (initialResumeMetadata?.provider ?? providerFromTool(toolTypeHint))
+          : null;
         const trustLaneRoot = workCopyShell ? cwd : worktreePath;
         if (trustProvider && trustLaneRoot) {
           try {
@@ -12104,29 +12028,6 @@ export function createPtyService({
             });
           }
         }
-        // Cursor: a private per-terminal plugin (`--plugin-dir`) whose
-        // `.mcp.json` names the registry's servers, every value as `${env:…}`
-        // with the values in this launch's env (trackedCliUserMcp.ts).
-        if (trustProvider === "cursor" && pinnedCliProvider && cwd) {
-          try {
-            const plugin = writeCursorMcpPlugin({ sessionId, cwd, projectRoot });
-            if (plugin) {
-              ({ directCommand, directArgs, startupCommand } = withCliFolderTrustArgs(
-                { directCommand, directArgs, startupCommand },
-                pinnedCliBinaries(pinnedCliProvider),
-                ["--plugin-dir", plugin.pluginDir],
-                missingCliFlagValueArgs,
-              ));
-              Object.assign(launchEnv, plugin.env);
-            }
-          } catch (error) {
-            logger.warn("pty.cli_mcp_delivery_failed", {
-              sessionId,
-              provider: trustProvider,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
-        }
         if ((trustProvider === "pi" || trustProvider === "droid") && pinnedCliProvider && cwd) {
           try {
             if (trustProvider === "pi") {
@@ -12179,7 +12080,7 @@ export function createPtyService({
         // typed once the person signs in or picks Open anyway. A launch that
         // brings its own sign-in (a preset, a key, a route home) is not read.
         const gateProvider = tracked && !signInRelaunch && pinnedCliProvider && isTrackedAgentCliToolType(toolTypeHint)
-          ? providerFromTool(toolTypeHint)
+          ? (initialResumeMetadata?.provider ?? providerFromTool(toolTypeHint))
           : null;
         const copilotCustomRoute = toolTypeHint === "copilot" && Boolean(readEnvCaseInsensitive(launchEnv, "COPILOT_PROVIDER_BASE_URL")?.trim());
         // Use one decision for the sign-in gate and the actual process. A
@@ -12223,10 +12124,10 @@ export function createPtyService({
           || initialResumeMetadata?.launch?.routeHomeId?.trim(),
         );
         const cloudLogin = !launchBringsOwnSignIn && (isAdeCloudComputer() || isAdeCloudComputer(launchEnv));
-        if (cloudLogin && (pinnedCliProvider === "claude" || pinnedCliProvider === "codex")) {
+        if (cloudLogin && (pinnedCliProvider === "claude" || pinnedCliProvider === "codex" || pinnedCliProvider === "grok")) {
           stripUnboundCloudKeys(pinnedCliProvider, launchEnv, cwd || projectRoot);
           // A removed ambient key cannot authorize the subscription left behind.
-          if (automated) await checkRoute(launchEnv);
+          if (automated && pinnedCliProvider !== "grok") await checkRoute(launchEnv);
         }
         if (cloudLogin && pinnedCliProvider === "codex") {
           const { cloudCodexKeyFileRefusal } = await import("../ai/providerConnectionStatus");
@@ -13084,7 +12985,7 @@ export function createPtyService({
       const startResumeCapture = (launchTime: string): void => {
         if (entry.disposed || !isTrackedAgentCliToolType(toolTypeHint)) return;
         const row = sessionService.get(sessionId);
-        const provider = providerFromTool(toolTypeHint);
+        const provider = row?.resumeMetadata?.provider ?? providerFromTool(toolTypeHint);
         if (!row || (provider && resumeTargetIdForProvider(row, provider))) return;
         if (pendingPinnedLaunch) sessionService.markCliLaunchStarted(sessionId, ptyId, launchTime);
         scheduleProviderSessionHandleCapture(entry);
@@ -13188,7 +13089,9 @@ export function createPtyService({
       }
       // Sign-in (cliSignInGate.ts): what a relaunch after a sign-in needs, and
       // the watch for a CLI that opens signed out though the disk said yes.
-      const signInWatchProvider = !direct && !native && tracked && isTrackedAgentCliToolType(toolTypeHint) ? providerFromTool(toolTypeHint) : null;
+      const signInWatchProvider = !direct && !native && tracked && isTrackedAgentCliToolType(toolTypeHint)
+        ? (initialResumeMetadata?.provider ?? providerFromTool(toolTypeHint))
+        : null;
       if (signInWatchProvider) {
         if (!pendingPinnedLaunch?.signInHold && existingSession?.attentionSource === "sign_in") announceSignInHold(entry);
         // A late signed-out screen must not replay an automation's argv on sign-in or restart.
@@ -13295,7 +13198,7 @@ export function createPtyService({
 
       if (requestedInitialInput.length > 0) {
         const normalizedInitialInput = requestedInitialInput.replace(/\r\n?/g, "\n");
-        const provider = providerFromTool(toolTypeHint);
+        const provider = initialResumeMetadata?.provider ?? providerFromTool(toolTypeHint);
         const defaultInitialInputReadyTimeoutMs = provider === "codex"
           ? CODEX_CLI_READY_TIMEOUT_MS
           : AGENT_CLI_LAUNCH_READY_TIMEOUT_MS;
@@ -13749,7 +13652,9 @@ export function createPtyService({
         || (turn.awaitingHookSince != null && !cliTurnHooksOverdue(turn, Date.now())))) return false;
       // Never into a launch dialog (folder trust, Antigravity's first-run
       // consent): the Enter after the text would answer it for the person.
-      const dialogProvider = live ? providerFromTool(live[1].toolTypeHint) : null;
+      const dialogProvider = live
+        ? (sessionService.get(normalizedSessionId)?.resumeMetadata?.provider ?? providerFromTool(live[1].toolTypeHint))
+        : null;
       if (live && dialogProvider && launchDialogVisible(live[1], dialogProvider)) return false;
       // Nor into a vendor's consent, first-run or sign-in question.
       if (live && vendorQuestionOnScreen(live[1], dialogProvider)) return false;
@@ -13911,7 +13816,7 @@ export function createPtyService({
         // DAEX's own restart message never names the session or becomes its goal.
         if (isCliRestartMessage(text)) entry.cliTitleSkipNextLine = true;
         const written = await writeSubmittedText(sessionId, text, provider, {
-          waitForReady: provider === "cursor", expectedEntry: entry,
+          waitForReady: false, expectedEntry: entry,
         });
         if (!written) throw new Error(`Terminal session '${sessionId}' is not accepting input.`);
         return submittedResult(entry, buildSessionActionResult(
@@ -14063,7 +13968,6 @@ export function createPtyService({
 
       const written = await writeSubmittedText(created.sessionId, text, provider, {
         waitForReady: process.platform === "win32"
-          || provider === "cursor"
           || resumeFlightAlreadyInProgress
           || !resumeFlightCreated,
         launched: true,
@@ -16337,6 +16241,11 @@ export function createPtyService({
       return () => {
         cliTurnStartedListeners.delete(listener);
       };
+    },
+
+    /** Lane runtime `.env` for prebuilt CLI launch preflights (e.g. Grok fallback parity). */
+    getLaneRuntimeEnv(laneId: string): Promise<Record<string, string>> {
+      return Promise.resolve(getLaneRuntimeEnv?.(laneId) ?? {});
     },
 
     /** A tracked CLI's turn stopped: done, or waiting on the person (see TrackedCliTurnEndedEvent). */

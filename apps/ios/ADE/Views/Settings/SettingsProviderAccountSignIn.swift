@@ -87,10 +87,11 @@ struct ProviderSignInKeySheet: View {
   // The direct vendor choices from providerKeySpecs.ts.
   private static let specs: [String: (vendor: String, variable: String?)] = [
     "claude": ("anthropic", "ANTHROPIC_API_KEY"), "codex": ("openai", "OPENAI_API_KEY"),
-    "cursor": ("cursor", "CURSOR_API_KEY"), "droid": ("droid", "FACTORY_API_KEY"),
+    "droid": ("droid", "FACTORY_API_KEY"),
     "pi": ("pi", nil), "muse": ("meta", "META_API_KEY"), "opencode": ("opencode", nil),
     "qwen": ("qwen", "OPENAI_API_KEY"), "kimi": ("moonshotai", "MOONSHOT_API_KEY"),
-    "grok": ("xai", "XAI_API_KEY"), "copilot": ("copilot", "COPILOT_GITHUB_TOKEN"),
+    "grok": ("xai", "XAI_API_KEY"),
+    "copilot": ("copilot", "COPILOT_GITHUB_TOKEN"),
     "devin": ("devin-cli", "WINDSURF_API_KEY"), "antigravity": ("antigravity-gemini", "GEMINI_API_KEY")
   ]
 
@@ -488,7 +489,9 @@ struct AccountProviderApiKeySheet: View {
                       : rejectedKey ? "Automatic use is paused while this key is rejected."
                       : provider == .copilot
                         ? "Only new chats on your computers are affected. Uses your GitHub Copilot plan."
-                        : "Only new chats on your computers are affected. Usage is billed to your API account.",
+                        : provider == .xai
+                          ? "Only new Grok Build chats and terminals on your computers are affected."
+                          : "Only new chats on your computers are affected. Usage is billed to your API account.",
                     isOn: $useWhenSignedOut,
                     disabled: busy || testing || settingsLocked || (rejectedKey && !useWhenSignedOut)
                   )
@@ -538,6 +541,7 @@ struct AccountProviderApiKeySheet: View {
                       hint: rejectedKey ? "Cloud chats can't use this key until it passes a test or you replace it."
                         : !replacing && openingKeyVersion == nil ? "Refresh or update the computer to confirm this key before turning this on."
                         : provider == .copilot ? "Only new Cloud chats are affected. Uses your GitHub Copilot plan."
+                        : provider == .xai ? "When on, new Cloud chats use this key even when you're signed in. When off, choose it for individual chats. This key bills API credit, not the Grok or Grok Build plan."
                         : "When on, new Cloud chats use this key even when you're signed in. When off, choose it for individual chats. \(provider.billingNote)",
                       isOn: $useForCloudChats,
                       disabled: busy || testing || (!replacing && (rejectedKey || openingKeyVersion == nil) && !useForCloudChats)

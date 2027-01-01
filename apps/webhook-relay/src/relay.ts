@@ -48,7 +48,6 @@ import {
   handleLinearWebhook,
   handleListLinearEvents,
 } from "./linearEvents";
-import { handleCursorRegister, handleCursorWebhook, handleListCursorEvents } from "./cursorEvents";
 import { githubEventFacts, githubRepoTopic, wakeCloudComputersForTopics } from "./cloudEventWakes";
 import {
   gitHubHistoryBoundsStatement,
@@ -62,7 +61,6 @@ import {
 export type { RelayEnv } from "./shared";
 export { verifyAccountToken } from "./auth";
 export { signLinearWebhookBody } from "./linearEvents";
-export { signCursorWebhookBody } from "./cursorEvents";
 export { signGitHubWebhookBody } from "./shared";
 export { resetWebhookIpRateLimitsForTests } from "./ipRateLimit";
 
@@ -2401,9 +2399,6 @@ export async function handleRequest(request: Request, env: RelayEnv, ctx?: Execu
   if (url.pathname === "/hooks/email-domain") return handleInboundEmailDomain(request, env);
   const customHook = routeCustomHookDelivery(url.pathname);
   if (customHook) return await handleCustomHookDelivery(request, env, customHook, ctx);
-  if (url.pathname === "/cursor/register") return await handleCursorRegister(request, env);
-  if (url.pathname === "/cursor/webhook") return await handleCursorWebhook(request, env, ctx);
-  if (url.pathname === "/cursor/events") return await handleListCursorEvents(request, env);
   if (url.pathname === "/linear/orgs/register") return await handleLinearOrganizationRegister(request, env);
   if (url.pathname === "/linear/webhook") return await handleLinearWebhook(request, env, ctx);
   if (url.pathname === "/linear/oauth/callback") return handleLinearOAuthCallback(request);

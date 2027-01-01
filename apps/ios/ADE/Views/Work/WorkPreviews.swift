@@ -56,9 +56,6 @@ enum WorkPreviewData {
     codexConfigSource: nil,
     opencodePermissionMode: nil,
     droidPermissionMode: nil,
-    cursorModeSnapshot: nil,
-    cursorModeId: nil,
-    cursorConfigValues: nil,
     identityKey: nil,
     surface: "mobile",
     automationId: nil,
@@ -456,9 +453,6 @@ enum WorkPreviewData {
       codexConfigSource: nil,
       opencodePermissionMode: nil,
       droidPermissionMode: nil,
-      cursorModeSnapshot: nil,
-      cursorModeId: nil,
-      cursorConfigValues: nil,
       identityKey: nil,
       surface: "mobile",
       automationId: nil,
@@ -578,7 +572,12 @@ func workPreviewChatSessionView(
   isLive: Bool = true,
   errorMessage: String? = nil,
   onBackgroundCommand: (@MainActor (String) async -> Void)? = nil,
-  openCodeKey: WorkOpenCodeKeyActions? = nil
+  openCodeKey: WorkOpenCodeKeyActions? = nil,
+  onSend: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool)? = nil,
+  onSelectModel: (@MainActor (String, String?) async -> Bool)? = nil,
+  onSelectPayer: (@MainActor (String, String?, WorkPayerChange) async -> Bool)? = nil,
+  onSelectEffort: (@MainActor (String) async -> Void)? = nil,
+  onUseGrokSignIn: (@MainActor () async -> Void)? = nil
 ) -> WorkChatSessionView {
   var summary = WorkPreviewData.chatSummary
   if let provider {
@@ -606,7 +605,7 @@ func workPreviewChatSessionView(
   summaryContext.offersSideChat = !isSideChat
   let actions = WorkChatSessionActions(
     onOpenLane: {},
-    onSend: { _, _, _ in true },
+    onSend: onSend ?? { _, _, _ in true },
     onSendWithCompaction: compactFirst ? { _, _, _, _ in true } : nil,
     onInterrupt: { _ in },
     onRestoreCancelledQueue: nil,
@@ -625,13 +624,15 @@ func workPreviewChatSessionView(
     onDispatchSteerInline: nil,
     onDispatchSteerInterrupt: nil,
     onMoveSteer: nil,
-    onSelectModel: { _, _ in true },
+    onSelectModel: onSelectModel ?? { _, _ in true },
     onSelectRuntimeMode: { _ in true },
-    onSelectEffort: { _ in },
+    onSelectEffort: onSelectEffort ?? { _ in },
     onSelectCodexFastMode: { _ in true },
     onSelectCopilotTiers: { _, _ in true }
   )
   if billingHold != nil { actions.onReviewCloudKey = {} }
+  if let onSelectPayer { actions.onSelectPayer = onSelectPayer }
+  actions.onUseGrokSignIn = onUseGrokSignIn
   actions.openCodeKey = openCodeKey
   var view = WorkChatSessionView(
     session: WorkChatSessionRenderContext(WorkPreviewData.terminalSession),
@@ -640,7 +641,7 @@ func workPreviewChatSessionView(
       sessionId: WorkPreviewData.terminalSession.id,
       transcript: transcript,
       artifacts: artifacts,
-      provider: WorkPreviewData.chatSummary.provider,
+      provider: summary.provider,
       isStreaming: isStreaming,
       isLead: isLead,
       chatGoal: chatGoal,
@@ -2218,10 +2219,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// after Open, a link that can't be opened, and an approval with its subject.
   case agentCards = "agent-cards"
   /// The agent card's buttons in light and dark for the palest (Codex) and
-  /// darkest (Cursor) provider accents beside Claude's.
+  /// darkest (Grok Build) provider accents beside Claude's.
   case agentCardsContrast = "agent-cards-contrast"
-  /// Turn-health cards: quiet (Cursor, Codex), restarting, failed, "Still
-  /// waiting on you", and Cursor's Resume.
+  /// Turn-health cards: quiet (Grok Build, Codex), restarting, failed, "Still
+  /// waiting on you", and Grok Build's Resume.
   case turnHealth = "turn-health"
   /// The real Work tab list seeded with lanes, subagents, CLI rows and PR
   /// badges. See `WorkListPreviewHost`.
@@ -2629,6 +2630,16 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cliIdle = "cli-idle"
   case cliApproval = "cli-approval"
   case cliDuo = "cli-duo"
+  /// Grok Build fixture screens for PR #4306 validation.
+  case grokProviderSetup = "grok-provider-setup"
+  case grokApiKeySheet = "grok-api-key-sheet"
+  case grokSignInCard = "grok-signin-card"
+  case grokModelRecovery = "grok-model-recovery"
+  case grokArchivedCursor = "grok-archived-cursor"
+  case grokCloudRejectedKey = "grok-cloud-rejected-key"
+  case grokNewChat = "grok-new-chat"
+  case grokModelPicker = "grok-model-picker"
+  case grokSessionSettings = "grok-session-settings"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -3161,6 +3172,24 @@ struct ADEPreviewScreenHost: View {
       WorkCliPreviewHost(state: .idle)
     case .cliApproval:
       WorkCliPreviewHost(state: .approval)
+    case .grokProviderSetup:
+      GrokBuildProviderSetupPreviewHost()
+    case .grokApiKeySheet:
+      GrokBuildApiKeySheetPreviewHost()
+    case .grokSignInCard:
+      GrokBuildSignInCardPreviewHost()
+    case .grokModelRecovery:
+      GrokBuildModelRecoveryPreviewHost()
+    case .grokArchivedCursor:
+      GrokBuildArchivedCursorPreviewHost()
+    case .grokCloudRejectedKey:
+      GrokBuildCloudRejectedKeyPreviewHost()
+    case .grokNewChat:
+      WorkNewChatPreviewHost(grokFixture: true)
+    case .grokModelPicker:
+      GrokBuildModelPickerPreviewHost()
+    case .grokSessionSettings:
+      GrokBuildSessionSettingsPreviewHost()
     case .endedShellSessions:
       WorkImportSessionPreviewHost(endedShell: true)
     case .handoffSheet:
@@ -3747,7 +3776,7 @@ private struct WorkModelPickerPreviewHost: View {
       WorkModelPickerSheet(
         currentModelId: WorkModelPickerPreviewData.currentModelId,
         currentProvider: "opencode",
-        cursorAvailabilityMode: .chat,
+        launchAvailabilityMode: .chat,
         harnessPresets: WorkModelPickerPreviewData.presets,
         isBusy: false,
         onSelectPreset: { _ in },
@@ -4621,7 +4650,7 @@ enum WorkListPreviewData {
     fallbackChain: AgentChatFallbackChain(
       steps: [
         AgentChatFallbackStep(modelId: "openai/gpt-5.5", provider: "codex", reasoningEffort: "high"),
-        AgentChatFallbackStep(modelId: "cursor/composer-2", provider: "cursor"),
+        AgentChatFallbackStep(modelId: "xai/grok-4-6", provider: "grok"),
       ],
       end: "wait",
       returnWhenReset: true,
@@ -4654,7 +4683,7 @@ enum WorkListPreviewData {
         let parts = text.split(separator: "|").map(String.init)
         let state = parts.count > 1 ? parts[1] : ""
         var chat = fixture(rows: [Row(
-          id: "\(lane.id)-\(index)", lane: lane, title: parts[0], provider: ["claude", "codex", "cursor"][(name.count + index) % 3], state: state == "running" ? "running" : "done",
+          id: "\(lane.id)-\(index)", lane: lane, title: parts[0], provider: ["claude", "codex", "grok"][(name.count + index) % 3], state: state == "running" ? "running" : "done",
           minutesAgo: 60 - index, preview: "", parentId: state == "other" ? nil : leadId
         )], lanes: [lane]).sessions[0]
         if state == "settled" { chat.settledAt = iso(5) }
@@ -4859,9 +4888,9 @@ enum WorkListPreviewData {
     Row(id: "wl-primary-cli", lane: primary, title: "npm run test:desktop", state: "cli-done", minutesAgo: 95,
         preview: "Test Files  412 passed (412) · Duration 3m 41s"),
     Row(id: parentChatId, lane: hub, title: "Condense the Work header into one row", state: "running", minutesAgo: 1,
-        preview: "Moving Linear, Cursor Cloud and Settings into the overflow menu."),
-    Row(id: "wl-sub-1", lane: hub, title: "Find the desktop Cursor logo", state: "done", minutesAgo: 6,
-        preview: "Desktop uses the lobehub Cursor mono glyph.", parentId: parentChatId),
+        preview: "Moving Linear, Cloud and Settings into the overflow menu."),
+    Row(id: "wl-sub-1", lane: hub, title: "Find the desktop Grok Build logo", state: "done", minutesAgo: 6,
+        preview: "Desktop uses the lobehub Grok Build mono glyph.", parentId: parentChatId),
     Row(id: "wl-sub-2", lane: hub, title: "Audit Work list observation", provider: "codex", model: "gpt-6", state: "running", minutesAgo: 1,
         preview: "WorkRootScreen reads 14 SyncService values in body.", parentId: parentChatId),
     Row(id: "wl-sub-3", lane: hub, title: "Screenshot light and dark headers", state: "needs-you", minutesAgo: 3,
@@ -4870,7 +4899,7 @@ enum WorkListPreviewData {
         preview: "Running xcodebuild test-without-building…"),
     Row(id: "wl-perf-chat", lane: perf, title: "Coalesce roster publishes", state: "done", minutesAgo: 40,
         preview: "Roster deltas now batch at 60 ms; p95 publish 16 ms."),
-    Row(id: "wl-sim-1", lane: sim, title: "Simulator inspector polish", provider: "cursor", model: "composer-2", state: "running", minutesAgo: 8,
+    Row(id: "wl-sim-1", lane: sim, title: "Simulator inspector polish", provider: "grok", model: "xai/grok-4-6", state: "running", minutesAgo: 8,
         preview: "Tightening the element outline hit test."),
     Row(id: "wl-sim-2", lane: sim, title: "Preview target wiring", state: "done", minutesAgo: 180,
         preview: "Preview targets now resolve per lane."),
@@ -4918,7 +4947,7 @@ enum WorkListPreviewData {
         preview: "docs/relay/wire-format.md is up to date."),
     Row(id: "wl-linear-1", lane: linear, title: "Map Linear workflow states onto ADE lane phases for every team", state: "running", minutesAgo: 3,
         preview: "Engineering and Design teams mapped; Support has a custom Triage state."),
-    Row(id: "wl-linear-2", lane: linear, title: "Attach issues to chats from the composer", provider: "cursor", model: "composer-2", state: "done", minutesAgo: 50,
+    Row(id: "wl-linear-2", lane: linear, title: "Attach issues to chats from the composer", provider: "grok", model: "xai/grok-4-6", state: "done", minutesAgo: 50,
         preview: "Attach issue now lives in the chat menu and the rail."),
     Row(id: "wl-linear-3", lane: linear, title: "Backfill issue links for chats created before the sync existed", state: "snoozed", minutesAgo: 90,
         preview: "Waiting on the migration window."),
@@ -4942,7 +4971,7 @@ enum WorkListPreviewData {
         preview: "Should the box snap to the element under it, or stay freehand?"),
     Row(id: "wl-docs-3", lane: docs, title: "Screenshot every Duo posture for the docs site", state: "done", minutesAgo: 400,
         preview: "Open, book, laptop and closed captured for all six tabs."),
-    Row(id: "wl-primary-2", lane: primary, title: "Triage the overnight crash reports from TestFlight", provider: "cursor", model: "composer-2", state: "done", minutesAgo: 600,
+    Row(id: "wl-primary-2", lane: primary, title: "Triage the overnight crash reports from TestFlight", provider: "grok", model: "xai/grok-4-6", state: "done", minutesAgo: 600,
         preview: "Three crashes, all in the same keyboard dismissal path."),
   ]
 
@@ -6073,8 +6102,23 @@ struct WorkNewChatPreviewHost: View {
   /// layout fixes are about, provable with no pairing.
   let usesGatewayModelFixture: Bool
 
-  init(usesGatewayModelFixture: Bool = false, freeModelsFixture: Bool = false, modelUpgradeFixture: Bool = false, cloudAccountFixture: Bool = false, devinFixture: Bool = false) {
+  init(usesGatewayModelFixture: Bool = false, freeModelsFixture: Bool = false, modelUpgradeFixture: Bool = false, cloudAccountFixture: Bool = false, devinFixture: Bool = false, grokFixture: Bool = false) {
     self.usesGatewayModelFixture = usesGatewayModelFixture
+    if grokFixture {
+      // `grok-new-chat`: signed-in Grok Build 2.0.31 catalog (Grok 4.6, Grok 4.7 with
+      // low/medium/high/xhigh effort, Grok 4.5 — no unlisted beta).
+      WorkComposerPreferences.save(
+        provider: "grok",
+        modelId: "xai/grok-4.7",
+        runtimeMode: "auto",
+        reasoningEffort: "xhigh",
+        codexFastMode: false
+      )
+      if let catalog = WorkNewChatPreviewFixtures.grokCatalog() {
+        SyncMenuSafePublisher.shared.service.seedPreviewChatModelCatalog(catalog)
+        WorkModelMentionDirectory.shared.record(catalog: catalog)
+      }
+    }
     if devinFixture {
       // `new-chat-devin`: a machine that lists a Devin model, picked, so the
       // access picker shows Devin's chat and CLI modes.
@@ -6182,7 +6226,19 @@ enum WorkNewChatPreviewFixtures {
   /// A machine listing Fable 5.1 and Fable 5.2, in the wire's JSON shape.
   static let devinModelId = "devin/swe-1.6"
 
-  /// One Devin model, as a machine with Devin signed in lists it.
+  /// Signed-in Grok Build 2.0.31 catalog: Grok 4.6, Grok 4.7 with dynamic effort
+  /// (`low`, `medium`, `high`, `xhigh`), and Grok 4.5 (Grok 5 Beta is pre-auth only).
+  static func grokCatalog() -> AgentChatModelCatalog? {
+    let rows = [
+      #"{"id":"xai/grok-4-6","runtimeModelId":"grok-4.6","provider":"grok","providerKey":"grok","groupKey":"grok","displayName":"Grok 4.6","isDefault":true,"family":"xai","reasoningEfforts":[],"isAvailable":true}"#,
+      #"{"id":"xai/grok-4.7","runtimeModelId":"grok-4.7","provider":"grok","providerKey":"grok","groupKey":"grok","displayName":"Grok 4.7","isDefault":false,"family":"xai","reasoningEfforts":[{"effort":"low","description":""},{"effort":"medium","description":""},{"effort":"high","description":""},{"effort":"xhigh","description":""}],"defaultReasoningEffort":"medium","supportsReasoning":true,"isAvailable":true}"#,
+      #"{"id":"xai/grok-4-5","runtimeModelId":"grok-4.5","provider":"grok","providerKey":"grok","groupKey":"grok","displayName":"Grok 4.5","isDefault":false,"family":"xai","reasoningEfforts":[],"isAvailable":true}"#,
+    ].joined(separator: ",")
+    let raw = ##"{"fetchedAt":"2026-12-01T00:00:00.000Z","groups":[{"key":"grok","displayName":"Grok Build","providers":[{"key":"grok","displayName":"Grok Build","badgeColor":"#DC2626","modelCount":3,"subsections":[{"key":"grok","label":"Grok Build","models":["##
+      + rows + "]}]}]}]}"
+    return try? JSONDecoder().decode(AgentChatModelCatalog.self, from: Data(raw.utf8))
+  }
+
   static func devinCatalog() -> AgentChatModelCatalog? {
     let row = #"{"id":"devin/swe-1.6","runtimeModelId":"swe-1.6","provider":"devin","providerKey":"devin","groupKey":"devin","displayName":"Devin SWE-1.6","isDefault":true,"family":"devin","reasoningEfforts":[],"isAvailable":true}"#
     let raw = ##"{"fetchedAt":"2026-12-01T00:00:00.000Z","groups":[{"key":"devin","displayName":"Devin","providers":[{"key":"devin","displayName":"Devin","badgeColor":"#3B82F6","modelCount":1,"subsections":[{"key":"devin","label":"Devin","models":["##
@@ -6642,7 +6698,7 @@ private struct WorkAgentCardPreviewGallery: View {
     ("claude", short("Claude wants to use create_issue in Linear", .app, server: "linear", subject: "Checkout fails on Safari")),
     ("opencode", short("OpenCode wants to work in another folder", .folder, "Designs", subject: "/Users/sam/Designs")),
     ("claude", short("Claude wants to open a web page", .web, "docs.stripe.com", subject: "https://docs.stripe.com/payments/checkout")),
-    ("cursor", short("Cursor wants to delete a file", .delete, "old-cart.ts", subject: "src/checkout/old-cart.ts")),
+    ("grok", short("Grok Build wants to delete a file", .delete, "old-cart.ts", subject: "src/checkout/old-cart.ts")),
     ("copilot", short("Copilot wants to read a file", .read, "notes.md", subject: "/Users/sam/notes.md")),
     ("codex", short("Codex wants to control your computer", .screen, server: "computer_use", subject: "Click Save in Figma.")),
     ("devin", short("Devin needs your OK", .agent, subject: "Restart the preview server")),
@@ -6723,7 +6779,7 @@ private struct WorkAgentCardContrastGallery: View {
 
   private func cards(_ scheme: ColorScheme) -> some View {
     VStack(spacing: 8) {
-      ForEach(["codex", "cursor", "claude"], id: \.self) { provider in
+      ForEach(["codex", "grok", "claude"], id: \.self) { provider in
         WorkAgentCardStrip(itemId: provider, card: card, busy: false, fallbackProvider: provider) { _ in }
       }
     }
@@ -6801,7 +6857,7 @@ private struct WorkTurnHealthPreviewGallery: View {
         turnStartedAt: nil,
         lastProgressAt: nil,
         automaticRecoveryAttempted: false,
-        provider: "cursor",
+        provider: "grok",
         providerNeutral: true,
         resumableReason: reason
       ),
@@ -6809,15 +6865,15 @@ private struct WorkTurnHealthPreviewGallery: View {
     )
   }
 
-  private static let modelLabels = ["cursor": "Composer 2.5", "codex": "GPT-5.6 Sol", "claude": "Claude Haiku 5.5"]
+  private static let modelLabels = ["grok": "Grok 4.6.5", "codex": "GPT-5.6 Sol", "claude": "Claude Haiku 5.5"]
 
   private let cards: [WorkEventCardModel] = [
     Self.resume("resume", reason: "stopped"),
     Self.resume("resuming", reason: "worker_exit", receipt: WorkCodexRecoveryReceipt(
-      action: "resume_turn", state: "recovering", automatic: false, at: "2026-12-07T12:11:00.000Z", provider: "cursor", providerNeutral: true
+      action: "resume_turn", state: "recovering", automatic: false, at: "2026-12-07T12:11:00.000Z", provider: "grok", providerNeutral: true
     )),
-    Self.quiet("cursor", provider: "cursor", options: ["wait", "restart_resume_thread"],
-          body: "Cursor hasn't answered in 5 minutes. Restart Cursor, or keep waiting."),
+    Self.quiet("grok", provider: "grok", options: ["wait", "restart_resume_thread"],
+          body: "Grok Build hasn't answered in 5 minutes. Restart Grok Build, or keep waiting."),
     Self.quiet("codex", provider: "codex", reason: "no_output", options: ["wait", "restart_resume_thread", "steer", "interrupt_retry_same_thread"],
           body: "Codex hasn't answered in 2 minutes. Restart Codex, or keep waiting."),
     Self.quiet("failed", provider: "claude", options: ["wait", "restart_resume_thread"],
@@ -7070,7 +7126,7 @@ private struct WorkDaexFreeModelsPickerPreviewHost: View {
       WorkModelPickerSheet(
         currentModelId: cli ? WorkFreeModelsPreviewData.defaultFreeModelId : "opencode/ade-free/deepseek-v4.1-flash-1214",
         currentProvider: "opencode",
-        cursorAvailabilityMode: cli ? .cli : .chat,
+        launchAvailabilityMode: cli ? .cli : .chat,
         onSwitchToChat: { cli = false },
         isBusy: false,
         freeModelsMachine: .host(machine),
@@ -7789,5 +7845,581 @@ private struct CopilotAccountsPreviewHost: View {
 #Preview("Turn Error & Reconnecting") {
   WorkChatErrorAndReconnectingPreviewHarness()
     .preferredColorScheme(.dark)
+}
+
+// MARK: - Grok Build PR #4306 fixture screens
+
+@MainActor
+private final class GrokBuildPreviewHost: ProviderAccountsHost {
+  let supportsProviderAccounts = true
+  let canChangeProviderAccounts = true
+  let providerAccountsConnected = true
+  func supportsProviderAccountsAction(_ action: String) -> Bool { true }
+
+  private var xaiSummary: AccountProviderKeySummary?
+
+  init(savedKey: Bool = true) {
+    if savedKey {
+      xaiSummary = AccountProviderKeySummary(
+        provider: NativeApiKeyProvider.xai.rawValue,
+        credentialId: "default",
+        label: "xAI API key",
+        maskedTail: "9f2a",
+        whereScope: IntegrationWhereScope(whereMode: .only, machines: ["machine:studio", IntegrationWhereScope.cloudKey]),
+        availableHere: true,
+        availableOnCloud: true,
+        useWhenSignedOut: true,
+        useForCloudChats: false,
+        keyVersion: "v1-fixture"
+      )
+    }
+  }
+
+  func runProviderAccountsCommand(_ action: String, args: [String: Any]) async throws -> Any {
+    switch action {
+    case "ai.listAccountProviderApiKeys":
+      guard let summary = xaiSummary else { return [] }
+      return [encodeSummary(summary)]
+    case "ai.saveAccountProviderApiKey":
+      let whereDict = args["where"] as? [String: Any]
+      let mode = IntegrationWhereMode(rawValue: whereDict?["mode"] as? String ?? "everywhere") ?? .everywhere
+      let machines = whereDict?["machines"] as? [String] ?? []
+      let scope = IntegrationWhereScope(whereMode: mode, machines: machines)
+      let label = (args["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let next = AccountProviderKeySummary(
+        provider: NativeApiKeyProvider.xai.rawValue,
+        credentialId: "default",
+        label: (label?.isEmpty == false ? label! : "xAI API key"),
+        maskedTail: "7c4e",
+        whereScope: scope,
+        availableHere: Self.scopeIncludes(scope, "machine:studio"),
+        availableOnCloud: Self.scopeIncludes(scope, IntegrationWhereScope.cloudKey),
+        useWhenSignedOut: args["useWhenSignedOut"] as? Bool ?? true,
+        useForCloudChats: args["useForCloudChats"] as? Bool ?? false,
+        keyVersion: "v2-fixture"
+      )
+      xaiSummary = next
+      return encodeSummary(next)
+    case "ai.setProviderApiKeyWhere":
+      guard var current = xaiSummary else { return [:] }
+      if let whereDict = args["where"] as? [String: Any] {
+        let mode = IntegrationWhereMode(rawValue: whereDict["mode"] as? String ?? "everywhere") ?? .everywhere
+        let machines = whereDict["machines"] as? [String] ?? []
+        let scope = IntegrationWhereScope(whereMode: mode, machines: machines)
+        current.whereScope = scope
+        current.availableHere = Self.scopeIncludes(scope, "machine:studio")
+        current.availableOnCloud = Self.scopeIncludes(scope, IntegrationWhereScope.cloudKey)
+      }
+      if let signedOut = args["useWhenSignedOut"] as? Bool { current.useWhenSignedOut = signedOut }
+      if let cloudChats = args["useForCloudChats"] as? Bool { current.useForCloudChats = cloudChats }
+      xaiSummary = current
+      return encodeSummary(current)
+    case "ai.testProviderApiKey":
+      return ["ok": true, "kind": "ok", "message": "Connected to xAI API (fixture)."]
+    case "ai.removeProviderApiKey":
+      xaiSummary = nil
+      return ["removed": true]
+    case "personalChats.modelCatalog":
+      guard let catalog = WorkNewChatPreviewFixtures.grokCatalog(),
+            let data = try? JSONEncoder().encode(catalog),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return [:]
+      }
+      return object
+    case "ai.getBundledAiStatus":
+      return [
+        "providerConnections": [
+          "grok": ["connected": true, "authMethod": "subscription", "available": true]
+        ]
+      ]
+    default:
+      return ["ok": true]
+    }
+  }
+
+  private static func scopeIncludes(_ scope: IntegrationWhereScope, _ key: String) -> Bool {
+    switch scope.whereMode {
+    case .everywhere: return true
+    case .only: return scope.machines.contains(key)
+    case .except: return !scope.machines.contains(key)
+    }
+  }
+
+  private func encodeSummary(_ summary: AccountProviderKeySummary) -> [String: Any] {
+    guard let data = try? JSONEncoder().encode(summary),
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return [:]
+    }
+    return object
+  }
+}
+
+private enum GrokBuildPreviewFixtures {
+  static let machineOptions: [IntegrationMachineOption] = [
+    IntegrationMachineOption(key: "machine:studio", name: "Mac Studio", subtitle: "Mac · Online", symbol: "macstudio", isCloud: false, online: true),
+    IntegrationMachineOption(key: "machine:mbp", name: "MacBook Pro", subtitle: "Mac · Online", symbol: "laptopcomputer", isCloud: false, online: true),
+    IntegrationMachineOption(key: IntegrationWhereScope.cloudKey, name: Brand.cloudName, subtitle: "All cloud computers", symbol: ADECloudMachine.symbol, isCloud: true, online: true),
+  ]
+
+  static let savedXaiKey = AccountProviderKeySummary(
+    provider: NativeApiKeyProvider.xai.rawValue,
+    credentialId: "default",
+    label: "xAI API key",
+    maskedTail: "9f2a",
+    whereScope: IntegrationWhereScope(whereMode: .only, machines: ["machine:studio", IntegrationWhereScope.cloudKey]),
+    availableHere: true,
+    availableOnCloud: true,
+    useWhenSignedOut: true,
+    useForCloudChats: false,
+    keyVersion: "v1-fixture"
+  )
+}
+
+private struct GrokBuildProviderSetupPreviewHost: View {
+  @State private var host = GrokBuildPreviewHost(savedKey: true)
+  @StateObject private var logins = ProviderLoginsModel(host: WorkPreviewData.syncService)
+  @StateObject private var model = SettingsEverywhereProvidersModel()
+
+  private var provider: SettingsEverywhereProvider {
+    let studio = SettingsProviderComputer(id: "machine:studio", name: "Mac Studio", symbol: "macstudio", kind: .projectLink, fleetKey: "machine:studio")
+    let cloud = SettingsProviderComputer(id: SettingsProvidersPage.cloudScopeId, name: Brand.cloudName, symbol: ADECloudMachine.symbol, kind: .cloud)
+    return SettingsEverywhereProvider(
+      id: "grok",
+      label: "Grok Build",
+      preview: false,
+      places: [
+        SettingsEverywhereProvider.Place(computer: studio, state: .connected, fact: "Signed in on Mac Studio", account: "arul@example.com", lastKnown: false),
+        SettingsEverywhereProvider.Place(computer: cloud, state: .signIn, fact: "Signs in at your first chat", account: nil, lastKnown: false),
+      ],
+      checking: [],
+      unchecked: [],
+      answeredLive: 1,
+      cloud: ProviderCloudTile(provider: "grok", label: "Grok Build", state: .notSignedIn, account: nil, source: "Sign in on the cloud computer, or use a key", signIn: nil),
+      models: [
+        SettingsAiStatus.ModelDescriptor(id: "xai/grok-4-6", label: "Grok 4.6", isDefault: true),
+        SettingsAiStatus.ModelDescriptor(id: "xai/grok-4.7", label: "Grok 4.7", isDefault: false),
+        SettingsAiStatus.ModelDescriptor(id: "xai/grok-4-5", label: "Grok 4.5", isDefault: false),
+      ],
+      runtimeVersion: "2.0.31",
+      catalog: CloudCatalogProvider(provider: "grok", label: "Grok Build", remoteSignIn: "device", defaultModelId: "xai/grok-4-6", models: [])
+    )
+  }
+
+  var body: some View {
+    NavigationStack {
+      SettingsProviderDetailPage(
+        syncService: WorkPreviewData.syncService,
+        provider: provider,
+        logins: logins,
+        model: model,
+        computers: provider.places.map(\.computer),
+        cloudOffered: true,
+        onChanged: {},
+        previewAccountKeyHost: host,
+        previewMachineOptions: GrokBuildPreviewFixtures.machineOptions
+      )
+    }
+  }
+}
+
+private struct GrokBuildApiKeySheetPreviewHost: View {
+  @State private var host = GrokBuildPreviewHost(savedKey: true)
+  @StateObject private var store = AccountProviderKeysStore()
+
+  var body: some View {
+    AccountProviderApiKeySheet(
+      provider: .xai,
+      host: host,
+      place: .init(name: "Mac Studio", scopeKey: "machine:studio", isCloud: false),
+      machineOptions: GrokBuildPreviewFixtures.machineOptions,
+      store: store,
+      existing: GrokBuildPreviewFixtures.savedXaiKey
+    )
+  }
+}
+
+private struct GrokBuildSignInCardPreviewHost: View {
+  @State private var host = GrokBuildPreviewHost(savedKey: true)
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+          Text("Chat sign-in card (Grok Build)")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(ADEColor.textMuted)
+          WorkProviderSignInCard(
+            provider: "grok",
+            machineName: "Mac Studio",
+            host: host,
+            instanceId: nil,
+            keyPlace: .init(name: "Mac Studio", scopeKey: "machine:studio", isCloud: false),
+            reason: .failedTurn,
+            onSignedIn: {},
+            onDismiss: {}
+          )
+        }
+        .padding(16)
+      }
+      .background(ADEColor.pageBackground.ignoresSafeArea())
+      .navigationTitle("Grok Build Sign-in")
+      .navigationBarTitleDisplayMode(.inline)
+    }
+  }
+}
+
+private struct GrokBuildModelRecoveryPreviewHost: View {
+  @State private var host = GrokBuildPreviewHost(savedKey: true)
+  @State private var seeded = false
+  @State private var currentProvider = "grok"
+  @State private var currentModelId = "xai/grok-5-beta"
+  @State private var currentEffort = ""
+  @State private var currentCredentialId: String? = nil
+  @State private var currentKeyVersion: String? = nil
+  @State private var transcript: [WorkChatEnvelope] = Self.initialTranscript
+
+  /// Exact wire JSONL emitted by `agentChatService.ts` when a signed-in Grok Build
+  /// 2.0.31 account (offering 4.6, 4.7, 4.5) rejects pre-auth `grok-5-beta`.
+  private static let initialTranscript: [WorkChatEnvelope] = parseWorkChatTranscript("""
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:00.000Z","sequence":1,"event":{"type":"user_message","text":"Find unused API routes in apps/api","turnId":"turn-1"}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:02.000Z","sequence":2,"event":{"type":"error","turnId":"turn-1","message":"Your message is saved and hasn’t been sent.","detail":"Grok Build did not confirm the model 'grok-5-beta', so your message was not sent. Pick another model for this chat and send it again. Grok Build offers: grok-4.6, grok-4.7, grok-4.5.","errorInfo":{"category":"unknown","modelUnavailable":true,"provider":"Grok Build","presentation":{"title":"Grok 5 Beta isn’t available for this account","body":"Your message is saved and hasn’t been sent.","nextAction":"Choose another model, then retry.","technicalDetail":"Grok Build did not confirm the model 'grok-5-beta', so your message was not sent. Pick another model for this chat and send it again. Grok Build offers: grok-4.6, grok-4.7, grok-4.5."}}}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:02.000Z","sequence":3,"event":{"type":"status","turnStatus":"failed","turnId":"turn-1"}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:02.000Z","sequence":4,"event":{"type":"done","turnId":"turn-1","status":"failed","provider":"grok","model":"xai/grok-5-beta"}}
+  """)
+
+  private func syncCachedSummary(
+    provider: String,
+    modelId: String,
+    effort: String,
+    credentialId: String?,
+    keyVersion: String?
+  ) {
+    var summary = WorkPreviewData.chatSummary
+    summary.sessionId = WorkPreviewData.terminalSession.id
+    summary.surface = "work"
+    summary.title = "Find unused API routes"
+    summary.provider = provider
+    summary.model = modelId
+    summary.modelId = modelId
+    summary.credentialId = credentialId
+    summary.connectionKeyVersion = keyVersion
+    summary.reasoningEffort = effort.isEmpty ? nil : effort
+    summary.permissionMode = "auto"
+    summary.status = "idle"
+    WorkPreviewData.syncService.cacheChatSummary(summary)
+  }
+
+  var body: some View {
+    Group {
+      if seeded {
+        NavigationStack {
+          workPreviewChatSessionView(
+            transcript: transcript,
+            provider: currentProvider,
+            providerSignInHost: host,
+            providerSignInMachineName: "Mac Studio",
+            editSummary: { summary in
+              summary.surface = "work"
+              summary.title = "Find unused API routes"
+              summary.provider = currentProvider
+              summary.model = currentModelId
+              summary.modelId = currentModelId
+              summary.credentialId = currentCredentialId
+              summary.connectionKeyVersion = currentKeyVersion
+              summary.reasoningEffort = currentEffort.isEmpty ? nil : currentEffort
+              summary.permissionMode = "auto"
+              summary.status = "idle"
+            },
+            artifacts: [],
+            onSend: { text, _, _ in
+              let nextSeq = (transcript.last?.sequence ?? 0) + 1
+              let effortSuffix = currentEffort.isEmpty ? "" : " (\(currentEffort))"
+              let billingSuffix = currentCredentialId == "default" ? " · xAI API key" : ""
+              let retried = parseWorkChatTranscript("""
+              {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:01:00.000Z","sequence":\(nextSeq),"event":{"type":"user_message","text":"\(text.replacingOccurrences(of: "\"", with: "\\\""))","turnId":"turn-2"}}
+              {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:01:02.000Z","sequence":\(nextSeq + 1),"event":{"type":"text","text":"Retried on \(workKnownModelDisplayName(currentModelId) ?? currentModelId)\(effortSuffix)\(billingSuffix).","turnId":"turn-2"}}
+              {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:01:02.000Z","sequence":\(nextSeq + 2),"event":{"type":"done","turnId":"turn-2","status":"completed","provider":"\(currentProvider)","model":"\(currentModelId)"}}
+              """)
+              transcript.append(contentsOf: retried)
+              return true
+            },
+            onSelectModel: { modelId, provider in
+              let nextProvider = provider ?? currentProvider
+              currentModelId = modelId
+              currentProvider = nextProvider
+              syncCachedSummary(
+                provider: nextProvider, modelId: modelId, effort: currentEffort,
+                credentialId: currentCredentialId, keyVersion: currentKeyVersion
+              )
+              return true
+            },
+            onSelectPayer: { modelId, provider, change in
+              guard case .grokConnection(let connection) = change, (provider ?? currentProvider) == "grok" else {
+                return false
+              }
+              let request = AgentChatUpdateSessionRequest(
+                sessionId: WorkPreviewData.terminalSession.id,
+                modelId: modelId,
+                presetId: .some(nil),
+                connection: connection
+              )
+              do {
+                try request.validateConnection(isCloud: false, target: nil, currentCloudVersion: nil)
+                let nextCred = connection.id == "account:grok" ? nil : "default"
+                let nextVersion = connection.id == "account:grok" ? nil : connection.keyVersion
+                let credJson = nextCred.map { #""\#($0)""# } ?? "null"
+                let verJson = nextVersion.map { #""\#($0)""# } ?? "null"
+                let sessionJson = """
+                {"sessionId":"\(WorkPreviewData.terminalSession.id)","laneId":"\(WorkPreviewData.lane.id)","provider":"grok","model":"\(modelId)","modelId":"\(modelId)","credentialId":\(credJson),"connectionKeyVersion":\(verJson),"status":"idle","createdAt":"2026-12-31T10:00:00Z"}
+                """
+                let applied = try JSONDecoder().decode(AgentChatSession.self, from: Data(sessionJson.utf8))
+                try request.confirmAppliedConnection(in: applied, registryVersion: nil, target: nil)
+                currentProvider = "grok"
+                currentModelId = modelId
+                currentCredentialId = nextCred
+                currentKeyVersion = nextVersion
+                syncCachedSummary(
+                  provider: "grok", modelId: modelId, effort: currentEffort,
+                  credentialId: nextCred, keyVersion: nextVersion
+                )
+                return true
+              } catch {
+                return false
+              }
+            },
+            onSelectEffort: { effort in
+              currentEffort = effort
+              syncCachedSummary(
+                provider: currentProvider, modelId: currentModelId, effort: effort,
+                credentialId: currentCredentialId, keyVersion: currentKeyVersion
+              )
+            }
+          )
+        }
+        .environmentObject(WorkPreviewData.syncService)
+        .environmentObject(WorkPreviewData.dictationController)
+      } else {
+        ADEColor.pageBackground.ignoresSafeArea()
+      }
+    }
+    .task {
+      syncCachedSummary(
+        provider: currentProvider, modelId: currentModelId, effort: currentEffort,
+        credentialId: currentCredentialId, keyVersion: currentKeyVersion
+      )
+      seeded = true
+    }
+  }
+}
+
+private struct GrokBuildCloudRejectedKeyPreviewHost: View {
+  @State private var host = GrokBuildPreviewHost(savedKey: true)
+  @State private var credentialId: String? = "default"
+  @State private var keyVersion: String? = "v1-fixture"
+  @State private var switchedToAccount = false
+
+  private static let rejectedTranscript: [WorkChatEnvelope] = parseWorkChatTranscript("""
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:00.000Z","sequence":1,"event":{"type":"user_message","text":"Check the staging deployment logs","turnId":"turn-1"}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:02.000Z","sequence":2,"event":{"type":"error","turnId":"turn-1","message":"xAI API key rejected.","errorInfo":{"category":"api_key_rejected"}}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:02.000Z","sequence":3,"event":{"type":"done","turnId":"turn-1","status":"failed","provider":"grok","model":"xai/grok-4.7"}}
+  """)
+
+  private var hold: WorkCloudBillingHold? {
+    guard credentialId == "default" else { return nil }
+    return WorkCloudBillingHold(
+      sessionId: WorkPreviewData.terminalSession.id,
+      provider: "grok",
+      failureId: "err-xai-rejected",
+      reason: .rejectedKey,
+      onKey: true
+    )
+  }
+
+  var body: some View {
+    NavigationStack {
+      workPreviewChatSessionView(
+        transcript: Self.rejectedTranscript,
+        provider: "grok",
+        providerSignInHost: host,
+        providerSignInMachineName: Brand.cloudName,
+        billingHold: hold,
+        editSummary: { summary in
+          summary.surface = "work"
+          summary.title = "Staging deployment logs"
+          summary.provider = "grok"
+          summary.model = "xai/grok-4.7"
+          summary.modelId = "xai/grok-4.7"
+          summary.credentialId = credentialId
+          summary.connectionKeyVersion = keyVersion
+          summary.status = "idle"
+        },
+        artifacts: [],
+        onUseGrokSignIn: hold == nil ? nil : {
+          let request = AgentChatUpdateSessionRequest(
+            sessionId: WorkPreviewData.terminalSession.id,
+            modelId: "xai/grok-4.7",
+            presetId: .some(nil),
+            connection: ChatSessionConnection(id: "account:grok")
+          )
+          do {
+            try request.validateConnection(isCloud: true, target: nil, currentCloudVersion: nil)
+            let sessionJson = """
+            {"sessionId":"\(WorkPreviewData.terminalSession.id)","laneId":"\(WorkPreviewData.lane.id)","provider":"grok","model":"xai/grok-4.7","modelId":"xai/grok-4.7","credentialId":null,"connectionKeyVersion":null,"status":"idle","createdAt":"2026-12-31T10:00:00Z"}
+            """
+            let applied = try JSONDecoder().decode(AgentChatSession.self, from: Data(sessionJson.utf8))
+            try request.confirmAppliedConnection(in: applied, registryVersion: nil, target: nil)
+            credentialId = nil
+            keyVersion = nil
+            switchedToAccount = true
+          } catch {}
+        }
+      )
+      .navigationTitle(switchedToAccount ? "Grok Build · Sign-in active" : "DAEX Cloud · xAI Key Rejected")
+      .navigationBarTitleDisplayMode(.inline)
+    }
+    .environmentObject(WorkPreviewData.syncService)
+    .environmentObject(WorkPreviewData.dictationController)
+  }
+}
+
+private struct GrokBuildArchivedCursorPreviewHost: View {
+  @State private var host = GrokBuildPreviewHost(savedKey: true)
+  @State private var forkedTargetModelId: String? = nil
+
+  private static let archivedTranscript: [WorkChatEnvelope] = parseWorkChatTranscript("""
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-30T14:00:00.000Z","sequence":1,"event":{"type":"user_message","text":"Audit the webhook retry backoff timing","turnId":"turn-1"}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-30T14:00:05.000Z","sequence":2,"event":{"type":"text","text":"Checked `apps/webhook-relay/src/relay.ts`: retries cap at 60s with exponential backoff.","turnId":"turn-1"}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-30T14:00:05.000Z","sequence":3,"event":{"type":"done","turnId":"turn-1","status":"completed","provider":"cursor","model":"cursor/composer-1"}}
+  """)
+
+  var body: some View {
+    NavigationStack {
+      let currentProvider = forkedTargetModelId == nil ? "cursor" : "grok"
+      let currentModel = forkedTargetModelId ?? "cursor/composer-1"
+      var chatView = workPreviewChatSessionView(
+        transcript: Self.archivedTranscript,
+        provider: currentProvider,
+        providerSignInHost: host,
+        providerSignInMachineName: "Mac Studio",
+        editSummary: { summary in
+          summary.surface = "work"
+          summary.title = "Webhook retry backoff audit"
+          summary.provider = currentProvider
+          summary.model = currentModel
+          summary.modelId = currentModel
+          summary.status = "idle"
+        },
+        artifacts: []
+      )
+      let _ = {
+        chatView.onForkChatInLane = {
+          let result: Result<[String]?, Error>
+          do {
+            let catalog = try await workReadModelCatalog(on: host, mode: "cached")
+            result = .success(catalog.map { workAvailableCatalogModelIds($0) })
+          } catch {
+            result = .failure(error)
+          }
+          if case .target(let target) = WorkRetiredCursorGrokTargetResolution.resolve(result) {
+            forkedTargetModelId = target
+          }
+        }
+      }()
+      chatView
+        .navigationTitle(forkedTargetModelId == nil ? "Archived Cursor Chat" : "Continued in Grok Build")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+    .environmentObject(WorkPreviewData.syncService)
+    .environmentObject(WorkPreviewData.dictationController)
+  }
+}
+
+private struct GrokBuildModelPickerPreviewHost: View {
+  @State private var seeded = false
+  @State private var selectedModelId = "xai/grok-4.7"
+  @State private var selectedEffort = "xhigh"
+
+  var body: some View {
+    Group {
+      if seeded {
+        NavigationStack {
+          WorkModelPickerSheet(
+            currentModelId: selectedModelId,
+            currentProvider: "grok",
+            currentReasoningEffort: selectedEffort,
+            launchAvailabilityMode: .chat,
+            isBusy: false,
+            onSelect: { option, effort, _, _ in
+              selectedModelId = option.id
+              selectedEffort = effort ?? ""
+            }
+          )
+          .environmentObject(WorkPreviewData.syncService)
+        }
+      } else {
+        ADEColor.pageBackground.ignoresSafeArea()
+      }
+    }
+    .task {
+      if let catalog = WorkNewChatPreviewFixtures.grokCatalog() {
+        WorkPreviewData.syncService.seedPreviewChatModelCatalog(catalog)
+        WorkModelMentionDirectory.shared.record(catalog: catalog)
+      }
+      seeded = true
+    }
+  }
+}
+
+private struct GrokBuildSessionSettingsPreviewHost: View {
+  private var summary: AgentChatSessionSummary {
+    AgentChatSessionSummary(
+      sessionId: "preview-grok-session",
+      laneId: WorkPreviewData.lane.id,
+      provider: "grok",
+      model: "grok-4.7",
+      modelId: "xai/grok-4.7",
+      sessionProfile: nil,
+      title: "Refactor checkout API routes",
+      goal: "Clean up unused checkout handlers",
+      reasoningEffort: "xhigh",
+      codexFastMode: nil,
+      fastMode: nil,
+      executionMode: nil,
+      permissionMode: "auto",
+      interactionMode: nil,
+      claudePermissionMode: nil,
+      codexApprovalPolicy: nil,
+      codexSandbox: nil,
+      codexConfigSource: nil,
+      opencodePermissionMode: nil,
+      droidPermissionMode: nil,
+      identityKey: nil,
+      surface: "mobile",
+      automationId: nil,
+      automationRunId: nil,
+      capabilityMode: nil,
+      computerUse: nil,
+      completion: nil,
+      status: "idle",
+      idleSinceAt: nil,
+      startedAt: WorkPreviewData.timestamp,
+      endedAt: nil,
+      lastActivityAt: WorkPreviewData.timestamp,
+      lastOutputPreview: nil,
+      summary: nil,
+      awaitingInput: false,
+      threadId: nil,
+      requestedCwd: WorkPreviewData.lane.worktreePath
+    )
+  }
+
+  var body: some View {
+    WorkSessionSettingsSheet(
+      sessionId: summary.sessionId,
+      laneName: WorkPreviewData.lane.name,
+      summary: summary,
+      onSaved: {}
+    )
+  }
 }
 #endif

@@ -10,7 +10,7 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Two words, kept apart:
 
 - **Harness**: the agent program DAEX runs. It is the `--provider` value:
-  `claude`, `codex`, `cursor`, `droid`, `opencode`, `pi`, `muse`, `qwen`,
+  `claude`, `codex`, `droid`, `opencode`, `pi`, `muse`, `qwen`,
   `kimi`, `grok`, `copilot`, `devin`, `antigravity`.
 - **Where the model runs**: the harness's own sign-in, or a source DAEX routes
   it to with `--via`: a provider signed in to OpenCode (OpenCode Go, Zen, or
@@ -31,7 +31,7 @@ daex chat models --provider claude --text
 daex harness routes --text                     # every model each harness can reach, and how
 daex harness routes --provider claude --text   # one harness
 daex harness providers --text                  # saved Custom providers, with the flags to launch each
-daex providers status --text                   # sign-in status of all 13 providers: method, saved key, Cloud route
+daex providers status --text                   # sign-in status of all 12 providers: method, saved key, Cloud route
 daex providers accounts list --text            # multi-account logins (Claude and Codex only)
 ```
 
@@ -126,10 +126,6 @@ Without one, subagents run on the chat's model.
 
 ## What cannot be routed
 
-**Cursor** reads its identity from its own sign-in and takes no key or
-endpoint from a launch. A Custom provider on it in CLI mode is dropped and
-Cursor starts on its own account, with the reason recorded. Cursor holds one
-key at a time in its own store, so it has no key path in either mode.
 
 **A Claude or Codex subscription on DAEX Cloud** runs only as a CLI session
 (`daex new cli --machine cloud --provider <p> --model <id> --prompt "…"`), and

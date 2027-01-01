@@ -90,9 +90,6 @@ export function CompactionSettings({ provider, value, account = false, onChange 
             : explain("Subagents compact at", "Auto follows the main chat. Subagents can only compact earlier. Applies at the next query start."))}
             control={windowSelect("subagentAtTokens", "Subagents compact at", compact ? "Auto" : "Auto (same as the main chat)")} />
         </>;
-      // Cursor does not let ADE choose when it compacts.
-      case "cursor":
-        return null;
       case "codex":
       case "copilot":
         return <ModernRow {...explain("Compact at", "Token count, capped at the active model window. Empty is Auto.")} control={control("atTokens", "Compact at")} />;

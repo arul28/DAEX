@@ -1202,7 +1202,7 @@ async function normalizeDraft(args: {
       const matches = answer.signIns.filter(entry => entry?.id === provider);
       const key = matches.length === 1 ? matches[0] : null;
       if (key?.method !== "key" || key.saved !== true || key.rejectedAt || key.eligibleForExplicitUse !== true) {
-        const vendor = provider === "claude" ? "Anthropic" : provider === "codex" ? "OpenAI" : "Gemini";
+        const vendor = provider === "claude" ? "Anthropic" : provider === "codex" ? "OpenAI" : provider === "grok" ? "xAI" : "Gemini";
         throw new AdeExpectedError(`This automation needs an available ${vendor} API key on DAEX Cloud. Check the key in Providers or choose another model.`, "user");
       }
     } catch (error) {

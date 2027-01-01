@@ -1139,7 +1139,7 @@ async function handleWhereWrite(request: Request, env: VaultEnv, userId: string)
     const key = isRecord(value) ? parseItemKey(value.key) : null;
     // Manage and Use here can change a native default without resending its value.
     const nativeKey = scope === "all" && kind === "provider_api_key"
-      && (key === "anthropic" || key === "openai" || key === "antigravity-gemini" || key === "copilot");
+      && (key === "anthropic" || key === "openai" || key === "antigravity-gemini" || key === "copilot" || key === "xai");
     const isProviderLogin = kind === "provider_login";
     const isIntegration = kind === "integration" && key !== connectionPreferencesVaultKey;
     const isMcpSecret = kind === "secret" && key !== null && key.startsWith("mcp/");

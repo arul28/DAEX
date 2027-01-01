@@ -392,7 +392,7 @@ client or the phone, and an agent can hand one to them (`daex ui handoff <tool>
   (`apps/ade-cli/src/services/workTools/toolHolds.ts`, contract in
   `shared/types/toolHolds.ts`). `adeRpcServer.ts` refuses an agent's acting
   call on a held tool's action domain with `human_hold_active` before it
-  reaches the domain service, so Claude, Codex, Cursor and queue-only
+  reaches the domain service, so Claude, Codex and queue-only
   providers (Droid, Qwen, Kimi, Antigravity) are stopped alike.
   `toolHoldKindForAction` maps the call to a tool: a tool domain, a saved login
   typed into the chat's tab (passwords sign-in/sign-up: browser), App Control

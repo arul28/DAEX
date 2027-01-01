@@ -3830,6 +3830,11 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     },
     cloudKeyVersion: async (provider, explicit) => (await eligibleCloudKey(env, request.headers.get("authorization"), provider, explicit))?.keyVersion,
     cloudNativeKeyAllowed: async (harness, version, explicit) => {
+      // Grok Build has one connection and no per-harness preference picker.
+      // Check the same scoped, non-rejected key and its Cloud consent again.
+      if (harness === "grok") {
+        return (await eligibleCloudKey(env, request.headers.get("authorization"), harness, explicit))?.keyVersion === version;
+      }
       const { preferences } = await read(connectionPreferencesPath);
       const vendor = nativeKeyProvider(harness);
       if (!preferences || !vendor) return false;

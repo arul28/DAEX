@@ -11,7 +11,6 @@ export type ImportedChatSessionRef = {
 const PROVIDERS = new Set<ExternalSessionProvider>([
   "claude",
   "codex",
-  "cursor",
   "droid",
   "opencode",
   "pi",
@@ -124,8 +123,6 @@ function pointersFromRecord(raw: unknown): ProviderPointer[] {
   pushPointer(pointers, "copilot", asId(record.copilotSdkSessionId));
   pushPointer(pointers, "pi", asId(record.piSessionId) ?? asId(record.piSessionFile));
   pushPointer(pointers, "muse", asId(record.museSessionId));
-  pushPointer(pointers, "cursor", asId(record.cursorSdkAgentId));
-  pushPointer(pointers, "cursor", asId(record.cursorCloudAgentId));
   if (provider === "qwen" || provider === "kimi" || provider === "grok" || provider === "copilot" || provider === "antigravity") {
     pushPointer(pointers, provider, asId(record.acpSessionId));
   }

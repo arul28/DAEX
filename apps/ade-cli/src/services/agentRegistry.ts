@@ -1,4 +1,4 @@
-import { CURSOR_CLI_EXECUTABLES } from "../../../desktop/src/shared/providerCliExecutables";
+
 import { resolveProviderRemediation } from "../../../desktop/src/shared/providerRemediation";
 import type { ShippedProvider } from "../../../desktop/src/shared/providers";
 import { classifyProviderAccountRefusal, isProviderAuthRefusalText } from "../../../desktop/src/shared/providerAccountRefusal";
@@ -74,16 +74,6 @@ export const AGENT_CLI_REGISTRY: AgentCliDescriptor[] = [
     ],
   },
   {
-    agent: "cursor",
-    displayName: "Cursor Agent",
-    binaryNames: CURSOR_CLI_EXECUTABLES.recoveryMentionNames,
-    ...sharedRemediation("cursor"),
-    authRecoveryRules: CURSOR_CLI_EXECUTABLES.authRecoveryRules,
-    notAuthErrorPatterns: [
-      /\bcursor(?:-agent)?\b.*\b(not logged in|not authenticated|unauthorized|authentication failed|login required)\b/i,
-    ],
-  },
-  {
     agent: "pi",
     displayName: "Pi",
     binaryNames: ["pi"],
@@ -150,7 +140,7 @@ export const AGENT_CLI_REGISTRY: AgentCliDescriptor[] = [
   },
   {
     agent: "grok",
-    displayName: "Grok CLI",
+    displayName: "Grok Build",
     binaryNames: ["grok"],
     authCommand: "grok login",
     notAuthErrorPatterns: [

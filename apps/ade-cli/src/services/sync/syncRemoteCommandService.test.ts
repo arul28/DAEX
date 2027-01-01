@@ -39,7 +39,6 @@ function createService(options?: {
   chatLaunchService?: Record<string, unknown>;
   aiIntegrationService?: Record<string, unknown>;
   ctoStateService?: Record<string, unknown>;
-  cursorCloudFleetService?: Record<string, unknown>;
   conflictService?: Record<string, unknown>;
   diffService?: Record<string, unknown>;
   externalSessionsService?: Record<string, unknown>;
@@ -124,7 +123,6 @@ function createService(options?: {
     ...(options?.chatLaunchService ? { chatLaunchService: options.chatLaunchService } : {}),
     ...(options?.aiIntegrationService ? { aiIntegrationService: options.aiIntegrationService } : {}),
     ...(options?.ctoStateService ? { ctoStateService: options.ctoStateService } : {}),
-    ...(options?.cursorCloudFleetService ? { cursorCloudFleetService: options.cursorCloudFleetService } : {}),
     ...(options?.externalSessionsService ? { externalSessionsService: options.externalSessionsService } : {}),
     ...(options?.syncPinStore ? { syncPinStore: options.syncPinStore } : {}),
     ...(options?.getPairingConnectInfo ? { getPairingConnectInfo: options.getPairingConnectInfo } : {}),
@@ -386,43 +384,6 @@ describe("createSyncRemoteCommandService", () => {
     expect(launch).not.toHaveProperty("runtimeActor");
     expect(launch.chat.create).toMatchObject({ provider: "codex", model: "openai/gpt-5.5" });
     expect(launch.chat.create).not.toHaveProperty("runtimeActor");
-  });
-
-  it("advertises Cursor Cloud writes as controller-only and invalidates fleet reads", async () => {
-    const invalidateCache = vi.fn();
-    const createCursorCloudRun = vi.fn().mockResolvedValue({ agent: { agentId: "agent-1" }, run: { runId: "run-1" } });
-    const cursorCloudFollowUp = vi.fn().mockResolvedValue({ runId: "run-2", status: "running" });
-    const { service } = createService({
-      aiIntegrationService: { createCursorCloudRun },
-      agentChatService: { cursorCloudFollowUp },
-      cursorCloudFleetService: { invalidateCache },
-    });
-
-    for (const action of [
-      "ai.createCursorCloudRun",
-      "ai.archiveCursorCloudAgent",
-      "ai.unarchiveCursorCloudAgent",
-      "ai.deleteCursorCloudAgent",
-      "ai.cancelCursorCloudRun",
-      "ai.cursorCloudFollowUp",
-      "ai.cursorCloudResolveLane",
-      "ai.cursorCloudPullIntoLane",
-      "ai.cursorCloudStopRun",
-    ]) {
-      expect(service.getDescriptor(action)).toEqual(expect.objectContaining({
-        policy: expect.objectContaining({ viewerAllowed: false, controllerAllowed: true }),
-      }));
-    }
-
-    await service.execute(makePayload("ai.createCursorCloudRun", {
-      promptText: "launch",
-      repoUrl: "https://github.com/acme/project",
-    }));
-    await service.execute(makePayload("ai.cursorCloudFollowUp", {
-      agentId: "agent-1",
-      prompt: "continue",
-    }));
-    expect(invalidateCache).toHaveBeenCalledTimes(2);
   });
 
   it("stops waiting for transcript pulls when the execution signal aborts", async () => {
@@ -1458,7 +1419,7 @@ describe("web-reachable settings and lane-risk commands", () => {
       await expect(run("remove", { id: created.instance.id })).resolves.toMatchObject({ removed: true });
       expect((await run("list", { provider: "claude" })).instances.map((instance: any) => instance.id)).toEqual(["claude"]);
       await expect(service.execute(makePayload("ai.listProviderApiKeys", { provider: "openai" }))).rejects.toThrow("API key store not initialized");
-      for (const provider of ["codex", "antigravity", "pi", "muse", "opencode", "cursor", "droid", "qwen", "kimi", "copilot", "grok", "devin"]) {
+      for (const provider of ["codex", "antigravity", "pi", "muse", "opencode", "droid", "qwen", "kimi", "copilot", "grok", "devin"]) {
         await expect(service.execute(makePayload("ai.verifyProviderSignIn", { provider }))).rejects.toThrow("AI integration service not available.");
         await expect(service.execute(makePayload("ai.getProviderContextInventory", { provider }))).rejects.toThrow("project root");
       }

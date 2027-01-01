@@ -324,7 +324,7 @@ function WhatElseIsFreeSection() {
     },
     {
       lead: "Mix Free Models + your own plans",
-      body: "Use Free Models alongside Claude Code, Codex, Cursor, Copilot, OpenCode and more.",
+      body: "Use Free Models alongside Claude Code, Codex, Grok Build, Copilot, OpenCode and more.",
     },
   ];
 

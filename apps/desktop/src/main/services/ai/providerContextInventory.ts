@@ -42,7 +42,6 @@ import { configMcpOnlyItems, museItems } from "./providerContext/providers/basic
 import { claudeItems } from "./providerContext/providers/claude";
 import { codexItems } from "./providerContext/providers/codex";
 import { copilotItems } from "./providerContext/providers/copilot";
-import { cursorItems } from "./providerContext/providers/cursor";
 import { droidItems } from "./providerContext/providers/droid";
 import { kimiItems } from "./providerContext/providers/kimi";
 import { openCodeItems } from "./providerContext/providers/opencode";
@@ -91,12 +90,6 @@ const PROVIDER_CONTEXT_SPECS: Record<ProviderContextProvider, ProviderContextSpe
     coverage: "good",
     note: `${BRAND.NAME}'s text is exact; AGENTS.md files, skills and MCP servers follow Codex's documented rules, so their sizes are estimates and Codex's own prompt and tools are only known from measured chats.`,
     discover: codexItems,
-  },
-  cursor: {
-    name: "Cursor",
-    coverage: "good",
-    note: `${BRAND.NAME}'s text is exact; project rules, AGENTS.md, skills and MCP servers follow Cursor's documented rules, while user and team rules kept in Cursor's settings cannot be read here.`,
-    discover: cursorItems,
   },
   droid: {
     name: "Droid",

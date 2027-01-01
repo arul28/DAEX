@@ -69,7 +69,7 @@ one Mac — manages the seven **Mac apps** per Mac.
   - `main/services/chat/mcpRegistryLaunch.ts`,
     `main/services/mcp/trackedCliUserMcp.ts`,
     `main/services/chat/agentChatService.ts`: injects the secret-free
-    `daex-apps` stdio MCP bridge (`daex apps mcp`) across all 13 providers and
+    `daex-apps` stdio MCP bridge (`daex apps mcp`) across all 12 providers and
     personal chats whenever active connections match the launch's computer and
     project scope, forwarding `ADE_PROJECT_REPO_KEYS` and `ADE_IS_PERSONAL_CHAT`.
   - `apps/ade-cli/src/cliApps.ts`: `daex apps` and `daex contacts|notes|reminders|calendar|mail|location`.
@@ -150,7 +150,7 @@ one Mac — manages the seven **Mac apps** per Mac.
   mode, the agent still has shell and network access outside DAEX's bridge. The
   bridge protects the OAuth tokens held by DAEX/Composio (which never leave the
   account server) and enforces the 3-tier Read / Write / Delete gate uniformly
-  across all 13 providers and on DAEX Cloud. Vendor MCP servers added directly
+  across all 12 providers and on DAEX Cloud. Vendor MCP servers added directly
   follow the chat's permission mode rather than DAEX's 3-tier bridge.
 - **Silent usage tracking.** `/composio/mcp` records daily calls and new
   connections in `composio_usage_days` and sends silent Sentry threshold alerts

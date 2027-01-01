@@ -1,3 +1,4 @@
+import * as guards from "./sdkWorkerGuards";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +9,6 @@ import * as sdkLoader from "../ai/copilotSdkLoader";
 import { setCopilotCarriedToken } from "../providerLogins/providerLoginCopilotEnv";
 import { acquireCopilotSdkConnection, disposeAllCopilotSdkConnections } from "./copilotSdkPool";
 import type { CopilotSdkWorkerRequest } from "./copilotSdkProtocol";
-import * as guards from "./cursorSdkWorkerGuards";
 import * as workers from "./sdkWorkerProcess";
 
 afterEach(() => {

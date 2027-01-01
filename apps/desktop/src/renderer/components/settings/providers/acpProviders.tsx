@@ -92,10 +92,10 @@ export const ACP_PROVIDER_SPECS: readonly AcpProviderSpec[] = [
   {
     ...ACP_PROVIDER_METADATA.grok,
     id: "grok",
-    tagline: "Uses your grok login, or XAI_API_KEY.",
-    logoFamily: "xai",
-    credentialSource: `Signed in through \`grok login\` (GROK_HOME/auth.json, default ~/.grok/auth.json), or XAI_API_KEY. ${BRAND.NAME} does not change your Grok settings, with one exception: on Windows, a Grok terminal adds \`program_status = "on"\` under \`[ui.notifications]\` in config.toml when you have not set it, so ${BRAND.NAME} can see when Grok is working or waiting.`,
-    setup: `${BRAND.NAME} downloads the Grok CLI for this machine; sign in with \`grok login\` (Sign in runs it with ${BRAND.NAME}'s copy), or set XAI_API_KEY. ${BRAND.NAME} passes GROK_HOME through to the ACP process and defaults to ~/.grok. Permission cards in ${BRAND.NAME} chats are the ones ${BRAND.NAME} can honour; Grok's own defaultMode is not the source of truth.`,
+    tagline: "Sign in or use an xAI API key for Grok Build chats and terminals.",
+    logoFamily: "grok",
+    credentialSource: `Signed in through \`grok login\` (GROK_HOME/auth.json, default ~/.grok/auth.json). A signed-out CLI can also use XAI_API_KEY. ${BRAND.NAME} does not change your Grok settings, with one exception: on Windows, a Grok terminal adds \`program_status = "on"\` under \`[ui.notifications]\` in config.toml when you have not set it, so ${BRAND.NAME} can see when Grok is working or waiting.`,
+    setup: `${BRAND.NAME} downloads the Grok Build CLI for this machine; sign in with \`grok login\` (Sign in runs it with ${BRAND.NAME}'s copy), or use an xAI API key. ${BRAND.NAME} passes GROK_HOME through to the ACP process and defaults to ~/.grok. Permission cards in ${BRAND.NAME} chats are the ones ${BRAND.NAME} can honour; Grok's own defaultMode is not the source of truth.`,
   },
   {
     ...ACP_PROVIDER_METADATA.devin,

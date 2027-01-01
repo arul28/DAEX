@@ -50,7 +50,7 @@ enum DeletedArchivedFixtures {
           chat("c1", "Share links for chats", provider: "claude", model: "claude-opus-5-5", lane: "Thread Sharing Links", laneId: "lane-k1", laneExists: false, withLane: true, ageHours: 0.23),
           chat("c2", "Worker routes for /s/:id", provider: "codex", model: "gpt-6", lane: "Thread Sharing Links", laneId: "lane-k1", laneExists: false, withLane: true, ageHours: 0.23),
           chat("c3", "Fix the flaky sync test", provider: "claude", model: "claude-sonnet-5-5", lane: "Main checkout", laneId: "primary", laneExists: true, ageHours: 3),
-          chat("c4", nil, provider: "cursor", model: nil, lane: "old spike", laneId: "lane-gone", laneExists: false, ageHours: 30),
+          chat("c4", nil, provider: "grok", model: nil, lane: "old spike", laneId: "lane-gone", laneExists: false, ageHours: 30),
           chat("c5", "Claude Code", provider: "claude", model: nil, lane: "Main checkout", laneId: "primary", laneExists: true, ageHours: 50, kind: "cli", toolType: "claude"),
         ]
       ), done: true),

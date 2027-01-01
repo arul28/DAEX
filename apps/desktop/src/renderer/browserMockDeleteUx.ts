@@ -219,7 +219,7 @@ export function applyBrowserMockDeleteUx(
       laneName: "checkout-relaunch",
       laneType: "worktree",
       title,
-      toolType: index % 3 === 1 ? "codex-chat" : index % 3 === 2 ? "cursor" : "claude-chat",
+      toolType: index % 3 === 1 ? "codex-chat" : index % 3 === 2 ? "grok-chat" : "claude-chat",
       minutesAgo: 15 + index * 4,
       parentId: leadId,
     })),
@@ -275,7 +275,7 @@ export function applyBrowserMockDeleteUx(
       laneId: "branch-mismatch-lane",
       laneName: "branch-mismatch-lane",
       title: "Separate ad-hoc experiment",
-      toolType: "cursor",
+      toolType: "grok-chat",
     }),
     makeChat({
       id: "mock-del-flaky-1",

@@ -583,7 +583,7 @@ struct HubRootView: View, Equatable {
   }
 
   /// Shows the pending Hub notice as a toast, once the Hub is what the user
-  /// sees. While the Linear, Cursor Cloud or GitHub Issues pane is up (it may
+  /// sees. While the Linear or GitHub Issues pane is up (it may
   /// hold a draft, so it is never closed for this), the notice is held and
   /// shown when the pane closes, however long that takes.
   private func showHubNoticeIfVisible() {

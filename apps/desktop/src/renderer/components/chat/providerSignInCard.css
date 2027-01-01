@@ -186,3 +186,14 @@
 @container (max-width: 480px) {
   .ade-icc[data-sign-in-card][data-provider] .ade-psc-banner-art { display: none; }
 }
+
+/* The compact transcript banner centers the same 3D mark as the sign-in sheet. */
+.ade-model-recovery .ade-icc-logo,
+.ade-model-recovery .ade-sis-logo {
+  place-content: center;
+}
+.ade-model-recovery .ade-icc-banner .ade-psc-ghost {
+  position: relative;
+  z-index: 1;
+  color: inherit;
+}

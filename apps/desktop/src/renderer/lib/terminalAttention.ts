@@ -47,7 +47,6 @@ export type TerminalAttentionSummary = {
 const IDLE_ATTENTION_TOOL_TYPES = new Set<TerminalToolType>([
   "claude",
   "codex",
-  "cursor-cli",
   "droid",
   "opencode",
   "pi",

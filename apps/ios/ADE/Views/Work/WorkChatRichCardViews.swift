@@ -1800,6 +1800,7 @@ private struct WorkFreeModelRecoveryChoices: View {
 struct WorkTurnErrorBlockView: View, Equatable {
   nonisolated static func == (lhs: WorkTurnErrorBlockView, rhs: WorkTurnErrorBlockView) -> Bool {
     lhs.card == rhs.card
+      && lhs.provider == rhs.provider
       && lhs.fallbackModelLabel == rhs.fallbackModelLabel
       && lhs.detailsExpanded == rhs.detailsExpanded
       && lhs.retryDisabled == rhs.retryDisabled
@@ -1814,6 +1815,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   let card: WorkEventCardModel
+  var provider: String? = nil
   var fallbackModelLabel: String? = nil
   /// Controlled expansion state (from `WorkCardExpansionState`) so expanding
   /// `Details ▸` invalidates the transcript collection-view cell height cleanly.
@@ -1847,6 +1849,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
 
   init(
     card: WorkEventCardModel,
+    provider: String? = nil,
     fallbackModelLabel: String? = nil,
     detailsExpanded: Bool? = nil,
     onToggleDetails: (() -> Void)? = nil,
@@ -1862,6 +1865,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
     onConnectGitHub: (() -> Void)? = nil
   ) {
     self.card = card
+    self.provider = provider
     self.fallbackModelLabel = fallbackModelLabel
     self.detailsExpanded = detailsExpanded
     self.onToggleDetails = onToggleDetails
@@ -1901,6 +1905,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private var authAction: WorkTurnErrorAuthAction? {
+    if resolvedCategory == "model_unavailable" { return nil }
     if card.offersGitHubConnect { return canSignIn ? .signIn : .connectGitHub }
     return workTurnErrorAuthAction(
       title: card.title,
@@ -1964,6 +1969,11 @@ struct WorkTurnErrorBlockView: View, Equatable {
     return parts.joined(separator: "\n\n")
   }
 
+  /// Matches desktop `ModelUnavailableCard` when a provider rejects the chosen model.
+  private var isModelUnavailableCard: Bool {
+    resolvedCategory == "model_unavailable" && card.freeModelRefusal == nil && (canSwitchModel || card.offersModelSwitch)
+  }
+
   /// The failure has its own way out here (connect, sign in, another model): it gets the card.
   private var isCard: Bool {
     instruction != nil && (authAction != nil || card.offersModelSwitch)
@@ -1971,7 +1981,13 @@ struct WorkTurnErrorBlockView: View, Equatable {
 
   var body: some View {
     Group {
-      if isCard { actionCard } else { line }
+      if isModelUnavailableCard {
+        modelUnavailableCard
+      } else if isCard {
+        actionCard
+      } else {
+        line
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .contain)
@@ -1981,6 +1997,161 @@ struct WorkTurnErrorBlockView: View, Equatable {
       // Refused, though this app's copy of the account may still say yes: read it again.
       guard card.freeModelRefusal == .consent, !offersAdsOn else { return }
       SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
+    }
+  }
+
+  /// Branded model-recovery card matching desktop `ModelUnavailableCard`:
+  /// provider banner with logo + name + Details toggle, calm recovery body,
+  /// leading Retry and trailing prominent Choose model CTA.
+  private var modelUnavailableCard: some View {
+    let providerKey = (provider ?? card.turnProvider)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let hasProvider = providerKey.map { !$0.isEmpty } ?? false
+    let brandId = hasProvider ? providerKey! : "unknown"
+    let brand = SettingsProviderBrand.of(brandId)
+    let heading = hasProvider ? workProviderSignInLabel(brandId) : "Model access"
+    let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+
+    return VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 10) {
+        if hasProvider {
+          ADEBrandTile(brand: .provider(brandId), size: 28)
+        } else {
+          ADESettingsIconTile(symbol: "cpu", tint: .slate, size: 28)
+        }
+        Text(heading)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(brand.ink)
+          .lineLimit(1)
+          .truncationMode(.tail)
+        Spacer(minLength: 8)
+        if !details.isEmpty {
+          Button {
+            ADEHaptics.light()
+            toggleDetails()
+          } label: {
+            HStack(spacing: 4) {
+              Text("Details")
+                .font(.caption.weight(.semibold))
+              Image(systemName: isDetailsOpen ? "chevron.up" : "chevron.down")
+                .font(.system(size: 10, weight: .bold))
+            }
+            .foregroundStyle(brand.ink.opacity(0.92))
+            .padding(.horizontal, 8)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle().inset(by: -6))
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("Work.TurnError.DetailsToggle")
+          .accessibilityLabel(isDetailsOpen ? "Hide details" : "Show details")
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 11)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background { SettingsProviderBannerBackground(brand: brand) }
+
+      VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 4) {
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(displayTitle)
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(ADEColor.textPrimary)
+              .fixedSize(horizontal: false, vertical: true)
+            failureCount
+          }
+          if let instruction, !instruction.isEmpty {
+            Text(instruction)
+              .font(.footnote)
+              .foregroundStyle(ADEColor.textSecondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+
+        if isDetailsOpen, !details.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            metaLine
+            detailsText
+          }
+        }
+
+        modelUnavailableFooter(brand: brand)
+          .padding(.top, 2)
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(ADEKit.surface)
+    }
+    .clipShape(shape)
+    .overlay(ADEKitRim(shape: shape))
+    .accessibilityIdentifier("Work.TurnError.ModelUnavailableCard")
+  }
+
+  @ViewBuilder
+  private func modelUnavailableFooter(brand: SettingsProviderBrand) -> some View {
+    let layout = dynamicTypeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+      : AnyLayout(HStackLayout(spacing: 10))
+    layout {
+      if let onRetry {
+        Button {
+          ADEHaptics.light()
+          onRetry()
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "arrow.clockwise")
+              .font(.system(size: 12, weight: .semibold))
+            Text("Retry")
+              .font(.footnote.weight(.medium))
+          }
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(minHeight: 36)
+          .contentShape(Rectangle().inset(by: -4))
+        }
+        .buttonStyle(.plain)
+        .disabled(retryDisabled)
+        .opacity(retryDisabled ? 0.45 : 1)
+        .accessibilityIdentifier("Work.TurnError.Retry")
+      }
+      if !dynamicTypeSize.isAccessibilitySize {
+        Spacer(minLength: 8)
+      }
+      if let onSwitchModel {
+        let primaryFill: Color = brand.neutral
+          ? ADEColor.textPrimary
+          : (brand.lightBanner ? settingsProviderHexColor(brand.side) : brand.accent)
+        let primaryInk: Color = brand.neutral ? ADEColor.pageBackground : .white
+        Button {
+          ADEHaptics.light()
+          onSwitchModel()
+        } label: {
+          HStack(spacing: 6) {
+            Image(systemName: "arrow.left.arrow.right")
+              .font(.system(size: 12, weight: .bold))
+            Text("Choose model")
+              .font(.system(size: 13.5, weight: .semibold))
+          }
+          .foregroundStyle(primaryInk)
+          .padding(.horizontal, 14)
+          .frame(minHeight: 36)
+          .background(primaryFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(retryDisabled)
+        .opacity(retryDisabled ? 0.45 : 1)
+        .accessibilityIdentifier("Work.TurnError.SwitchModel")
+      }
+    }
+  }
+
+  private func toggleDetails() {
+    if let onToggleDetails {
+      onToggleDetails()
+    } else {
+      withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+        localDetailsExpanded.toggle()
+      }
     }
   }
 
@@ -2055,6 +2226,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
     ADEKitMarkWell(dot: .warn) {
       if authAction == .connectGitHub {
         ADEProviderMark(assetName: "ProviderGitHub", size: 19)
+      } else if resolvedCategory == "model_unavailable" {
+        Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(ADEColor.textSecondary)
       } else if let makerKey {
         WorkProviderBareLogo(provider: makerKey, fallbackSymbol: providerIcon(makerKey), tint: ADEColor.textSecondary, size: 19)
       } else {
@@ -2163,7 +2336,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
         }
       } else if card.offersModelSwitch, let onSwitchModel {
         pill(
-          card.freeModelRefusal == .modelDayOver ? "Change model" : "Switch model",
+          resolvedCategory == "model_unavailable" ? "Choose model" : (card.freeModelRefusal == .modelDayOver ? "Change model" : "Switch model"),
           identifier: "Work.TurnError.SwitchModel",
           prominent: authAction == nil && card.freeModelRefusal != .planRequired,
           action: onSwitchModel
@@ -2759,8 +2932,7 @@ struct WorkTurnHealthCardView: View {
   @Environment(\.colorScheme) private var colorScheme
 
   private var isResume: Bool { card.recoveryContext?.resumableReason != nil }
-  /// The provider's own colour on the main button, made readable (Cursor's
-  /// near-black and Codex's warm white would vanish on one of the themes).
+  /// Keep the provider colour legible on both themes.
   private var primaryFill: (fill: Color, label: Color) {
     ADEColor.readableAccentFill(ADEColor.providerChatAccent(for: provider), dark: colorScheme == .dark)
   }
@@ -3019,7 +3191,7 @@ struct WorkTurnHealthCardView: View {
     } catch {
       let message = error.localizedDescription
       if message.contains("stale_turn") || message.contains("This stalled Codex turn is no longer active.")
-        || message.contains("turn is no longer running.") || message.contains("This Cursor turn can no longer be resumed.")
+        || message.contains("turn is no longer running.") || message.hasSuffix("turn can no longer be resumed.")
         || message.contains("This recovery turn does not belong to the active chat session.")
         || message.contains("This turn belongs to a previous provider.") {
         retiredReading = reading

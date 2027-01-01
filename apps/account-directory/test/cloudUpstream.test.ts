@@ -417,7 +417,7 @@ it("gives each account 100 monthly free Upstream credits separate from regular c
   expect(refused.upstream?.credits).toMatchObject({ includedMilli: 0, usedMilli: 0, leftMilli: 0 });
 });
 
-it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", async () => {
+it("lists Cloud starting models separately from provider account choices", async () => {
   const snapshot = {
     schemaVersion: 1,
     generatedAt: "2026-12-22T00:00:00Z",
@@ -434,6 +434,11 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
   resetCloudModelCatalogCache();
   try {
     const catalog = await cloudModelCatalog(env, "none", NOW);
+    const grok = catalog.providers.find((provider) => provider.provider === "grok");
+    expect(grok?.models.map((model) => model.id)).toContain("xai/grok-4.7");
+    expect(grok?.models.filter((model) => model.id === "xai/grok-5-beta")).toHaveLength(1);
+    expect(grok?.defaultModelId).toBe("xai/grok-4-6");
+    expect(grok?.models.every((model) => !model.reasoningTiers.length && !model.defaultReasoningEffort)).toBe(true);
     const opencode = catalog.providers.find((provider) => provider.provider === "opencode");
     const ids = opencode?.models.map((model) => model.id) ?? [];
     expect(ids.filter(id => id.startsWith("opencode/opencode-go/") || id.startsWith("opencode/opencode/"))).toEqual([]);

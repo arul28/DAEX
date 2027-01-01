@@ -24,6 +24,7 @@ import fs from "node:fs";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
+import { nativeKeyProvider } from "../../../shared/types/apiCredentials";
 import { cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
 import { loginUsability } from "../../../shared/savedLoginUsability";
 import { accountIdentityOf, type ProviderLoginLocalState, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
@@ -333,7 +334,7 @@ export function createApplyPass(s: SyncShared) {
     // A native key belongs to one chosen chat. Never install it in a shared
     // login file or process environment, even if new chats default to it.
     // Reconciliation below retires only unchanged copies from older versions.
-    if (id === "codex" || id === "antigravity" || id === "claude" || id === "copilot") return null;
+    if (nativeKeyProvider(id)) return null;
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
   }
 
@@ -969,11 +970,9 @@ export function createApplyPass(s: SyncShared) {
       for (const spec of SAVED_KEYS) {
         if (!savedKeyMatchesEnvPass(spec)) continue;
         const want = spec.provider ? wants.get(spec.provider) : null;
-        // Keep Copilot keys out of the brain's environment.
-        // An old value apply set here leaves.
-        // Qwen's key is only in Qwen's settings.json (`applyQwenKey`): never in the brain's env.
-        const token = spec.id === "copilot" || spec.id === "qwen"
-          || spec.id === "codex" || spec.id === "antigravity" || spec.id === "claude" ? null
+        // Native keys belong to individual sessions. Qwen's stays in its
+        // settings.json. Retire old copies from the shared environment.
+        const token = nativeKeyProvider(spec.id) || spec.id === "qwen" ? null
           : spec.provider
             ? (want?.kind === "key" && want.id === spec.id ? want.token : null)
             : savedKeyToken(spec.id, vault);

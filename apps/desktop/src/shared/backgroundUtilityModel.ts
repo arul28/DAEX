@@ -35,9 +35,8 @@ export const BACKGROUND_UTILITY_CODEX_MODEL_ID = `openai/${BACKGROUND_UTILITY_CO
 export const BACKGROUND_UTILITY_CODEX_REASONING_EFFORT = "low";
 /** Haiku 5.5 thinks at `medium` by default; names and status lines need none of it. */
 export const BACKGROUND_UTILITY_CLAUDE_REASONING_EFFORT = "low";
-export const BACKGROUND_UTILITY_CURSOR_MODEL_ID = "cursor/composer-2.5";
 
-export type AdeBackgroundUtilityProvider = "claude" | "codex" | "cursor";
+export type AdeBackgroundUtilityProvider = "claude" | "codex";
 
 export function adeBackgroundUtilityProvider(
   provider: string | null | undefined,
@@ -45,7 +44,6 @@ export function adeBackgroundUtilityProvider(
   const normalized = String(provider ?? "").trim().toLowerCase();
   if (normalized === "claude") return "claude";
   if (normalized === "codex") return "codex";
-  if (normalized === "cursor") return "cursor";
   return null;
 }
 
@@ -67,7 +65,6 @@ export function adeBackgroundUtilityProviderFromToolType(
   ) {
     return "codex";
   }
-  if (normalized === "cursor" || normalized === "cursor-cli") return "cursor";
   return null;
 }
 
@@ -79,8 +76,6 @@ export function backgroundUtilityModelId(
       return BACKGROUND_UTILITY_CLAUDE_MODEL_ID;
     case "codex":
       return BACKGROUND_UTILITY_CODEX_MODEL_ID;
-    case "cursor":
-      return BACKGROUND_UTILITY_CURSOR_MODEL_ID;
     default: {
       const exhaustive: never = provider;
       return exhaustive;

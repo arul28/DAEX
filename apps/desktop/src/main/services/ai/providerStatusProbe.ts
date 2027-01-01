@@ -13,8 +13,7 @@
  *
  * 1. **No new detection.** Every path comes from the resolver a provider's own
  *    runtime already uses (`resolveClaudeCodeExecutable`, `resolveCodexExecutable`,
- *    `resolveDroidExecutable`, `resolveOpenCodeBinaryPath`, `resolvePiInstallation`,
- *    the Cursor SDK loader). A second detection path would drift from the one
+ *    `resolveDroidExecutable`, `resolveOpenCodeBinaryPath`, `resolvePiInstallation`). A second detection path would drift from the one
  *    that decides whether chat can start, and the status screen would then
  *    disagree with the product.
  *
@@ -92,7 +91,6 @@ import {
   type SpawnLike,
   type TerminateTreeLike,
 } from "./providerProbeSeams";
-import { providerUnavailableReason } from "../../../shared/providerPlatformSupport";
 
 /**
  * Re-exported because this module's own callers and tests read them.
@@ -109,7 +107,6 @@ export {
   PROVIDER_STATUS_DETAILS,
   PROVIDER_VERSION_TIMEOUT_MS,
 };
-export { cursorSdkPackageDir } from "./providerBinaryResolvers";
 export type {
   ChildProcessLike,
   FsLike,
@@ -395,29 +392,12 @@ async function runProbe(options: ProviderStatusProbeOptions): Promise<ProviderSt
 
   const settled = await Promise.allSettled(
     REMEDIATION_PROVIDERS.map(async (provider) => {
-      // The availability gate comes before the cache and before any probe.
-      // ADE hides Cursor on win32/arm64 because `@cursor/sdk` has no build
-      // there, so offering an install command would send the user to install a
-      // CLI ADE then refuses to load, with no reason given. The reason comes
-      // from the gate rather than being named here, so the second gated
-      // provider does not report Cursor's sentence; `docsUrl` is the only
-      // remediation left either way.
-      const unavailable = providerUnavailableReason(provider, platform, arch);
       const isolation = providerLoginIsolation(
         provider,
         runtimeProfile,
         { ...env, ...(adeHome ? { ADE_HOME: adeHome } : {}) },
         adeHome ?? "",
       );
-      if (unavailable !== null) {
-        return {
-          provider,
-          record: {
-            ...emptyRecord(provider, platform, checkedAt, unavailable, isolation),
-            installCommand: null,
-          },
-        };
-      }
       const cached = cache.get(provider);
       if (!options.refresh && cached && startedMs - cached.checkedAtMs < PROVIDER_STATUS_CACHE_TTL_MS) {
         return { provider, record: { ...cached.record, stale: true } };

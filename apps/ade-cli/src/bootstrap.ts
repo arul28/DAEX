@@ -234,12 +234,8 @@ import { accountProjectIdForCopy, localLinkOwnership } from "./services/projects
 import { createLinearInboxAttentionService } from "../../desktop/src/main/services/cto/linearInboxAttentionService";
 import { linearIssuePatchFromEvent } from "../../desktop/src/main/services/cto/linearLaneSync";
 import { createLinearProofPoster } from "../../desktop/src/main/services/cto/linearProofPoster";
-import { createCursorCloudIngressService } from "../../desktop/src/main/services/automations/cursorCloudIngressService";
-import { createCursorCloudFleetService } from "../../desktop/src/main/services/chat/cursorCloudFleetService";
 import { createCloudAgentsServiceFromHost, type CloudAgentsService } from "../../desktop/src/main/services/chat/cloudAgentsService";
 import { resolveDevinCloudBinary } from "../../desktop/src/main/services/chat/devinCloudBinary";
-import { buildCursorCloudAutomationDispatches } from "../../desktop/src/main/services/automations/cursorCloudAutomationDispatch";
-import { openCursorCloudCredentialStore } from "../../desktop/src/main/services/chat/cursorCloudCreateOptions";
 import { createAutomationSecretService } from "../../desktop/src/main/services/automations/automationSecretService";
 import { createProjectSecretService } from "../../desktop/src/main/services/secrets/projectSecretService";
 import type { createGithubService } from "../../desktop/src/main/services/github/githubService";
@@ -312,7 +308,6 @@ import {
   captureFallbackChainAnalytics,
   captureLeadModeAnalytics,
   captureModelFallbackAnalytics,
-  captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
   captureCopilotSessionRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
@@ -758,7 +753,6 @@ export type AdeRuntime = {
   jevService?: JevService | null;
   agentChatService?: ReturnType<typeof createAgentChatService> | null;
   chatLaunchService?: ChatLaunchService | null;
-  cursorCloudFleetService?: ReturnType<typeof createCursorCloudFleetService> | null;
   cloudAgentsService?: CloudAgentsService | null;
   prService?: ReturnType<typeof createPrService>;
   fileService?: ReturnType<typeof createFileService> | null;
@@ -839,7 +833,6 @@ export type AdeRuntime = {
   sendCustomNotification?: PushPublisherService["sendCustomNotification"] | null;
   automationIngressService?: ReturnType<typeof createAutomationIngressService> | null;
   linearIngressService?: ReturnType<typeof createLinearIngressService> | null;
-  cursorCloudIngressService?: ReturnType<typeof createCursorCloudIngressService> | null;
   usageTrackingService?: UsageTrackingHost | null;
   productAnalyticsService?: ProductAnalyticsService | null;
   usageProductAnalyticsExporter?: UsageProductAnalyticsExporter | null;
@@ -4769,12 +4762,6 @@ export async function createAdeRuntime(args: {
           outcome,
           provider,
         }),
-        onTurnResumed: ({ provider, outcome }) => captureTurnResumedAnalytics({
-          analytics: productAnalyticsService,
-          surface: "api",
-          outcome,
-          provider,
-        }),
         onModelFallback: ({ provider, outcome }) => captureModelFallbackAnalytics({
           analytics: productAnalyticsService,
           surface: "api",
@@ -5694,91 +5681,11 @@ export async function createAdeRuntime(args: {
       });
       linearIngressService.start();
     }
-    const cursorCloudIngressService = createCursorCloudIngressService({
-      db,
-      projectId,
-      credentialStore: openCursorCloudCredentialStore(projectRoot),
-      // Only a project with an enabled cursor.* rule polls the relay.
-      wantsEvents: () => automationService?.hasEnabledCursorCloudRules() ?? false,
-      getAccountAccessToken,
-      cursorStore: createKvIngressCursorStore(db),
-      dispatch: async (record) => {
-        await agentChatService?.handleCursorCloudStatusChange(record).catch((error: unknown) => {
-          logger.warn("agent_chat.cursor_cloud_status_change_failed", {
-            eventId: record.eventId,
-            agentId: record.agentId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-        if (!automationService) return;
-        await Promise.all(buildCursorCloudAutomationDispatches(record).map((dispatch) =>
-          automationService.dispatchIngressTrigger(dispatch).catch((error) => {
-            logger.warn("automations.cursor_cloud_relay_dispatch_failed", {
-              eventId: record.eventId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }),
-        ));
-      },
-      logger,
-    });
-    automationService?.setCursorCloudIngressAvailable(() => {
-      // Unconfigured counts as available: enabling the first cursor.* rule is
-      // what starts the self-configuring poll, so gating on "ready" would make
-      // that first rule impossible to enable.
-      const status = cursorCloudIngressService.getStatus();
-      return status.state !== "error" || Boolean(status.webhookId);
-    });
-    teardown.push(() => cursorCloudIngressService.stop());
-    const cursorCloudFleetService = createCursorCloudFleetService({
-      projectRoot,
-      logger,
-      listCursorCloudAgents: (args) => aiIntegrationService.listCursorCloudAgents(args),
-      listCursorCloudRuns: async (args) => {
-        const result = await aiIntegrationService.listCursorCloudRuns(args);
-        return { items: result.items as Array<Record<string, unknown>> };
-      },
-      laneService: {
-        list: (args) => laneService.list(args),
-        importBranch: (args) => laneService.importBranch(args),
-      },
-      listCursorCloudSessionLinks: async () => {
-        if (!agentChatService) throw new Error("Agent chat service not available.");
-        const sessions = await agentChatService.listSessions(undefined, { includeArchived: true });
-        return sessions
-          .filter((session) => Boolean(session.cursorCloudAgentId))
-          .sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt))
-          .map((session) => ({
-            sessionId: session.sessionId,
-            agentId: session.cursorCloudAgentId ?? "",
-            laneId: session.laneId,
-            title: session.title ?? null,
-          }))
-          .filter((link) => link.agentId.length > 0);
-      },
-      openCursorCloudChat: (args) => {
-        if (!agentChatService) throw new Error("Agent chat service not available.");
-        return agentChatService.openCursorCloudChat(args);
-      },
-      cancelCursorCloudRun: (args) => {
-        if (!agentChatService) throw new Error("Agent chat service not available.");
-        return agentChatService.cancelCursorCloudRun(args);
-      },
-      getCursorCloudAgent: (agentId) => aiIntegrationService.getCursorCloudAgent(agentId),
-      getIngressStatus: () => {
-        const status = cursorCloudIngressService.getStatus();
-        return { state: status.state, lastEventAt: status.lastEventAt };
-      },
-    });
     const cloudAgentsService = createCloudAgentsServiceFromHost({
       projectRoot,
       logger,
       laneService,
       getAgentChatService: () => agentChatService ?? null,
-      cursorFleet: cursorCloudFleetService,
-      archiveCursorAgent: (agentId) => aiIntegrationService.archiveCursorCloudAgent(agentId),
-      unarchiveCursorAgent: (agentId) => aiIntegrationService.unarchiveCursorCloudAgent(agentId),
-      cursorCreateRun: (args) => aiIntegrationService.createCursorCloudRun({ ...args, workOnCurrentBranch: true }),
       resolveDevinBinary: resolveDevinCloudBinary,
     });
     const configReloadService = createConfigReloadService({
@@ -6267,10 +6174,6 @@ export async function createAdeRuntime(args: {
       },
     );
     usageTrackingServiceRef = usageTrackingService;
-    // Start automation ingress (GitHub + Cursor) AFTER usageTrackingServiceRef
-    // is attached so the weekly-quota brake sees the cached snapshot from the
-    // very first delivery.
-    cursorCloudIngressService.start();
     void automationIngressService.start().catch((error) => {
       logger.warn("automations.ingress_start_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -6477,7 +6380,6 @@ export async function createAdeRuntime(args: {
         computerUseArtifactBrokerService,
         agentChatService,
         chatLaunchService,
-        cursorCloudFleetService,
         // Read when a phone asks: the runtime is built a little later.
         cloudActions: () => (runtimeForCtoActions ? (getAdeActionDomainServices(runtimeForCtoActions).cloud as Record<string, unknown> | null | undefined) ?? null : null),
         // The ADE Cloud iPhone's pane on the phone and in ADE Web: the same
@@ -6746,7 +6648,6 @@ export async function createAdeRuntime(args: {
       jevService,
       agentChatService,
       chatLaunchService,
-      cursorCloudFleetService,
       cloudAgentsService,
       ctoStateService,
       ctoMemoryService,
@@ -6771,7 +6672,6 @@ export async function createAdeRuntime(args: {
       automationService,
       automationIngressService,
       linearIngressService,
-      cursorCloudIngressService,
       automationPlannerService,
       computerUseArtifactBrokerService,
       iosSimulatorService,

@@ -72,7 +72,7 @@ extension HubInlineComposer {
       errorMessage = cloudRoute.issue ?? "Switch to CLI or pick another model to use Chat on \(Brand.cloudName)."
       return false
     }
-    let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
+    let availabilityMode: WorkLaunchAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard draftPayer?.isApi == true || workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
         ? "This model is available for chat only. Choose a CLI-capable model."
@@ -172,7 +172,6 @@ extension HubInlineComposer {
       originClientId: syncService.pairingDeviceId,
       isAutoCreateLane: isAutoCreateLane,
       isChatSession: sessionMode == .chat,
-      cursorCloudMode: false,
       // Issue links need a call after the create; the machine's start has none.
       hostCanStartLaunch: cloudLane == nil && syncService.canStartChatLaunch && issues.isEmpty,
       instanceId: request.accountId,

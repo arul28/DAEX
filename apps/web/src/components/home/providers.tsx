@@ -1,10 +1,9 @@
 import claudeColor from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import codexColor from "@lobehub/icons-static-svg/icons/codex-color.svg";
-import cursorMono from "@lobehub/icons-static-svg/icons/cursor.svg";
+import grokBuildMono from "@lobehub/icons-static-svg/icons/cursor.svg";
 import opencodeMono from "@lobehub/icons-static-svg/icons/opencode.svg";
 import metaColor from "@lobehub/icons-static-svg/icons/meta-color.svg";
 import copilotMono from "@lobehub/icons-static-svg/icons/githubcopilot.svg";
-import grokMono from "@lobehub/icons-static-svg/icons/grok.svg";
 import kimiColor from "@lobehub/icons-static-svg/icons/kimi-color.svg";
 import qwenColor from "@lobehub/icons-static-svg/icons/qwen-color.svg";
 import antigravityColor from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
@@ -69,12 +68,11 @@ export type Provider = {
 export const AGENTS: Provider[] = [
   { id: "claude", name: "Claude Code", src: claudeColor, kind: "agent" },
   { id: "codex", name: "Codex", src: codexColor, kind: "agent" },
-  { id: "cursor", name: "Cursor", src: cursorMono, mono: true, kind: "agent" },
   { id: "opencode", name: "OpenCode", src: opencodeMono, mono: true, kind: "agent" },
   { id: "copilot", name: "GitHub Copilot", src: copilotMono, mono: true, kind: "agent" },
   { id: "droid", name: "Factory Droid", src: droidMark, kind: "agent" },
   { id: "muse", name: "Muse Code", src: metaColor, kind: "agent" },
-  { id: "grok", name: "Grok", src: grokMono, mono: true, kind: "agent" },
+  { id: "grok", name: "Grok Build", src: grokBuildMono, mono: true, kind: "agent" },
   { id: "pi", name: "Pi", src: piMono, mono: true, kind: "agent" },
   { id: "devin", name: "Devin", src: devinMark, kind: "agent" },
   { id: "kimi", name: "Kimi", src: kimiColor, kind: "agent" },

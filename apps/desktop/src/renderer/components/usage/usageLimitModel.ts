@@ -551,7 +551,7 @@ export function buildAccountRows(
 const CLAUDE_AND_CODEX = ["claude", "codex"] as const;
 // Antigravity joins once it has a reading; its reading is read only while a
 // usage surface is on screen, so its chip shows the last one.
-const EXTRA_QUOTA_PROVIDERS = ["cursor", "copilot", "grok", "opencode", "antigravity"] as const;
+const EXTRA_QUOTA_PROVIDERS = [ "copilot", "grok", "opencode", "antigravity"] as const;
 
 export type LiveQuotaVisibility = {
   connections: AiProviderConnections | null | undefined;

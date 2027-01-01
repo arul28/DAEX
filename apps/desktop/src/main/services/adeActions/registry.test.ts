@@ -844,29 +844,10 @@ describe("runtime lane snapshot actions", () => {
 
 describe("runtime AI actions", () => {
 
-  it("exposes Cursor Cloud stream subscription tokens through the runtime AI service", () => {
-    const runtime = {
-      aiIntegrationService: {
-        getDailyUsageBatch: vi.fn(() => new Map()),
-        getFeatureFlag: vi.fn(),
-        getDailyBudgetLimit: vi.fn(),
-      },
-    } as unknown as Parameters<typeof getAdeActionDomainServices>[0];
-    const aiService = getAdeActionDomainServices(runtime).ai as {
-      cursorCloudStreamRun(args?: { agentId?: string; runId?: string }): {
-        subscriptionId: string;
-      };
-    };
-
-    expect(
-      aiService.cursorCloudStreamRun({ agentId: "agent-1", runId: "run-1" }),
-    ).toEqual({ subscriptionId: "cursor-cloud-stream-agent-1-run-1" });
-  });
-
   it("delegates AI key mutations to the runtime service", () => {
     const storeApiKey = vi.fn();
     const deleteApiKey = vi.fn();
-    const listApiKeys = vi.fn(() => ["cursor"]);
+    const listApiKeys = vi.fn(() => []);
     const runtime = {
       aiIntegrationService: {
         verifyApiKeyConnection: vi.fn(),
@@ -881,12 +862,12 @@ describe("runtime AI actions", () => {
       listApiKeys(): string[];
     };
 
-    aiService.storeApiKey({ provider: " Cursor ", key: " key " });
-    aiService.deleteApiKey({ provider: " Cursor " });
+    aiService.storeApiKey({ provider: " OpenAI ", key: " key " });
+    aiService.deleteApiKey({ provider: " OpenAI " });
 
-    expect(aiService.listApiKeys()).toEqual(["cursor"]);
-    expect(storeApiKey).toHaveBeenCalledWith("Cursor", "key");
-    expect(deleteApiKey).toHaveBeenCalledWith("Cursor");
+    expect(aiService.listApiKeys()).toEqual([]);
+    expect(storeApiKey).toHaveBeenCalledWith("OpenAI", "key");
+    expect(deleteApiKey).toHaveBeenCalledWith("OpenAI");
   });
 });
 

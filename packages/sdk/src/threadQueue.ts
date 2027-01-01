@@ -27,7 +27,7 @@ export function pendingQueue(events: readonly AgentChatEventEnvelope[]): ThreadQ
       } else {
         queued.delete(event.steerId);
         // The same rule as DAEX's own queue (`isSettledSteerDeliveryState`):
-        // `accepted` is not final, because a Cursor or OpenCode turn can
+        // `accepted` is not final, because an OpenCode turn can
         // refuse an inline steer and the same steerId comes back `queued`.
         if (event.deliveryState !== "accepted") settled.add(event.steerId);
       }

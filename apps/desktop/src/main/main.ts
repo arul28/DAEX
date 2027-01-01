@@ -237,7 +237,7 @@ import {
 } from "./services/analytics/agentTurnProductAnalytics";
 import { createFirstAgentRunReporter } from "./services/account/firstAgentRunReport";
 import { reportCtoMessageReaction, reportScoutAsk } from "./services/analytics/ctoHomeProductAnalytics";
-import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureLeadModeAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureModelFallbackAnalytics, captureSessionImportAnalytics, captureTurnResumedAnalytics, captureTurnRecoveryAnalytics, captureCopilotSessionRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
+import { captureChatAccountSwitchedAnalytics, captureFallbackChainAnalytics, captureLeadModeAnalytics, captureFeatureUsedAnalytics, capturePendingInputDismissedAnalytics, captureModelFallbackAnalytics, captureSessionImportAnalytics, captureTurnRecoveryAnalytics, captureCopilotSessionRecoveryAnalytics } from "./services/analytics/featureProductAnalytics";
 import { initPerfRunFromEnv } from "./services/perf/perfLog";
 import { startMetricsSampler } from "./services/perf/metricsSampler";
 import { registerPerfIpcHandlers } from "./services/perf/perfIpc";
@@ -327,7 +327,6 @@ import {
   type ShellConfigEnv,
 } from "./services/ai/cliExecutableResolver";
 import { applyOsSpellCheckerLanguages } from "./services/window/spellCheckerLanguages";
-// `./services/chat/cursorSdkPool` and `./services/chat/cursorSdkWorkerOrphans` are loaded lazily on shutdown / deferred startup.
 import { createDesktopGithubService } from "./services/github/desktopGithubService";
 import { createProjectScaffoldService } from "./services/projects/projectScaffoldService";
 import { createProjectTabDragService } from "./services/projects/projectTabDragService";
@@ -6328,12 +6327,8 @@ app.whenReady().then(async () => {
         createKvIngressCursorStore,
         createLinearAccessTokenGetter,
         createLinearIngressService,
-        createCursorCloudIngressService,
-        createCursorCloudFleetService,
         createCloudAgentsServiceFromHost,
         resolveDevinCloudBinary,
-        buildCursorCloudAutomationDispatches,
-        openCursorCloudCredentialStore,
         createGithubPollingService,
         createWebhookRemoteSource,
         createCtoStateService,
@@ -7667,12 +7662,6 @@ app.whenReady().then(async () => {
         outcome,
         provider,
       }),
-      onTurnResumed: ({ provider, outcome }) => captureTurnResumedAnalytics({
-        analytics: productAnalyticsService,
-        surface: "api",
-        outcome,
-        provider,
-      }),
       onModelFallback: ({ provider, outcome }) => captureModelFallbackAnalytics({
         analytics: productAnalyticsService,
         surface: "api",
@@ -7948,96 +7937,12 @@ app.whenReady().then(async () => {
       });
     }
 
-    const cursorCloudIngressService = createCursorCloudIngressService({
-      db,
-      projectId,
-      credentialStore: openCursorCloudCredentialStore(projectRoot),
-      // Only a project with an enabled cursor.* rule polls the relay.
-      wantsEvents: () => automationService?.hasEnabledCursorCloudRules() ?? false,
-      getAccountAccessToken,
-      cursorStore: createKvIngressCursorStore(db),
-      dispatch: async (record) => {
-        await agentChatService.handleCursorCloudStatusChange(record).catch((error) => {
-          logger.warn("agent_chat.cursor_cloud_status_change_failed", {
-            eventId: record.eventId,
-            agentId: record.agentId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-        emitProjectEvent(projectRoot, IPC.aiCursorCloudFleetEvent, {
-          agentId: record.agentId,
-          status: record.status,
-          summary: record.summary,
-          branchName: record.branchName,
-          prUrl: record.prUrl,
-          eventId: record.eventId,
-          createdAt: record.createdAt,
-        });
-        cursorCloudFleetService?.invalidateCache();
-        if (!automationService) return;
-        await Promise.all(buildCursorCloudAutomationDispatches(record).map((dispatch) =>
-          automationService.dispatchIngressTrigger(dispatch).catch((error) => {
-            logger.warn("automations.cursor_cloud_relay_dispatch_failed", {
-              eventId: record.eventId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }),
-        ));
-      },
-      logger,
-    });
-
-    const cursorCloudFleetService = createCursorCloudFleetService({
-      projectRoot,
-      logger,
-      listCursorCloudAgents: (args) => aiIntegrationService.listCursorCloudAgents(args),
-      listCursorCloudRuns: async (args) => {
-        const result = await aiIntegrationService.listCursorCloudRuns(args);
-        return { items: result.items as Array<Record<string, unknown>> };
-      },
-      laneService: {
-        list: (args) => laneService.list(args),
-        importBranch: (args) => laneService.importBranch(args),
-      },
-      listCursorCloudSessionLinks: async () => {
-        const sessions = await agentChatService.listSessions(undefined, { includeArchived: true });
-        return sessions
-          .filter((session) => Boolean(session.cursorCloudAgentId))
-          .sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt))
-          .map((session) => ({
-            sessionId: session.sessionId,
-            agentId: session.cursorCloudAgentId ?? "",
-            laneId: session.laneId,
-            title: session.title ?? null,
-          }))
-          .filter((link) => link.agentId.length > 0);
-      },
-      openCursorCloudChat: (args) => agentChatService.openCursorCloudChat(args),
-      cancelCursorCloudRun: (args) => agentChatService.cancelCursorCloudRun(args),
-      getCursorCloudAgent: (agentId) => aiIntegrationService.getCursorCloudAgent(agentId),
-      getIngressStatus: () => {
-        const status = cursorCloudIngressService.getStatus();
-        return { state: status.state, lastEventAt: status.lastEventAt };
-      },
-    });
-
     const cloudAgentsService = createCloudAgentsServiceFromHost({
       projectRoot,
       logger,
       laneService,
       getAgentChatService: () => agentChatService,
-      cursorFleet: cursorCloudFleetService,
-      archiveCursorAgent: (agentId) => aiIntegrationService.archiveCursorCloudAgent(agentId),
-      unarchiveCursorAgent: (agentId) => aiIntegrationService.unarchiveCursorCloudAgent(agentId),
-      cursorCreateRun: (args) => aiIntegrationService.createCursorCloudRun({ ...args, workOnCurrentBranch: true }),
       resolveDevinBinary: resolveDevinCloudBinary,
-    });
-    automationService?.setCursorCloudIngressAvailable(() => {
-      // Unconfigured counts as available: enabling the first cursor.* rule is
-      // what starts the self-configuring poll, so gating on "ready" would make
-      // that first rule impossible to enable.
-      const status = cursorCloudIngressService.getStatus();
-      return status.state !== "error" || Boolean(status.webhookId);
     });
 
     const deferredProjectStartCancels = new Set<() => void>();
@@ -8689,7 +8594,6 @@ app.whenReady().then(async () => {
       appleStreamRelay,
       getAppleRemoteBitrateKbpsCap: () => DEFAULT_APPLE_REMOTE_BITRATE_KBPS,
       agentChatService,
-      cursorCloudFleetService,
       cloudAgentsService,
       ctoStateService,
       linearCredentialService,
@@ -8898,20 +8802,6 @@ app.whenReady().then(async () => {
         () => linearIngressService.start(),
         (error) => {
           logger.warn("automations.linear_ingress_start_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        },
-        0,
-        "ADE_ENABLE_AUTOMATION_INGRESS",
-      );
-    }
-
-    if (cursorCloudIngressService) {
-      scheduleBackgroundProjectTask(
-        "automations.cursor_cloud_ingress_start",
-        () => cursorCloudIngressService.start(),
-        (error) => {
-          logger.warn("automations.cursor_cloud_ingress_start_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
         },
@@ -9179,8 +9069,6 @@ app.whenReady().then(async () => {
       syncService,
       automationIngressService,
       linearIngressService,
-      cursorCloudIngressService,
-      cursorCloudFleetService,
       cloudAgentsService,
       usageTrackingService,
       storageInsightsService,
@@ -9479,7 +9367,6 @@ app.whenReady().then(async () => {
       automationPlannerService,
       automationIngressService,
       linearIngressService,
-      cursorCloudIngressService,
       githubPollingService,
       usageTrackingService,
       storageInsightsService,
@@ -9747,7 +9634,6 @@ app.whenReady().then(async () => {
       automationPlannerService: null,
       automationIngressService: null,
       linearIngressService: null,
-      cursorCloudIngressService: null,
       githubPollingService: null,
       usageTrackingService,
       budgetCapService: null,
@@ -10283,11 +10169,6 @@ app.whenReady().then(async () => {
     }
     try {
       ctx.linearIngressService?.stop();
-    } catch {
-      // ignore
-    }
-    try {
-      ctx.cursorCloudIngressService?.stop();
     } catch {
       // ignore
     }
@@ -11731,13 +11612,6 @@ app.whenReady().then(async () => {
     // The IPC dispose goes out now; the workers also exit on their own once
     // this process is gone.
     if (shouldUseInProcessProjectRuntime()) {
-      void import("./services/chat/cursorSdkPool")
-        .then(({ disposeAllCursorSdkConnections }) => disposeAllCursorSdkConnections())
-        .catch((error: unknown) => {
-          localRuntimeLogger.warn("agent_chat.cursor_sdk_dispose_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
       void import("./services/chat/copilotSdkPool")
         .then(({ disposeAllCopilotSdkConnections }) => disposeAllCopilotSdkConnections())
         .catch(() => {});
@@ -12683,8 +12557,8 @@ app.whenReady().then(async () => {
   });
 
   // Orphan sweeps: each one lists processes (`ps`). They touch only processes
-  // whose owner is gone, and a Cursor or OpenCode start in between protects
-  // its own (the Cursor sweep is shared, OpenCode skips active ports).
+  // whose owner is gone, and an SDK worker or OpenCode start in between protects
+  // its own (the SDK worker sweep checks live owner pids, OpenCode skips active ports).
   afterFirstLoadStarts.push({
     name: "orphan_sweeps",
     run: () => {
@@ -12700,12 +12574,12 @@ app.whenReady().then(async () => {
           error: error instanceof Error ? error.message : String(error),
         });
       }
-      // Cursor SDK workers a dead brain or a crashed main left behind. Only
-      // workers whose owner is dead are touched.
-      void import("./services/chat/cursorSdkWorkerOrphans")
-        .then(({ recoverCursorSdkWorkerOrphans }) => recoverCursorSdkWorkerOrphans({ logger: getActiveContext().logger }))
+      // Forked SDK workers (Copilot, Droid, Pi) a dead brain or crashed main left
+      // behind. Only workers whose owner is dead are touched.
+      void import("./services/chat/sdkWorkerOrphans")
+        .then(({ recoverSdkWorkerOrphans }) => recoverSdkWorkerOrphans({ logger: getActiveContext().logger }))
         .catch((error: unknown) => {
-          getActiveContext().logger.warn("agent_chat.cursor_sdk_worker_orphan_sweep_failed", {
+          getActiveContext().logger.warn("agent_chat.sdk_worker_orphan_sweep_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
         });

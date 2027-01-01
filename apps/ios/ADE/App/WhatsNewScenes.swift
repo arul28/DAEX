@@ -534,7 +534,6 @@ private struct WhatsNewApps: View {
     (.provider("grok"), "Grok Bot"),
     (.provider("muse"), "Muse"),
     (.provider("openai"), "ChatGPT dots"),
-    (.provider("cursor"), "Cursor"),
     (.provider("codex"), "Codex"),
     (nil, "Any MCP app"),
   ]

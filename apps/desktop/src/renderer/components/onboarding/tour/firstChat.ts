@@ -2,7 +2,6 @@ import type { AiSettingsStatus, LaneStatus } from "../../../../shared/types";
 import {
   BACKGROUND_UTILITY_CLAUDE_MODEL_ID,
   BACKGROUND_UTILITY_CODEX_MODEL_ID,
-  BACKGROUND_UTILITY_CURSOR_MODEL_ID,
 } from "../../../../shared/backgroundUtilityModel";
 import { getModelById } from "../../../../shared/modelRegistry";
 import { findModelUpgrade } from "../../../../shared/modelSuccessors";
@@ -33,7 +32,6 @@ export function firstChatPrompt(status: Pick<LaneStatus, "lastCommitAt" | "chang
 const UTILITY_MODEL_IDS = [
   BACKGROUND_UTILITY_CLAUDE_MODEL_ID,
   BACKGROUND_UTILITY_CODEX_MODEL_ID,
-  BACKGROUND_UTILITY_CURSOR_MODEL_ID,
 ] as const;
 
 export type FirstChatModel = { id: string; label: string };

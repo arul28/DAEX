@@ -847,7 +847,7 @@ Report:
 
 ## Pass 8: DAEX MCP parity
 
-DAEX MCP lets outside agents (claude.ai, Claude desktop, ChatGPT, Grok, Cursor,
+DAEX MCP lets outside agents (claude.ai, Claude desktop, ChatGPT, Grok,
 VS Code, scripts) use DAEX on every computer of the account
 (`docs/features/ade-mcp/README.md`). Its main tool, `daex`, runs the real CLI, so
 a feature with CLI commands (Pass 6) is usually reachable already. This pass

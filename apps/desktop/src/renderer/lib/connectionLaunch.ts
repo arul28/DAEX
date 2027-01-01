@@ -28,6 +28,32 @@ import { connectionHarnessLabel } from "../components/shared/ModelPicker/pickerC
  */
 export type LaunchConnection = ConnectionSelection & { harness: ConnectionHarness };
 
+/** Native key harnesses, including Grok Build (which stays outside multi-account ConnectionPreferences). */
+export type NativeKeyHarness = "claude" | "codex" | "antigravity" | "grok";
+
+/** Explicit Grok Build payer binding: xAI API key (`key:xai:default` + pinned `keyVersion`) or Grok Build sign-in (`account:grok`). */
+export type GrokNativeKeyConnection = {
+  harness: "grok";
+  source: "xai";
+  id: "key:xai:default";
+  keyVersion?: string;
+};
+
+export type GrokNativeAccountConnection = {
+  harness: "grok";
+  source: "grok";
+  id: "account:grok";
+  keyVersion?: undefined;
+};
+
+export type GrokNativeConnection = GrokNativeKeyConnection | GrokNativeAccountConnection;
+
+export type SessionConnectionInfo = LaunchConnection | GrokNativeConnection;
+
+export function grokAccountConnection(): GrokNativeAccountConnection {
+  return { harness: "grok", source: "grok", id: "account:grok" };
+}
+
 export type ConnectionRef =
   | { kind: "account"; instanceId: string }
   | { kind: "key"; provider: string; credentialId: string }
@@ -125,11 +151,17 @@ export function parseDraftConnection(input: unknown): DraftConnection | null {
  */
 export type DraftPayer = {
   /** A saved preset or a stored key, as the launch names them. */
-  brain: { presetId?: string; credentialId?: string };
+  brain: { presetId?: string; credentialId?: string; connectionKeyVersion?: string };
   /** The key a person chose for DAEX Cloud, at the version they saw. */
   cloudKey?: { provider: string; version: string } | null;
   /** The Google sign-in of a Cloud draft. */
   google?: boolean;
+  /** Explicit Grok Build sign-in choice (disables automatic xAI API key fallback). */
+  grokAccount?: boolean;
+  /** Automatic Cloud xAI key pinned at preview time (passes `cloudKeyVersion` without granting one-time `credentialId` consent). */
+  automaticCloudKey?: { provider: "grok"; version: string };
+  /** Machine key where an explicit Grok draft billing choice was made; prevents leaking across local/remote/Cloud switches. */
+  grokMachineKey?: string | null;
   chosen?: DraftConnection | null;
 };
 
@@ -158,7 +190,9 @@ export function payerCreateFields(payer: DraftPayer, provider: string): {
     return { connectionKeyVersion: connection.keyVersion };
   }
   if (brain.presetId || brain.credentialId) return { ...brain };
-  const explicit = (provider === "antigravity" && google === true) || connection?.id.startsWith("account:");
+  const explicit = (provider === "antigravity" && google === true)
+    || (provider === "grok" && payer.grokAccount === true)
+    || connection?.id.startsWith("account:");
   const instanceId = connectionInstanceId(connection);
   return {
     ...(instanceId ? { instanceId } : {}),
@@ -174,7 +208,7 @@ type SessionPayer = Pick<AgentChatSession, "provider" | "modelId" | "presetId" |
 export function chatConnection(
   session: SessionPayer,
   rows: readonly ApiConnection[],
-): LaunchConnection | null {
+): SessionConnectionInfo | null {
   const api = (harness: ConnectionHarness, connectionId: string, keyVersion?: string): LaunchConnection => {
     const row = rows.find((entry) => entry.id === connectionId);
     return {
@@ -189,6 +223,17 @@ export function chatConnection(
   }
   if (session.presetId?.trim()) return null;
   const { provider } = session;
+  if (provider === "grok") {
+    const credentialId = session.credentialId?.trim();
+    if (!credentialId) return grokAccountConnection();
+    if (credentialId !== DEFAULT_API_CREDENTIAL_ID) return null;
+    return {
+      harness: "grok",
+      source: "xai",
+      id: `key:xai:${DEFAULT_API_CREDENTIAL_ID}`,
+      ...(session.connectionKeyVersion ? { keyVersion: session.connectionKeyVersion } : {}),
+    };
+  }
   if (!isConnectionHarness(provider)) return null;
   if (provider === "opencode") {
     const model = openCodeConnectionModel(session.modelId);
@@ -258,7 +303,7 @@ function connectionAppliedMatches(
       && !(choice.id.startsWith("key:") && (!choice.keyVersion || applied.instanceId))
       && !(choice.id === "account:google" && applied.antigravityGoogle !== true)
       && !(choice.id !== "account:google" && applied.antigravityGoogle)
-      && !((choice.id === "account:google" || choice.id === "account:github") && applied.instanceId)
+      && !((choice.id === "account:google" || choice.id === "account:github" || choice.id === "account:grok") && applied.instanceId)
       && !(choice.id.startsWith("account:") && (applied.credentialId || applied.connectionKeyVersion)));
   }
   if (isConnectionRoute(update.presetId)) {
@@ -297,7 +342,7 @@ export function sessionMatchesConnectionPick(
   pick: {
     modelId: string;
     presetId?: string | null;
-    connection?: LaunchConnection;
+    connection?: SessionConnectionInfo;
     cloudApiKey?: "claude" | "codex";
     cloudKeyVersion?: string;
   },
@@ -448,7 +493,12 @@ export function connectionProblem(args: {
 }
 
 /** One sentence on who pays after a switch, for the notice on an open chat. */
-export function connectionBillingLine(connection: LaunchConnection, picker: ModelPickerConnections | null, hideNames: boolean): string {
+export function connectionBillingLine(connection: SessionConnectionInfo, picker: ModelPickerConnections | null, hideNames: boolean): string {
+  if (connection.harness === "grok") {
+    return connection.id === "account:grok"
+      ? "Your next message uses your Grok Build sign-in."
+      : "Your next message uses your xAI API key. xAI bills it separately from your Grok Build plan.";
+  }
   const found = picker ? findPickerConnection(picker, connection) : null;
   const account = connection.id.startsWith("account:");
   const name = found && !(hideNames && account) ? found.label : account ? "the account you chose" : "the key you chose";
@@ -458,7 +508,13 @@ export function connectionBillingLine(connection: LaunchConnection, picker: Mode
     : `Your next message uses ${name}. The key’s provider bills it, separately from your plan.`;
 }
 
-export function nativeKeyConnection(harness: "claude" | "codex" | "antigravity", keyVersion?: string): LaunchConnection {
+export function nativeKeyConnection(harness: "claude" | "codex" | "antigravity", keyVersion?: string): LaunchConnection;
+export function nativeKeyConnection(harness: "grok", keyVersion?: string): GrokNativeKeyConnection;
+export function nativeKeyConnection(harness: NativeKeyHarness, keyVersion?: string): SessionConnectionInfo;
+export function nativeKeyConnection(harness: NativeKeyHarness, keyVersion?: string): SessionConnectionInfo {
   const source = nativeKeyProvider(harness)!;
+  if (harness === "grok") {
+    return { harness: "grok", source: "xai", id: `key:xai:${DEFAULT_API_CREDENTIAL_ID}`, ...(keyVersion ? { keyVersion } : {}) };
+  }
   return { harness, source, id: `key:${source}:${DEFAULT_API_CREDENTIAL_ID}`, ...(keyVersion ? { keyVersion } : {}) };
 }

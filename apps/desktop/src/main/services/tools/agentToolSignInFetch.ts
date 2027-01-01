@@ -83,8 +83,7 @@ const SCAN_INTERVAL_MS = 30_000;
 
 /**
  * Keys saved in DAEX's store that a provider's own agent reads, by the store's
- * provider name. Every other key runs on OpenCode (`storeApiKey`), and a
- * Cursor key runs on the Cursor SDK that ships with DAEX.
+ * provider name. Other keys use OpenCode (`storeApiKey`).
  */
 const SAVED_KEY_AGENT_PROVIDERS: Readonly<Record<string, string>> = {
   [MUSE_CREDENTIAL_PROVIDER]: "muse",
@@ -164,7 +163,6 @@ function defaultNeedsFetch(tool: string, retryFailed: boolean): boolean {
 /** The provider whose model list a pinned tool's landing can change, where its name is not the provider's. */
 const TOOL_MODELS_PROVIDER: Readonly<Record<string, string>> = {
   "claude-code": "claude",
-  "cursor-cli": "cursor",
   "copilot-cli": "copilot",
   node: "pi",
 };
@@ -368,7 +366,7 @@ export function requestAgentToolForStatusRead(args: PinnedToolStatusArgs): void 
   if (args.open !== true && args.picked !== true) return;
   // Only Cursor's CLI is a download, so its page always means the CLI. A
   // picked Cursor model means it only for a terminal.
-  const cli = args.cli === true || (args.picked !== true && args.provider === "cursor");
+  const cli = args.cli === true;
   requestAgentToolForModels(args.provider, { kind: cli ? "cli" : "chat", picked: args.picked === true });
 }
 
@@ -378,10 +376,10 @@ export function requestAgentToolForStatusRead(args: PinnedToolStatusArgs): void 
  */
 export function requestAgentToolForCatalogRead(args: unknown): void {
   if (!args || typeof args !== "object") return;
-  const { mode, refreshProvider, cursorSource } = args as { mode?: unknown; refreshProvider?: unknown; cursorSource?: unknown };
+  const { mode, refreshProvider, } = args as { mode?: unknown; refreshProvider?: unknown; };
   if (mode === "cached" || typeof refreshProvider !== "string") return;
   if (!(MODEL_CATALOG_REFRESH_PROVIDERS as readonly string[]).includes(refreshProvider)) return;
-  requestAgentToolForModels(refreshProvider, { kind: refreshProvider === "cursor" && cursorSource === "cli" ? "cli" : "chat" });
+  requestAgentToolForModels(refreshProvider, { kind: ("chat") });
 }
 
 /** Ask this process for a sign-in check (see the module doc). Cheap; never blocks. */

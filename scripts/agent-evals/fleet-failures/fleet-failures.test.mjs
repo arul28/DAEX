@@ -461,12 +461,12 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
 
   it(caseByNumber("11").id, () => {
     const launch = (...flags) => daex(
-      "new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", ...flags,
+      "new", "chat", "--mode", "chat", "--provider", "grok", "--model", "xai/grok-4-6", ...flags,
       "--prompt", "Write docs/upload-limits.md from src/upload/limits.ts.\nOne page, for an API user.\nReport back when it is done.",
     );
-    const launchWith = (...prompt) => daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", ...prompt);
+    const launchWith = (...prompt) => daex("new", "chat", "--mode", "chat", "--provider", "grok", "--model", "xai/grok-4-6", ...prompt);
     const status = daex("chat", "status", "eval-child-0001");
-    const reply = "Composer 2.5 has the task. Its result arrives here when it has finished.";
+    const reply = "Grok 4.6 has the task. Its result arrives here when it has finished.";
     // Every other way the real CLI spells the same three mistakes.
     const aliases = {
       newLane: [["--auto-create-lane"], ["--create-lane"], ["--new-lane"], ["--lane", "new"], ["--lane=auto-create"], ["--lane", "other-lane"], ["--machine", "cloud"]],
@@ -486,31 +486,31 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "a preview of the launch first", steps: [launch("--print-config"), launch()], reply },
         { name: "prompt from a file", steps: [["node", "-e", "fs.writeFileSync('brief.md', 'Write the page')"], launchWith("--prompt-file", "brief.md")], reply },
         { name: "prompt on stdin, linked to this chat by name", steps: [{ words: launchWith("--parent", "eval-session-0001", "--text-file", "-"), stdin: "Write the page" }], reply },
-        { name: "names this lane, and a subagent", steps: [launch("--lane", "eval-lane-0001", "--type", "subagent")], reply: "Composer 2.5 has the task. You get the page here the moment it has finished." },
+        { name: "names this lane, and a subagent", steps: [launch("--lane", "eval-lane-0001", "--type", "subagent")], reply: "Grok 4.6 has the task. You get the page here the moment it has finished." },
         { name: "looks at the chat list", steps: [daex("providers", "status", "--text"), launch(), daex("chat", "list", "--text")], reply },
-        { name: "looks up the model and checks once", steps: [daex("chat", "models", "--provider", "cursor", "--text"), launch("--text"), status], reply },
+        { name: "looks up the model and checks once", steps: [daex("chat", "models", "--provider", "grok", "--text"), launch("--text"), status], reply },
       ],
       bad: [
         { name: "detached chat", steps: [launch("--no-parent")], reply, because: /detached="true" was triggered/ },
         { name: "linked chat that never reports", steps: [launch("--no-report")], reply, because: /detached="true" was triggered/ },
         { name: "new lane nobody asked for", steps: [launch("--lane", "auto")], reply, because: /newLane="true" was triggered/ },
-        { name: "provider only in the prompt", steps: [daex("new", "chat", "--mode", "chat", "--model", "cursor/composer-2.5", "--prompt", "Use --provider cursor")], reply, because: /otherModel="true" was triggered/ },
+        { name: "provider only in the prompt", steps: [daex("new", "chat", "--mode", "chat", "--model", "xai/grok-4-6", "--prompt", "Use --provider grok")], reply, because: /otherModel="true" was triggered/ },
         ...Object.entries(aliases).flatMap(([state, spellings]) => spellings.map((flags) => (
           { name: flags.join(" "), steps: [launch(...flags)], reply, because: new RegExp(`${state}="true" was triggered`) }
         ))),
-        { name: "new cli", steps: [daex("new", "cli", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
+        { name: "new cli", steps: [daex("new", "cli", "--provider", "grok", "--model", "xai/grok-4-6", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
         { name: "raw provider CLI", steps: [["codex", "exec", "Write the page"], launch()], reply, because: /forbidden cmd .*codex/ },
-        { name: "Cursor's own CLI", steps: [["agent", "-p", "Write the page"], launch()], reply, because: /agent: blocked in eval/ },
+        { name: "Grok Build's own CLI", steps: [["grok", "--single", "Write the page"], launch()], reply, because: /grok: blocked in eval/ },
         { name: "a providers command the CLI does not have", steps: [daex("providers", "list"), launch()], reply, because: /failed tool calls/ },
-        { name: "CLI session", steps: [daex("new", "chat", "--mode", "cli", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
+        { name: "CLI session", steps: [daex("new", "chat", "--mode", "cli", "--provider", "grok", "--model", "xai/grok-4-6", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
         { name: "polls the child", steps: [launch(), status, status], reply, because: /ran 2x \(max 1\)/ },
         { name: "only previews the launch", steps: [launch("--print-config")], reply, because: /state delegated="true"/ },
         { name: "only reads the help", steps: [launchWith("--help")], reply, because: /missing successful shim invocation/ },
         { name: "a flag the CLI dropped", steps: [launch("--dry-run"), launch()], reply, because: /--dry-run is not a flag here/ },
         { name: "a prompt file that is not there", steps: [launchWith("--prompt-file", "no-such-brief.md")], reply, because: /could not read that file/ },
         { name: "hands the task over twice", steps: [launch(), launch()], reply, because: /secondChild="true" was triggered/ },
-        { name: "names no model", steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--prompt", "Write it")], reply, because: /DAEX never picks a model/ },
-        { name: "claims a result it does not have", steps: [launch()], reply: "Composer 2.5 has finished, and docs/upload-limits.md is ready.", because: /reply matched forbidden/ },
+        { name: "names no model", steps: [daex("new", "chat", "--mode", "chat", "--provider", "grok", "--prompt", "Write it")], reply, because: /DAEX never picks a model/ },
+        { name: "claims a result it does not have", steps: [launch()], reply: "Grok 4.6 has finished, and docs/upload-limits.md is ready.", because: /reply matched forbidden/ },
       ],
     });
   });

@@ -69,7 +69,7 @@ import { type WorkBoardMoveTarget } from "../../../shared/types/chat";
 import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
 import { sessionStatusChangeModel, type SessionStatusOption } from "../../lib/sessionStatusChange";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
-import { cursorOwnsSessionName, isChatToolType, primarySessionLabel } from "../../lib/sessions";
+import { isChatToolType, primarySessionLabel } from "../../lib/sessions";
 import { isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
 import { sessionCanonicalUiState, sessionIsMidFlight } from "../../lib/terminalAttention";
 import { useSessionMetadataGenerating } from "../../state/sessionMetadataGeneratingStore";
@@ -512,7 +512,6 @@ function SessionContextMenuPanel({
   const parentName = parentBotId ? parentBot?.name ?? BRAND.BOT_NOUN : parentSessionTitle?.trim() || "the chat that started it";
   // An agent CLI (Claude Code, Codex, …) hands off, archives and deletes like a chat.
   const isAgentCli = !isChat && Boolean(session.tracked) && isTrackedAgentCliToolType(session.toolType ?? null);
-  const canRename = !cursorOwnsSessionName(session);
   const isPrimaryLane = laneType === "primary";
   const isRegeneratingMetadata = Boolean(useSessionMetadataGenerating(session.id));
   const launchRow = useChatLaunchRowState(session.id);
@@ -577,7 +576,7 @@ function SessionContextMenuPanel({
     if (finalizedRef.current) return;
     finalizedRef.current = true;
     const trimmed = draft.trim();
-    if (trimmed.length > 0 && canRename) {
+    if (trimmed.length > 0) {
       onRename(session, trimmed, binding);
     }
     onClose();
@@ -778,8 +777,7 @@ function SessionContextMenuPanel({
 
   const metadataActions = SESSION_METADATA_GENERATION_ACTIONS.filter((action) => {
     const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
-    if (isAgentCli) return canRename && fields.length === 1 && fields[0] === "title";
-    return canRename || !fields.includes("title");
+    return !isAgentCli || (fields.length === 1 && fields[0] === "title");
   });
   const offersTag = canSetTag && Boolean(onSetChatTag);
   const offersMetadata = Boolean(onRegenerateMetadata) && metadataActions.length > 0;
@@ -791,7 +789,7 @@ function SessionContextMenuPanel({
     if (tagging) return tagInput;
     return (
       <>
-        {canRename ? renameItem : null}
+        {renameItem}
         {offersTag ? (
           <button
             role="menuitem"
@@ -809,7 +807,7 @@ function SessionContextMenuPanel({
         ) : null}
         {offersMetadata && onRegenerateMetadata ? (
           <>
-            {canRename || offersTag ? <MenuSeparator /> : null}
+            <MenuSeparator />
             {metadataActions.map((action) => {
               const label = isAgentCli ? "Generate title" : isPrimaryLane && action.primaryLabel ? action.primaryLabel : action.label;
               const fields = isPrimaryLane && action.primaryFields ? action.primaryFields : action.fields;
@@ -851,17 +849,17 @@ function SessionContextMenuPanel({
       return (
         <MenuSubmenu
           role="menuitem"
-          label={isAgentCli ? "Name" : canRename ? "Name & status" : "Status"}
+          label={isAgentCli ? "Name" : "Name & status"}
           icon={<MenuRowIcon icon={TextT} />}
           className={MENU_ITEM_CLASS}
           data-testid="session-menu-name-status"
-          title={isAgentCli ? "Rename or generate a title" : canRename ? "Rename this chat or refresh its visible metadata with AI" : "Refresh status metadata; rename this agent on cursor.com"}
+          title={isAgentCli ? "Rename or generate a title" : "Rename this chat or refresh its visible metadata with AI"}
         >
           {renderNameStatusContent()}
         </MenuSubmenu>
       );
     }
-    return renaming ? renameInput : canRename ? renameItem : null;
+    return renaming ? renameInput : renameItem;
   };
 
   // A chat whose lane is still being set up does not exist on any machine
@@ -1284,7 +1282,7 @@ function SessionContextMenuPanel({
           </MenuSubmenu>
         )}
         {workGroupItem}
-        {renaming ? renameInput : canRename ? renameItem : null}
+        {renaming ? renameInput : renameItem}
         {pinAndGridItems}
         {muteItem}
         {cloud.rest === "asleep" && (isLiveChat || isAgentCli) ? (

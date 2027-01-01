@@ -6,8 +6,6 @@ const KNOWN_PROVIDER_NAMES: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
   copilot: "Copilot",
-  cursor: "Cursor",
-  "cursor-agent": "Cursor Agent",
   deepseek: "DeepSeek",
   droid: "Droid",
   gemini: "Gemini",

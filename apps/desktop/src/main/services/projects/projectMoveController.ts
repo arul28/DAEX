@@ -46,7 +46,7 @@ export function classifyProjectActivity(chatTitles: string[], sessions: unknown)
   for (const session of Array.isArray(sessions) ? (sessions as Array<Record<string, unknown>>) : []) {
     if (session.status !== "running" || typeof session.ptyId !== "string" || !session.ptyId) continue;
     const toolType = typeof session.toolType === "string" ? session.toolType : "shell";
-    if (toolType.endsWith("-chat")) continue; // counted as a chat above
+    if (toolType === "cursor" || toolType.endsWith("-chat")) continue; // counted as a chat above
     const label = [session.title, session.laneName].filter((part) => typeof part === "string" && part).join(" — ") || toolType;
     if (toolType === "shell" || toolType === "run") openTerminals.push(label);
     else runningChats.push(label);

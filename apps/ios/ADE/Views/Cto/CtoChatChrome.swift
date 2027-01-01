@@ -571,7 +571,7 @@ private func ctoProviderId(modelId: Any?) -> String? {
 }
 
 /// The providers' own subagent tools (Claude `Agent`/`Task`, Codex
-/// `spawn_agent`, OpenCode and Cursor `task`, Cursor `subagent`). Never an MCP
+/// `spawn_agent`, OpenCode `task`). Never an MCP
 /// call: an MCP server's own `task` tool is not a spawn.
 private let ctoNativeSpawnToolNames: Set<String> = ["Agent", "Task", "task", "subagent", "spawn_agent"]
 

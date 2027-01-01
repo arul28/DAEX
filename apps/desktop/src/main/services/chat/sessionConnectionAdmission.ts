@@ -306,6 +306,35 @@ export async function assertNewSessionConnection(
   const harness = input.provider;
   const model = input.modelId || input.model;
   const choice = nativeOpenCodeChoice(input, input.keyVersion);
+  // Grok Build has one provider row and no multi-account picker. Its
+  // signed-out fallback and Cloud key still need revision and eligibility checks.
+  if (harness === "grok" && !input.presetId && input.credentialId === "default") {
+    const keyBefore = getApiCredentialSummary("xai", "default");
+    const recheck = () => {
+      const key = getApiCredentialSummary("xai", "default");
+      if (input.cloudKeyVersion !== undefined && (!isAdeCloudComputer() || input.keyVersion !== input.cloudKeyVersion)) {
+        throw new AdeExpectedError("The default Cloud key changed. Choose a connection again.", "user");
+      }
+      if (input.implicit && !input.keyVersion) {
+        throw new AdeExpectedError("The selected xAI API key changed or is unavailable. Choose it again.", "user");
+      }
+      if (input.keyVersion) {
+        nativeConnectionSwitch(harness, { id: "key:xai:default", keyVersion: input.keyVersion });
+      } else if (key?.source !== "store" || key.rejectedAt || key.baseUrl || keyBefore?.keyVersion !== key.keyVersion) {
+        throw new AdeExpectedError("The selected xAI API key is unavailable. Test or replace it first.", "user");
+      }
+      if (input.implicit) {
+        if (isAdeCloudComputer() ? key?.useForCloudChats !== true : key?.useWhenSignedOut === false) {
+          throw new AdeExpectedError("Automatic use of the xAI key was turned off. Start the chat again.", "user");
+        }
+      }
+    };
+    recheck();
+    return recheck;
+  }
+  if (harness === "grok" && (input.keyVersion !== undefined || input.cloudKeyVersion !== undefined)) {
+    throw new AdeExpectedError("Choose the xAI API key and model together.", "user");
+  }
   if (!isConnectionHarness(harness)) return () => {};
   // A free model has no payer. A paid default must neither replace it nor
   // prevent a person from using it while that default is unavailable.
@@ -429,7 +458,7 @@ export async function assertNewSessionConnection(
 export function nativeConnectionSwitch(provider: string, choice: { id: ConnectionId; keyVersion?: string }) {
   const { id, keyVersion } = choice;
   const invalid = () => new AdeExpectedError("Choose an available account or key for this agent and model.", "user");
-  if (!isConnectionHarness(provider) || !isConnectionId(id)) throw invalid();
+  if ((!isConnectionHarness(provider) && provider !== "grok") || !isConnectionId(id)) throw invalid();
   const vendor = nativeKeyProvider(provider);
   if (provider !== "copilot" && vendor && id === `key:${vendor}:default`) {
     const key = getApiCredentialSummary(vendor, "default");
@@ -440,6 +469,7 @@ export function nativeConnectionSwitch(provider: string, choice: { id: Connectio
   }
   if (!id.startsWith("account:") || keyVersion !== undefined) throw invalid();
   if (provider === "copilot" && id === "account:github") return { clearCredential: true };
+  if (provider === "grok" && id === "account:grok") return { clearCredential: true };
   if (provider === "antigravity" && id === "account:google") {
     antigravityMachineLaunchMethod(process.env, "google");
     return { clearCredential: true };

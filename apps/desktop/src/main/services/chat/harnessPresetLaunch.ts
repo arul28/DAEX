@@ -1075,7 +1075,7 @@ export type TrackedCliPresetResolution = {
 
 /** A missing Cloud route must not become a native subscription on restart. */
 export function cloudCliNeedsOriginalRoute(provider: string): boolean {
-  return (provider === "claude" || provider === "codex") && isAdeCloudComputer();
+  return (provider === "claude" || provider === "codex" || provider === "grok") && isAdeCloudComputer();
 }
 
 /** Resolve the preset handshake once for every tracked-CLI launch surface. */

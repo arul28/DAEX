@@ -21,6 +21,7 @@ import { readPresetLaunchTarget } from "./chatLaunchRoute";
 import { clampEffortToLadder, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { admitNewCliConnection, prepareTrackedCliPreset, trackedCliSelection } from "./trackedCliSelection";
+import { grokSignedOutFallback } from "../ai/grokKeyFallback";
 import { isConnectionRoute } from "../../../shared/connectionRoute";
 import { resolveCodexComputerUseMcpConfig } from "../../utils/codexComputerUse";
 import { resolveTrackedCliUserMcp } from "../mcp/trackedCliUserMcp";
@@ -31,7 +32,8 @@ type LaneServiceForCliLaunch = Pick<
   "getLaneWorktreePath" | "getLaneBaseAndBranch"
 > & Partial<Pick<ReturnType<typeof createLaneService>, "getArchivedCloudComputerLane" | "getCloudComputerLane" | "getPrimaryLane">>;
 
-type PtyServiceForCliLaunch = Pick<ReturnType<typeof createPtyService>, "create">;
+type PtyServiceForCliLaunch = Pick<ReturnType<typeof createPtyService>, "create">
+  & Partial<Pick<ReturnType<typeof createPtyService>, "getLaneRuntimeEnv">>;
 
 type LoggerForCliLaunch = {
   info: (message: string, meta?: Record<string, unknown>) => void;
@@ -153,7 +155,7 @@ async function startCli(
   // On a cloud computer, the account's sign-in for this provider is written
   // before the CLI starts (P5 §4.4). On a person's own computer this checks the
   // base login; non-base accounts run below.
-  const selection = trackedCliSelection(arg);
+  let selection = trackedCliSelection(arg);
   assertCliModelAllowed(selection.model);
   const direct = isConnectionRoute(selection.presetId);
   if (!direct && !selection.openCodeSelection && !selection.connectionKeyVersion && !selection.cloudKeyVersion) {
@@ -180,6 +182,19 @@ async function startCli(
     }
   } else if (!kickoffPrompt.trim().length) {
     throw new Error("agentChat.launchCli requires a kickoff prompt.");
+  }
+
+  let implicitGrokKeyFallback = false;
+  if (provider === "grok" && !native && !history
+    && !arg.runtimeActor && !arg.inheritedUnattended && !arg.automationId && !arg.automationRunId && arg.surface !== "automation"
+    && !selection.disableAutomaticApiKey && !selection.presetId && !selection.credentialId
+    && !selection.instanceId && !selection.connectionKeyVersion && !selection.cloudKeyVersion) {
+    const laneEnv = (await deps.ptyService.getLaneRuntimeEnv?.(laneId)) ?? {};
+    const fallbackVersion = await grokSignedOutFallback({ ...process.env, ...laneEnv });
+    if (fallbackVersion) {
+      implicitGrokKeyFallback = true;
+      selection = trackedCliSelection({ ...arg, credentialId: "default", connectionKeyVersion: fallbackVersion });
+    }
   }
 
   const worktreePath = resolveLaneWorktreePath(deps.laneService, laneId);
@@ -212,7 +227,7 @@ async function startCli(
   // launch; otherwise a named account wins, or a new-chat pick runs.
   const namedInstanceId = presetPlan ? "" : (typeof arg.instanceId === "string" ? arg.instanceId.trim() : "");
   const accountModelId = trackedPreset?.model || selection.model;
-  const pickAccount = !namedInstanceId && !presetPlan && !arg.credentialId && !arg.openCodeSelection && !arg.connectionKeyVersion;
+  const pickAccount = !namedInstanceId && !presetPlan && !selection.credentialId && !selection.openCodeSelection && !selection.connectionKeyVersion;
   const accountReservation = pickAccount
     ? deps.reserveAccount?.(providerKey, accountModelId) ?? null
     : null;
@@ -224,9 +239,15 @@ async function startCli(
   const requestedInstanceId = presetPlan ? null : (namedInstanceId || pickedInstanceId);
   let accountCommitted = false;
   try {
-  const connectionAdmission = native?.mode === "resume" ? undefined : await admitNewCliConnection(selection, pickedInstanceId);
+  const connectionAdmission = native?.mode === "resume"
+    ? undefined
+    : await admitNewCliConnection(
+        selection,
+        pickedInstanceId,
+        implicitGrokKeyFallback ? { implicitKeyFallback: true } : undefined,
+      );
   const resolveLaunchAccount = () => {
-    const account = presetPlan || arg.openCodeSelection || arg.connectionKeyVersion ? null : resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
+    const account = presetPlan || selection.openCodeSelection || selection.connectionKeyVersion ? null : resolveProviderInstanceForLaunch(providerKey, requestedInstanceId);
     // A named account is a billing choice. If it disappeared after the picker
     // opened, don't launch a different subscription or use ambient credentials.
     if (namedInstanceId && (provider === "claude" || provider === "codex") && account?.id !== namedInstanceId) {
@@ -304,10 +325,10 @@ async function startCli(
     ...(provider === "codex" && arg.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
     ...(instance ? { instanceId: instance.id } : {}),
     ...(arg.presetId ? { presetId: arg.presetId } : {}),
-    ...(arg.credentialId ? { credentialId: arg.credentialId } : {}),
+    ...(selection.credentialId ? { credentialId: selection.credentialId } : {}),
     disableAutomaticApiKey: selection.disableAutomaticApiKey,
     ...(selection.openCodeSelection ? { openCodeSelection: selection.openCodeSelection } : {}),
-    ...(arg.connectionKeyVersion ? { connectionKeyVersion: arg.connectionKeyVersion } : {}),
+    ...(selection.connectionKeyVersion ? { connectionKeyVersion: selection.connectionKeyVersion } : {}),
   });
 
   if (native && !resumeMetadata) throw new Error("The original account is unavailable.");

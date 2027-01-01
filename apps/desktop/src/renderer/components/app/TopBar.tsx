@@ -2948,7 +2948,7 @@ export function TopBar({
   const renderDesktopIntegrationControls = () => (
     <>
       <CloudAgentsQuickViewButton provider="devin" showTrigger={projectSurfaceVisible} />
-      <CloudAgentsQuickViewButton provider="cursor" showTrigger={projectSurfaceVisible} />
+      {(null)}
       <LinearQuickViewButton
         onOpenHarnessSettings={openHarnessSettings}
         showTrigger={projectSurfaceVisible}
@@ -2986,12 +2986,7 @@ export function TopBar({
         onMenuActivate={onActivate}
         showTrigger={projectSurfaceVisible}
       />
-      <CloudAgentsQuickViewButton
-        provider="cursor"
-        variant="menu-row"
-        onMenuActivate={onActivate}
-        showTrigger={projectSurfaceVisible}
-      />
+      {(null)}
       <LinearQuickViewButton
         variant="menu-row"
         onMenuActivate={onActivate}

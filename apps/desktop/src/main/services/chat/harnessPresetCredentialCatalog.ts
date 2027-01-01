@@ -186,7 +186,6 @@ export function createCredentialModelDescriptorBase(
 const CREDENTIAL_DESCRIPTOR_FAMILY: Record<HarnessPresetBody, ModelDescriptor["family"]> = {
   claude: "anthropic",
   codex: "openai",
-  cursor: "cursor",
   droid: "factory",
   pi: "pi",
   opencode: "opencode",

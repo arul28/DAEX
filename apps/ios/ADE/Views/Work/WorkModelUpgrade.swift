@@ -12,7 +12,7 @@ private struct WorkModelVersionRow {
   /// Canonical registry id, as the host's catalog names it.
   let id: String
   /// The provider's own id for it, which other harnesses wrap
-  /// (`opencode/anthropic/claude-fable-5-1`, Cursor's `claude-fable-5-1-thinking-high`).
+  /// (`opencode/anthropic/claude-fable-5-1`).
   let wireId: String
   let displayName: String
   /// The provider's next version of this same model.
@@ -114,7 +114,7 @@ private func workRespelledWireId(_ wire: String, from: Character, to: Character)
 }
 
 /// The spellings a wire id takes inside another harness's id: as written,
-/// dotted (Cursor's `claude-fable-5.1-thinking-high`), dashed (`grok-4-5`).
+/// dotted (`claude-fable-5.1`), dashed (`grok-4-5`).
 /// The successor's wire id takes the same spelling.
 private let workWireIdSpellings: [(String) -> String] = [
   { $0 },
@@ -257,7 +257,7 @@ func workModelNewerVersionName(_ modelId: String) -> String? {
 /// launch lists only the models its CLI runs, as the picker does.
 func workAvailableCatalogModelIds(
   _ catalog: AgentChatModelCatalog,
-  mode: WorkCursorAvailabilityMode = .chat
+  mode: WorkLaunchAvailabilityMode = .chat
 ) -> [String] {
   catalog.groups.flatMap { group in
     group.providers.flatMap { provider in
@@ -265,8 +265,7 @@ func workAvailableCatalogModelIds(
         subsection.models
           .filter { model in
             guard model.isAvailable else { return false }
-            guard let availability = model.cursorAvailability else { return true }
-            return mode == .cli ? availability.cli : availability.sdk
+            return mode != .cli || !workIsAdeFreeModel(model.id)
           }
           .map(\.id)
       }

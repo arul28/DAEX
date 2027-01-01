@@ -118,7 +118,10 @@ struct LinearLaunchScreen: View {
 
   private func payerProblem(for payer: WorkPayerFields) -> WorkPayerProblem? {
     let cli = sessionType == .cli
-    let automaticKey = payer.credentialId == nil && payer.connectionChoice?.selection.id.hasPrefix("key:") == true
+    let automaticKey = payer.credentialId == nil && (
+      payer.connectionChoice?.selection.id.hasPrefix("key:") == true
+        || (provider == "grok" && payer.cloudKeyVersion != nil)
+    )
     if let problem = payers.problem(provider: provider, modelId: modelId, cli: cli, automaticKey: automaticKey) {
       return problem
     }
@@ -208,7 +211,7 @@ struct LinearLaunchScreen: View {
         currentReasoningEffort: reasoningEffort,
         currentCodexFastMode: codexFastMode,
         fastModeAllowed: fastModeAllowed,
-        cursorAvailabilityMode: sessionType == .cli ? .cli : .chat,
+        launchAvailabilityMode: sessionType == .cli ? .cli : .chat,
         onSwitchToChat: { sessionType = .chat },
         isBusy: false,
         payers: payers,
@@ -350,7 +353,7 @@ struct LinearLaunchScreen: View {
         errorMessage = problem.message
         return
       }
-      let availabilityMode: WorkCursorAvailabilityMode = sessionType == .cli ? .cli : .chat
+      let availabilityMode: WorkLaunchAvailabilityMode = sessionType == .cli ? .cli : .chat
       guard onApiConnection || workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
         errorMessage = sessionType == .cli
           ? "This model is available for chat only. Choose a CLI-capable model."
@@ -400,7 +403,6 @@ struct LinearLaunchScreen: View {
           copilotContextTier: wire.copilotContextTier,
           copilotAutoTier: wire.copilotAutoTier,
           devinPermissionMode: wire.devinPermissionMode,
-          cursorModeId: wire.cursorModeId,
           pendingDisplayName: cfg.kickoff,
           presetId: payer.presetId,
           instanceId: payer.instanceId,

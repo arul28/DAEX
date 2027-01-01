@@ -244,7 +244,7 @@ function parseRule(body: Record<string, unknown>): CloudAutomationRegistration |
   const effort = chat?.effort == null ? null : typeof chat.effort === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(chat.effort) ? chat.effort : undefined;
   const prompt = typeof chat?.prompt === "string" ? chat.prompt : null;
   if (!provider || !modelId || !permissions || effort === undefined || !prompt?.trim()) return "A rule on DAEX Cloud needs its model, permissions and prompt.";
-  if (chat?.credentialId != null && (chat.credentialId !== "default" || !["claude", "codex", "antigravity"].includes(provider))) {
+  if (chat?.credentialId != null && (chat.credentialId !== "default" || !["claude", "codex", "antigravity", "grok"].includes(provider))) {
     return "Choose a supported Cloud API key for this automation.";
   }
   // Room for the trigger's own text the server adds.
@@ -534,7 +534,7 @@ async function handleRegister(
     if (refusal) return refusal;
   }
   const selected = registration.spec.chat;
-  if (registration.enabled && selected.credentialId && (selected.provider === "claude" || selected.provider === "codex" || selected.provider === "antigravity")
+  if (registration.enabled && selected.credentialId && (selected.provider === "claude" || selected.provider === "codex" || selected.provider === "antigravity" || selected.provider === "grok")
     && !await hasSavedCloudSignInKey(env, request.headers.get("authorization"), selected.provider, true).catch(() => false)) {
     return fail("key_unavailable", "Make this automation’s API key available on DAEX Cloud and check it in Providers.", 400);
   }

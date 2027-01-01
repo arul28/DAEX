@@ -415,7 +415,7 @@ export function cloudRemoteUseKind(domain: string | null | undefined, action: st
 }
 
 /** Names an agent CLI runs under when someone starts it by hand in a shell. */
-export const AGENT_CLI_PROCESS_NAMES: ReadonlySet<string> = new Set(["claude", "codex", "cursor-agent", "agent", "droid", "opencode", "muse"]);
+export const AGENT_CLI_PROCESS_NAMES: ReadonlySet<string> = new Set(["claude", "codex", "agent", "droid", "opencode", "muse"]);
 
 /**
  * An `ade` command that grows the disk itself and waits on it: `ade cloud
