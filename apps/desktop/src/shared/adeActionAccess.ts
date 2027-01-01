@@ -1221,7 +1221,6 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "provider_instances.loginCancel",
   "provider_logins.captureNow",
   // Passive reconnect / continuity / lifecycle hooks that must never wake a sleeping cloud computer
-  "ai.watchCursorCloudMirror",
   "chat.armUpdateResume",
   "terminal.reattachChatCli",
   "proxy.ensureRunning",
