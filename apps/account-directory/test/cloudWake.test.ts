@@ -306,9 +306,9 @@ describe("cloud timed wakes", () => {
     expect(await afterWork.json()).toMatchObject({ ok: true });
     expect(await wakeRows(target)).toHaveLength(1);
 
-    // Paid Mac: 15m cooldown (+ Mac lead) and capped at 6 consecutive zero-activity fires.
-    await target.DB.prepare("insert into cloud_wake_guards (instance_id, timed_wake_streak, timed_wake_streak_active_at, timed_wake_last_at, updated_at) values (?, ?, null, ?, ?)")
-      .bind(MAC, TIMED_WAKE_CAP_PAID_MAC - 1, NOW, NOW).run();
+    // Paid Mac: 15m cooldown (+ Mac lead) and capped at 6 consecutive zero-activity fires per 24h window.
+    await target.DB.prepare("insert into cloud_wake_guards (instance_id, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start, timed_wake_last_at, updated_at) values (?, ?, null, ?, ?, ?)")
+      .bind(MAC, TIMED_WAKE_CAP_PAID_MAC - 1, NOW, NOW, NOW).run();
     const macPut = await handleCloudWakeRequest(new Request(URL_, {
       method: "PUT",
       headers: { "content-type": "application/json", authorization: `Bearer ${await mintToken({ sub: "user_paid" })}` },
@@ -323,5 +323,18 @@ describe("cloud timed wakes", () => {
       body: JSON.stringify({ instanceId: MAC, at: NOW + 2 * TIMED_WAKE_COOLDOWN_PAID_MAC_MS }),
     }), target, NOW + TIMED_WAKE_COOLDOWN_PAID_MAC_MS);
     expect(await macCapped.json()).toEqual({ ok: true, capped: true });
+
+    // Past-due Stripe paid account falls back to Free timed-wake rules (15m cooldown, 6/24h cap).
+    await target.DB.prepare("insert into cloud_accounts (user_id, plan, paid_plan, stripe_status, included_milli, used_milli, period_start, period_end, created_at, updated_at) values ('user_past_due', 'paid', 'pro', 'past_due', 1000000, 0, ?, ?, ?, ?)")
+      .bind(NOW, NOW + 30 * 86_400_000, NOW, NOW).run();
+    await seedComputer(target, "pastdue123", "linux", "sleeping", "user_past_due");
+    await target.DB.prepare("insert into cloud_wake_guards (instance_id, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start, timed_wake_last_at, updated_at) values ('pastdue123', ?, null, ?, ?, ?)")
+      .bind(TIMED_WAKE_CAP_FREE, NOW, NOW, NOW).run();
+    const pastDueRes = await handleCloudWakeRequest(new Request(URL_, {
+      method: "PUT",
+      headers: { "content-type": "application/json", authorization: `Bearer ${await mintToken({ sub: "user_past_due" })}` },
+      body: JSON.stringify({ instanceId: "pastdue123", url: WAKE, at: NOW + TIMED_WAKE_COOLDOWN_FREE_MS }),
+    }), target, NOW + 60_000);
+    expect(await pastDueRes.json()).toEqual({ ok: true, capped: true });
   });
 });

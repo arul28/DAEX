@@ -2,7 +2,7 @@ import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { CLOUD_INSTANCE_ID, CLOUD_MAC_WAKE_LEAD_MS, CLOUD_WAKE_LEAD_MS } from "./cloud/contract";
 import { RETRIED_WAKE_OUTCOMES, type EventWakeOutcome } from "./cloud/eventWakes";
 import { AWAKE_COMPUTER_CAP, isMacRow } from "./cloud/plans";
-import { AWAKE_CAP_COUNT_SQL, PENDING_TIMEOUT_MS, logCloud, reportCloudFailure } from "./cloud/store";
+import { AWAKE_CAP_COUNT_SQL, PENDING_TIMEOUT_MS, accountRules, logCloud, reportCloudFailure, wakeGuardBaselineStatement } from "./cloud/store";
 import { noteTimerWake, clearTimerWakeMark } from "./cloud/timerIdle";
 import { refuseSignedOutMachine } from "./machineGrants";
 import { readBoundedJson } from "./sinkUtils";
@@ -45,10 +45,11 @@ const BATCH = 100;
 const REQUEST_TIMEOUT_MS = 10_000;
 
 /** Plan-aware minimum interval between timed wakes of the same computer. */
-export const TIMED_WAKE_COOLDOWN_FREE_MS = 30 * 60_000;
+export const TIMED_WAKE_COOLDOWN_FREE_MS = 15 * 60_000;
 export const TIMED_WAKE_COOLDOWN_PAID_MAC_MS = 15 * 60_000;
 export const TIMED_WAKE_COOLDOWN_PAID_LINUX_MS = 10 * 60_000;
-/** Maximum consecutive timed wakes with unchanged `last_active_at` before capping the loop. */
+/** Maximum consecutive timed wakes with unchanged `guard_active_at` per rolling 24h window before capping the loop. */
+export const TIMED_WAKE_WINDOW_MS = 24 * 60 * 60_000;
 export const TIMED_WAKE_CAP_FREE = 6;
 export const TIMED_WAKE_CAP_PAID_MAC = 6;
 export const TIMED_WAKE_CAP_PAID_LINUX = 24;
@@ -59,25 +60,35 @@ type TimedWakeGuardRow = {
   guard_active_at: number | null;
   timed_wake_streak: number | null;
   timed_wake_streak_active_at: number | null;
+  timed_wake_window_start: number | null;
   timed_wake_last_at: number | null;
   plan: "free" | "paid" | null;
+  stripe_status: string | null;
   comp_plan: string | null;
 };
 
-function timedWakeLimitsOf(row: Pick<TimedWakeGuardRow, "provider" | "plan" | "comp_plan"> | null | undefined): { cooldownMs: number; cap: number } {
+function timedWakeLimitsOf(row: Pick<TimedWakeGuardRow, "provider" | "plan" | "stripe_status" | "comp_plan"> | null | undefined): { cooldownMs: number; cap: number } {
   const mac = isMacRow(row);
-  const paid = row?.plan === "paid" || row?.comp_plan != null;
-  if (!paid) return { cooldownMs: TIMED_WAKE_COOLDOWN_FREE_MS, cap: TIMED_WAKE_CAP_FREE };
+  const rules = row
+    ? accountRules({ plan: row.plan === "paid" ? "paid" : "free", stripe_status: row.stripe_status, comp_plan: row.comp_plan })
+    : "free";
+  if (rules !== "paid") return { cooldownMs: TIMED_WAKE_COOLDOWN_FREE_MS, cap: TIMED_WAKE_CAP_FREE };
   return mac
     ? { cooldownMs: TIMED_WAKE_COOLDOWN_PAID_MAC_MS, cap: TIMED_WAKE_CAP_PAID_MAC }
     : { cooldownMs: TIMED_WAKE_COOLDOWN_PAID_LINUX_MS, cap: TIMED_WAKE_CAP_PAID_LINUX };
 }
 
-function effectiveTimedWakeStreak(row: Pick<TimedWakeGuardRow, "guard_active_at" | "timed_wake_streak" | "timed_wake_streak_active_at"> | null | undefined): number {
+function effectiveTimedWakeStreak(
+  row: Pick<TimedWakeGuardRow, "guard_active_at" | "timed_wake_streak" | "timed_wake_streak_active_at" | "timed_wake_window_start"> | null | undefined,
+  now: number,
+): number {
   if (!row) return 0;
   const streak = row.timed_wake_streak ?? 0;
   if (streak <= 0) return 0;
   if (row.guard_active_at != null && (row.timed_wake_streak_active_at == null || row.guard_active_at > row.timed_wake_streak_active_at)) {
+    return 0;
+  }
+  if (row.timed_wake_window_start != null && now - row.timed_wake_window_start >= TIMED_WAKE_WINDOW_MS) {
     return 0;
   }
   return streak;
@@ -128,8 +139,8 @@ export async function handleCloudWakeRequest(
   }
   // A Mac wakes with no address and a Linux computer only with its own: never the other way round.
   const owned = await env.DB.prepare(`
-    select c.instance_id, c.provider, g.guard_active_at, g.timed_wake_streak, g.timed_wake_streak_active_at, g.timed_wake_last_at,
-      a.plan, a.comp_plan
+    select c.instance_id, c.provider, g.guard_active_at, g.timed_wake_streak, g.timed_wake_streak_active_at, g.timed_wake_window_start, g.timed_wake_last_at,
+      a.plan, a.stripe_status, a.comp_plan
     from cloud_computers c
     left join cloud_wake_guards g on g.instance_id = c.instance_id
     left join cloud_accounts a on a.user_id = c.user_id
@@ -142,7 +153,7 @@ export async function handleCloudWakeRequest(
   if (owned) {
     const { cooldownMs, cap } = timedWakeLimitsOf(owned);
     const leadMs = mac ? CLOUD_MAC_WAKE_LEAD_MS : CLOUD_WAKE_LEAD_MS;
-    if (effectiveTimedWakeStreak(owned) >= cap) {
+    if (effectiveTimedWakeStreak(owned, now) >= cap) {
       await env.DB.prepare("delete from cloud_wakes where user_id = ? and instance_id = ?").bind(userId, instanceId).run();
       await logTimedWake(env, { user_id: userId, instance_id: instanceId }, "gave_up_capped", now);
       logCloud("cloud.timed_wake_loop_capped", { userId, instanceId, cap, mac });
@@ -283,17 +294,14 @@ export async function runCloudWakes(
       .bind(row.user_id, row.instance_id, row.wake_at).run();
     if (outcome.startsWith("gave_up")) await clearTimerWakeMark(env, row.instance_id);
     if (outcome === "woke") {
+      const resetCond = `(g.guard_active_at is not null and (g.timed_wake_streak_active_at is null or g.guard_active_at > g.timed_wake_streak_active_at))
+            or g.timed_wake_window_start is null or (? - g.timed_wake_window_start) >= ${TIMED_WAKE_WINDOW_MS}`;
       await env.DB.prepare(`
-        insert into cloud_wake_guards (instance_id, timed_wake_streak, timed_wake_streak_active_at, timed_wake_last_at, updated_at)
+        insert into cloud_wake_guards (instance_id, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start, timed_wake_last_at, updated_at)
         select c.instance_id,
-          case
-            when g.guard_active_at is not null and (g.timed_wake_streak_active_at is null or g.guard_active_at > g.timed_wake_streak_active_at) then 1
-            else coalesce(g.timed_wake_streak, 0) + 1
-          end,
-          case
-            when g.guard_active_at is not null and (g.timed_wake_streak_active_at is null or g.guard_active_at > g.timed_wake_streak_active_at) then g.guard_active_at
-            else coalesce(g.timed_wake_streak_active_at, g.guard_active_at)
-          end,
+          case when ${resetCond} then 1 else coalesce(g.timed_wake_streak, 0) + 1 end,
+          case when ${resetCond} then g.guard_active_at else coalesce(g.timed_wake_streak_active_at, g.guard_active_at) end,
+          case when ${resetCond} then ? else g.timed_wake_window_start end,
           ?, ?
         from cloud_computers c
         left join cloud_wake_guards g on g.instance_id = c.instance_id
@@ -301,9 +309,12 @@ export async function runCloudWakes(
         on conflict (instance_id) do update set
           timed_wake_streak = excluded.timed_wake_streak,
           timed_wake_streak_active_at = excluded.timed_wake_streak_active_at,
+          timed_wake_window_start = excluded.timed_wake_window_start,
           timed_wake_last_at = excluded.timed_wake_last_at,
           updated_at = excluded.updated_at
-      `).bind(now, now, row.instance_id, row.user_id).run().catch(() => undefined);
+      `).bind(now, now, now, now, now, now, row.instance_id, row.user_id).run().catch((error: unknown) => {
+        reportCloudFailure("cloud.timed_wake_guard_update_failed", { instanceId: row.instance_id, message: error instanceof Error ? error.message : "unknown" });
+      });
     }
     // Logged once the wake is settled: a failed delete leaves it pending, and its next tick logs it.
     await logTimedWake(env, row, outcome, now);
@@ -312,8 +323,8 @@ export async function runCloudWakes(
   failed += givenUp.length;
   const guardIds = [...new Set(allowed.map((row) => row.instance_id))];
   const guardRows = guardIds.length ? (await env.DB.prepare(`
-    select c.instance_id, c.provider, g.guard_active_at, g.timed_wake_streak, g.timed_wake_streak_active_at, g.timed_wake_last_at,
-      a.plan, a.comp_plan
+    select c.instance_id, c.provider, g.guard_active_at, g.timed_wake_streak, g.timed_wake_streak_active_at, g.timed_wake_window_start, g.timed_wake_last_at,
+      a.plan, a.stripe_status, a.comp_plan
     from cloud_computers c
     left join cloud_wake_guards g on g.instance_id = c.instance_id
     left join cloud_accounts a on a.user_id = c.user_id
@@ -325,7 +336,7 @@ export async function runCloudWakes(
     if (guard) {
       const { cooldownMs, cap } = timedWakeLimitsOf(guard);
       const leadMs = row.wake_url === MAC_WAKE_URL ? CLOUD_MAC_WAKE_LEAD_MS : CLOUD_WAKE_LEAD_MS;
-      if (effectiveTimedWakeStreak(guard) >= cap) {
+      if (effectiveTimedWakeStreak(guard, now) >= cap) {
         logCloud("cloud.timed_wake_loop_capped", { userId: row.user_id, instanceId: row.instance_id, cap, mac: isMacRow(guard) });
         await settle(row, "gave_up_capped");
         failed += 1;
@@ -334,7 +345,9 @@ export async function runCloudWakes(
       if (guard.timed_wake_last_at != null && now - guard.timed_wake_last_at < cooldownMs) {
         const nextWakeAt = guard.timed_wake_last_at + cooldownMs + leadMs;
         await env.DB.prepare("update cloud_wakes set wake_at = ?, updated_at = ? where user_id = ? and instance_id = ? and wake_at = ?")
-          .bind(nextWakeAt, now, row.user_id, row.instance_id, row.wake_at).run().catch(() => undefined);
+          .bind(nextWakeAt, now, row.user_id, row.instance_id, row.wake_at).run().catch((error: unknown) => {
+            reportCloudFailure("cloud.timed_wake_defer_failed", { instanceId: row.instance_id, message: error instanceof Error ? error.message : "unknown" });
+          });
         return;
       }
     }
@@ -408,16 +421,26 @@ export async function runCloudWakes(
     }
     if (reached) {
       woken += 1;
-      // The request wakes it: the row says so at once, so the awake cap and every client read it as waking (the tick reads the provider next).
-      const slept = await env.DB.prepare(`
-        update cloud_computers set status = 'waking', status_changed_at = ?
-        where instance_id = ? and user_id = ? and deleted_at is null and status = 'sleeping'
-      `).bind(now, row.instance_id, row.user_id).run()
-        .then((result) => (result.meta?.changes ?? 0) > 0, (error: unknown) => {
-          reportCloudFailure("cloud.timed_wake_record_failed", { instanceId: row.instance_id, message: error instanceof Error ? error.message : "unknown" });
-          // Unknown: the request reached it, so it is read as woken.
-          return true;
-        });
+      // The request wakes it: snapshot the zero-work wake baseline and mark `waking` atomically so
+      // fast Linux boots (~7s) that finish work before the next minute cron tick are never counted as zero-work.
+      const slept = await env.DB.batch([
+        wakeGuardBaselineStatement(
+          env,
+          row.instance_id,
+          now,
+          { sql: "c.user_id = ? and c.deleted_at is null and c.status = 'sleeping'", binds: [row.user_id] },
+          false,
+          true,
+        ),
+        env.DB.prepare(`
+          update cloud_computers set status = 'waking', status_changed_at = ?
+          where instance_id = ? and user_id = ? and deleted_at is null and status = 'sleeping'
+        `).bind(now, row.instance_id, row.user_id),
+      ]).then((results) => (results[1]?.meta?.changes ?? 0) > 0, (error: unknown) => {
+        reportCloudFailure("cloud.timed_wake_record_failed", { instanceId: row.instance_id, message: error instanceof Error ? error.message : "unknown" });
+        // Unknown: the request reached it, so it is read as woken.
+        return true;
+      });
       if (slept) logCloud("cloud.timed_wake_recorded", { userId: row.user_id, instanceId: row.instance_id });
       outcome = slept ? "woke" : "awake";
     } else failed += 1;

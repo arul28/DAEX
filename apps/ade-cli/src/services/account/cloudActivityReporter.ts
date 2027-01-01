@@ -273,7 +273,7 @@ export function createCloudActivityReporter(deps: {
     const work = report.fullPriceWork ?? [];
     const refresh = work.length ? `|${Math.floor(report.reportedAt / WORK_REPORT_REFRESH_MS)}` : "";
     const res = deps.trackResourceChanges && resourceMark ? `|r:${resourceMark}` : "";
-    return `${awakeSince}|${report.busy}|${report.runningAgents}|${report.idleSince ?? ""}|${work.join(",")}${refresh}|${report.openTerminals ?? 0}|${driveMark ?? ""}${res}`;
+    return `${awakeSince}|${report.busy}|${report.runningAgents}|${report.activeWork ? 1 : 0}|${report.idleSince ?? ""}|${work.join(",")}${refresh}|${report.openTerminals ?? 0}|${driveMark ?? ""}${res}`;
   };
 
   const flush = (report: CloudComputerActivityReport, key: string): void => {
@@ -343,11 +343,13 @@ export function createCloudActivityReporter(deps: {
             }
           }
         }
+        const activeWork = Boolean(idle.activeWork || runningAgents > 0);
         const report: CloudComputerActivityReport = {
           busy: idle.busy,
           idleSince: idle.busy ? null : idle.idleSince,
           sleepsAt: idle.busy ? null : idle.sleepsAt,
           runningAgents,
+          activeWork,
           reportedAt: at,
           fullPriceWork,
           openTerminals,

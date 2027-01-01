@@ -521,8 +521,8 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
         },
         wake: (id, origin) => sendWake(client, id, {
           origin,
-          wakeReason: origin || args.who === "agent" ? "agent_work" : "manual_wake",
-          clientSurface: args.who === "agent" ? "cli" : "desktop",
+          wakeReason: origin || (args.who === "agent" && !args.viaCli) ? "agent_work" : "manual_wake",
+          clientSurface: args.who === "agent" || args.viaCli ? "cli" : "desktop",
           beforeSend: () => { checkWake?.(); options?.beforeWake?.(); },
         }, deps.accountId?.()?.trim() || run),
         resize: (id, resources, computerIdle, origin) => client.resizeInstance(id, resources, computerIdle || origin ? { ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) } : undefined),

@@ -515,6 +515,8 @@ export type CloudIdleFacts = {
   sleepsAt: number | null;
   /** The first check of this stretch awake (the brain's start, or the check after a wake). */
   awakeSince: number;
+  /** True when the brain sees genuine work running (agents, active shell build, dev server, git/setup), not passive holds. */
+  activeWork?: boolean;
 };
 
 export type CloudKeepAwakeOptions = {
@@ -522,7 +524,7 @@ export type CloudKeepAwakeOptions = {
   adeHome: string;
   readBusy: () => Promise<CloudKeepAwakeBusy>;
   /** Sends the next timer to ADE's account server (it wakes the machine then). Rejects when it couldn't. */
-  sendTimedWake?: (wake: CloudTimedWake) => Promise<void>;
+  sendTimedWake?: (wake: CloudTimedWake) => Promise<{ capped?: boolean } | void>;
   /** Asks ADE's server to sleep this machine now (three minutes idle). Rejects when it couldn't; the provider's timer is the backstop. */
   /** `backupReportId`: the save just before said every lane is saved; the computer rests with it. */
   requestIdleSleep?: (instanceId: string, extras?: { backupReportId: string | null; signal?: AbortSignal }) => Promise<void>;
@@ -761,6 +763,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   let warnedNoUrl = false;
   /** What the account server holds for this machine, as last sent: `none`, `<url>|<at>`, or null before the first send. */
   let sentWake: string | null = null;
+  /** Timer explicitly capped by the server (`capped: true`): suppresses retry storms while idle and clears on real work so unchanged timers re-register. */
+  let cappedWake: string | null = null;
   /** The last moment the machine had work. Starts at boot: a fresh machine gets the full three minutes. */
   let lastBusyAt = now();
   /** The last moment someone used the machine (`noteUse`), for the early grow. */
@@ -778,6 +782,8 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   let awakeSince = lastBusyAt;
   /** The last check found work. */
   let wasBusy = false;
+  /** The last check found genuine work (excluding passive holds like `in_use`, `schedule`, `waiting_on_person`). */
+  let wasActiveWork = false;
   /** Asked the server to sleep this machine; the next check runs after a wake, or a failed ask. */
   let askedToSleep = false;
   /** When the open idle-sleep ask went out; a wake long after it means the ask worked. */
@@ -888,7 +894,11 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
    * sleep gets none, or the pings would hold a paid computer awake for good.
    */
   const woke = (at: number, slept: boolean): void => {
-    if (slept) sleepFailures.reset();
+    if (slept) {
+      sleepFailures.reset();
+      // A fresh wake after sleeping (e.g. human Start or after the 24h rolling window) should re-check capped timers.
+      cappedWake = null;
+    }
     wakeSign();
     if (slept) lastWorkPingAt = at;
     noteHeldReasons([], at);
@@ -1146,7 +1156,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       if (sleepsAt < at - 1_000) sleepsAt += Math.ceil((at - sleepsAt) / intervalMs) * intervalMs;
     }
     try {
-      options.onIdleFacts({ busy: wasBusy, idleSince, sleepsAt, awakeSince });
+      options.onIdleFacts({ busy: wasBusy, idleSince, sleepsAt, awakeSince, activeWork: wasActiveWork });
     } catch (error) {
       options.logger?.warn("cloud.idle_facts_failed", { error: error instanceof Error ? error.message : String(error) });
     }
@@ -1168,26 +1178,34 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
   };
 
   /**
-   * Sends the next timer when it changed; true when the server holds it. A
-   * Linux computer needs its wake URL; a Mac sends none, and the server
-   * starts a new Mac session for it ahead of the timer.
+   * Sends the next timer when it changed. Answers `"held"` when the server
+   * holds the timer, `"capped"` when the server intentionally capped a runaway
+   * loop (suppresses retries without stretching the keep-awake window until
+   * real work clears `cappedWake`), or `"unsent"` on failure/clear.
    */
-  const syncTimedWake = async (url: string | null, nextWakeAt: number | null): Promise<boolean> => {
-    if (!options.sendTimedWake) return false;
+  const syncTimedWake = async (url: string | null, nextWakeAt: number | null): Promise<"held" | "capped" | "unsent"> => {
+    if (!options.sendTimedWake) return "unsent";
     let wake: CloudTimedWake = { instanceId, clear: true };
     if (nextWakeAt != null && onMac) wake = { instanceId, at: nextWakeAt };
     else if (nextWakeAt != null && url != null) wake = { instanceId, url, at: nextWakeAt };
     const holds = !("clear" in wake);
     const wanted = "clear" in wake ? "none" : `${wake.url ?? "mac"}|${wake.at}`;
-    if (wanted === sentWake) return holds;
+    if (wanted === sentWake) return holds ? "held" : "unsent";
+    if (holds && wanted === cappedWake) return "capped";
     try {
-      await options.sendTimedWake(wake);
+      const answer = await options.sendTimedWake(wake);
+      if (holds && answer && answer.capped === true) {
+        cappedWake = wanted;
+        sentWake = null;
+        return "capped";
+      }
+      cappedWake = null;
       sentWake = wanted;
-      return holds;
+      return holds ? "held" : "unsent";
     } catch (error) {
       // Tried again next tick; meanwhile the machine stays awake for it (the hour window).
       options.logger?.warn("cloud.timed_wake_send_failed", { error: error instanceof Error ? error.message : String(error) });
-      return false;
+      return "unsent";
     }
   };
 
@@ -1210,9 +1228,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     const restAt = now() + afterMs + (onMac ? CLOUD_MAC_WAKE_LEAD_MS : CLOUD_WAKE_LEAD_MS);
     if (checkedWakeAt != null && checkedWakeAt > now() && checkedWakeAt <= restAt) return true;
     // The next check (after a wake, or a refused sleep) sends its own timer again: `sentWake` no longer matches.
-    const held = await syncTimedWake(url, restAt);
-    if (held) options.logger?.info("cloud.rest_wake_sent", { afterMs });
-    return held;
+    const status = await syncTimedWake(url, restAt);
+    if (status === "held") options.logger?.info("cloud.rest_wake_sent", { afterMs });
+    return status === "held" || status === "capped";
   };
 
   /** Written on every change (and periodically while steady), so ADE can read fresh busy state. */
@@ -1598,12 +1616,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // While the idle sleep's freeze holds, the rest wake booked before the ask
       // stays on the server: a clear (or another timer) here would drop it right
       // before the computer stops. The first check after the freeze sends again.
-      const serverHolds = freeze
-        ? sentWake != null && sentWake !== "none"
+      const timedWakeState: "held" | "capped" | "unsent" = freeze
+        ? (sentWake != null && sentWake !== "none" ? "held" : cappedWake != null ? "capped" : "unsent")
         : await syncTimedWake(url, nextWakeAt != null && nextWakeAt > now() ? nextWakeAt : null);
-      if (nextWakeAt != null) {
+      if (nextWakeAt != null && timedWakeState !== "capped") {
         const heldWindow = onMac ? CLOUD_MAC_KEEP_AWAKE_SCHEDULE_WINDOW_MS : CLOUD_KEEP_AWAKE_SCHEDULE_WINDOW_MS;
-        const window = serverHolds ? heldWindow : CLOUD_KEEP_AWAKE_UNSENT_SCHEDULE_WINDOW_MS;
+        const window = timedWakeState === "held" ? heldWindow : CLOUD_KEEP_AWAKE_UNSENT_SCHEDULE_WINDOW_MS;
         if (nextWakeAt - now() < window && !state.reasons.includes("schedule")) {
           state = { ...state, busy: true, reasons: [...state.reasons, "schedule"] };
         }
@@ -1672,8 +1690,13 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       const NON_WORK_REASONS = new Set(["in_use", "waiting_on_person", "schedule", "chat_messages", "unknown", "save_for_rest", "disk_grow_command"]);
       const realWork = workedSinceLastTick || state.reasons.some((reason) => !NON_WORK_REASONS.has(reason));
       if (state.busy && realWork) lastWorkAt = at;
-      if (realWork) lastNonTypingActivityAt = at;
+      if (realWork) {
+        lastNonTypingActivityAt = at;
+        // Real work clears the server's runaway timed-wake cap, so allow an unchanged timer to re-register.
+        cappedWake = null;
+      }
       wasBusy = state.busy;
+      wasActiveWork = state.busy && realWork;
       try {
         options.sampleCpu?.(at, state.reasons);
       } catch (error) {
@@ -1721,7 +1744,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
    */
   const deriveBusy = (
     raw: CloudKeepAwakeBusy,
-    opts: { includeInUse: boolean; serverHoldsSchedule: boolean; waitingSince: number | null; at: number },
+    opts: { includeInUse: boolean; scheduleState: "held" | "capped" | "unsent"; waitingSince: number | null; at: number },
   ): { busy: boolean; reasons: string[]; waitingOnPerson: boolean } => {
     const reasons = [...raw.reasons];
     let busy = raw.busy;
@@ -1730,9 +1753,9 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       reasons.push("in_use");
     }
     const nextWakeAt = liveWakeAt(raw.nextWakeAt);
-    if (nextWakeAt != null) {
+    if (nextWakeAt != null && opts.scheduleState !== "capped") {
       const heldWindow = onMac ? CLOUD_MAC_KEEP_AWAKE_SCHEDULE_WINDOW_MS : CLOUD_KEEP_AWAKE_SCHEDULE_WINDOW_MS;
-      const window = opts.serverHoldsSchedule ? heldWindow : CLOUD_KEEP_AWAKE_UNSENT_SCHEDULE_WINDOW_MS;
+      const window = opts.scheduleState === "held" ? heldWindow : CLOUD_KEEP_AWAKE_UNSENT_SCHEDULE_WINDOW_MS;
       if (nextWakeAt - opts.at < window && !reasons.includes("schedule")) {
         busy = true;
         reasons.push("schedule");
@@ -1780,7 +1803,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
         if (disposed) return;
         const derived = deriveBusy(state, {
           includeInUse: true,
-          serverHoldsSchedule: sentWake != null && sentWake !== "none",
+          scheduleState: sentWake != null && sentWake !== "none" ? "held" : cappedWake != null ? "capped" : "unsent",
           waitingSince: waitingOnPersonSince,
           at: now(),
         });
@@ -1801,7 +1824,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
     const at = now();
     const derived = deriveBusy(state, {
       includeInUse: true,
-      serverHoldsSchedule: sentWake != null && sentWake !== "none",
+      scheduleState: sentWake != null && sentWake !== "none" ? "held" : cappedWake != null ? "capped" : "unsent",
       waitingSince: waitingOnPersonSince,
       at,
     });
@@ -1857,6 +1880,7 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       sleepFailures.reset();
       usedSinceTick = true;
       workedSinceTick = true;
+      cappedWake = null;
       // Names of DAEX's own calls only: another machine sends this text.
       if (what && USE_NAME.test(what) && (usesInHold.has(what) || usesInHold.size < 50)) usesInHold.set(what, (usesInHold.get(what) ?? 0) + 1);
       lastBusyAt = now();

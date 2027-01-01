@@ -1010,6 +1010,13 @@ export type CloudComputerActivityReport = {
   idleSince: number | null;
   sleepsAt: number | null;
   runningAgents: number;
+  /**
+   * True when the brain sees genuine work running (agents, active shell command
+   * producing output, dev server, git/setup/backup), as opposed to idle or
+   * passive holds (`in_use`, `schedule`, `waiting_on_person`, `unknown`).
+   * An older brain leaves it out.
+   */
+  activeWork?: boolean;
   reportedAt: number;
   /**
    * Pricing v3: the kinds of full-price work running on the computer now

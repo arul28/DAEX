@@ -672,22 +672,40 @@ async function sleepHungComputers(env: CloudEnv, provider: CloudProvider, comput
   if (candidates.length === 0) return;
   const eligible = await withoutJoiningOrInJob(env, candidates, now, "none");
   if (eligible.length === 0) return;
-  const activityRows = (await env.DB.prepare(`
-    select instance_id, running_agents, reported_at, agents_quiet_since
-    from cloud_computer_activity
-    where instance_id in (select value from json_each(?))
-  `).bind(JSON.stringify(eligible.map((computer) => computer.instance_id))).all<{
+  const idsJson = JSON.stringify(eligible.map((computer) => computer.instance_id));
+  const [activityBatch, guardBatch] = await env.DB.batch([
+    env.DB.prepare(`
+      select instance_id, running_agents, reported_at, agents_quiet_since
+      from cloud_computer_activity
+      where instance_id in (select value from json_each(?))
+    `).bind(idsJson),
+    env.DB.prepare(`
+      select instance_id, guard_active_at, active_work_at
+      from cloud_wake_guards
+      where instance_id in (select value from json_each(?))
+    `).bind(idsJson),
+  ]);
+  const activityRows = (activityBatch?.results ?? []) as Array<{
     instance_id: string;
     running_agents: number;
     reported_at: number;
     agents_quiet_since: number | null;
-  }>()).results ?? [];
+  }>;
+  const guardRows = (guardBatch?.results ?? []) as Array<{
+    instance_id: string;
+    guard_active_at: number | null;
+    active_work_at: number | null;
+  }>;
   const activityById = new Map(activityRows.map((row) => [row.instance_id, row]));
+  const guardById = new Map(guardRows.map((row) => [row.instance_id, row]));
   const hung = eligible.filter((computer) => {
     const activity = activityById.get(computer.instance_id);
+    const guard = guardById.get(computer.instance_id);
+    const effectiveLastActiveAt = Math.max(computer.last_active_at ?? 0, guard?.guard_active_at ?? 0) || null;
+    const activeWorkFresh = guard?.active_work_at != null && now - guard.active_work_at < HUNG_DEAD_BRAIN_MS;
     const activityStale = !activity || now - activity.reported_at >= HUNG_DEAD_BRAIN_MS;
     const seenStale = computer.last_seen_at == null || now - computer.last_seen_at >= HUNG_DEAD_BRAIN_MS;
-    if (activityStale && seenStale && (computer.last_active_at == null || now - computer.last_active_at >= HUNG_DEAD_BRAIN_MS)) {
+    if (activityStale && seenStale && (effectiveLastActiveAt == null || now - effectiveLastActiveAt >= HUNG_DEAD_BRAIN_MS)) {
       return true;
     }
     const awakeMs = Math.min(
@@ -696,9 +714,10 @@ async function sleepHungComputers(env: CloudEnv, provider: CloudProvider, comput
     );
     if (
       awakeMs >= HUNG_IDLE_NO_AGENTS_MS
-      && (computer.last_active_at == null || now - computer.last_active_at >= HUNG_IDLE_NO_AGENTS_MS)
+      && (effectiveLastActiveAt == null || now - effectiveLastActiveAt >= HUNG_IDLE_NO_AGENTS_MS)
       && activity != null
       && activity.running_agents === 0
+      && !activeWorkFresh
       && now - (activity.agents_quiet_since ?? activity.reported_at) >= HUNG_IDLE_NO_AGENTS_MS
     ) {
       return true;

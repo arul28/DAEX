@@ -435,7 +435,7 @@ async function moveHere(
     // The old box must be awake to hand its files over.
     if (source.status !== "running") {
       progress("creating", `Waking ${sourceName}…`);
-      await wakeThroughTransition(client, source.id);
+      await wakeThroughTransition(client, source.id, undefined, { wakeReason: "manual_wake", clientSurface: "desktop" });
     }
     const listed = await client.exec(source.id, PROJECTS_LIST_COMMAND, { timeoutMs: 60_000 });
     projectRoots = readProjectRoots(listed.stdout);

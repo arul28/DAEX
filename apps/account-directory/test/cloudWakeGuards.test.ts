@@ -45,7 +45,7 @@ afterEach(() => {
 });
 
 describe("DAEX Cloud hung-VM backstop and zero-work wake-thrash guard", () => {
-  it("sleeps a stuck-idle Linux VM after 90m with 0 running agents while preserving a 45m active terminal build and a running-agent VM", async () => {
+  it("sleeps a stuck-idle Linux VM after 90m with 0 running agents while preserving a 100m active terminal build and a running-agent VM", async () => {
     seedAccount(harness, OWNER, PRO);
     seedComputer(harness, {
       instance_id: INSTANCE,
@@ -60,19 +60,20 @@ describe("DAEX Cloud hung-VM backstop and zero-work wake-thrash guard", () => {
     harness.exec("insert into cloud_computer_activity (instance_id, busy, running_agents, reported_at, agents_quiet_since) values (?, 1, 0, ?, ?)", INSTANCE, NOW - MIN, NOW - 95 * MIN);
     provide(harness, INSTANCE, "running");
 
-    // A 45-minute build with 0 agents (under 90m) must NEVER be interrupted.
+    // A 100-minute active shell build (`activeWork: true`, 0 agents) must NEVER be interrupted.
     seedComputer(harness, {
-      instance_id: "build45min",
+      instance_id: "build100m",
       status: "running",
-      awake_since: NOW - 45 * MIN,
-      last_awake_at: NOW - 45 * MIN,
-      status_changed_at: NOW - 45 * MIN,
-      last_active_at: NOW - 45 * MIN,
+      awake_since: NOW - 100 * MIN,
+      last_awake_at: NOW - 100 * MIN,
+      status_changed_at: NOW - 100 * MIN,
+      last_active_at: NOW - 100 * MIN,
       machine_key: "mk-build",
     });
-    harness.exec("insert into machines (user_id, machine_key, name, last_seen_at, created_at) values (?, 'mk-build', 'box-build', ?, ?)", OWNER, NOW - MIN, NOW - HOUR);
-    harness.exec("insert into cloud_computer_activity (instance_id, busy, running_agents, reported_at, agents_quiet_since) values (?, 1, 0, ?, ?)", "build45min", NOW - MIN, NOW - 45 * MIN);
-    provide(harness, "build45min", "running");
+    harness.exec("insert into machines (user_id, machine_key, name, last_seen_at, created_at) values (?, 'mk-build', 'box-build', ?, ?)", OWNER, NOW - MIN, NOW - 2 * HOUR);
+    harness.exec("insert into cloud_computer_activity (instance_id, busy, running_agents, reported_at, agents_quiet_since) values (?, 1, 0, ?, ?)", "build100m", NOW - MIN, NOW - 95 * MIN);
+    harness.exec("insert into cloud_wake_guards (instance_id, active_work_at, updated_at) values ('build100m', ?, ?)", NOW - MIN, NOW - MIN);
+    provide(harness, "build100m", "running");
 
     // Second computer actively running an agent must NEVER be slept by the backstop.
     seedComputer(harness, {
@@ -90,7 +91,7 @@ describe("DAEX Cloud hung-VM backstop and zero-work wake-thrash guard", () => {
 
     await runCloudMinuteCron(harness.env, { now: clock, provider: createCloudProvider("provider-key") });
     expect(computer(harness, INSTANCE).status).toBe("sleeping");
-    expect(computer(harness, "build45min").status).toBe("running");
+    expect(computer(harness, "build100m").status).toBe("running");
     expect(computer(harness, "active9999").status).toBe("running");
     expect(harness.row("select action, reason from cloud_power_log where instance_id = ? order by created_at desc limit 1", INSTANCE))
       .toEqual({ action: "sleep", reason: "hung_backstop" });
@@ -121,11 +122,11 @@ describe("DAEX Cloud hung-VM backstop and zero-work wake-thrash guard", () => {
     harness.exec("insert into cloud_mac_sessions (session_id, instance_id, user_id, created_at, ready_at, upkeep) values ('ses_mac', ?, ?, ?, ?, 0)", MAC_ID, OWNER, NOW - 2 * HOUR, NOW - 2 * HOUR);
     harness.exec("insert into cloud_computer_activity (instance_id, busy, running_agents, reported_at, agents_quiet_since) values (?, 1, 0, ?, ?)", MAC_ID, NOW - 20 * MIN, NOW - 2 * HOUR);
 
-    // Busy ping after 2h idle must NOT bump last_active_at or call NoMac touch.
+    // Busy ping after 2h idle must NOT bump last_active_at or send NoMac touch keepalive (`POST /mac/sessions/:id/jobs`).
     const busyRes = await harness.send(OWNER, "POST", `/cloud/instances/${MAC_ID}/use`, { busy: true });
     expect(busyRes.status).toBe(200);
     expect(computer(harness, MAC_ID).last_active_at).toBe(NOW - 2 * HOUR);
-    expect(macProvider.calls.some((call) => call.includes("/touch"))).toBe(false);
+    expect(macProvider.calls.some((call) => call.startsWith("POST /mac/sessions/ses_mac/jobs"))).toBe(false);
 
     // Mac tick approaches deadline -> stops hung Mac via hung_backstop instead of extending.
     await runMacTick(harness.env, clock);
@@ -134,6 +135,72 @@ describe("DAEX Cloud hung-VM backstop and zero-work wake-thrash guard", () => {
     expect(computer(harness, MAC_ID)).toMatchObject({ status: "stopped", mac_state: "stopped" });
     expect(harness.row("select action, reason from cloud_power_log where instance_id = ? and reason = 'hung_backstop'", MAC_ID))
       .toEqual({ action: "stop", reason: "hung_backstop" });
+
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps NoMac touch and extendMac alive during active shell builds and preserves launch grace for newly started Macs", async () => {
+    seedAccount(harness, OWNER, PRO);
+    const macProvider = stubCloudMac(harness.env, MAC_ID, () => clock);
+    harness.exec("insert or replace into cloud_settings (key, value, updated_at) values ('mac_computers', 'all', ?)", NOW);
+    const deadline = NOW + 10 * MIN;
+    macProvider.session.activity = { hard_deadline_at: deadline };
+    seedComputer(harness, {
+      instance_id: MAC_ID,
+      type: "mac",
+      provider: "nomac",
+      os: "mac",
+      status: "running",
+      awake_since: NOW - 2 * HOUR,
+      last_awake_at: NOW - 2 * HOUR,
+      status_changed_at: NOW - 2 * HOUR,
+      last_active_at: NOW - 2 * HOUR,
+      machine_key: "mk-mac-build",
+      mac_session_id: "ses_mac",
+      mac_state: "running",
+      mac_label: `adem:${MAC_ID}`,
+      mac_hard_deadline_at: deadline,
+    });
+    harness.exec("insert into cloud_mac_sessions (session_id, instance_id, user_id, created_at, ready_at, upkeep) values ('ses_mac', ?, ?, ?, ?, 0)", MAC_ID, OWNER, NOW - 2 * HOUR, NOW - 2 * HOUR);
+    harness.exec("insert into cloud_computer_activity (instance_id, busy, running_agents, reported_at, agents_quiet_since) values (?, 1, 0, ?, ?)", MAC_ID, NOW - 2 * MIN, NOW - 2 * HOUR);
+    harness.exec("insert into cloud_wake_guards (instance_id, active_work_at, updated_at) values (?, ?, ?)", MAC_ID, NOW - 2 * MIN, NOW - 2 * MIN);
+
+    const busyRes = await harness.send(OWNER, "POST", `/cloud/instances/${MAC_ID}/use`, { busy: true });
+    expect(busyRes.status).toBe(200);
+    expect(macProvider.calls.some((call) => call.startsWith("POST /mac/sessions/ses_mac/jobs"))).toBe(true);
+
+    await runMacTick(harness.env, clock);
+    expect(macProvider.extensions.length).toBeGreaterThan(0);
+    expect(computer(harness, MAC_ID).status).toBe("running");
+
+    vi.unstubAllGlobals();
+  });
+
+  it("preserves the 30m launch grace for a newly started Mac with a short initial deadline", async () => {
+    seedAccount(harness, OWNER, PRO);
+    const freshId = `mac${"abcdef1234567890".repeat(2)}`;
+    const freshProvider = stubCloudMac(harness.env, freshId, () => clock);
+    harness.exec("insert or replace into cloud_settings (key, value, updated_at) values ('mac_computers', 'all', ?)", NOW);
+    freshProvider.session.activity = { hard_deadline_at: NOW + 10 * MIN };
+    seedComputer(harness, {
+      instance_id: freshId,
+      type: "mac",
+      provider: "nomac",
+      os: "mac",
+      status: "running",
+      awake_since: NOW - 5 * MIN,
+      last_awake_at: NOW - 5 * MIN,
+      status_changed_at: NOW - 5 * MIN,
+      last_active_at: null,
+      mac_session_id: "ses_mac",
+      mac_state: "running",
+      mac_label: `adem:${freshId}`,
+      mac_hard_deadline_at: NOW + 10 * MIN,
+    });
+    harness.exec("insert into cloud_mac_sessions (session_id, instance_id, user_id, created_at, ready_at, upkeep) values ('ses_mac', ?, ?, ?, ?, 0)", freshId, OWNER, NOW - 5 * MIN, NOW - 5 * MIN);
+    await runMacTick(harness.env, clock);
+    expect(freshProvider.calls.some((call) => call.startsWith("DELETE /mac/sessions/ses_mac"))).toBe(false);
+    expect(computer(harness, freshId).status).toBe("running");
 
     vi.unstubAllGlobals();
   });
@@ -182,6 +249,15 @@ describe("DAEX Cloud hung-VM backstop and zero-work wake-thrash guard", () => {
     expect(providerCalls(harness, new RegExp(`POST .*/instances/${INSTANCE}/start$`)).length).toBe(startsBefore);
     expect(harness.row("select action, wake_detail from cloud_power_log where instance_id = ? and action = 'wake_blocked_thrash'", INSTANCE))
       .toEqual({ action: "wake_blocked_thrash", wake_detail: "desktop:user_command:chat.recoverContinuity" });
+
+    // Machine-originated `user_message` without adProof must NOT bypass the thrash guard.
+    const machineBlocked = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {
+      cause: "machine_call",
+      wakeReason: "user_message",
+      wakeAction: "chat.sendMessage",
+      clientSurface: "desktop",
+    });
+    expect(machineBlocked.status).toBe(429);
 
     // Explicit manual_wake bypasses immediately and clears the guard.
     const manual = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {

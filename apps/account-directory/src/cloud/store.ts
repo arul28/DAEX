@@ -1652,10 +1652,12 @@ export function statusChangeStatements(
     if (!freeWakeNotUse && (reason === "idle_request" || reason === "hung_backstop" || reason === "no_check_in")) {
       const didWorkExpr = "g.guard_active_at is not null and (g.zero_work_wake_active_at is null or g.guard_active_at > g.zero_work_wake_active_at)";
       statements.push(env.DB.prepare(`
-        insert into cloud_wake_guards (instance_id, zero_work_wake_streak, zero_work_wake_active_at, wake_guard_until, updated_at)
+        insert into cloud_wake_guards (instance_id, zero_work_wake_streak, zero_work_wake_active_at, active_work_at, pending_wake_detail, wake_guard_until, updated_at)
         select c.instance_id,
           case when ${didWorkExpr} then 0 else coalesce(g.zero_work_wake_streak, 0) + 1 end,
-          g.zero_work_wake_active_at,
+          null,
+          null,
+          null,
           case when ${didWorkExpr} then null
             when coalesce(g.zero_work_wake_streak, 0) + 1 >= ${ZERO_WORK_WAKE_GUARD_THRESHOLD} then ? + (${ZERO_WORK_WAKE_GUARD_BASE_MS} * case
               when coalesce(g.zero_work_wake_streak, 0) + 1 = ${ZERO_WORK_WAKE_GUARD_THRESHOLD} then 1
@@ -1667,10 +1669,24 @@ export function statusChangeStatements(
         where c.instance_id = ? and ${guard.sql}
         on conflict (instance_id) do update set
           zero_work_wake_streak = excluded.zero_work_wake_streak,
+          zero_work_wake_active_at = null,
+          active_work_at = null,
+          pending_wake_detail = null,
           wake_guard_until = excluded.wake_guard_until,
           updated_at = excluded.updated_at
       `).bind(now, now, computer.instance_id, ...guard.binds));
+    } else {
+      statements.push(env.DB.prepare(`
+        update cloud_wake_guards set zero_work_wake_active_at = null, active_work_at = null, pending_wake_detail = null, updated_at = ?
+        where instance_id = ? and (zero_work_wake_active_at is not null or active_work_at is not null or pending_wake_detail is not null) and exists (select 1 from cloud_computers where ${guard.sql})
+      `).bind(now, computer.instance_id, ...guard.binds));
     }
+  } else if (!isRestingStatus(previous) && isRestingStatus(status)) {
+    // Failed start (`starting`/`waking` -> `stopped`/`sleeping`): clear any wake-start baseline and pending wake detail.
+    statements.push(env.DB.prepare(`
+      update cloud_wake_guards set zero_work_wake_active_at = null, active_work_at = null, pending_wake_detail = null, updated_at = ?
+      where instance_id = ? and (zero_work_wake_active_at is not null or active_work_at is not null or pending_wake_detail is not null) and exists (select 1 from cloud_computers where ${guard.sql})
+    `).bind(now, computer.instance_id, ...guard.binds));
   } else if (!wasMetered && nextMetered) {
     computer.awake_since = now;
     computer.last_awake_at = now;
@@ -1698,18 +1714,16 @@ export function statusChangeStatements(
         .bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail, ...guard.binds));
     }
   }
-  if (!wasMetered && nextMetered) {
-    // Snapshot `guard_active_at` at wake time and clear consumed `pending_wake_detail` after logging `cloud_power_log`.
-    statements.push(env.DB.prepare(`
-      insert into cloud_wake_guards (instance_id, zero_work_wake_active_at, pending_wake_detail, updated_at)
-      select c.instance_id, g.guard_active_at, null, ?
-      from cloud_computers c left join cloud_wake_guards g on g.instance_id = c.instance_id
-      where c.instance_id = ? and ${guard.sql}
-      on conflict (instance_id) do update set
-        zero_work_wake_active_at = excluded.zero_work_wake_active_at,
-        pending_wake_detail = null,
-        updated_at = excluded.updated_at
-    `).bind(now, computer.instance_id, ...guard.binds));
+  const leavingRest = isRestingStatus(previous) && !isRestingStatus(status);
+  const loggedWakeAction = Boolean(action && (action === "wake" || action === "start" || action === "starting"));
+  if (leavingRest) {
+    // Snapshot `guard_active_at` at wake start (including `stopped -> starting` for Macs and `sleeping -> waking` for Linux)
+    // so genuine work reported during boot advances `guard_active_at > zero_work_wake_active_at` and is never counted as zero-work.
+    // Only clear `pending_wake_detail` if a wake power-log action actually consumed it (`sleeping -> waking` has `action = null`).
+    statements.push(wakeGuardBaselineStatement(env, computer.instance_id, now, guard, false, loggedWakeAction));
+  } else if (!wasMetered && nextMetered) {
+    // Preserve an earlier wake-start baseline if already snapshotted; otherwise initialize from `guard_active_at`.
+    statements.push(wakeGuardBaselineStatement(env, computer.instance_id, now, guard, true, loggedWakeAction));
   }
   // Last: the writes above read this row through the guard.
   statements.push(env.DB.prepare(`
@@ -1722,6 +1736,34 @@ export function statusChangeStatements(
     computer.instance_id, previous, ...alsoBinds,
   ));
   return statements;
+}
+
+/**
+ * Snapshots `guard_active_at` onto `cloud_wake_guards.zero_work_wake_active_at`
+ * when a computer wakes (or enters a wake-triggered update), and clears any
+ * consumed `pending_wake_detail`. When `preserveExisting` is true, an earlier
+ * wake-start baseline (e.g. from `starting`/`waking`) is kept intact.
+ */
+export function wakeGuardBaselineStatement(
+  env: CloudDb,
+  instanceId: string,
+  now: number,
+  guard?: StatusGuard,
+  preserveExisting = false,
+  clearPendingDetail = true,
+): D1PreparedStatement {
+  const baselineExpr = preserveExisting ? "coalesce(g.zero_work_wake_active_at, g.guard_active_at)" : "g.guard_active_at";
+  const where = guard ? `where c.instance_id = ? and ${guard.sql}` : "where c.instance_id = ?";
+  return env.DB.prepare(`
+    insert into cloud_wake_guards (instance_id, zero_work_wake_active_at, pending_wake_detail, updated_at)
+    select c.instance_id, ${baselineExpr}, ${clearPendingDetail ? "null" : "g.pending_wake_detail"}, ?
+    from cloud_computers c left join cloud_wake_guards g on g.instance_id = c.instance_id
+    ${where}
+    on conflict (instance_id) do update set
+      zero_work_wake_active_at = excluded.zero_work_wake_active_at,
+      pending_wake_detail = ${clearPendingDetail ? "null" : "cloud_wake_guards.pending_wake_detail"},
+      updated_at = excluded.updated_at
+  `).bind(now, instanceId, ...(guard?.binds ?? []));
 }
 
 /**

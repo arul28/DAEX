@@ -28,6 +28,7 @@ import {
   settleStatements,
   statusChangeStatements,
   statusGuard,
+  wakeGuardBaselineStatement,
   type CloudEnv,
   type ComputerRow,
 } from "./store";
@@ -574,15 +575,19 @@ function freeWindowStatements(
   status: string,
   now: number,
   freeUntil = now + UPDATE_FREE_WINDOW_MS,
-  options?: { countAsUse?: boolean; requireUpdatingAt?: number },
+  options?: { countAsUse?: boolean; requireUpdatingAt?: number; wasResting?: boolean },
 ): D1PreparedStatement[] {
   const guard = statusGuard(computer);
+  const leavingRest = (options?.wasResting === true || isRestingStatus(computer.status)) && !isRestingStatus(status);
   const meteredNow = computer.awake_since != null && computer.awake_since <= now;
   const windowOpen = computer.free_wake_started_at != null && computer.free_wake_until != null && computer.free_wake_until > now;
   const closing = [
     ...(meteredNow ? settleStatements(env, computer, now, guard) : []),
     // A window that already ended (the meter ran after it) is recorded before this one replaces it.
     ...(!windowOpen ? freeWakeStatements(env, computer, now, guard) : []),
+    // Initialize the zero-work wake baseline when a wake-triggered update lifts a computer out of rest
+    // (placed in `closing` before `update cloud_computers` so `applyUpdateBootStatements`'s index stays unchanged).
+    ...(leavingRest ? [wakeGuardBaselineStatement(env, computer.instance_id, now, guard, false, false)] : []),
   ];
   const freeStart = windowOpen ? computer.free_wake_started_at! : now;
   const countAsUse = options?.countAsUse === true;
@@ -766,9 +771,18 @@ export async function startCloudUpdate(
     `).bind(computer.instance_id, LEGACY_DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL, now, now, previousDbCompat, LEGACY_DB_COMPAT_LEVEL).run();
     metaWritten = true;
     if (early) {
+      const updateLog = reason === "wake"
+        ? env.DB.prepare(`
+            insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail)
+            values (?, ?, 'update', ?, ?, (select pending_wake_detail from cloud_wake_guards where instance_id = ?))
+          `).bind(computer.instance_id, computer.user_id, `update_${reason}`, now, computer.instance_id)
+        : powerLogStatement(env, computer, "update", `update_${reason}`, now);
       await env.DB.batch([
-        ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: reason === "wake" }),
-        powerLogStatement(env, computer, "update", `update_${reason}`, now),
+        ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: reason === "wake", wasResting: claimsRest }),
+        updateLog,
+        ...(reason === "wake"
+          ? [env.DB.prepare("update cloud_wake_guards set pending_wake_detail = null, updated_at = ? where instance_id = ? and pending_wake_detail is not null").bind(now, computer.instance_id)]
+          : []),
       ]);
       earlyWritten = true;
     }
@@ -1513,8 +1527,12 @@ export async function rollbackFailedRestingUpdate(
     ).run();
     metaWritten = true;
     await env.DB.batch([
-      ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: true }),
-      powerLogStatement(env, computer, "update", "update_wake_rollback", now),
+      ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: true, wasResting: true }),
+      env.DB.prepare(`
+        insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail)
+        values (?, ?, 'update', 'update_wake_rollback', ?, (select pending_wake_detail from cloud_wake_guards where instance_id = ?))
+      `).bind(computer.instance_id, computer.user_id, now, computer.instance_id),
+      env.DB.prepare("update cloud_wake_guards set pending_wake_detail = null, updated_at = ? where instance_id = ? and pending_wake_detail is not null").bind(now, computer.instance_id),
     ]);
     earlyWritten = true;
     status = await provider.updateInstance(computer.instance_id, previous);

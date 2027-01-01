@@ -1532,6 +1532,8 @@ export type CloudMachineActionArgs = {
   disk?: number;
   /** For `wake` and `resize`: `mcp` when an outside agent (ADE MCP) asked; the server refuses it on the free plan (`outside_agent_free_plan`). */
   origin?: "mcp";
+  /** For `wake`: true when an interactive human invoked `daex cloud wake` in a terminal (`canStampViaCli`). */
+  viaCli?: boolean;
   /**
    * For a `resize` that grows the disk: the person confirmed the restart it
    * takes. The server refuses a grow on a running computer without it.

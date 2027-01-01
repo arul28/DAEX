@@ -5,9 +5,11 @@
 CREATE TABLE IF NOT EXISTS cloud_wake_guards (
   instance_id TEXT PRIMARY KEY,
   guard_active_at INTEGER,
+  active_work_at INTEGER,
   pending_wake_detail TEXT,
   timed_wake_streak INTEGER NOT NULL DEFAULT 0,
   timed_wake_streak_active_at INTEGER,
+  timed_wake_window_start INTEGER,
   timed_wake_last_at INTEGER,
   zero_work_wake_streak INTEGER NOT NULL DEFAULT 0,
   zero_work_wake_active_at INTEGER,
