@@ -144,6 +144,8 @@ export type GravityEnv = CloudEnv & {
   GRAVITY_INFERENCE_BASE?: string;
   /** Secret. The paid fallback's key (`freeModelsFallback.ts`). Unset: the fallback is off. */
   OPENROUTER_FREE_MODELS_KEY?: string;
+  /** Optional secret. OpenRouter management key for reading the account credit balance (`ownerDayMetrics.ts`). */
+  OPENROUTER_MANAGEMENT_KEY?: string;
   /** The highest the `free_models_fallback` setting may go: `off` (default, a hard off), `on` or `only`. */
   FREE_MODELS_FALLBACK?: string;
   /** The highest the `pricing_v3` setting may go (`adPrice.ts`): `off` (default, a hard off), `testers` or `all`. */
@@ -1971,15 +1973,19 @@ export type GravityAsk = {
 /** The owner's counts when a request goes (`request`) and when it got a card (`fill`). */
 function askCounts(ask: Pick<GravityAsk, "kind" | "format" | "freeModel" | "placementId">): { request: string[]; fill: string[] } {
   const { kind, format, freeModel } = ask;
+  const fmFill = freeModel
+    ? [kind === "card" ? "fm_card_fill" : kind === "retry" ? "fm_ad_retry_fill" : "fm_ad_fill"]
+    : [];
+  const fmRequest = freeModel && kind === "card" ? ["fm_card_request"] : [];
   if (ask.placementId.endsWith(`-${PLACEMENTS.cli_top.slug}`)) {
     const aggregate = kind === "card" ? "card_fill" : kind === "retry" ? "ad_retry_fill" : "ad_fill";
-    return { request: ["ad_request:cli_top"], fill: [aggregate, "ad_fill:cli_top"] };
+    return { request: ["ad_request:cli_top", ...fmRequest], fill: [aggregate, "ad_fill:cli_top", ...fmFill] };
   }
-  if (kind === "card") return { request: [], fill: ["card_fill"] };
+  if (kind === "card") return { request: fmRequest, fill: ["card_fill", ...fmFill] };
   // A DAEX Free Models cover request (`askFreeModelCoverage`) has its own counts.
   if (kind === "cover") return { request: [], fill: [] };
-  if (kind === "retry") return { request: [`ad_retry:${format}`], fill: ["ad_retry_fill", `ad_retry_fill:${format}`] };
-  return { request: [`ad_request:${format}`], fill: ["ad_fill", `ad_fill:${format}`, ...(freeModel ? ["fm_ad_fill"] : [])] };
+  if (kind === "retry") return { request: [`ad_retry:${format}`], fill: ["ad_retry_fill", `ad_retry_fill:${format}`, ...fmFill] };
+  return { request: [`ad_request:${format}`], fill: ["ad_fill", `ad_fill:${format}`, ...fmFill] };
 }
 
 /**
