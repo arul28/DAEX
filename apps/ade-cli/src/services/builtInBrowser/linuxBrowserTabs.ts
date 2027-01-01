@@ -38,7 +38,7 @@ async function withAccessibleNames(page: Connection["page"], result: Input) {
     && !el.framePath && !el.shadowPath && (el.tagName === "button" || el.tagName === "a")).slice(0, 12);
   if (!unnamed.length) return result;
   const { root } = await page.send<{ root: { nodeId: number } }>("DOM.getDocument", { depth: 0 });
-  await Promise.all(unnamed.map(async (el) => {
+  await Promise.allSettled(unnamed.map(async (el) => {
     const { nodeIds } = await page.send<{ nodeIds: number[] }>("DOM.querySelectorAll", { nodeId: root.nodeId, selector: el.selector });
     if (nodeIds.length !== 1) return;
     const { nodes } = await page.send<{ nodes: { name?: { value?: string } }[] }>("Accessibility.getPartialAXTree", {
@@ -78,16 +78,58 @@ async function preparePage(browser: LinuxChromium, connection: Connection) {
     page.send("Runtime.enable"),
     page.send("Network.enable"),
   ]);
-  // Check redirects and subresources as well as the URL passed to open.
-  page.on("Fetch.requestPaused", (event) => {
-    if (!isRecord(event) || !isRecord(event.request)) return;
-    const url = stringOrNull(event.request.url) ?? "";
-    const allowed = isAllowedNavigationUrl(url) || /^(blob|data):/.test(url);
-    void page.send(allowed ? "Fetch.continueRequest" : "Fetch.failRequest", {
-      requestId: event.requestId, ...(!allowed ? { errorReason: "BlockedByClient" } : {}),
-    }).catch(() => {});
+  // Check redirects, subresources, frames, and workers as well as the URL passed to open.
+  const guardFetch = async (channel: Connection["page"]) => {
+    channel.on("Fetch.requestPaused", (event) => {
+      if (!isRecord(event) || !isRecord(event.request)) return;
+      const url = stringOrNull(event.request.url) ?? "";
+      const allowed = isAllowedNavigationUrl(url) || /^(blob|data):/.test(url);
+      void channel.send(allowed ? "Fetch.continueRequest" : "Fetch.failRequest", {
+        requestId: event.requestId, ...(!allowed ? { errorReason: "BlockedByClient" } : {}),
+      }).catch(() => {});
+    });
+    await channel.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+  };
+  const closeSecondaryPage = (targetInfo: unknown) => {
+    if (!isRecord(targetInfo)) return false;
+    const id = stringOrNull(targetInfo.targetId);
+    if (targetInfo.type === "page" && id && id !== tabId) {
+      void browser.client.send("Target.closeTarget", { targetId: id }).catch(() => {});
+      return true;
+    }
+    return false;
+  };
+  browser.client.on("Target.targetCreated", (event) => {
+    if (isRecord(event)) closeSecondaryPage(event.targetInfo);
   });
-  await page.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+  const onSubtargetAttached = (event: unknown) => {
+    if (!isRecord(event)) return;
+    if (closeSecondaryPage(event.targetInfo)) return;
+    const subSessionId = stringOrNull(event.sessionId);
+    if (!subSessionId) return;
+    const sub = browser.client.session(subSessionId);
+    void (async () => {
+      try {
+        await guardFetch(sub);
+      } catch {
+        // Not every auxiliary target supports Fetch.
+      } finally {
+        if (event.waitingForDebugger === true) {
+          await sub.send("Runtime.runIfWaitingForDebugger").catch(() => {});
+        }
+      }
+    })();
+  };
+  page.on("Target.attachedToTarget", onSubtargetAttached);
+  browser.client.on("Target.attachedToTarget", onSubtargetAttached);
+  await Promise.all([
+    guardFetch(page),
+    page.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }),
+    browser.client.send("Target.setAutoAttach", {
+      autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+      filter: [{ type: "service_worker", exclude: false }, { type: "shared_worker", exclude: false }],
+    }).catch(() => {}),
+  ]);
 
   return {
     setDialog: (response: unknown) => { dialog = isRecord(response) ? response : null; },
@@ -105,7 +147,10 @@ async function preparePage(browser: LinuxChromium, connection: Connection) {
     setNetworkLogging(input: Input) {
       log.networkLoggingEnabled = input.enabled === true;
       log.networkLogPending.clear();
-      if (log.networkLoggingEnabled && input.clear !== false) log.networkLog.clear();
+      if (log.networkLoggingEnabled && input.clear !== false) {
+        log.networkLog.clear();
+        log.cdpNetworkFloodGate.reset();
+      }
       return { tabId, enabled: log.networkLoggingEnabled, entryCount: log.networkLog.size };
     },
     async readText(input: Input) {
@@ -235,7 +280,7 @@ export function createLinuxBrowserTabs(deps: {
 
   async function run(owner: Owner, method: string, input: Input, claim: () => boolean): Promise<unknown> {
     owner.abort.signal.throwIfAborted();
-    if ((owner.chat || owner.lane) && input.openPanel === true) {
+    if (method === "showPanel" || ((owner.chat || owner.lane) && input.openPanel === true)) {
       throw new Error("Showing the browser panel requires DAEX Desktop.");
     }
     assertBrowserAccess(owner, deps.projectRoot);
@@ -279,7 +324,8 @@ export function createLinuxBrowserTabs(deps: {
       owner.sessions.set(key, target);
       return { session: sessionInfo(target, key) };
     }
-    if (method === "endSession" && session) {
+    if (method === "endSession") {
+      if (!session) throw new Error("Specify a browser session id with --browser-session.");
       owner.sessions.delete(session);
       return { session: { ...sessionInfo(target, session), endedAt: new Date().toISOString() } };
     }
@@ -307,7 +353,7 @@ export function createLinuxBrowserTabs(deps: {
         if (method === "captureScreenshot") return { ...result, headlessLinux: true };
         // The attachment session identifies the on-disk handle cache. Only a
         // session opened by this caller can be used with --browser-session.
-        if (method === "observe") return { ...result, sessionId: session };
+        if (method === "observe" || method === "getTrace") return { ...result, sessionId: session };
         if ("observation" in result) {
           return {
             ...result,
@@ -351,7 +397,7 @@ export function createLinuxBrowserTabs(deps: {
       if (owner) owner.active = null;
     },
     hasTabs(input: Input) { return Boolean(owners.get(keyFor(input))?.tabs.size); },
-    available: linuxChromiumAvailable,
+    available: deps.launch ? () => true : linuxChromiumAvailable,
     has(input: Input) {
       const owner = owners.get(keyFor(input));
       if (!owner) return false;

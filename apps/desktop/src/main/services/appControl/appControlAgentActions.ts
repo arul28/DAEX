@@ -460,7 +460,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       // must never turn retention cleanup into deletion of unrelated files.
       const root = deps.secureObservationRoot;
       const actual = secureMkdirWithinRoot(root, dir);
-      if (actual !== path.resolve(fs.realpathSync(root), path.relative(root, dir))) {
+      if (!isAtOwnPlace(root, dir) || actual !== fs.realpathSync.native(dir)) {
         throw new Error("The browser observation cache cannot use a symbolic link.");
       }
     }

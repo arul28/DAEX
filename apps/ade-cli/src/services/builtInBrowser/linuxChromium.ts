@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import type { Readable, Writable } from "node:stream";
+import { isRecord } from "../../../../desktop/src/shared/agentObservationNormalizers";
+import { AdeExpectedError, carryExpected } from "../../../../desktop/src/shared/expectedError";
 import { redactBuiltInBrowserConsoleMessage } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserCapabilities";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { CdpClient } from "../../../../desktop/src/main/services/shared/cdpClient";
@@ -85,14 +87,17 @@ export type LinuxChromium = {
 };
 
 function requireChromium(binary: string | null = resolveHeadlessChromiumBinary(process.env.ADE_HEADLESS_CHROMIUM)) {
+  if (process.getuid?.() === 0) {
+    throw new AdeExpectedError("Chromium could not start its sandbox. Run as a non-root user with the Chromium sandbox available.", "environment");
+  }
   if (!binary || !binary.startsWith("/") || !fs.statSync(binary, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error("Install Chromium or Google Chrome on this Linux machine, or set DAEX_CHROMIUM_PATH to its executable.");
+    throw new AdeExpectedError("Install Chromium or Google Chrome on this Linux machine, or set DAEX_CHROMIUM_PATH to its executable.", "environment");
   }
   try {
     fs.accessSync(binary, fs.constants.X_OK);
     fs.accessSync("/usr/bin/python3", fs.constants.X_OK);
   } catch {
-    throw new Error("Headless browsing needs an executable Chromium or Google Chrome and Python 3 on this Linux machine.");
+    throw new AdeExpectedError("Headless browsing needs an executable Chromium or Google Chrome and Python 3 on this Linux machine.", "environment");
   }
   return binary;
 }
@@ -122,6 +127,7 @@ export async function launchLinuxChromium(args: {
     "-I", "-c", SUPERVISE, binary, "--headless=new", "--disable-dev-shm-usage",
     "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
     "--disable-extensions", "--disable-sync", "--password-store=basic", "--window-size=1280,800",
+    "--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND, MAP metadata.goog ~NOTFOUND",
     ...(args.cloud ? ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"] : ["--remote-debugging-pipe"]),
   ], {
     detached: true,
@@ -148,6 +154,7 @@ export async function launchLinuxChromium(args: {
     drain = setTimeout(() => {
       for (const stream of supervisor.stdio) stream?.destroy();
     }, 250);
+    drain.unref?.();
   });
   const ended = new Promise<void>((resolve) => supervisor.once("close", (code, signal) => {
     clearTimeout(drain);
@@ -170,9 +177,9 @@ export async function launchLinuxChromium(args: {
   try {
     const exited = new Promise<never>((_, reject) => {
       supervisor.once("error", reject);
-      void ended.then(() => reject(new Error(/sandbox|namespace/i.test(stderr)
-        ? "Chromium could not start its sandbox. Run as a non-root user with the Chromium sandbox available."
-        : "Chromium exited before CDP was ready. Check the Linux Chromium installation and its shared libraries.")));
+      void ended.then(() => reject(/sandbox|namespace/i.test(stderr)
+        ? new AdeExpectedError("Chromium could not start its sandbox. Run as a non-root user with the Chromium sandbox available.", "environment")
+        : new Error("Chromium exited before CDP was ready. Check the Linux Chromium installation and its shared libraries.")));
     });
     const ready = new Promise<CdpClient>((resolve) => {
       let connected = false;
@@ -194,7 +201,7 @@ export async function launchLinuxChromium(args: {
     const attached = ready.then(async (client) => {
       const page = new Promise<void>((resolve, reject) => {
         const off = client.on("Target.targetCreated", (event) => {
-          const info = (event as { targetInfo?: { type?: string } })?.targetInfo;
+          const info = isRecord(event) && isRecord(event.targetInfo) ? event.targetInfo : null;
           if (info?.type === "page") { off(); resolve(); }
         });
         client.onClose(() => reject(new Error("Chromium closed during CDP startup. Check its sandbox and installation.")));
@@ -218,6 +225,6 @@ export async function launchLinuxChromium(args: {
     // themselves can include the private endpoint, even with empty stderr.
     const detail = diagnostic();
     const message = redact(error instanceof Error ? error.message : String(error));
-    throw new Error(detail ? `${message} ${detail}` : message);
+    throw carryExpected(error, new Error(detail ? `${message} ${detail}` : message));
   }
 }

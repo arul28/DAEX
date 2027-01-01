@@ -612,8 +612,8 @@ export function createRemoteBrowserForwarder(args: {
     return note ? withHostNote(result, note) : result;
   }
 
-  async function runHeadless(ctx: RouteContext, method: string) {
-    const result = await args.headless!.dispatch(method, ctx.record, ctx.selection?.claim);
+  async function runHeadless(ctx: RouteContext, headless: LinuxBrowserTabs, method: string) {
+    const result = await headless.dispatch(method, ctx.record, ctx.selection?.claim);
     return finish(ctx, HERE, result, true);
   }
 
@@ -788,9 +788,9 @@ export function createRemoteBrowserForwarder(args: {
   // Keep the cancellation identity while the local bridge and remote
   // desktops are answering, before a Chromium process has been allocated.
   const pendingOpens = new Set<RouteContext>();
-  const openHeadless = async (ctx: RouteContext, method: string) => {
+  const openHeadless = async (ctx: RouteContext, headless: LinuxBrowserTabs, method: string) => {
     if (!pendingOpens.has(ctx)) throw new Error("This browser open was cancelled.");
-    return runHeadless(ctx, method);
+    return runHeadless(ctx, headless, method);
   };
 
   /** "Put this URL on a screen": `navigate`, `createTab`, `showPanel`. */
@@ -893,7 +893,7 @@ export function createRemoteBrowserForwarder(args: {
         && !stringOrNull(record.tabId) && !stringOrNull(record.sessionId)
         ? args.headless : null;
       if (headless && (here || isolated)) {
-        return openHeadless(ctx, method);
+        return openHeadless(ctx, headless, method);
       }
       if (isolated) {
         const next = here ? args.noDesktopNextStep?.(stringOrNull(record.url) ?? "") : null;
@@ -920,7 +920,7 @@ export function createRemoteBrowserForwarder(args: {
         selectDesktop(ctx);
         return notTaken;
       }
-      if (headless) return openHeadless(ctx, method);
+      if (headless && headless.available()) return openHeadless(ctx, headless, method);
       // Asked to stay out of sight: a window on the lane's screen is not that,
       // and a tab opened there is not one the next `daex browser` can drive.
       if (record.background === true) {
@@ -1170,9 +1170,9 @@ export function createRemoteBrowserForwarder(args: {
         if (args.headless && !ctx.record.agentCaller && args.headless.has(ctx.record)
           && ctx.targetHost?.kind !== "desktop"
           && (ctx.record.tabId || ctx.record.sessionId || BUILT_IN_BROWSER_METHOD_ROUTES[method] !== "open")
-          && method !== "getDevServers" && method !== "requestOriginAccess"
+          && BUILT_IN_BROWSER_METHOD_ROUTES[method] !== "agent-machine" && method !== "requestOriginAccess"
           && !(method === "getStatus" && ctx.record.allMachines && !ctx.record.tabId && !ctx.record.sessionId)) {
-          return await runHeadless(ctx, method);
+          return await runHeadless(ctx, args.headless, method);
         }
         if (method === "getStatus") return await routeStatus(ctx, call);
         const route = BUILT_IN_BROWSER_METHOD_ROUTES[method];
@@ -1275,7 +1275,7 @@ export function createRemoteBrowserForwarder(args: {
     releaseLaneTabs: async (laneId) => {
       const id = laneId.trim();
       if (!id) return;
-      for (const ctx of pendingOpens) if (ctx.record.laneId === id) pendingOpens.delete(ctx);
+      for (const ctx of pendingOpens) if (stringOrNull(ctx.record.laneId) === id) pendingOpens.delete(ctx);
       args.headless?.releaseLane(id);
       const local = localBridge
         ? localBridge.releaseLaneTabs({ laneId: id }).catch((error: unknown) => {

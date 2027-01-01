@@ -56,6 +56,20 @@ describe("Linux browser routing and lifecycle", () => {
       await expect(forwarder.route({ ...input, openPanel: true }, unavailable, "navigate")).rejects.toThrow(/panel/);
       await expect(forwarder.route({ ...input, url: "file:///etc/passwd" }, unavailable, "navigate")).rejects.toThrow();
       await expect(forwarder.route({ ...input, url: "http://169.254.169.254/" }, unavailable, "navigate")).rejects.toThrow();
+      // When Chromium is unavailable, an automatic non-`--here` open falls through to the lane screen.
+      const unavailableForwarder = createRemoteBrowserForwarder({
+        headless: { ...headless, available: () => false },
+        logger,
+        emitEvent() {},
+        desktopsConnected: () => false,
+        openOnOwnScreen: async () => ({ nextStep: "use lane screen" }),
+      });
+      try {
+        await expect(unavailableForwarder.route({ ...caller, url: "localhost:3000" }, unavailable, "navigate"))
+          .resolves.toMatchObject({ status: "forwarded_to_desktop", nextStep: "use lane screen" });
+      } finally {
+        unavailableForwarder.dispose();
+      }
       expect(launch).not.toHaveBeenCalled();
     } finally {
       forwarder.dispose();
@@ -267,6 +281,7 @@ signal.pause()
       if (!pid) throw new Error("CDP did not report the browser PID");
       const args = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
       expect(args).not.toContain("--no-sandbox");
+      expect(args).toContain("--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND, MAP metadata.goog ~NOTFOUND");
       const profile = args.find((arg) => arg.startsWith("--user-data-dir="))?.slice("--user-data-dir=".length);
       if (!profile) throw new Error("Chromium started without a private profile");
       expect(fs.statSync(profile).mode & 0o777).toBe(0o700);
@@ -354,6 +369,13 @@ signal.pause()
       expect(fs.realpathSync(String(proof.filePath)).startsWith(projectRoot + path.sep)).toBe(true);
       expect(proof).toMatchObject({ chatSessionId: "chat", laneId: "lane" });
       await expect(run("switchTab", { tabId, openPanel: true })).rejects.toThrow(/panel/);
+      await expect(run("showPanel", { tabId })).rejects.toThrow(/panel/);
+      await expect(run("setEmulation", { tabId })).rejects.toThrow(/DAEX Desktop/);
+      await expect(run("startHandoff", { tabId })).rejects.toThrow(/DAEX Desktop/);
+      await expect(run("signin", { tabId })).rejects.toThrow(/DAEX Desktop/);
+      await expect(run("endSession", { tabId })).rejects.toThrow(/--browser-session/);
+      await expect(forwarder.route({ ...caller, label: "step" }, async () => ({ noted: true }), "noteDemoStep"))
+        .resolves.toMatchObject({ noted: true });
       await forwarder.route({ ...caller, url }, async () => ({ targetTabId: "gui" }), "navigate");
       const desktop = async () => ({ activeTabId: "gui", tabs: [{ id: "gui" }] });
       expect(await forwarder.route({ ...caller, here: true }, desktop, "observe")).toMatchObject({ activeTabId: "gui" });
