@@ -643,8 +643,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       env.DB.prepare("select last_at, fallback_since from cloud_free_model_chats where user_id = ? and chat_id = ?").bind(userId, chatId!),
     );
   }
+  const initialReadStartedAt = Date.now();
   const initialResults = await env.DB.batch(initialStmts);
-  const consentCheckedAt = Date.now();
   const account = (initialResults[0]?.results?.[0] as AccountRow | undefined) ?? null;
   if (!account) return refuse("free_models_locked");
   plan = planIdOf(account);
@@ -667,16 +667,22 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const consent = (initialResults[2]?.results?.[0] as FreeConsentRow | undefined) ?? null;
   if (!storedFreeYes(consent)) return refuse("free_models_consent");
   if (!chatId || !validChatId) return refuse("free_models_not_watched", "DAEX Free Models run only in a DAEX chat.");
-  const meter = (initialResults[3]?.results?.[0] as FreeModelMeter | undefined) ?? null;
+  let meter = (initialResults[3]?.results?.[0] as FreeModelMeter | undefined) ?? null;
   const gravityStreakRow = (initialResults[4]?.results?.[0] as GravityStreakRow | undefined) ?? null;
   const found = (initialResults[5]?.results?.[0] as ViewerRow | undefined) ?? null;
   const chat = (initialResults[6]?.results?.[0] as { last_at: number; fallback_since: number | null } | undefined) ?? null;
   // A chat nobody reported yet may be the one a person just launched on DAEX Cloud (`noteFreeModelLaunch`).
   // Read again after the claim, won or lost: a `/seen` for this chat may have landed meanwhile.
   let viewer = found;
+  let claimedLaunchViewer = false;
   if (!viewer && !chat) {
+    claimedLaunchViewer = true;
     await claimLaunchViewer(env, userId, chatId, now);
     viewer = await viewerStatement().first<ViewerRow>();
+  }
+  if (settledOnThisCall || claimedLaunchViewer) {
+    // Re-read meter after slow GitHub settlement or launch-viewer claim so throttle/no-ads state is fresh.
+    meter = await readFreeModelMeter(env, userId);
   }
   const watchState = watched(viewer, chat, now);
   if (!viewer?.ip || watchState === "unwatched") return refuse("free_models_not_watched");
@@ -984,14 +990,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   let refused: UpstreamRefusal | null = null;
   // Uncovered, and every account's minute at Gravity has no room for a second call: busy, not failed.
   let minuteFull = false;
-  // On fast steady-state `gravity-first` calls (< 1s since initial batch and no Clerk/GitHub settle),
-  // consent+viewer were just verified in the initial batch above. Still recheck after slow settles,
-  // slow large body uploads (>= 1s), `fallback-first` failover, `coverCall`, and inside `viaFallback`.
-  if (route !== "gravity-first" || settledOnThisCall || Date.now() - consentCheckedAt >= 1_000) {
-    const ended = await stopped();
-    if (ended) return ended;
-  }
-  const gravityCallStartedAt = Date.now();
+  // Always re-verify consent + viewer right before sending chat content/IP/email hash to Gravity
+  // (`yesNow` is batched into 1 D1 RTT).
+  const ended = await stopped();
+  if (ended) return ended;
   try {
     upstream = await askGravityModel();
     // No recent card request in the chat's session covers the call: the server asks for one, then Gravity once
@@ -1045,9 +1047,9 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
 
   // Only issue the `DELETE` against `cloud_settings` when a streak row existed, we failed over from fallback,
-  // or a same-isolate Gravity failure landed while this call was in flight (cross-isolate overlap self-expires
-  // on the next call or within `GRAVITY_PAUSE_MS`), eliminating 1 unconditional D1 write per healthy call.
-  if (hadGravityStreak || route === "fallback-first" || hasLocalGravityFailureSince(env.DB, gravityCallStartedAt)) {
+  // or a same-isolate Gravity failure landed since before the initial streak snapshot (cross-isolate overlap
+  // self-expires on the next call or within `GRAVITY_PAUSE_MS`), eliminating 1 unconditional D1 write per healthy call.
+  if (hadGravityStreak || route === "fallback-first" || hasLocalGravityFailureSince(env.DB, initialReadStartedAt)) {
     await keep(noteGravityAnswered(env));
   }
   const charge = (usage: Record<string, unknown>) =>

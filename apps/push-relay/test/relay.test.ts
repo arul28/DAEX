@@ -1209,7 +1209,7 @@ describe("push relay", () => {
     it.each([
       ["a read blip is retried", /from machines/, 1, "D1_ERROR: internal error; reference = 0f3a9c", { status: 401, retryAfter: null }],
       ["a reset outlasting the retries is a 503", /from machines/, 99, "D1_ERROR: Internal error in D1 DB storage caused object to be reset; reference = r", { status: 503, retryAfter: "5" }],
-      ["an overloaded database outlasting the retries is a 503", /from machines/, 99, "D1_ERROR: D1 DB is overloaded. Requests queued for too long.", { status: 503, retryAfter: "5" }],
+      ["an overloaded database backs off immediately with 503 without retrying", /from machines/, 1, "D1_ERROR: D1 DB is overloaded. Requests queued for too long.", { status: 503, retryAfter: "5" }],
       ["a query error is not retried or hidden", /from machines/, 1, "D1_ERROR: no such column: secret", { thrown: "D1_ERROR: no such column: secret" }],
     ] as const)("%s", async (_label, pattern, failures, message, expected) => {
       vi.useFakeTimers();
