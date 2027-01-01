@@ -168,8 +168,6 @@ export function providerDisplayName(provider: string | null | undefined): string
       return "Claude";
     case "codex":
       return "Codex";
-    case "cursor":
-      return "Cursor";
     case "droid":
       return "Droid";
     case "muse":

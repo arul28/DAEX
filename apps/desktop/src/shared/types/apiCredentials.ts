@@ -47,7 +47,7 @@ export function providerKeyErrorName(error: unknown): string {
 
 /** Match only a provider error. A 401 alone can also mean a login expired. */
 export function isInvalidProviderKey(text: string): boolean {
-  return /\binvalid_api_key\b|\bincorrect api key provided\b|\binvalid x-api-key\b|\bAPI_KEY_INVALID\b|\bapi key not valid\b|\brejected (?:the |this |your )?(?:[a-z]+ )?api key\b/i.test(text);
+  return /\binvalid[ _-]api[ _-]?key\b|\bincorrect api key provided\b|\binvalid x-api-key\b|\bAPI_KEY_INVALID\b|\bapi key not valid\b|\brejected (?:the |this |your )?(?:[a-z]+ )?api key\b/i.test(text);
 }
 
 export const providerKeyMetadataKey = (provider: string) => "native-key-summary-" + provider;

@@ -12,7 +12,7 @@
  * MCP) are keyed on all 13 instead: `ProviderId` and the provider profiles in
  * `shared/providerCapabilities.ts`.
  */
-export type ShippedProvider = "claude" | "codex" | "cursor" | "droid" | "opencode" | "pi" | "muse";
+export type ShippedProvider = "claude" | "codex" | "droid" | "opencode" | "pi" | "muse";
 
 /**
  * The name a person reads for a shipped provider. Surfaces that show a provider

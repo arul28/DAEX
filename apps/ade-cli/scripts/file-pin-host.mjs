@@ -16,7 +16,6 @@ export const VENDOR_DOWNLOAD_HOSTS = {
   qwen: GITHUB_RELEASE_HOSTS,
   ffmpeg: GITHUB_RELEASE_HOSTS,
   asc: GITHUB_RELEASE_HOSTS,
-  "cursor-cli": ["downloads.cursor.com"],
   grok: ["x.ai", "storage.googleapis.com"],
   node: ["nodejs.org"],
 };

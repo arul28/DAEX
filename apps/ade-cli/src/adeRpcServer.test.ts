@@ -212,13 +212,11 @@ function createRuntime() {
             auth: { ready: true, mode: "oauth", detail: null },
           },
           codex: true,
-          cursor: false,
           droid: false,
         },
         models: {
           claude: [],
           codex: [],
-          cursor: [],
           droid: [],
         },
         detectedAuth: [

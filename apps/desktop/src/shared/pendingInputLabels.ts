@@ -10,7 +10,6 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   anthropic: "Claude",
   codex: "Codex",
   openai: "Codex",
-  cursor: "Cursor",
   droid: "Droid",
   factory: "Droid",
   opencode: "OpenCode",
@@ -58,7 +57,6 @@ export function cardAskerFamily(source: string | null | undefined, chatProvider:
 const CHAT_PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
   droid: "Droid",
   opencode: "OpenCode",
   pi: "Pi",

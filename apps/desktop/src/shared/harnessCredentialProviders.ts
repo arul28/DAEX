@@ -10,7 +10,6 @@ import type { HarnessPresetBody } from "./harnessPresets";
 export const HARNESS_CREDENTIAL_STORE_PROVIDER = {
   claude: "anthropic",
   codex: "openai",
-  cursor: "cursor",
   droid: "droid",
   pi: "pi",
   opencode: "opencode",

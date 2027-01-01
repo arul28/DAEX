@@ -50,11 +50,6 @@ const TARGETS = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win3
  *
  * Deliberately excluded, with reasons:
  *
- * - `@cursor/sdk` — the 24 MB half is the JS package itself, which every
- *   consumer reaches through a bare `import("@cursor/sdk")`
- *   (`services/ai/cursorSdkLoader.ts`). Moving it out of `node_modules` means
- *   rewiring module resolution, not just a path lookup, and the platform half
- *   (`@cursor/sdk-darwin-arm64`) is only ~7.6 MB. All risk, ~1% of the saving.
  * - `@factory/droid-sdk` — pure JS, ~15 MB, and it is force-inlined into the
  *   ade-cli bundle (`noExternal` in tsup.config.ts). There is no platform
  *   package to fetch.
@@ -193,16 +188,6 @@ const VENDOR_PINNED_TOOLS = [
     name: "copilot-cli",
     description: "GitHub Copilot CLI native binary that ADE terminals run (the SDK runtime is the `copilot` tool).",
     entry: { kind: "binary", path: "copilot", windowsPath: "copilot.exe" },
-  },
-  {
-    name: "cursor-cli",
-    description: "Cursor agent CLI: its bundled Node runs `index.js`, which is all the vendor launchers do.",
-    entry: {
-      kind: "binary",
-      path: "node",
-      windowsPath: "node.exe",
-      files: { script: { path: "index.js" } },
-    },
   },
   {
     // Fetched when a recording needs a demo and the machine has no ffmpeg of

@@ -73,10 +73,9 @@ const CLI_PROMPT_ITEM_ID = "cli-prompt";
 const CLI_APPROVAL_KEYS: Partial<Record<TerminalResumeProvider, { accept: string; acceptForSession: string | null; decline: string }>> = {
   claude: { accept: "1", acceptForSession: "2", decline: "\x1b" },
   codex: { accept: "y", acceptForSession: "a", decline: "\x1b" },
-  cursor: { accept: "y", acceptForSession: null, decline: "n" },
 };
 
-const PENDING_INPUT_SOURCES: ReadonlySet<string> = new Set(["claude", "codex", "cursor", "droid", "opencode", "pi", "muse", "copilot"]);
+const PENDING_INPUT_SOURCES: ReadonlySet<string> = new Set(["claude", "codex", "droid", "opencode", "pi", "muse", "copilot"]);
 
 /** A lane sandbox can read its own files directly. Copy project uploads
  * under that lane, keeping both sides of the operation inside checked roots.

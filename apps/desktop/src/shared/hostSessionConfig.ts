@@ -116,16 +116,6 @@ export const INSTRUCTIONS_SUPPORT = {
     mechanism: "Pi SDK systemPromptOverride",
     detail: null,
   },
-  cursor: {
-    level: "best-effort",
-    mechanism: "merged into the system text DAEX prefixes into the first user prompt",
-    detail:
-      "The Cursor SDK's AgentOptions carries no system-prompt field, so DAEX already prefixes its "
-      + "own personal-chat text into the first user prompt. The host text joins that same text — "
-      + "after it for append, instead of it for replace. It is therefore part of the prompt the "
-      + "model sees rather than a separate system channel, and it does not persist across a "
-      + "provider-side session rebuild the way a real system prompt would.",
-  },
   droid: {
     level: "best-effort",
     mechanism: "merged into the harness prompt DAEX prefixes onto every turn",
@@ -160,14 +150,6 @@ export const SETTING_SOURCES_SUPPORT = {
       + "and the app-server exposes no switch for either. 'project' and 'all' therefore describe "
       + "what Codex already does rather than something DAEX turns on, and 'none' and 'user' cannot "
       + "be honored at all.",
-  },
-  cursor: {
-    levelFor: { none: "ignored", project: "ignored", user: "ignored", all: "ignored" },
-    mechanism: "none — DAEX pins the Cursor SDK's own settingSources from the session permission policy",
-    detail:
-      "The Cursor SDK's settingSources is derived from DAEX's permission policy, because dropping "
-      + "the user layer would also drop DAEX's own tool-gate hook. A host value would contradict "
-      + "that and is not applied.",
   },
   droid: {
     levelFor: { none: "ignored", project: "ignored", user: "ignored", all: "ignored" },
@@ -267,18 +249,6 @@ export const PERMISSION_POLICY_SUPPORT = {
       + "message text; when it cannot be read there (an app connector's approval), the call is "
       + "judged on its server alone, which means only a whole-server allowance approves it and "
       + "any deniedTools entry that could name one of that server's tools sends it to fallback.",
-  },
-  cursor: {
-    level: "unsupported",
-    mechanism:
-      "none for Cursor's own tools — the Cursor SDK takes a mode preset, not a rule set. DAEX's "
-      + "tool hook judges only MCP calls and Cursor's MCP resource tools: deniedTools, then "
-      + "allowedTools and autoApproveMcpServers, then fallback. A list of the resources of all "
-      + "servers goes to fallback when deniedTools refuses it on one of them.",
-    residual:
-      "Commands and file changes follow the session's mode preset, so deniedTools and "
-      + "sandboxRoot do not stop them. When the preset asks about one, fallback 'deny' refuses "
-      + "it unless allowedTools names the tool.",
   },
   droid: {
     level: "unsupported",

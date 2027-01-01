@@ -45,15 +45,7 @@ type HarnessPermissionMode = "plan" | "edit" | "full-auto";
  * ADE supports and whether autonomous wake-ups are possible.
  */
 export type AdeRuntimeKind =
-  | "claude-agent-sdk-query"
-  | "claude-code-cli"
-  | "codex-app-server"
-  | "codex-cli"
-  | "cursor-sdk"
-  | "droid-sdk"
-  | "copilot-sdk"
-  | "pi-sdk"
-  | "opencode";
+  "claude-agent-sdk-query" | "claude-code-cli" | "codex-app-server" | "codex-cli" | "droid-sdk" | "copilot-sdk" | "pi-sdk" | "opencode";
 
 const commandWatchGuidance = "Run quick checks directly. Reuse a job’s terminal with `daex terminal watch <id>`. For remote jobs add `--machine <name>` to avoid a second local wrapper shell.";
 
@@ -81,14 +73,13 @@ const openCodeSessionToolGuidance = "**Other chats:** start one with `daex new c
 
 const adeProviderSubagentGuidance = "Another provider's model: `daex new chat --mode chat --provider <p> --model <m> --prompt \"<task>\"` (it reports back).";
 
-type NativeSubagentFamily = "claude" | "codex" | "cursor" | "droid" | "copilot" | "opencode" | "pi";
+type NativeSubagentFamily = "claude" | "codex" | "droid" | "copilot" | "opencode" | "pi";
 
 const nativeSubagentFamilyByRuntime: Record<AdeRuntimeKind, NativeSubagentFamily> = {
   "claude-agent-sdk-query": "claude",
   "claude-code-cli": "claude",
   "codex-app-server": "codex",
   "codex-cli": "codex",
-  "cursor-sdk": "cursor",
   "droid-sdk": "droid",
   "copilot-sdk": "copilot",
   opencode: "opencode",
@@ -98,7 +89,6 @@ const nativeSubagentFamilyByRuntime: Record<AdeRuntimeKind, NativeSubagentFamily
 const nativeSubagentGuidanceByFamily: Record<NativeSubagentFamily, string> = {
   claude: "Prefer the native `Agent` tool for Claude models.",
   codex: "Prefer your native subagent tool.",
-  cursor: "Prefer Cursor's native task tool.",
   droid: "Prefer Droid's native subagent tool.",
   copilot: "Prefer Copilot's native subagent tool.",
   opencode: "Prefer OpenCode's native `subagent` tool.",
@@ -145,12 +135,6 @@ function describeRuntime(runtime: AdeRuntimeKind, isNonGithub = false): string[]
     case "codex-app-server":
       return [
         "**Runtime:** DAEX Work chat on the Codex app-server; DAEX hosts slash commands, attachments and the lane.",
-        describeSubagentRouting(runtime),
-        scheduledWorkGuidance,
-      ];
-    case "cursor-sdk":
-      return [
-        "**Runtime:** DAEX Work chat on the Cursor SDK.",
         describeSubagentRouting(runtime),
         scheduledWorkGuidance,
       ];

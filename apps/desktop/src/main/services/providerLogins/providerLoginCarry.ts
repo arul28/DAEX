@@ -40,15 +40,7 @@ import { BRAND } from "../../../shared/brand";
 
 /** Symbolic roots. Apply resolves each one with the same locator on the target computer. */
 export type CarryRoot =
-  | "codexHome"
-  | "grokHome"
-  | "kimiHome"
-  | "factoryHome"
-  | "devinData"
-  | "cursorSdk"
-  | "copilotHome"
-  | "qwenHome"
-  | "piAgent";
+  "codexHome" | "grokHome" | "kimiHome" | "factoryHome" | "devinData" | "copilotHome" | "qwenHome" | "piAgent";
 
 export type CarryContext = {
   env: NodeJS.ProcessEnv;
@@ -287,23 +279,6 @@ const ROWS: CarryRow[] = [
     message: `${BRAND.NAME} never copies Codex's own login. ${BRAND.CLOUD_NAME} needs a separate sign-in on each computer.`,
   },
   {
-    provider: "cursor",
-    carry: "carried",
-    message: `${BRAND.NAME} copies the Cursor key the Cursor sign-in made. It ends after 90 days.`,
-    locate: (ctx) => [{ id: "cursor/base", files: [file("cursorSdk", path.join(ctx.homeDir, ".cursor", "sdk"), "auth.json")] }],
-    parse: (bundle, contents) => {
-      const data = json(contents, "auth.json");
-      const apiKey = str(data, "apiKey");
-      if (!apiKey) return { unreadable: true };
-      const expires = typeof data?.apiKeyExpiresAtMs === "number" ? data.apiKeyExpiresAtMs : null;
-      const email = str(data, "email");
-      return {
-        logins: [{ slot: "base", class: "fixed", familySecret: apiKey, account: email ? { email, id: null } : null, expiresAt: expires, files: carriedFiles(bundle, contents) }],
-        skipped: [],
-      };
-    },
-  },
-  {
     provider: "opencode",
     carry: "never",
     message: OPENCODE_LOGIN_CARRY_RETIRED,
@@ -505,7 +480,6 @@ export function carryRootDir(root: CarryRoot, ctx: CarryContext): string | null 
     case "factoryHome": return factoryConfigHome(args);
     case "qwenHome": return qwenConfigHome(args);
     case "piAgent": return piAgentDir(args);
-    case "cursorSdk": return path.join(ctx.homeDir, ".cursor", "sdk");
     case "devinData": {
       const credentials = devinCredentialFiles({ env: ctx.env, homeDir: ctx.homeDir, platform: ctx.platform });
       return path.dirname(credentials.find(exists) ?? credentials[0]!);
@@ -520,7 +494,6 @@ export function carryRootDir(root: CarryRoot, ctx: CarryContext): string | null 
  * list (a `..`, an absolute path, another provider's folder) is refused.
  */
 const APPLY_FILES: Partial<Record<ProviderLoginProvider, { root: CarryRoot; rel: RegExp }[]>> = {
-  cursor: [{ root: "cursorSdk", rel: /^auth\.json$/ }],
   grok: [{ root: "grokHome", rel: /^auth\.json$/ }],
   droid: [{ root: "factoryHome", rel: /^auth\.v2\.(file|key)$/ }],
   kimi: [{ root: "kimiHome", rel: /^credentials\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/ }, { root: "kimiHome", rel: /^device_id$/ }],

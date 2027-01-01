@@ -1,7 +1,6 @@
 import {
   AgentChatEventEnvelope,
   PendingInputRequest,
-  acquireCursorSdkConnection,
   bridgeClaudeSessionToQuery,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
@@ -17,7 +16,6 @@ import {
   path,
   query,
   readPersistedChatState,
-  releaseCursorSdkConnection,
   startup,
   streamText,
   tmpRoot,
@@ -401,66 +399,17 @@ describe("createAgentChatService", () => {
       ).rejects.toThrow(/not found/i);
     });
 
-    it("cursor interrupt before runtime setup does not create a Claude session", async () => {
-      process.env.CURSOR_API_KEY = "test-cursor-key";
+    it("Grok Build interrupt before runtime setup does not create a Claude session", async () => {
       const { service } = createService();
       const session = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       vi.mocked(claudeSdkCreateSessionCompat).mockClear();
       await service.interrupt({ sessionId: session.id });
       expect(claudeSdkCreateSessionCompat).not.toHaveBeenCalled();
-    });
-
-    it("releases the cursor pool slot when interrupted during SDK setup", async () => {
-      process.env.CURSOR_API_KEY = "test-cursor-key";
-      let unblockAcquire: (() => void) | null = null;
-      const acquireGate = new Promise<void>((resolve) => {
-        unblockAcquire = resolve;
-      });
-      vi.mocked(acquireCursorSdkConnection).mockImplementationOnce(async (args: Record<string, unknown>) => {
-        mockState.cursorSdkAcquireCalls.push(args);
-        await acquireGate;
-        const pooled: any = {
-          process: { exitCode: null, killed: false },
-          bridge: { onEvent: null, onRunStarted: null, onRunResult: null, onHookRequest: null },
-          agentId: "cursor-sdk-agent-setup-interrupt",
-          runId: null,
-          request: vi.fn(async () => ({})),
-          sendPrompt: vi.fn(async () => ({ id: "cursor-sdk-run-setup", status: "finished" })),
-          updatePolicy: vi.fn(async () => {}),
-          cancel: vi.fn(async () => {}),
-          dispose: vi.fn(),
-        };
-        mockState.cursorSdkPooled = pooled;
-        return { generation: 9, pooled };
-      });
-
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      const turnPromise = service.runSessionTurn({
-        sessionId: session.id,
-        text: "Start cursor turn",
-        displayText: "Start cursor turn",
-      });
-      await vi.waitFor(() => {
-        expect(mockState.cursorSdkAcquireCalls.length).toBe(1);
-      });
-      await service.interrupt({ sessionId: session.id });
-      unblockAcquire!();
-      await expect(turnPromise).rejects.toThrow(/Cursor session interrupted/i);
-      expect(releaseCursorSdkConnection).toHaveBeenCalledWith(
-        expect.any(String),
-        9,
-      );
     });
 
     it("claude interrupt idempotency — second call is a no-op", async () => {
@@ -1767,9 +1716,9 @@ describe("createAgentChatService", () => {
       });
       const session = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writePersistedChatState(session.id, {
         ...readPersistedChatState(session.id),
@@ -1819,9 +1768,9 @@ describe("createAgentChatService", () => {
       });
       const session = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       const cancelledSteerId = "persisted-steer-to-cancel";
       const survivingSteerId = "persisted-steer-to-keep";
@@ -3106,39 +3055,6 @@ describe("createAgentChatService", () => {
       expect(String(message.content[1]?.text ?? "")).toContain("[Image #1]");
       expect(message.content[2]?.type).toBe("image");
       expect((message.content[2]?.source as Record<string, unknown>).type).toBe("base64");
-    });
-
-    it("omits large Cursor SDK file attachments without reading the full file", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-
-      const largePath = path.join(tmpRoot, "large-context.txt");
-      const largeContent = `${"x".repeat(512 * 1024 + 1)}large-tail-marker`;
-      fs.writeFileSync(largePath, largeContent);
-
-      const readFileSpy = vi.spyOn(fs, "readFileSync");
-      let readFileCalls: unknown[][] = [];
-      try {
-        await service.runSessionTurn({
-          sessionId: session.id,
-          text: "Use this large file",
-          attachments: [{ path: largePath, type: "file" }],
-        });
-        readFileCalls = [...readFileSpy.mock.calls];
-      } finally {
-        readFileSpy.mockRestore();
-      }
-
-      expect(readFileCalls.some(([target]) => typeof target === "number")).toBe(false);
-      const payloadText = String(mockState.cursorSdkSendCalls.at(-1)?.promptText ?? "");
-      expect(payloadText).toMatch(/\[Attachment not inlined: \S*large-context\.txt is .* over the 512 KB inline limit/);
-      expect(payloadText).not.toContain("large-tail-marker");
     });
   });
 });

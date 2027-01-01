@@ -53,7 +53,7 @@ export function readGrokAccount({ env }: { env: NodeJS.ProcessEnv }): AgentChatU
   if (modes.length) {
     return { provider: "grok", kind: modes.every((mode) => mode.includes("key")) ? "api_key" : "subscription" };
   }
-  if (hasEnv(env, "XAI_API_KEY")) return { provider: "grok", kind: "api_key" };
+  if (hasEnv(env, "XAI_API_KEY") || hasEnv(env, "GROK_CODE_XAI_API_KEY")) return { provider: "grok", kind: "api_key" };
   return { provider: "grok", kind: "unknown" };
 }
 

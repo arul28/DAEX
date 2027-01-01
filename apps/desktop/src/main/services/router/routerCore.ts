@@ -53,7 +53,7 @@ export const ROUTER_TRUST_MIN_TURNS = 30;
  * one, so the router moved DeepSeek work on OpenCode Go onto Claude.
  */
 /** The plans the router prices. */
-const ROUTER_PLANS = ["claude", "codex", "cursor", "opencode-go"] as const;
+const ROUTER_PLANS = ["claude", "codex", "opencode-go"] as const;
 
 export const ROUTER_PLAN_MONTHLY_USD: Record<string, number> = {
   claude: 200,

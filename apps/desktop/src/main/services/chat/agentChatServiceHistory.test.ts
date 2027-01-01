@@ -725,7 +725,6 @@ describe("createAgentChatService", () => {
       ["claude", "claude-chat"],
       ["codex", "codex-chat"],
       ["opencode", "opencode-chat"],
-      ["cursor", "cursor"],
       ["droid", "droid-chat"],
     ] as const)("closes an orphaned %s turn when a detached chat hydrates after restart", async (
       provider,

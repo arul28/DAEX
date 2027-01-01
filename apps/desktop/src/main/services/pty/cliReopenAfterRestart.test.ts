@@ -205,7 +205,7 @@ afterEach(() => {
 // a terminal that kept its first id reopened the one they had left. Payloads
 // as Claude Code 2.1.358 and Codex 0.180.0 sent them.
 describe("tracked CLI conversations", () => {
-  async function terminal(provider: "claude" | "codex" | "copilot" | "qwen" | "kimi" | "antigravity" | "opencode", pid?: number) {
+  async function terminal(provider: "claude" | "codex" | "copilot" | "qwen" | "kimi" | "antigravity" | "opencode" | "grok", pid?: number) {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-pty-conversation-")));
     conversationCleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
     for (const key of ["HOME", "USERPROFILE", "ADE_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"]) vi.stubEnv(key, path.join(root, "home"));
@@ -243,7 +243,7 @@ describe("tracked CLI conversations", () => {
       };
     });
     const broadcastExit = vi.fn();
-    const makeService = () => createPtyService({
+    const makeService = (extra: Partial<Parameters<typeof createPtyService>[0]> = {}) => createPtyService({
       projectRoot: root,
       transcriptsDir: path.join(root, "transcripts"),
       laneService: { get: () => lane, getLaneBaseAndBranch: () => lane, list: async () => [lane] } as never,
@@ -251,6 +251,7 @@ describe("tracked CLI conversations", () => {
       logger: quietLogger as never,
       broadcastData: () => {},
       broadcastExit,
+      ...extra,
       runtimeSocketPath: path.join(root, "runtime.sock"),
       getAdeCliAgentEnv: (env) => ({ ...env, ADE_CLI_PATH: path.resolve("/ade-test/ade") }),
       loadPty: () => ({ spawn }) as never,
@@ -1192,5 +1193,108 @@ describe("tracked CLI conversations", () => {
     expect(reopened).toContain(second);
     expect(reopened).not.toContain(first);
     service.disposeAll();
+  });
+
+  it("enforces Grok CLI signed-out fallback guards, competing env stripping, lane .env custom endpoints, and Cloud original-route checks", async () => {
+    const { root, sessionService, makeService, spawn } = await terminal("grok");
+    const grokHome = path.join(root, "grok-home");
+    vi.stubEnv("GROK_HOME", grokHome);
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "");
+    vi.stubEnv("ADE_HOST_INSTANCE_ID", "");
+    for (const keyName of [
+      "XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_AUTH", "CURSOR_AUTH_TOKEN",
+      "GROK_XAI_API_BASE_URL", "GROK_MODELS_BASE_URL", "GROK_MODELS_LIST_URL",
+    ]) vi.stubEnv(keyName, "");
+
+    const keyVersion = "c".repeat(32);
+    let useWhenSignedOut = true;
+    const summary = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockImplementation((provider) => (
+      provider === "xai"
+        ? {
+            provider: "xai", credentialId: "default", source: "store" as const, label: "xAI",
+            createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+            keyVersion, useWhenSignedOut, useForCloudChats: true,
+          }
+        : null
+    ));
+    const key = vi.spyOn(apiKeyStore, "getApiCredentialKey").mockImplementation((provider) => (
+      provider === "xai" ? "xai-dummy-cli-key" : null
+    ));
+    let laneEnv: Record<string, string> = {};
+    const service = makeService({ getLaneRuntimeEnv: async () => laneEnv });
+    const baseArgs = { laneId: "lane-1", title: "Grok", cols: 80, rows: 24, toolType: "grok" as const };
+    const { cloudCliNeedsOriginalRoute, resolveTrackedCliPreset } = await import("../chat/harnessPresetLaunch");
+    try {
+      // 1. Agent-spawned Grok CLI never adopts signed-out fallback key.
+      const agentCli = await service.create({
+        ...baseArgs, launchedBy: "agent", launchedBySessionId: "parent-1",
+        runtimeCliLaunch: { provider: "grok", permissionMode: "default" },
+      });
+      expect(sessionService.get(agentCli.sessionId)?.resumeMetadata?.credentialId).toBeFalsy();
+      expect(spawn.mock.calls.at(-1)?.[2].env?.XAI_API_KEY).toBeFalsy();
+
+      // 2. Lane .env explicit custom endpoint suppresses signed-out fallback and stays intact.
+      laneEnv = { GROK_XAI_API_BASE_URL: "https://lane-custom-grok.invalid" };
+      const customCli = await service.create({
+        ...baseArgs,
+        runtimeCliLaunch: { provider: "grok", permissionMode: "default" },
+      });
+      expect(sessionService.get(customCli.sessionId)?.resumeMetadata?.credentialId).toBeFalsy();
+      expect(spawn.mock.calls.at(-1)?.[2].env?.GROK_XAI_API_BASE_URL).toBe("https://lane-custom-grok.invalid");
+      expect(spawn.mock.calls.at(-1)?.[2].env?.XAI_API_KEY).toBeFalsy();
+      laneEnv = {};
+
+      // 3. Spawn-time useWhenSignedOut recheck blocks launch if turned off after initial fallback check.
+      await expect(service.create(
+        { ...baseArgs, runtimeCliLaunch: { provider: "grok", permissionMode: "default" } },
+        { beforeLaunch: () => { useWhenSignedOut = false; } },
+      )).rejects.toThrow(/Automatic use of the xAI key was turned off/);
+      useWhenSignedOut = true;
+
+      // 4. Managed key-backed Grok CLI strips ambient competing Grok auth & endpoint env vars.
+      vi.stubEnv("GROK_CODE_XAI_API_KEY", "ambient-code-key");
+      vi.stubEnv("GROK_AUTH", "ambient-grok-auth");
+      vi.stubEnv("CURSOR_AUTH_TOKEN", "ambient-cursor-token");
+      vi.stubEnv("GROK_XAI_API_BASE_URL", "https://ambient-endpoint.invalid");
+      vi.stubEnv("GROK_MODELS_BASE_URL", "https://ambient-models.invalid");
+      vi.stubEnv("GROK_MODELS_LIST_URL", "https://ambient-list.invalid");
+      await service.create({
+        ...baseArgs,
+        runtimeCliLaunch: { provider: "grok", permissionMode: "default", credentialId: "default", connectionKeyVersion: keyVersion },
+      });
+      const keyedEnv = spawn.mock.calls.at(-1)?.[2].env ?? {};
+      expect(keyedEnv.XAI_API_KEY).toBe("xai-dummy-cli-key");
+      expect(keyedEnv.GROK_HOME).toBeTruthy();
+      expect(keyedEnv.GROK_HOME).not.toBe(grokHome);
+      for (const leaked of [
+        "GROK_CODE_XAI_API_KEY", "GROK_AUTH", "CURSOR_AUTH_TOKEN",
+        "GROK_XAI_API_BASE_URL", "GROK_MODELS_BASE_URL", "GROK_MODELS_LIST_URL",
+      ]) {
+        expect(keyedEnv[leaked]).toBeUndefined();
+      }
+
+      // 5. Cloud Grok CLI enforces cloudCliNeedsOriginalRoute (fails closed on unavailable key / unpinned resume).
+      vi.stubEnv("ADE_HOST_INSTANCE_ID", "cloud:fixture");
+      expect(cloudCliNeedsOriginalRoute("grok")).toBe(true);
+      summary.mockReturnValue(null);
+      expect(() => resolveTrackedCliPreset("grok", { credentialId: "default" })).toThrow(/API key is not on this machine|sign-in is unavailable/);
+      const unpinnedCloudGrokMeta = {
+        provider: "grok" as const, targetKind: "session" as const, targetId: "sess-cloud-1",
+        credentialId: "default", launch: { permissionMode: "default" as const, credentialId: "default" },
+      };
+      await expect(service.create({
+        ...baseArgs,
+        resumeMetadata: unpinnedCloudGrokMeta,
+      })).rejects.toThrow(/Choose the Cloud API key again/);
+      await expect(service.create({
+        ...baseArgs,
+        runtimeCliLaunch: { provider: "grok", permissionMode: "default" },
+        resumeMetadata: unpinnedCloudGrokMeta,
+      })).rejects.toThrow(/saved CLI key is unavailable/);
+    } finally {
+      key.mockRestore();
+      summary.mockRestore();
+      service.disposeAll();
+    }
   });
 });

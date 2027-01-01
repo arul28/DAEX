@@ -93,7 +93,6 @@ function parseUsageLimitAlternateAccount(value: unknown): AgentChatUsageLimitAlt
 const PROVIDER_LABELS: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
   droid: "Droid",
   opencode: "OpenCode",
   pi: "Pi",

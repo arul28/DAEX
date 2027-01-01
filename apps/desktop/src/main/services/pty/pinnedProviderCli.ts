@@ -22,7 +22,6 @@ import type { TerminalToolType } from "../../../shared/types";
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { resolveCodexExecutable } from "../ai/codexExecutable";
 import { resolveAcpExecutable } from "../ai/acpExecutables";
-import { resolvePinnedCursorAgentCli } from "../ai/pinnedProviderTools";
 import { resolveDroidExecutable } from "../ai/droidExecutable";
 import { resolvePiInstallation } from "../ai/piInstallation";
 import { ensureMuseBinary, museBinaryBlocker, resolveMuseExecutable } from "../ai/museExecutable";
@@ -32,19 +31,7 @@ import { resolveOpenCodeBinaryPath } from "../opencode/openCodeBinaryManager";
 import { BRAND } from "../../../shared/brand";
 
 export type PinnedCliProvider =
-  | "claude"
-  | "codex"
-  | "opencode"
-  | "copilot"
-  | "cursor"
-  | "droid"
-  | "pi"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "devin"
-  | "antigravity"
-  | "muse";
+  "claude" | "codex" | "opencode" | "copilot" | "droid" | "pi" | "qwen" | "kimi" | "grok" | "devin" | "antigravity" | "muse";
 
 export type PinnedProviderCli = {
   provider: PinnedCliProvider;
@@ -135,17 +122,6 @@ const PROVIDER_CLIS: Readonly<Record<PinnedCliProvider, ProviderCliSpec>> = {
     tools: terminalSpec("copilot").tools,
     resolve: () => acpCli("copilot", terminalSpec("copilot").selfUpdateTool),
   },
-  cursor: {
-    // New local Cursor CLI terminals spawn Grok. An old `cursor-agent` row still
-    // resumes on ADE's pinned Cursor CLI, never on `grok -r`.
-    label: terminalSpec("cursor").label,
-    binaries: terminalSpec("cursor").binaries,
-    tools: terminalSpec("cursor").tools,
-    resolve: () => {
-      const pinned = resolvePinnedCursorAgentCli();
-      return pinned ? { provider: "cursor", command: pinned.command, leadingArgs: pinned.leadingArgs, env: pinned.env } : null;
-    },
-  },
   droid: {
     label: terminalSpec("droid").label,
     binaries: terminalSpec("droid").binaries,
@@ -204,7 +180,7 @@ const PROVIDER_CLIS: Readonly<Record<PinnedCliProvider, ProviderCliSpec>> = {
 
 export const PINNED_CLI_PROVIDERS = Object.keys(PROVIDER_CLIS) as PinnedCliProvider[];
 
-/** The command words that name `provider`'s CLI in a launch line (`cursor-agent`, `agent`, ...). */
+/** The command words that name `provider`'s CLI in a launch line (for example, `grok`). */
 export function pinnedCliBinaries(provider: PinnedCliProvider): readonly string[] {
   return PROVIDER_CLIS[provider].binaries;
 }
@@ -228,11 +204,6 @@ export function pinnedCliProviderForToolType(toolType: TerminalToolType | null |
     case "opencode-orchestrated":
     case "opencode-chat":
       return "opencode";
-    case "cursor-cli":
-      return "grok";
-    case "cursor":
-      // Cursor chats, including Cloud SDK chats, do not run a CLI.
-      return null;
     case "droid":
     case "droid-chat":
       return "droid";
@@ -267,7 +238,6 @@ export function pinnedCliProviderForToolType(toolType: TerminalToolType | null |
 
 /** Variables every terminal running `provider`'s CLI gets, known before the copy is on disk. */
 export function pinnedCliEnv(provider: PinnedCliProvider): Record<string, string> {
-  if (provider === "cursor") return { CURSOR_INVOKED_AS: "cursor-agent" };
   const tool = PROVIDER_CLIS[provider].tools[0]!.tool;
   return pinnedToolSelfUpdateEnv(tool);
 }

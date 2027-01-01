@@ -1,20 +1,14 @@
 import {
   AgentChatEventEnvelope,
-  acquireCursorSdkConnection,
-  clearCursorCliModelsCache,
   codexAppServerSpawns,
   createDynamicPiModelDescriptor,
   createService,
-  cursorModelsListMock,
   expectProcessTreeSignalled,
   fs,
   mockState,
   os,
-  parkCursorSend,
   path,
-  probeCursorSdkModelDiscovery,
   readPersistedChatState,
-  releaseCursorSdkConnection,
   replaceDynamicPiModelDescriptors,
   spawn,
   tmpRoot,
@@ -30,270 +24,12 @@ import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
 import * as harnessLaunchPrepare from "./harnessLaunchPrepare";
 import * as onDemandTools from "../../../../../ade-cli/src/services/tools/onDemand";
 
-describe("Cursor runs what the user picked", () => {
-  type DoneEnvelope = AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "done" }> };
-  const doneFor = (sessionId: string) => (event: AgentChatEventEnvelope): event is DoneEnvelope =>
-    event.event.type === "done" && event.sessionId === sessionId;
-  const cloudRepo = { repoUrl: "https://github.com/example/repo.git" };
 
-  const composer2 = {
-    id: "composer-2",
-    displayName: "Composer 2",
-    parameters: [
-      { id: "reasoning_effort", displayName: "Reasoning effort", values: [{ value: "low" }, { value: "high" }] },
-      {
-        id: "verbosity",
-        displayName: "Verbosity",
-        values: [{ value: "terse", displayName: "Terse" }, { value: "verbose", displayName: "Verbose" }],
-      },
-    ],
-  };
-  const composer25 = {
-    id: "composer-2.5",
-    displayName: "Composer 2.5",
-    parameters: [
-      { id: "reasoning_effort", displayName: "Reasoning effort", values: [{ value: "low" }, { value: "high" }] },
-      { id: "speed", displayName: "Speed", values: [{ value: "standard" }, { value: "fast" }] },
-    ],
-  };
-
-  beforeEach(() => {
-    process.env.CURSOR_API_KEY = "cursor-test-key";
-    process.env.ADE_CURSOR_DASHBOARD_USAGE = "0";
-  });
-  afterEach(() => {
-    delete process.env.ADE_CURSOR_DASHBOARD_USAGE;
-  });
-
-  it("sends a cloud follow-up the params it can express, and says once what it left out", async () => {
-    // The only tier this model declares is standard, so Fast cannot be
-    // expressed. A follow-up on a running conversation still goes, with the
-    // params that did resolve, and the chat is told once.
-    cursorModelsListMock.mockResolvedValue([{
-      id: "composer-2",
-      displayName: "Composer 2",
-      parameters: [
-        { id: "reasoning_effort", displayName: "Reasoning effort", values: [{ value: "high" }] },
-        { id: "speed", displayName: "Speed", values: [{ value: "standard" }] },
-      ],
-    }]);
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2",
-      modelId: "cursor/composer-2",
-      reasoningEffort: "high",
-    } as any);
-    await service.sendMessage({ sessionId: session.id, text: "Create.", runtime: "cloud", cloudOverrides: cloudRepo } as any, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-    const listCallsAfterCreate = cursorModelsListMock.mock.calls.length;
-
-    await service.updateSession({ sessionId: session.id, fastMode: true });
-    const allEvents: AgentChatEventEnvelope[] = [];
-    for (const text of ["Follow up.", "Again."]) {
-      events.length = 0;
-      await service.sendMessage({ sessionId: session.id, text, runtime: "cloud" } as any, { awaitDispatch: true });
-      await waitForEvent(events, doneFor(session.id));
-      allEvents.push(...events);
-    }
-
-    const followups = mockState.cursorSdkCloudRequests.filter((request) => request.type === "cloud.followup");
-    expect(followups).toHaveLength(2);
-    expect(followups[0]?.payload.modelParams).toEqual([{ id: "reasoning_effort", value: "high" }]);
-    const notices = allEvents.filter((event) =>
-      event.sessionId === session.id
-      && event.event.type === "system_notice"
-      && event.event.message.includes("Cursor cannot apply the selected fast tier to composer-2"));
-    expect(notices).toHaveLength(1);
-    // The warm catalog for this key answered every follow-up: no fetch per run.
-    expect(cursorModelsListMock.mock.calls.length).toBe(listCallsAfterCreate);
-  });
-
-  it("sends a cloud follow-up when the catalog cannot load", async () => {
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2",
-      modelId: "cursor/composer-2",
-    });
-    await service.sendMessage({ sessionId: session.id, text: "Create.", runtime: "cloud", cloudOverrides: cloudRepo } as any, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-
-    cursorModelsListMock.mockRejectedValue(new Error("network down"));
-    vi.mocked(globalThis.fetch).mockImplementation(async () => { throw new Error("network down"); });
-    await service.updateSession({ sessionId: session.id, reasoningEffort: "high" });
-    events.length = 0;
-    await service.sendMessage({ sessionId: session.id, text: "Follow up.", runtime: "cloud" } as any, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-
-    const followup = mockState.cursorSdkCloudRequests.find((request) => request.type === "cloud.followup");
-    expect(followup).toBeDefined();
-    expect(followup?.payload.modelParams).toBeUndefined();
-    expect(events.some((event) =>
-      event.event.type === "system_notice"
-      && event.event.message.includes("Cursor's model list could not be loaded"))).toBe(true);
-  });
-
-  it("refuses a cloud follow-up only for a model Cursor does not list", async () => {
-    cursorModelsListMock.mockResolvedValue([composer2]);
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2",
-      modelId: "cursor/composer-2",
-    });
-    await service.sendMessage({ sessionId: session.id, text: "Create.", runtime: "cloud", cloudOverrides: cloudRepo } as any, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-
-    // The catalog no longer lists the model.
-    clearCursorCliModelsCache();
-    cursorModelsListMock.mockResolvedValue([composer25]);
-    await service.updateSession({ sessionId: session.id, reasoningEffort: "high" });
-    events.length = 0;
-    await service.sendMessage({ sessionId: session.id, text: "Follow up.", runtime: "cloud" } as any, { awaitDispatch: true })
-      .catch(() => undefined);
-    const errorEvent = await waitForEvent(
-      events,
-      (event): event is AgentChatEventEnvelope & { event: Extract<AgentChatEventEnvelope["event"], { type: "error" }> } =>
-        event.event.type === "error" && event.sessionId === session.id,
-    );
-    expect(errorEvent.event.message).toContain("Cursor Cloud does not list model composer-2");
-    expect(mockState.cursorSdkCloudRequests.some((request) => request.type === "cloud.followup")).toBe(false);
-  });
-
-  it("sends a cloud follow-up the verified params of a fresh catalog read", async () => {
-    cursorModelsListMock.mockResolvedValue([composer2]);
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2",
-      modelId: "cursor/composer-2",
-      reasoningEffort: "high",
-    } as any);
-    await service.sendMessage({ sessionId: session.id, text: "Create.", runtime: "cloud", cloudOverrides: cloudRepo } as any, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-
-    events.length = 0;
-    await service.sendMessage({ sessionId: session.id, text: "Follow up.", runtime: "cloud" } as any, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-
-    const followup = mockState.cursorSdkCloudRequests.find((request) => request.type === "cloud.followup");
-    expect(followup?.payload.modelParams).toEqual([{ id: "reasoning_effort", value: "high" }]);
-  });
-
-  it("loads Cursor's catalog before a local send no picker ever warmed", async () => {
-    // A CLI or automation chat: nothing called getModelCatalog, so the
-    // in-memory catalog is empty when the first turn resolves its params.
-    cursorModelsListMock.mockResolvedValue([composer25]);
-    const { service } = createService();
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2.5",
-      modelId: "cursor/composer-2.5",
-      reasoningEffort: "high",
-      fastMode: true,
-    } as any);
-
-    await service.sendMessage({ sessionId: session.id, text: "Go." }, { awaitDispatch: true });
-
-    const expected = [
-      { id: "reasoning_effort", value: "high" },
-      { id: "speed", value: "fast" },
-    ];
-    expect(mockState.cursorSdkAcquireCalls.at(-1)).toEqual(expect.objectContaining({ modelParams: expected }));
-    expect(mockState.cursorSdkSendCalls.at(-1)).toEqual(expect.objectContaining({ modelParams: expected }));
-  });
-
-  it("says once, instead of silently dropping them, when the catalog cannot load for a local send", async () => {
-    cursorModelsListMock.mockRejectedValue(new Error("network down"));
-    vi.mocked(globalThis.fetch).mockImplementation(async () => { throw new Error("network down"); });
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2.5",
-      modelId: "cursor/composer-2.5",
-      reasoningEffort: "high",
-    } as any);
-
-    await service.sendMessage({ sessionId: session.id, text: "Go." }, { awaitDispatch: true });
-
-    expect(mockState.cursorSdkSendCalls.at(-1)?.modelParams).toBeUndefined();
-    const notices = events.filter((event) =>
-      event.sessionId === session.id
-      && event.event.type === "system_notice"
-      && event.event.message.includes("Cursor's model list could not be loaded"));
-    expect(notices).toHaveLength(1);
-    expect((notices[0]?.event as { message: string }).message).toContain("high reasoning effort");
-  });
-
-  it("sends the chat's Cursor config values as model params, local and cloud, and shows them as options", async () => {
-    cursorModelsListMock.mockResolvedValue([composer2]);
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2",
-      modelId: "cursor/composer-2",
-      cursorConfigValues: { verbosity: "Verbose" },
-    } as any);
-
-    await service.sendMessage({ sessionId: session.id, text: "Local." }, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-    expect(mockState.cursorSdkAcquireCalls.at(-1)).toEqual(expect.objectContaining({
-      modelParams: [{ id: "verbosity", value: "verbose" }],
-    }));
-    expect(mockState.cursorSdkSendCalls.at(-1)).toEqual(expect.objectContaining({
-      modelParams: [{ id: "verbosity", value: "verbose" }],
-    }));
-
-    // The composer renders the model's own options from the runtime snapshot;
-    // effort has its own control and is not repeated there.
-    const summary = await service.getSessionSummary(session.id);
-    const options = summary?.cursorModeSnapshot?.configOptions ?? [];
-    expect(options.map((option) => option.id)).toEqual(["verbosity"]);
-    expect(options[0]).toMatchObject({ type: "select", currentValue: "Verbose" });
-    expect(options[0]?.options?.map((choice) => choice.value)).toEqual(["", "terse", "verbose"]);
-
-    // A change made in the composer rides the next run.
-    await service.updateSession({ sessionId: session.id, cursorConfigValues: { verbosity: "terse" } });
-    events.length = 0;
-    await service.sendMessage({ sessionId: session.id, text: "Cloud.", runtime: "cloud", cloudOverrides: cloudRepo } as any, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-    const created = mockState.cursorSdkCloudRequests.find((request) => request.type === "cloud.send.stream");
-    expect(created?.payload.modelParams).toEqual([{ id: "verbosity", value: "terse" }]);
-  });
-
-  it("carries an SDK-only model choice through a delegation and into Cursor's model params", async () => {
-    const model = "gemini-4-neon";
-    const modelId = `cursor/${model}`;
-    cursorModelsListMock.mockResolvedValue([{ ...composer2, id: model, displayName: "Gemini Neon" }]);
-    await probeCursorSdkModelDiscovery("cursor-test-key");
-    const { service } = createService();
-    const session = await service.createSession({ laneId: "lane-1", provider: "cursor", model, modelId, reasoningEffort: "high" });
-    await service.sendMessage({
-      sessionId: session.id, text: `Review with @model:${modelId}?effort=high&perm=full-auto`,
-    }, { awaitDispatch: true });
-    const send = mockState.cursorSdkSendCalls.at(-1);
-    expect(send?.modelParams).toEqual([{ id: "reasoning_effort", value: "high" }]);
-    expect(JSON.stringify(send)).toContain(`--model ${modelId} --reasoning-effort high --permissions full-auto`);
-  });
-
+describe("model switching, Fast mode, and mention connections", () => {
   it("delegates a direct model only with its original connection on the selected computer", async () => {
     const { service } = createService({ accountMachineMentions: { getLocalMachineKey: () => "work" } });
     const session = await service.createSession({
-      laneId: "lane-1", provider: "cursor", model: "composer-2", modelId: "cursor/composer-2",
+      laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4",
     });
     const id = "0b7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10";
     const model = "vendor/model-v2";
@@ -303,42 +39,13 @@ describe("Cursor runs what the user picked", () => {
     await service.sendMessage({
       sessionId: session.id, text: `Review with @model:${chip("work", "r1")} and @model:${chip("other", "r2")}.`,
     }, { awaitDispatch: true });
-    const prompt = JSON.stringify(mockState.cursorSdkSendCalls.at(-1));
+    const prompt = JSON.stringify(mockState.codexRequestPayloads.find(({ method }) => method === "turn/start"));
     const route = (revision: string) => encodeConnectionRoute({ harness: "codex", id, revision, model });
     expect(prompt).toContain(route("r1"));
     expect(prompt).not.toContain(route("r2"));
     expect(prompt).not.toContain("chat handoff");
     expect(prompt.match(/--model vendor\/model-v2/g)).toHaveLength(1);
-  });
-
-  it("shows a model option the chat never set as Cursor's default, not as an explicit value", async () => {
-    cursorModelsListMock.mockResolvedValue([{
-      ...composer2,
-      parameters: [
-        ...composer2.parameters,
-        { id: "max_context", displayName: "Max context", values: [{ value: "true" }, { value: "false" }] },
-      ],
-    }]);
-    // The picker's catalog fetch, which a desktop chat has already run.
-    await probeCursorSdkModelDiscovery("cursor-test-key");
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2",
-      modelId: "cursor/composer-2",
-    });
-    await service.sendMessage({ sessionId: session.id, text: "Local." }, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-
-    const options = (await service.getSessionSummary(session.id))?.cursorModeSnapshot?.configOptions ?? [];
-    expect(options.map((option) => [option.id, option.type, option.currentValue])).toEqual([
-      ["verbosity", "select", null],
-      ["max_context", "boolean", null],
-    ]);
-    // Untouched options ride no param.
-    expect(mockState.cursorSdkSendCalls.at(-1)?.modelParams ?? []).toEqual([]);
+    service.forceDisposeAll();
   });
 
   it("clears Fast on a switch to a model without a fast tier, and does not bring it back", async () => {
@@ -366,53 +73,17 @@ describe("Cursor runs what the user picked", () => {
     expect((await service.getSessionSummary(session.id))?.fastMode).not.toBe(true);
   });
 
-  it("reads Cursor's catalog to decide whether Fast survives a Cursor model switch", async () => {
-    cursorModelsListMock.mockResolvedValue([composer25, composer2]);
-    await probeCursorSdkModelDiscovery("cursor-test-key");
-    const listCalls = cursorModelsListMock.mock.calls.length;
-    const { service } = createService();
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2.5",
-      modelId: "cursor/composer-2.5",
-      fastMode: true,
-    } as any);
-
-    // composer-2 declares no speed parameter.
-    await service.updateSession({ sessionId: session.id, modelId: "cursor/composer-2" });
-    expect((await service.getSessionSummary(session.id))?.fastMode).not.toBe(true);
-    // The switch read the catalog in memory; it never fetched.
-    expect(cursorModelsListMock.mock.calls.length).toBe(listCalls);
-  });
-
-  it("keeps Fast across a Cursor switch without waiting on a cold catalog", async () => {
-    // A fetch that never answers: a switch that waited on it would hang here.
-    cursorModelsListMock.mockImplementation(() => new Promise(() => {}));
-    const { service } = createService();
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2.5",
-      modelId: "cursor/composer-2.5",
-      fastMode: true,
-    } as any);
-
-    await service.updateSession({ sessionId: session.id, modelId: "cursor/composer-2" });
-    expect((await service.getSessionSummary(session.id))?.fastMode).toBe(true);
-  });
-
-  it.each(["a Cursor model", "a saved preset"])("keeps a turn that starts while a switch to %s waits", async (target) => {
+  it("keeps a turn that starts while a switch to a saved preset waits", async () => {
     let waitEnds = (): void => {};
-    const held = <T,>(value: T) => () => new Promise<T>((resolve) => { waitEnds = () => resolve(value); });
     const { service } = createService();
     const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
-    const prepare = vi.spyOn(harnessLaunchPrepare, "prepareHarnessLaunch").mockImplementation(held(false));
-    cursorModelsListMock.mockClear().mockImplementation(held([composer2]));
+    const prepare = vi.spyOn(harnessLaunchPrepare, "prepareHarnessLaunch").mockImplementation(
+      () => new Promise<boolean>((resolve) => { waitEnds = () => resolve(false); }),
+    );
     const presetId = encodeRoutePresetId({ harness: "claude", source: { kind: "key", provider: "openai", credentialId: "key-1", label: "Key" }, model: "gpt-5.5" });
     try {
-      const change = service.updateSession({ sessionId, ...(target === "a saved preset" ? { presetId } : { modelId: "cursor/composer-2" }) });
-      await vi.waitFor(() => expect(target === "a saved preset" ? prepare : cursorModelsListMock).toHaveBeenCalled());
+      const change = service.updateSession({ sessionId, presetId });
+      await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
       void service.sendMessage({ sessionId, text: "Go on." }).catch(() => undefined);
       await vi.waitFor(() => expect(mockState.codexRequestPayloads.some(({ method }) => method === "turn/start")).toBe(true));
       waitEnds();
@@ -489,210 +160,7 @@ describe("Cursor runs what the user picked", () => {
       service.forceDisposeAll();
     }
   });
-
-  it("runs the next Cursor message after a Stop of an idle chat, also when the chat left Cursor in between", async () => {
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "cursor", model: "composer-2.5", modelId: "cursor/composer-2.5" });
-    await service.interrupt({ sessionId });
-    await service.updateSession({ sessionId, modelId: "openai/gpt-5.4" });
-    await service.updateSession({ sessionId, modelId: "cursor/composer-2.5" });
-    await service.sendMessage({ sessionId, text: "Go on." });
-    expect((await waitForEvent(events, doneFor(sessionId))).event.status).toBe("completed");
-    service.forceDisposeAll();
-  });
-
-  it("keeps a switch to another provider that comes while a Cursor turn waits for its list", async () => {
-    let listArrives = (): void => {};
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "cursor", model: "composer-2.5", modelId: "cursor/composer-2.5" });
-    clearCursorCliModelsCache();
-    cursorModelsListMock.mockClear().mockImplementation(() => new Promise((resolve) => { listArrives = () => resolve([composer2, composer25]); }));
-    void service.sendMessage({ sessionId, text: "Go on." }).catch(() => undefined);
-    await vi.waitFor(() => expect(cursorModelsListMock).toHaveBeenCalled());
-    await service.updateSession({ sessionId, modelId: "openai/gpt-5.4" });
-    listArrives();
-    expect((await waitForEvent(events, doneFor(sessionId))).event.status).toBe("interrupted");
-    expect(await service.getSessionSummary(sessionId)).toMatchObject({ provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" });
-  });
-
-  // An update reaches only a runtime that is open, and a worker answers calls by the access it starts with.
-  describe.each(["Cursor's list", "the worker"])("a change that comes while a Cursor start waits for %s", (wait) => {
-    type Step = (service: ReturnType<typeof createService>["service"], sessionId: string) => Promise<unknown>;
-    const start = async (comes: Step, after?: Step) => {
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-      const { id: sessionId } = await service.createSession({
-        laneId: "lane-1", provider: "cursor", model: "composer-2.5", modelId: "cursor/composer-2.5", permissionMode: "full-auto",
-      });
-      let waits = false;
-      let goOn = (): void => {};
-      const held = () => new Promise<void>((resolve) => { waits = true; goOn = resolve; });
-      mockState.cursorSdkAcquireCalls.length = 0;
-      vi.mocked(releaseCursorSdkConnection).mockClear();
-      if (wait === "the worker") {
-        vi.mocked(acquireCursorSdkConnection).mockImplementationOnce(async (args) => { await held(); return acquireCursorSdkConnection(args); });
-      } else {
-        clearCursorCliModelsCache();
-        cursorModelsListMock.mockClear().mockImplementationOnce(async () => { await held(); return [composer2, composer25]; });
-      }
-      void service.sendMessage({ sessionId, text: "Go on." }).catch(() => undefined);
-      await vi.waitFor(() => expect(waits).toBe(true));
-      await comes(service, sessionId);
-      goOn();
-      const { status } = (await waitForEvent(events, doneFor(sessionId))).event;
-      await after?.(service, sessionId);
-      const [opened, released] = [mockState.cursorSdkAcquireCalls.length, vi.mocked(releaseCursorSdkConnection).mock.calls.length];
-      const policy = mockState.cursorSdkAcquireCalls.at(-1)?.policy;
-      const summary = await service.getSessionSummary(sessionId);
-      service.forceDisposeAll();
-      return { status, policy, inUse: opened - released, summary };
-    };
-
-    it("runs in plan mode when the person takes the chat out of Full access", async () => {
-      const { status, policy, inUse } = await start((service, sessionId) => service.updateSession({ sessionId, permissionMode: "plan" }));
-      expect(status).toBe("completed");
-      expect(policy).toMatchObject({ chatMode: "plan", hardGuards: true });
-      expect(inUse).toBe(1);
-    });
-
-    it("opens no Cursor for a chat that left it", async () => {
-      const { status, inUse, summary } = await start((service, sessionId) => service.updateSession({ sessionId, modelId: "openai/gpt-5.4" }));
-      expect(status).toBe("interrupted");
-      expect(inUse).toBe(0);
-      expect(mockState.cursorSdkSendCalls).toEqual([]);
-      expect(summary).toMatchObject({ provider: "codex", modelId: "openai/gpt-5.4" });
-    });
-
-    it.each([true, false])("keeps one worker when the chat comes back to Cursor before that start ends (stopped: %s)", async (stopped) => {
-      const { status, inUse } = await start(async (service, sessionId) => {
-        if (stopped) await service.interrupt({ sessionId });
-        await service.updateSession({ sessionId, modelId: "openai/gpt-5.4" });
-        await service.updateSession({ sessionId, modelId: "cursor/composer-2.5" });
-        await service.resumeSession({ sessionId });
-      });
-      expect([status, inUse]).toEqual(["interrupted", 1]);
-    });
-
-    it("runs the next message of a chat that was stopped, left Cursor and came back", async () => {
-      mockState.cursorSdkSendCalls.length = 0;
-      await start(async (service, sessionId) => {
-        await service.interrupt({ sessionId });
-        await service.updateSession({ sessionId, modelId: "openai/gpt-5.4" });
-      }, async (service, sessionId) => {
-        await service.updateSession({ sessionId, modelId: "cursor/composer-2.5" });
-        await service.sendMessage({ sessionId, text: "Go on now." });
-        await vi.waitFor(() => expect(mockState.cursorSdkSendCalls).toHaveLength(1));
-      });
-    });
-  });
-
-  it("keeps a newer Fast choice when an older client's switch waits with the old Fast option", async () => {
-    let listArrives = (): void => {};
-    const { service } = createService();
-    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "cursor", model: "composer-2", modelId: "cursor/composer-2" });
-    clearCursorCliModelsCache();
-    cursorModelsListMock.mockClear().mockImplementation(() => new Promise((resolve) => { listArrives = () => resolve([composer2, composer25]); }));
-    const change = service.updateSession({ sessionId, modelId: "cursor/composer-2.5", cursorConfigValues: { fast: true } });
-    await vi.waitFor(() => expect(cursorModelsListMock).toHaveBeenCalled());
-    await service.updateSession({ sessionId, fastMode: false });
-    listArrives();
-    await change;
-    const summary = await service.getSessionSummary(sessionId);
-    expect([summary?.modelId, summary?.fastMode === true]).toEqual(["cursor/composer-2.5", false]);
-  });
-
-  it("switches between two Cursor models while a turn that started in the wait goes on", async () => {
-    let listArrives = (): void => {};
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
-    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "cursor", model: "composer-2.5", modelId: "cursor/composer-2.5" });
-    await service.sendMessage({ sessionId, text: "Start." });
-    await waitForEvent(events, doneFor(sessionId));
-    events.length = 0;
-    clearCursorCliModelsCache();
-    cursorModelsListMock.mockClear().mockImplementation(() => new Promise((resolve) => { listArrives = () => resolve([composer2, composer25]); }));
-    const releaseSend = parkCursorSend();
-    const change = service.updateSession({ sessionId, modelId: "cursor/composer-2" });
-    await vi.waitFor(() => expect(cursorModelsListMock).toHaveBeenCalled());
-    const sent = service.sendMessage({ sessionId, text: "Go on." });
-    await vi.waitFor(async () => expect((await service.getSessionSummary(sessionId))?.status).toBe("active"));
-    listArrives();
-    await change;
-    expect(await service.getSessionSummary(sessionId)).toMatchObject({ modelId: "cursor/composer-2", status: "active" });
-    releaseSend();
-    await sent;
-    expect((await waitForEvent(events, doneFor(sessionId))).event.status).toBe("completed");
-  });
-
-  it("keeps Fast across a Cursor switch when the catalog cannot say", async () => {
-    cursorModelsListMock.mockRejectedValue(new Error("network down"));
-    vi.mocked(globalThis.fetch).mockImplementation(async () => { throw new Error("network down"); });
-    const { service } = createService();
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2.5",
-      modelId: "cursor/composer-2.5",
-      fastMode: true,
-    } as any);
-
-    await service.updateSession({ sessionId: session.id, modelId: "cursor/composer-2" });
-    expect((await service.getSessionSummary(session.id))?.fastMode).toBe(true);
-  });
-
-  it("reconciles a cloud turn's served model against the cloud agent, not the local worker's", async () => {
-    const settle = vi.fn(({ event }: { event: { turnId: string } }) => ({
-      key: `session:${event.turnId}`,
-      sessionId: "session",
-      turnId: event.turnId,
-      at: new Date().toISOString(),
-    }));
-    const ledger = {
-      settle,
-      observe: vi.fn(),
-      amend: vi.fn(),
-      nextTurnStartAfter: vi.fn(() => null),
-    };
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({
-      turnUsageLedger: ledger,
-      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-    });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2",
-      modelId: "cursor/composer-2",
-    });
-    await service.sendMessage({ sessionId: session.id, text: "Create.", runtime: "cloud", cloudOverrides: cloudRepo } as any, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-
-    // The real worker posts the run's start and then its result before the
-    // request resolves, and the result clears the active cloud run.
-    const pooled = mockState.cursorSdkPooled;
-    const request = pooled.request;
-    pooled.request = vi.fn(async (type: string, payload?: unknown) => {
-      if (type === "cloud.followup") {
-        pooled.bridge.onRunStarted?.(
-          { agentId: "cloud-agent-1", runId: "cloud-run-2", modelSdkId: "composer-2" },
-          { runtime: "cloud", runId: "cloud-run-2", agentId: "cloud-agent-1" },
-        );
-        pooled.bridge.onRunResult?.({ status: "finished" }, { runtime: "cloud", runId: "cloud-run-2", agentId: "cloud-agent-1" });
-      }
-      return request(type, payload);
-    });
-    mockState.turnUsageFollowUps = [];
-    events.length = 0;
-    await service.sendMessage({ sessionId: session.id, text: "Follow up.", runtime: "cloud" } as any, { awaitDispatch: true });
-    await waitForEvent(events, doneFor(session.id));
-
-    await vi.waitFor(() => expect(mockState.turnUsageFollowUps.length).toBeGreaterThan(0));
-    expect(mockState.turnUsageFollowUps.at(-1)?.cursorAgentId).toBe("cloud-agent-1");
-  });
 });
-
 
 describe("Pi follows the chat's effort and names another provider's route", () => {
   let sessionDir = "";

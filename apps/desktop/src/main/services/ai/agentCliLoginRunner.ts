@@ -166,10 +166,9 @@ export function grokLoginNeedsDeviceAuth(env: NodeJS.ProcessEnv = process.env, d
 }
 
 const SPECS: Readonly<Record<AgentCliLoginProvider, ProviderLoginSpec>> = {
-  // Device flow. Not `--oauth`: that waits on a loopback callback, which a
-  // browser on another machine cannot reach.
-  grok: { label: "Grok Build", args: () => ["login", "--oauth"], hosts: ["x.ai", "grok.com"], deviceCode: true, pasteCode: false, opensBrowser: true },
-  // Spawn picks `--device-auth` when the person is not at this computer.
+  // Both login flags open a chooser. The first row (Grok Build) returns
+  // a cursor.com link for unified accounts, including on remote machines.
+  grok: { label: "Grok Build", args: () => ["login", "--oauth"], hosts: ["cursor.com", "accounts.spacexsi.com", "authenticator.cursor.sh", "x.ai", "grok.com"], deviceCode: true, pasteCode: false, opensBrowser: true },
   // The manual flow skips a menu: a link, then a pasted code.
   devin: {
     label: "Devin",
@@ -449,14 +448,14 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
         finish(record, { state: "failed", message: ssoRefusal });
         return;
       }
-      const chooser = /sign in with grok/i.test(text) && (/sign in with grok build/i.test(text) || /paste\b/i.test(text));
-      if (chooser && !record.keypressSent && grokLoginNeedsDeviceAuth(record.env, record.deviceAuth) && !record.status.deviceCode) {
+      // 2.0.31 asks which account to use, not browser vs. device code.
+      // Down selects the separate Grok login. Keep the highlighted Build row.
+      if (!record.keypressSent && /choose a sign-in method/i.test(text)
+        && /sign in with grok build/i.test(text) && /continue enter/i.test(text)) {
         record.keypressSent = true;
         const pty = record.pty;
-        // Unified 2.x lists browser sign-in first, then the device-code option.
-        const send = /device(?:-|\s)?code/i.test(text) && !/sign in with grok\b/i.test(text) ? "\r" : "\u001b[B\r";
         later(record, KEYPRESS_DELAY_MS, () => {
-          if (isLive(record) && record.pty === pty) pty?.write(send);
+          if (isLive(record) && record.pty === pty && !record.status.url && !record.status.deviceCode) pty?.write("\r");
         });
       }
     }

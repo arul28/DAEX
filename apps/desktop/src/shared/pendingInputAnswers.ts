@@ -116,7 +116,7 @@ export function isRedirectablePendingRequest(
 ): boolean {
   if (!request || isNonBlockingPendingRequest(request) || isAskQuestionRequest(request)) return false;
   if (request.source === "acp") return false;
-  if (request.kind === "plan_approval" && (request.source === "codex" || request.source === "cursor")) return false;
+  if (request.kind === "plan_approval" && (request.source === "codex")) return false;
   return !isUserOnlyConsentCard(request.providerMetadata);
 }
 

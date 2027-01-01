@@ -105,59 +105,10 @@ export type RuntimeProcessSummary = {
 export type TerminalSessionStatus = "running" | "completed" | "failed" | "disposed" | "detached";
 
 export type TerminalToolType =
-  | "shell"
-  | "claude"
-  | "codex"
-  | "cursor-cli"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "claude-orchestrated"
-  | "codex-orchestrated"
-  | "opencode-orchestrated"
-  | "t3-chat"
-  | "codex-chat"
-  | "claude-chat"
-  | "opencode-chat"
-  | "cursor"
-  | "droid-chat"
-  | "pi-chat"
-  | "muse-chat"
-  // ACP providers: tracked CLI terminal, then the ADE chat runtime.
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity"
-  | "qwen-chat"
-  | "kimi-chat"
-  | "grok-chat"
-  | "copilot-chat"
-  | "devin-chat"
-  | "antigravity-chat"
-  | "aider"
-  | "continue"
-  | "other";
+  "shell" | "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "claude-orchestrated" | "codex-orchestrated" | "opencode-orchestrated" | "t3-chat" | "cursor" | "codex-chat" | "claude-chat" | "opencode-chat" | "droid-chat" | "pi-chat" | "muse-chat" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity" | "qwen-chat" | "kimi-chat" | "grok-chat" | "copilot-chat" | "devin-chat" | "antigravity-chat" | "aider" | "continue" | "other";
 
 export type TrackedAgentCliToolType =
-  | "claude"
-  | "codex"
-  | "cursor-cli"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity"
-  | "claude-orchestrated"
-  | "codex-orchestrated"
-  | "opencode-orchestrated";
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity" | "claude-orchestrated" | "codex-orchestrated" | "opencode-orchestrated";
 
 /** No input reached the terminal or its durable queue. The same command can be retried. */
 export const CLI_QUEUE_UNAVAILABLE = "cli_queue_unavailable" as const;
@@ -187,7 +138,6 @@ export function isTrackedAgentCliToolType(
 ): toolType is TrackedAgentCliToolType {
   return toolType === "claude"
     || toolType === "codex"
-    || toolType === "cursor-cli"
     || toolType === "droid"
     || toolType === "opencode"
     || toolType === "pi"
@@ -264,19 +214,7 @@ export function parseSessionSettleOverride(
 }
 
 export type TerminalResumeProvider =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 
 export type TerminalResumeTargetKind = "session" | "thread";
 
@@ -700,13 +638,6 @@ export type TerminalSessionSummary = {
   identityKey?: string | null;
   botId?: string | null;
   sideChatParentSessionId?: string | null;
-  /** Cursor Cloud agent id when this chat is a live view of a cloud agent. */
-  cursorCloudAgentId?: string | null;
-  /**
-   * `"cloud"` or `"local"`. When present it wins over a leftover
-   * `cursorCloudAgentId`, matching `cursorSessionRunsInCloud`.
-   */
-  cursorRuntime?: "local" | "cloud" | null;
 };
 
 /**

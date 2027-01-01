@@ -8,7 +8,7 @@ import {
   type OnboardingProjectChat,
 } from "../../../shared/types";
 import { parseGithubRemoteUrl } from "../../../shared/githubRemote";
-import { gitRemoteRepoSlug } from "../../../shared/cursorCloudRepoMatch";
+import { gitRemoteRepoSlug } from "../../../shared/cloudRepoMatch";
 import {
   findAdeManagedWorktreeRoot,
   gitCommonDirOf,

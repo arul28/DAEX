@@ -671,19 +671,19 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     getModelRoutes: {
       description:
         "List every route (harness × model × effort) this machine can run, rated from the model registry: expected coding-agent score, cost and time per task, speed, and who bills it. Registry data is based on Artificial Analysis (artificialanalysis.ai).",
-      input: "object { provider?: \"claude\" | \"codex\" | \"opencode\" | \"cursor\", limit?: number }",
+      input: "object { provider?: \"claude\" | \"codex\" | \"opencode\" | \"grok\", limit?: number }",
       example: "daex router routes --provider claude --text",
     },
     getModelCatalog: {
       description:
         "List every model this machine can run with its full model registry profile: Intelligence Index and every per-eval score, domain and personality indices, modalities, license, speed, list prices and Coding Agent Index rows, plus the harness and who bills it (plan, metered, free). Registry data is based on Artificial Analysis (artificialanalysis.ai).",
-      input: "object { provider?: \"claude\" | \"codex\" | \"opencode\" | \"cursor\" }",
+      input: "object { provider?: \"claude\" | \"codex\" | \"opencode\" | \"grok\" }",
       example: "daex models catalog --text",
     },
     getModelSheet: {
       description:
         "List every model this machine can run, grouped by model family and organized by the kind of task it suits: a 0-1 score per task kind (question, research, review, small_edit, feature, debugging, refactor, writing, vision) at each measured effort, the best effort per kind, speed and cost tiers, billing and harness, how unmatched names were matched, and plain-English notes (summary, strengths, weaknesses, best for, avoid for). Registry data is based on Artificial Analysis (artificialanalysis.ai).",
-      input: "object { provider?: \"claude\" | \"codex\" | \"opencode\" | \"cursor\" }",
+      input: "object { provider?: \"claude\" | \"codex\" | \"opencode\" | \"grok\" }",
       example: "daex models sheet --text",
     },
     previewModelRoute: {
@@ -888,7 +888,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     getAvailableModels: {
       description: "List available chat models, optionally filtered by provider.",
-      input: "object { provider?: \"claude\" | \"codex\" | \"cursor\" | \"droid\" | \"copilot\" | \"opencode\" }",
+      input: "object { provider?: \"claude\" | \"codex\" | \"grok\" | \"droid\" | \"copilot\" | \"opencode\" }",
       example: "daex actions run chat.getAvailableModels --input-json '{\"provider\":\"codex\"}'",
     },
     getSessionSummary: {
@@ -1085,7 +1085,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     modelCatalog: {
       description: "Read the provider/model catalog, including reasoning tiers and fast service tiers.",
-      input: "object { mode?: \"cached\" | \"refresh-stale\" | \"force\", refreshProvider?: string, cursorSource?: string, userRefresh?: boolean }",
+      input: "object { mode?: \"cached\" | \"refresh-stale\" | \"force\", refreshProvider?: string, userRefresh?: boolean }",
       example: "daex actions run chat.modelCatalog --input-json '{\"mode\":\"cached\"}' --json",
     },
     resolveSmartLinkPreview: {
@@ -1129,8 +1129,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.recoverCodexTurn --input-json '{\"sessionId\":\"chat-123\",\"turnId\":\"turn-456\",\"action\":\"wait\"}'",
     },
     recoverTurn: {
-      description: "Recover a stalled provider turn using DAEX's provider-neutral wait, nudge, same-runtime retry, or restart-and-resume actions, or continue an interrupted (stopped, failed, crashed) local Cursor turn from its last saved step with resume_turn (turnId is the interrupted turn; when Cursor refuses, the agent is asked to pick up the last request).",
-      input: "object { sessionId: string, turnId: string, action: \"wait\" | \"nudge\" | \"retry_same_runtime\" | \"restart_resume\" | \"resume_turn\" }",
+      description: "Recover a stalled turn by waiting, nudging, retrying on the same runtime or restarting and resuming.",
+      input: "object { sessionId: string, turnId: string, action: \"wait\" | \"nudge\" | \"retry_same_runtime\" | \"restart_resume\" }",
       example: "daex actions run chat.recoverTurn --input-json '{\"sessionId\":\"chat-123\",\"turnId\":\"turn-456\",\"action\":\"restart_resume\"}'",
     },
     resolveUnprocessedMessage: {

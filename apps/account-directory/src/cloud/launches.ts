@@ -304,8 +304,8 @@ export type LaunchRouteDeps = {
   codexTerminal?: boolean;
   antigravityRemote?: boolean;
   /** Account routes can check key eligibility without starting a computer. */
-  cloudKeyVersion?: (provider: "claude" | "codex" | "antigravity", explicit: boolean) => Promise<string | undefined>;
-  cloudNativeKeyAllowed?: (provider: "claude" | "codex" | "antigravity", version: string, explicit: boolean) => Promise<boolean>;
+  cloudKeyVersion?: (provider: "claude" | "codex" | "antigravity" | "grok", explicit: boolean) => Promise<string | undefined>;
+  cloudNativeKeyAllowed?: (provider: "claude" | "codex" | "antigravity" | "grok", version: string, explicit: boolean) => Promise<boolean>;
   cloudConnectionAvailable?: (route: CloudConnectionRoute, mode: "chat" | "cli", continuing: boolean) => Promise<boolean>;
   /** The request's own `waitUntil`, for the step's events. */
   waitUntil?: CloudWaitUntil;
@@ -536,7 +536,7 @@ export function parseLaunchRequest(body: Record<string, unknown>): ParsedLaunchR
     if (raw?.credentialId != null && raw.credentialId !== "default") return "Choose a valid Cloud credential.";
     const expected = raw?.expectedCloudKeyVersion !== undefined ? raw.expectedCloudKeyVersion : create?.cloudKeyVersion;
     const explicit = raw?.credentialId === "default" || create?.credentialId === "default";
-    if (expected !== undefined && (!isCloudKeyVersion(expected) || !["claude", "codex", "antigravity"].includes(provider)
+    if (expected !== undefined && (!isCloudKeyVersion(expected) || !["claude", "codex", "antigravity", "grok"].includes(provider)
       || (create?.cloudKeyVersion !== undefined && (create.cloudKeyVersion !== expected || (create.credentialId === "default") !== explicit))
       || (raw?.expectedCloudKeyVersion !== undefined && (raw.credentialId === "default") !== explicit)
       || (create?.credentialId != null && create.credentialId !== "default")
@@ -1548,7 +1548,7 @@ function changedLaunchConnection(existing: LaunchRow, parsed: ParsedLaunchReques
 // Check the account switch before provisioning. A disabled automatic Gemini
 // key must stop the launch instead of falling back to a Google login.
 async function nativeCloudKeyRefusal(
-  deps: LaunchRouteDeps, provider: "claude" | "codex" | "antigravity", version: string, explicit: boolean,
+  deps: LaunchRouteDeps, provider: "claude" | "codex" | "antigravity" | "grok", version: string, explicit: boolean,
 ) {
   const allowed = await deps.cloudNativeKeyAllowed?.(provider, version, explicit).catch(() => null) ?? null;
   return allowed ? null : fail("key_unavailable", allowed === null
@@ -1586,7 +1586,7 @@ async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRo
     if (refusal) return fail("key_required", refusal, 400);
     // A CLI never opts in through the new-chat setting. A deliberately chosen
     // key is bound before we allocate a computer, just like the Chat route.
-    if ((provider === "claude" || provider === "codex") && !controls?.presetId && controls?.credentialId === "default") {
+    if ((provider === "claude" || provider === "codex" || provider === "grok") && !controls?.presetId && controls?.credentialId === "default") {
       if (controls.instanceId) return fail("key_unavailable", "Choose one account or one API key for this CLI session.", 400);
       if (!retry && parsed.madeBy?.kind === "automation" && !deps.cloudKeyVersion) return null;
       const version = await deps.cloudKeyVersion?.(provider, true).catch(() => undefined);
@@ -1604,7 +1604,7 @@ async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRo
   }
   if (!chat) return null;
   const { provider } = chat;
-  if (provider !== "claude" && provider !== "codex" && provider !== "antigravity") return null;
+  if (provider !== "claude" && provider !== "codex" && provider !== "antigravity" && provider !== "grok") return null;
   const launch = parsed.launch as { chat?: { create?: Record<string, unknown> }; parentGrant?: unknown } | undefined;
   const create = chat.switchedFrom ? undefined : launch?.chat?.create;
   if (create?.presetId || (create?.credentialId && create.credentialId !== "default")) {
@@ -1615,7 +1615,7 @@ async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRo
   // default the billing permission of an explicit per-chat override.
   const explicit = !chat.automaticCloudKey && (chat.credentialId === "default" || create?.credentialId === "default");
   const automation = parsed.madeBy?.kind === "automation";
-  if (unattended && !explicit && provider !== "antigravity") {
+  if (unattended && !explicit && provider !== "antigravity" && provider !== "grok") {
     return fail("key_required", "Cloud automations need an API key for Claude or Codex. Select Use key in the automation or choose another model.", 400);
   }
   // Scheduled starts have no account bearer token. The registered selection
@@ -1641,7 +1641,12 @@ async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRo
     }
   }
   if (chat.automaticCloudKey) return fail("key_unavailable", "The Cloud default key is unavailable or turned off. Review it in Providers.", 400);
-  if (!explicit && provider === "antigravity") return null;
+  if (!explicit && (provider === "antigravity" || provider === "grok")) {
+    if (retry && chat.cloudKeyVersion !== undefined) {
+      return fail("key_unavailable", "Start a new chat to confirm the Cloud API key.", 400);
+    }
+    return null;
+  }
   return explicit
     ? fail("key_unavailable", "The chosen API key is unavailable on DAEX Cloud. Check its computers, test it or replace it in Providers.", 400)
     : fail("cli_only", cliOnlySubscriptionSentence(provider), 400);
@@ -1710,7 +1715,7 @@ export async function startServerLaunch(
   }
   // restartFailedLaunch has already put a Retry back in "making".
   if (!existing || existing.state === "draft" || hasCloudConnection(parsed) || parsed.chat?.automaticCloudKey
-    || (options.restarted && (parsed.chat?.credentialId || parsed.cli?.cloudKeyVersion))) {
+    || (options.restarted && (parsed.chat?.credentialId || parsed.chat?.cloudKeyVersion || parsed.cli?.cloudKeyVersion))) {
     const routeRefusal = await cloudChatStartRefusal(parsed, deps, !!options.retry || !!options.restarted);
     if (routeRefusal) return routeRefusal;
   }
@@ -3208,7 +3213,7 @@ async function handleStages(request: Request, env: CloudEnv, row: LaunchRow, now
       || !("provider" in selection) || !stored?.chat || stored.chat.provider !== selection.provider
       || !("cloudKeyVersion" in selection) || !isCloudKeyVersion(selection.cloudKeyVersion)
       || selection.cloudKeyVersion !== stored.chat.cloudKeyVersion
-      || !["claude", "codex", "antigravity"].includes(stored.chat.provider) || stored.continueChat || stored.disableAutomaticApiKey
+      || !["claude", "codex", "antigravity", "grok"].includes(stored.chat.provider) || stored.continueChat || stored.disableAutomaticApiKey
       || (stored.madeBy && stored.madeBy.kind !== "person") || stored.launch?.parentGrant || stored.chat.switchedFrom) {
       return badRequest("Invalid Cloud key selection.");
     }
@@ -3682,12 +3687,23 @@ function keepSelectedLaunchRoute(existing: LaunchRow, parsed: ParsedLaunchReques
     return { ...parsed, cli: { ...parsed.cli, cloudKeyVersion: prior.cloudKeyVersion } };
   }
   // Setup can fail before the computer confirms the key slot. In that
-  // case retry the saved revision under the same automatic billing rules.
+  // case retry the saved revision under the same automatic billing rules,
+  // and keep an unconfirmed legacy default key so Retry cannot drop it.
   if (stored?.chat && parsed.chat
-    && (stored.chat.credentialId === "default" || (stored.chat.automaticCloudKey && parsed.chat.automaticCloudKey))
+    && (stored.chat.credentialId === "default"
+      || (stored.chat.automaticCloudKey && parsed.chat.automaticCloudKey)
+      || (stored.chat.cloudKeyVersion !== undefined && !stored.chat.automaticCloudKey && !stored.chat.switchedFrom))
     && (stored.chat.messageId ?? existing.launch_id) === parsed.chat.messageId
     && stored.chat.provider === parsed.chat.provider && stored.chat.modelId === parsed.chat.modelId) {
-    return { ...parsed, chat: { ...parsed.chat, credentialId: stored.chat.credentialId, cloudKeyVersion: stored.chat.cloudKeyVersion } };
+    return {
+      ...parsed,
+      chat: {
+        ...parsed.chat,
+        credentialId: stored.chat.credentialId,
+        cloudKeyVersion: stored.chat.cloudKeyVersion,
+        ...(stored.chat.switchedFrom ? { switchedFrom: stored.chat.switchedFrom } : {}),
+      },
+    };
   }
   const moved = stored?.chat?.switchedFrom;
   if (!moved || !stored?.chat || !parsed.chat) return parsed;
@@ -3744,7 +3760,7 @@ async function handleFreeModel(request: Request, env: CloudEnv, row: LaunchRow, 
     ...stored!,
     // The first message, its attachments and its id stay as they are.
     // What it asked for first: a Retry that sends it again keeps the free model (`keepSelectedLaunchRoute`).
-    chat: { ...chat, credentialId: undefined, cloudKeyVersion: undefined, provider: "opencode", modelId: toModelId, effort: null, fast: false, switchedFrom: chat.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
+    chat: { ...chat, credentialId: undefined, cloudKeyVersion: undefined, automaticCloudKey: undefined, expectedCloudKeyVersion: undefined, provider: "opencode", modelId: toModelId, effort: null, fast: false, switchedFrom: chat.switchedFrom ?? { provider: chat.provider, modelId: chat.modelId } },
   };
   const written = await env.DB.prepare(`
     update cloud_launches set request_json = ?, updated_at = ? where launch_id = ? and state = 'waiting_for_sign_in' and request_json = ?
@@ -3806,7 +3822,7 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   if (body.expectedCloudKeyVersion !== undefined && (!explicit || !isCloudKeyVersion(body.expectedCloudKeyVersion))) {
     return fail("key_unavailable", "Choose the Cloud API key again.", 400);
   }
-  if (explicit && (stored.cli || !["claude", "codex", "antigravity"].includes(nextProvider))) {
+  if (explicit && (stored.cli || !["claude", "codex", "antigravity", "grok"].includes(nextProvider))) {
     return fail("invalid_model", "Choose a supported Chat model to use this key.", 400);
   }
   if (stored.cli && cloudLaunchIsUnattended(stored) && (chat.provider !== nextProvider || chat.modelId !== nextModelId)) {
@@ -3815,7 +3831,7 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     if (refusal) return fail("key_required", refusal, 400);
   }
   let cloudKeyVersion: string | undefined;
-  if (!stored.cli && (nextProvider === "claude" || nextProvider === "codex" || (explicit && nextProvider === "antigravity"))) {
+  if (!stored.cli && (nextProvider === "claude" || nextProvider === "codex" || (explicit && (nextProvider === "antigravity" || nextProvider === "grok")))) {
     if (!explicit) return fail("cli_only", cliOnlySubscriptionSentence(nextProvider), 400);
     cloudKeyVersion = await deps.cloudKeyVersion?.(nextProvider, true).catch(() => undefined);
     if (cloudKeyVersion) {
@@ -3830,7 +3846,12 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     }
   }
   if (stored.cli && isAdeFreeModelId(nextModelId)) return fail("invalid_model", ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, 400);
-  if (chat.provider === nextProvider && chat.modelId === nextModelId && (!explicit || (stored.chat?.credentialId === "default" && stored.chat.cloudKeyVersion === cloudKeyVersion))) {
+  const sameChatRoute = stored.cli
+    ? true
+    : explicit
+      ? stored.chat?.credentialId === "default" && stored.chat.cloudKeyVersion === cloudKeyVersion && !stored.chat.automaticCloudKey
+      : stored.chat?.credentialId == null && stored.chat?.cloudKeyVersion === undefined && !stored.chat?.automaticCloudKey;
+  if (chat.provider === nextProvider && chat.modelId === nextModelId && sameChatRoute) {
     const record = recordOf(row, deps.now);
     await withSignInFacts(env, [{ row, answer: record }], deps);
     return json(record);
@@ -3851,6 +3872,8 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
       ...stored.chat!,
       credentialId: explicit ? "default" : undefined,
       cloudKeyVersion,
+      automaticCloudKey: undefined,
+      expectedCloudKeyVersion: undefined,
       provider: nextProvider,
       modelId: nextModelId,
       effort: null,
@@ -3866,7 +3889,9 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     const latestRequest = parseJsonColumn<CloudServerLaunchRequest | null>(latest.request_json, null, { launchId: latest.launch_id, column: "request_json" });
     const current = latestRequest?.chat ?? latestRequest?.cli;
     if (current?.provider === nextProvider && current.modelId === nextModelId
-      && latestRequest?.chat?.cloudKeyVersion === cloudKeyVersion) {
+      && (stored.cli || (latestRequest?.chat?.credentialId === (explicit ? "default" : undefined)
+        && latestRequest?.chat?.cloudKeyVersion === cloudKeyVersion
+        && !latestRequest?.chat?.automaticCloudKey))) {
       return json(recordOf(latest, deps.now));
     }
     return fail("launch_not_waiting", "This chat isn't waiting for a sign-in any more.", 409);

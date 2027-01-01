@@ -1,11 +1,5 @@
-/**
- * One contract for every cloud agent ADE can show: a Devin Cloud session or a
- * Cursor Cloud agent. The two providers keep their own wire clients and each
- * gets its own copy of the one shared panel; this is the shape that panel
- * renders, so the list, the row and the actions read the same whichever cloud
- * you are looking at.
- */
-export type CloudAgentProvider = "devin" | "cursor";
+/** Cloud sessions shown in the shared agent panel. */
+export type CloudAgentProvider = "devin";
 
 /**
  * - `starting`  VM is coming up / first turn not landed.
@@ -40,7 +34,7 @@ export type CloudAgentLink = {
 
 export type CloudAgent = {
   provider: CloudAgentProvider;
-  /** Provider id: Devin's bare session id, Cursor's `bc-…` agent id. */
+  /** Devin's bare session id. */
   id: string;
   title: string;
   status: CloudAgentStatus;
@@ -74,7 +68,7 @@ export type CloudAgentCapabilities = {
   archive: boolean;
   /** `devin ssh` / `devin forward` reach the VM. */
   vmShell: boolean;
-  /** The provider's web view (live desktop on Cursor, session page on Devin). */
+  /** Link to the session page. */
   web: boolean;
 };
 
@@ -120,7 +114,7 @@ export type CloudAgentModelOption = {
 export type CloudAgentLaunchArgs = {
   provider: CloudAgentProvider;
   prompt: string;
-  /** Devin: `devin_version`. Cursor: SDK model id. Null = provider default. */
+  /** Devin version, or null for the provider default. */
   model?: string | null;
   /** Devin VM OS (`linux` | `macos` | `windows`). */
   platform?: string | null;

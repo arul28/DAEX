@@ -510,7 +510,7 @@ export async function resolveClaudeUserServers(launcher: NpxDirectLauncher, args
 }
 
 // ---------------------------------------------------------------------------
-// Copilot, Cursor, OpenCode
+// Copilot, OpenCode
 // ---------------------------------------------------------------------------
 
 /**
@@ -522,7 +522,7 @@ export async function resolveClaudeUserServers(launcher: NpxDirectLauncher, args
  * already installed. Only entries that are just a command: the launch entry
  * replaces the whole definition.
  */
-export const NPX_DIRECT_OWN_SERVER_PROVIDERS = ["copilot", "cursor", "opencode"] as const;
+export const NPX_DIRECT_OWN_SERVER_PROVIDERS = ["copilot", "opencode"] as const;
 
 type JsonSource = { file: string; key: string | null };
 
@@ -556,11 +556,6 @@ function providerSources(provider: string, cwd: string, env: NodeJS.ProcessEnv):
         ]),
       };
     }
-    case "cursor":
-      return {
-        own: [{ file: path.join(home, ".cursor", "mcp.json"), key: "mcpServers" }],
-        outranking: [{ file: path.join(cwd, ".cursor", "mcp.json"), key: "mcpServers" }],
-      };
     case "opencode": {
       const configDir = path.join(env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config"), "opencode");
       return {

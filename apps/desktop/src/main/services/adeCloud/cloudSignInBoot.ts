@@ -36,7 +36,7 @@ function stripUnboundCodexKeys(env: NodeJS.ProcessEnv, applied?: AppliedStateFil
 // configured gateway owns its own credentials. A plain Cloud login must not
 // inherit billing from an old image or the environment of a parent process.
 export function stripUnboundCloudKeys(
-  provider: "claude" | "codex", env: NodeJS.ProcessEnv, projectRoot?: string,
+  provider: "claude" | "codex" | "grok", env: NodeJS.ProcessEnv, projectRoot?: string,
 ): void {
   if (provider === "claude") {
     if (!env.ANTHROPIC_API_KEY && !env.ANTHROPIC_AUTH_TOKEN) return;
@@ -44,6 +44,13 @@ export function stripUnboundCloudKeys(
     if (customAnthropicEndpoint(endpoint)) return;
     delete env.ANTHROPIC_API_KEY;
     delete env.ANTHROPIC_AUTH_TOKEN;
+    return;
+  }
+  if (provider === "grok") {
+    for (const name of Object.keys(env)) {
+      const upper = name.toUpperCase();
+      if (upper === "XAI_API_KEY" || upper === "GROK_CODE_XAI_API_KEY") delete env[name];
+    }
     return;
   }
   stripUnboundCodexKeys(env);
@@ -55,6 +62,7 @@ export function applyCloudSignIns({ env = process.env, applied }: { env?: NodeJS
   stripUnboundCodexKeys(env, applied);
   stripUnboundCloudKeys("claude", env);
   delete env.GEMINI_API_KEY;
+  stripUnboundCloudKeys("grok", env);
   if (!oldKey || env.OPENAI_API_KEY) return "no_key";
   legacyCodexKeyHashes.set(env, shortHash(oldKey));
   return "retired";

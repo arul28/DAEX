@@ -690,7 +690,11 @@ describe("lane share move consent", () => {
     ] };
     const cards = [
       { itemId: "claude", source: "claude", kind: "approval", questions: nested("allow", "allow_session", "deny") },
-      { itemId: "cursor", source: "cursor", kind: "permissions", questions: [], options: values("allow_once", "allow_always") },
+      { itemId: "grok", source: "acp", kind: "approval", questions: [], options: values("allow-once", "allow-edits-session"),
+        providerMetadata: { optionKinds: [
+          { optionId: "allow-once", kind: "allow_once", kindFromWire: true },
+          { optionId: "allow-edits-session", kind: "allow_always", kindFromWire: true },
+        ] } },
       { itemId: "muse", source: "muse", kind: "permissions", questions: [], options: values("vendor-scope", "deny"), providerMetadata },
       { itemId: "acp", source: "acp", kind: "approval", questions: nested("vendor-scope", "deny"), providerMetadata },
       { itemId: "droid", source: "droid", kind: "permissions", questions: [], options: values("proceed_once", "proceed_auto_run") },
@@ -717,7 +721,7 @@ describe("lane share move consent", () => {
     const ownerOnly = { ok: false, refusal: { code: "lane_share_owner_only" } };
     await expect(answer("claude", { decision: "accept_for_session" })).resolves.toMatchObject(ownerOnly);
     for (const [itemId, value] of [
-      ["claude", "allow_session"], ["cursor", "allow_always"], ["muse", "vendor-scope"],
+      ["claude", "allow_session"], ["grok", "allow-edits-session"], ["muse", "vendor-scope"],
       ["acp", "vendor-scope"], ["droid", "proceed_auto_run"], ["legacy", "yes_always"],
     ] as const) {
       await expect(answer(itemId, { answers: { decision: [value] } })).resolves.toMatchObject(ownerOnly);
@@ -732,7 +736,7 @@ describe("lane share move consent", () => {
     }
     await expect(answer("muse", {})).resolves.toMatchObject(ownerOnly);
     await expect(answer("acp", { responseText: "deny" })).resolves.toMatchObject({ ok: true });
-    await expect(answer("cursor", { answers: { decision: "allow_once" } })).resolves.toMatchObject({ ok: true });
+    await expect(answer("grok", { answers: { decision: "allow-once" } })).resolves.toMatchObject({ ok: true });
     await expect(answer("question", { answers: { decision: "vendor-scope" } })).resolves.toMatchObject({ ok: true });
     const once = await answer("claude", { responseText: "allow_session" });
     if (!once.ok) throw new Error(once.refusal.message);
@@ -774,6 +778,18 @@ describe("lane share move consent", () => {
     });
     expect(evaluated.ok).toBe(true);
     if (evaluated.ok) expect(evaluated.args.clientId).toBe("guest-cid-1");
+
+    // Transcript pagination cursor survives guest command filtering.
+    const transcriptPage = evaluateLaneShareGuestCommand({
+      action: "chat.getTranscript",
+      args: { sessionId: "s1", limit: 25, maxChars: 4000, cursor: "seq:42", cursorKind: "sequence" },
+      role,
+      resolveSession,
+    });
+    expect(transcriptPage.ok).toBe(true);
+    if (transcriptPage.ok) {
+      expect(transcriptPage.args).toMatchObject({ sessionId: "s1", limit: 25, maxChars: 4000, cursor: "seq:42", cursorKind: "sequence" });
+    }
 
     // Fill the guest comment cap for session s1, with comment-0 owning clientId "guest-cid-0".
     for (let i = 0; i < LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION; i += 1) {

@@ -68,7 +68,6 @@ const OWNER_ONLY: Record<Exclude<SettingOwnerOnlyReason, "preference">, readonly
     "agents.accounts",
     "agents.provider.claude",
     "agents.provider.codex",
-    "agents.provider.cursor",
     "agents.provider.droid",
     "agents.provider.muse",
     "agents.provider.pi",

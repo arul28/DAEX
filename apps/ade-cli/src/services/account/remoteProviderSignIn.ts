@@ -214,7 +214,9 @@ export function createRemoteProviderSignIn(deps: RemoteProviderSignInDeps) {
       const jobId = `${AGENT_CLI}${status.loginId}`;
       // Answer within the server's short exec: once the link (and a code, for a device flow) is out.
       const until = Date.now() + FIRST_LINK_WAIT_MS;
-      while (status.state === "running" && !(status.url && (row.remoteSignIn !== "device" || status.deviceCode)) && Date.now() < until) {
+      // Grok Build 2.x prints a complete approval link without a separate code.
+      const needsDeviceCode = row.remoteSignIn === "device" && row.provider !== "grok";
+      while (status.state === "running" && (!status.url || (needsDeviceCode && !status.deviceCode)) && Date.now() < until) {
         await sleep(FIRST_LINK_POLL_MS);
         status = runner.status(status.loginId);
       }

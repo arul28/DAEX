@@ -2492,13 +2492,12 @@ export const CLOUD_CHAT_MESSAGE_CONTROL_TEXT = [
   "musePermissionMode",
   "acpPermissionMode",
   "devinPermissionMode",
-  "cursorModeId",
 ] as const;
 
 export type CloudChatMessageControlText = (typeof CLOUD_CHAT_MESSAGE_CONTROL_TEXT)[number];
 
 /** The controls whose chat field takes null as a value of its own ("none"); any other control is a word or left out. */
-const CLOUD_CHAT_MESSAGE_NULLABLE_CONTROLS = ["interactionMode", "copilotAutoTier", "cursorModeId"] as const satisfies readonly CloudChatMessageControlText[];
+const CLOUD_CHAT_MESSAGE_NULLABLE_CONTROLS = ["interactionMode", "copilotAutoTier"] as const satisfies readonly CloudChatMessageControlText[];
 type CloudChatMessageNullableControl = (typeof CLOUD_CHAT_MESSAGE_NULLABLE_CONTROLS)[number];
 
 /** The text settings a saved chat row carries: each a short plain word or id. */
@@ -2508,7 +2507,6 @@ const CLOUD_CHAT_ROW_TEXT_SETTINGS = [
   "reasoningEffort",
   "executionMode",
   ...CLOUD_CHAT_MESSAGE_CONTROL_TEXT,
-  "cursorCloudServiceTier",
 ] as const;
 
 type CloudChatRowTextSetting = (typeof CLOUD_CHAT_ROW_TEXT_SETTINGS)[number];
@@ -2947,8 +2945,6 @@ export type CloudChatMessageState = "queued" | "sending" | "waiting_for_sign_in"
 /** A file sent with a message: uploaded first to a draft launch (`PUT /cloud/launches/:launch/files/:file`). */
 export type CloudChatMessageAttachment = CloudLaunchAttachment & { launchId: string };
 
-/** Most Cursor config values one message carries. */
-const CONTROL_CURSOR_VALUES_MAX = 32;
 
 /**
  * The agent's own controls picked with a queued message: its access (the
@@ -2956,10 +2952,7 @@ const CONTROL_CURSOR_VALUES_MAX = 32;
  * that agent. The same fields as the chat's `updateSession`.
  */
 export type CloudChatMessageControls = Partial<Record<Exclude<CloudChatMessageControlText, CloudChatMessageNullableControl>, string>>
-  & Partial<Record<CloudChatMessageNullableControl, string | null>> & {
-  /** Null clears the chat's Cursor values. */
-  cursorConfigValues?: Record<string, string | number | boolean> | null;
-};
+  & Partial<Record<CloudChatMessageNullableControl, string | null>>;
 
 /**
  * A chat's settings the person picked before a queued message: the computer
@@ -2997,8 +2990,6 @@ export type CloudChatMessageSettings = {
 
 const SETTING_TEXT = /^[A-Za-z0-9._:/-]{1,120}$/;
 const PRESET_ID_TEXT = /^[A-Za-z0-9._:/-]+$/;
-/** A Cursor config key: a short plain word. */
-const CURSOR_CONFIG_KEY = /^[A-Za-z0-9._:/-]{1,80}$/;
 
 function isNullableControl(key: CloudChatMessageControlText): key is CloudChatMessageNullableControl {
   return (CLOUD_CHAT_MESSAGE_NULLABLE_CONTROLS as readonly string[]).includes(key);
@@ -3012,17 +3003,6 @@ function cloudChatMessageControlsOf(value: unknown): CloudChatMessageControls | 
     const entry = record[key];
     if (entry === null && isNullableControl(key)) controls[key] = null;
     else if (typeof entry === "string" && SETTING_TEXT.test(entry)) controls[key] = entry;
-  }
-  const cursor = record.cursorConfigValues;
-  if (cursor === null) controls.cursorConfigValues = null;
-  else if (cursor && typeof cursor === "object" && !Array.isArray(cursor)) {
-    const values: Record<string, string | number | boolean> = {};
-    for (const [key, entry] of Object.entries(cursor as Record<string, unknown>).slice(0, CONTROL_CURSOR_VALUES_MAX)) {
-      if (!CURSOR_CONFIG_KEY.test(key)) continue;
-      if (typeof entry === "boolean" || (typeof entry === "number" && Number.isFinite(entry))) values[key] = entry;
-      else if (typeof entry === "string" && entry.length <= 200 && !/\p{C}/u.test(entry)) values[key] = entry;
-    }
-    controls.cursorConfigValues = values;
   }
   return Object.keys(controls).length > 0 ? controls : null;
 }
@@ -3042,11 +3022,7 @@ export function cloudChatMessageRequiredControlsKept(raw: unknown, checked: Clou
   const kept: Record<string, unknown> = checked.controls ?? {};
   return Object.entries(sent).every(([key, value]) => {
     if (value === undefined) return true;
-    if (!(key in kept)) return false;
-    // Cursor's values: each one sent must be kept (a value past the cap, or one this server can't read, is not).
-    if (key !== "cursorConfigValues" || !value || typeof value !== "object") return true;
-    const keptValues = kept.cursorConfigValues;
-    return Boolean(keptValues) && Object.keys(value).every((entry) => entry in (keptValues as Record<string, unknown>));
+    return key in kept;
   });
 }
 
@@ -5019,7 +4995,7 @@ export type CloudCopyList = { copies: CloudCopyRecord[] };
  * What a launch waiting on a provider sign-in shows (`waiting_for_sign_in`).
  * By `kind` (`CloudRemoteSignInKind`):
  * - `terminal`: open Claude Code's private sign-in terminal on this computer. No link or code travels here.
- * - `device`: open `url` and enter `userCode`; the computer sees it finish.
+ * - `device`: open `url` and enter `userCode` if supplied; the computer sees it finish.
  * - `url_paste`: open `url`, then paste the code the page shows with
  *   `POST /cloud/instances/:instanceId/sign-ins/:jobId/code` (`{ code }`).
  * - `api_key`: save the key with `PUT /cloud/sign-ins/:signInId`; the
@@ -5223,7 +5199,7 @@ export type CloudLaunchStagesUpdate = {
 export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
-export type CloudAccountSignInId = "claude" | "codex" | "antigravity" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+export type CloudAccountSignInId = "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 export type CloudRemoteSignInRow = {
   provider: string;
   label: string;
@@ -5351,13 +5327,12 @@ export const CLOUD_REMOTE_SIGN_IN_ELSEWHERE = "Sign in from DAEX desktop; it rea
 export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "codex", label: "Codex", remoteSignIn: "terminal", reason: "Codex requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: "codex" },
   { provider: "copilot", label: "GitHub Copilot", remoteSignIn: "device", reason: null, accountSignIn: "copilot" },
-  { provider: "grok", label: "Grok", remoteSignIn: "device", reason: null, accountSignIn: "grok" },
+  { provider: "grok", label: "Grok Build", remoteSignIn: "device", reason: null, accountSignIn: "grok" },
   { provider: "kimi", label: "Kimi Code", remoteSignIn: "device", reason: null, accountSignIn: null },
   { provider: "muse", label: "Muse", remoteSignIn: "device", reason: null, accountSignIn: "muse" },
   { provider: "droid", label: "Droid", remoteSignIn: "device", reason: null, accountSignIn: "droid" },
   { provider: "devin", label: "Devin", remoteSignIn: "url_paste", reason: null, accountSignIn: "devin" },
   { provider: "claude", label: "Claude", remoteSignIn: "terminal", reason: "Claude requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: null },
-  { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
   { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "Add an OpenRouter key or choose a model from an API connection shared with DAEX Cloud in Settings → Providers.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
   { provider: "antigravity", label: "Antigravity", remoteSignIn: "url_paste", reason: null, accountSignIn: "antigravity" },

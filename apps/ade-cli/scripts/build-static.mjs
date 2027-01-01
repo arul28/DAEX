@@ -310,16 +310,21 @@ async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target, r
   }
   // The agent SDKs load through `import()`, which Node's docs say does not work
   // next to the code cache. It does in the Node 24 we build with (tried on 24.22
-  // and 24.24). This command loads an SDK, then stops at the unknown name before
-  // any network call. import() searches from the build folder, so it finds the
-  // repository's SDK: this checks import(), not the packaged files.
-  const probe = await execFileAsync(binaryPath, ["cursor", "cloud", "agents", "import-probe"], {
+  // and 24.24). This hidden probe resolves the bundled Claude Agent SDK inside
+  // the runtime root (staged native deps when packaged, else packageRoot), loads
+  // it via real ESM `import()` directly from the SEA entry (no `require()`
+  // fallback, no network call), and checks a real export.
+  const probe = await execFileAsync(binaryPath, ["__ade-sea-import-probe"], {
     cwd: packageRoot,
-    env: { ...env, CURSOR_API_KEY: "import-probe", ADE_SENTRY_DISABLED: "1" },
+    env: {
+      ...env,
+      ADE_RUNTIME_ROOT: runtimeRoot || packageRoot,
+      ADE_SENTRY_DISABLED: "1",
+    },
   }).catch((error) => error);
   const answer = `${probe.stdout}${probe.stderr}`;
-  if (!/subcommand 'import-probe'/.test(answer)) {
-    throw new Error(`Static ADE runtime for ${target} cannot load packages with import(): ${answer}`);
+  if (probe instanceof Error || !answer.includes(`sea-import-ok:${RUNTIME_SENTINEL_PACKAGE}`)) {
+    throw new Error(`Static ADE runtime for ${target} cannot load ${RUNTIME_SENTINEL_PACKAGE} with import(): ${answer}`);
   }
 }
 
@@ -327,7 +332,7 @@ async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target, r
  * The external package whose version marks a runtime folder as this build's,
  * and that version from the lockfile. The home folder `~/.ade/runtime/<target>`
  * is a last-resort runtime root: an old install can leave one there (with an
- * older Claude, Cursor, Droid or Codex SDK), and a root wins every bare
+ * older Claude, Droid or Codex SDK), and a root wins every bare
  * `require`, so a stale one would shadow the SDKs this build was made with.
  * A lockfile that cannot be read or does not name it fails the build: the
  * runtime would otherwise ship without the check.
@@ -571,6 +576,27 @@ if (!/(^|[/\\\\])cli\\.(?:ts|js|cjs)$/.test(__adeSeaArgv1)) {
   const prefix = `${banner}
 if (process.argv[2] === "--daex-mcp-stdio-shim") {
 ${shim}
+} else if (process.argv[2] === "__ade-sea-import-probe") {
+  Promise.resolve().then(function () {
+    var pkg = ${JSON.stringify(RUNTIME_SENTINEL_PACKAGE)};
+    var entry = __adeSeaFilesystemRequire.resolve(pkg);
+    if (__adeSeaRuntimeRoot) {
+      var expectedRoot = __adeSeaFs.realpathSync(__adeSeaPath.join(__adeSeaRuntimeRoot, "node_modules"));
+      var resolvedEntry = __adeSeaFs.realpathSync(entry);
+      if (resolvedEntry !== expectedRoot && !resolvedEntry.startsWith(expectedRoot + __adeSeaPath.sep)) {
+        throw new Error("Resolved " + pkg + " outside runtime root: " + resolvedEntry);
+      }
+    }
+    return import(__adeSeaOriginalRequire("node:url").pathToFileURL(entry).href);
+  }).then(function (mod) {
+    if (typeof mod.query !== "function") {
+      throw new Error("Missing query export from " + ${JSON.stringify(RUNTIME_SENTINEL_PACKAGE)});
+    }
+    process.stdout.write("sea-import-ok:" + ${JSON.stringify(RUNTIME_SENTINEL_PACKAGE)} + "\\n");
+  }).catch(function (error) {
+    process.stderr.write((error && error.stack) ? error.stack : String(error));
+    process.exit(1);
+  });
 } else {
 `;
   await fs.writeFile(seaEntryPath, `${prefix}${source}\n}\n`, "utf8");
@@ -726,7 +752,6 @@ async function main() {
     assets: {
       "providerInlineImageWorker.cjs": path.join(packageRoot, "dist", "providerInlineImageWorker.cjs"),
       "copilotSdkWorker.cjs": path.join(packageRoot, "dist", "copilotSdkWorker.cjs"),
-      "cursorSdkWorker.cjs": path.join(packageRoot, "dist", "cursorSdkWorker.cjs"),
       "droidSdkWorker.cjs": path.join(packageRoot, "dist", "droidSdkWorker.cjs"),
       "piSdkWorker.cjs": path.join(packageRoot, "dist", "piSdkWorker.cjs"),
     },

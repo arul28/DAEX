@@ -131,7 +131,7 @@ describe("apiKeyStore", () => {
     delete process.env.ANTHROPIC_API_KEY;
     delete process.env.OPENAI_API_KEY;
     delete process.env.GOOGLE_API_KEY;
-    delete process.env.CURSOR_API_KEY;
+    delete process.env.XAI_API_KEY;
     setPlatform("darwin");
     tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-api-key-store-"));
   });
@@ -143,17 +143,17 @@ describe("apiKeyStore", () => {
     vi.resetModules();
   });
 
-  it("stores Cursor keys in safeStorage without writing secrets to macOS Keychain argv", async () => {
+  it("stores xAI keys in safeStorage without writing secrets to macOS Keychain argv", async () => {
     safeStorageState.available = true;
     safeStorageState.decrypted = "{}";
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
 
-    store.storeApiKey("cursor", " crsr_test_key ");
+    store.storeApiKey("xai", " xai_test_key ");
 
-    expect(store.getApiKey("cursor")).toBe("crsr_test_key");
-    expect(store.listStoredProviders()).toContain("cursor");
-    expect(keychain.has("cursor")).toBe(false);
+    expect(store.getApiKey("xai")).toBe("xai_test_key");
+    expect(store.listStoredProviders()).toContain("xai");
+    expect(keychain.has("xai")).toBe(false);
     expect(securityCommandCalls("add-generic-password")).toEqual([]);
     expect(fs.existsSync(path.join(tempRoot, ".daex", "secrets", "api-keys.v1.bin"))).toBe(true);
   });
@@ -161,13 +161,13 @@ describe("apiKeyStore", () => {
   it("migrates legacy Keychain keys into safeStorage without writing back to Keychain", async () => {
     safeStorageState.available = true;
     safeStorageState.decrypted = "{}";
-    keychain.set("__ade_provider_index__", JSON.stringify(["cursor"]));
-    keychain.set("cursor", "crsr_keychain_key");
+    keychain.set("__ade_provider_index__", JSON.stringify(["xai"]));
+    keychain.set("xai", "xai_keychain_key");
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
 
-    expect(store.getApiKey("cursor")).toBe("crsr_keychain_key");
-    expect(store.listStoredProviders()).toContain("cursor");
+    expect(store.getApiKey("xai")).toBe("xai_keychain_key");
+    expect(store.listStoredProviders()).toContain("xai");
     expect(securityCommandCalls("add-generic-password")).toEqual([]);
     expect(fs.existsSync(path.join(tempRoot, ".daex", "secrets", "api-keys.v1.bin"))).toBe(true);
   });
@@ -175,15 +175,15 @@ describe("apiKeyStore", () => {
   it("updates safeStorage and deletes any stale legacy Keychain copy", async () => {
     safeStorageState.available = true;
     safeStorageState.decrypted = "{}";
-    keychain.set("__ade_provider_index__", JSON.stringify(["cursor"]));
-    keychain.set("cursor", "crsr_old_key");
+    keychain.set("__ade_provider_index__", JSON.stringify(["xai"]));
+    keychain.set("xai", "xai_old_key");
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
 
-    store.storeApiKey("cursor", "crsr_new_key");
+    store.storeApiKey("xai", "xai_new_key");
 
-    expect(store.getApiKey("cursor")).toBe("crsr_new_key");
-    expect(keychain.has("cursor")).toBe(false);
+    expect(store.getApiKey("xai")).toBe("xai_new_key");
+    expect(keychain.has("xai")).toBe(false);
     expect(securityCommandCalls("add-generic-password")).toEqual([]);
     expect(store.getApiKeyStoreStatus().macosKeychainError).toBeNull();
   });
@@ -191,18 +191,18 @@ describe("apiKeyStore", () => {
   it("removes a deleted legacy Keychain key from memory and the active encrypted store", async () => {
     safeStorageState.available = true;
     safeStorageState.decrypted = "{}";
-    keychain.set("__ade_provider_index__", JSON.stringify(["cursor"]));
-    keychain.set("cursor", "crsr_test_key");
+    keychain.set("__ade_provider_index__", JSON.stringify(["xai"]));
+    keychain.set("xai", "xai_test_key");
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
 
-    expect(store.getApiKey("cursor")).toBe("crsr_test_key");
+    expect(store.getApiKey("xai")).toBe("xai_test_key");
 
-    store.deleteApiKey("cursor");
+    store.deleteApiKey("xai");
 
-    expect(store.getApiKey("cursor")).toBeNull();
-    expect(store.listStoredProviders()).not.toContain("cursor");
-    expect(keychain.has("cursor")).toBe(false);
+    expect(store.getApiKey("xai")).toBeNull();
+    expect(store.listStoredProviders()).not.toContain("xai");
+    expect(keychain.has("xai")).toBe(false);
     expect(securityCommandCalls("add-generic-password")).toEqual([]);
   });
 
@@ -212,39 +212,39 @@ describe("apiKeyStore", () => {
     fs.writeFileSync(path.join(secretsDir, "api-keys.v1.bin"), Buffer.from("old-encrypted"));
     safeStorageState.available = true;
     safeStorageState.decrypted = JSON.stringify({
-      cursor: "crsr_old_key",
+      xai: "xai_old_key",
       openai: "openai_old_key",
     });
 
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
 
-    expect(store.getApiKey("cursor")).toBe("crsr_old_key");
+    expect(store.getApiKey("xai")).toBe("xai_old_key");
     expect(store.getApiKey("openai")).toBe("openai_old_key");
-    expect(keychain.has("cursor")).toBe(false);
+    expect(keychain.has("xai")).toBe(false);
     expect(keychain.has("openai")).toBe(false);
     expect(securityCommandCalls("add-generic-password")).toEqual([]);
   });
 
   it("preserves an existing encrypted-store value over a stale Keychain migration fallback", async () => {
-    keychain.set("cursor", "crsr_stale_key");
+    keychain.set("xai", "xai_stale_key");
     const secretsDir = path.join(tempRoot, ".ade", "secrets");
     fs.mkdirSync(secretsDir, { recursive: true });
     fs.writeFileSync(path.join(secretsDir, "api-keys.v1.bin"), Buffer.from("old-encrypted"));
     safeStorageState.available = true;
-    safeStorageState.decrypted = JSON.stringify({ cursor: "crsr_current_key" });
+    safeStorageState.decrypted = JSON.stringify({ xai: "xai_current_key" });
 
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
 
-    expect(store.getApiKey("cursor")).toBe("crsr_current_key");
-    expect(keychain.get("cursor")).toBe("crsr_stale_key");
+    expect(store.getApiKey("xai")).toBe("xai_current_key");
+    expect(keychain.get("xai")).toBe("xai_stale_key");
     expect(securityCommandCalls("add-generic-password")).toEqual([]);
   });
 
   it("keeps Keychain keys usable when the old encrypted blob cannot be decrypted", async () => {
-    keychain.set("__ade_provider_index__", JSON.stringify(["cursor"]));
-    keychain.set("cursor", "crsr_keychain_key");
+    keychain.set("__ade_provider_index__", JSON.stringify(["xai"]));
+    keychain.set("xai", "xai_keychain_key");
     const secretsDir = path.join(tempRoot, ".ade", "secrets");
     fs.mkdirSync(secretsDir, { recursive: true });
     fs.writeFileSync(path.join(secretsDir, "api-keys.v1.bin"), Buffer.from("unreadable"));
@@ -253,7 +253,7 @@ describe("apiKeyStore", () => {
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
 
-    expect(store.getApiKey("cursor")).toBe("crsr_keychain_key");
+    expect(store.getApiKey("xai")).toBe("xai_keychain_key");
     expect(store.getApiKeyStoreStatus()).toMatchObject({
       secureStorageAvailable: false,
       macosKeychainAvailable: true,
@@ -377,31 +377,31 @@ describe("apiKeyStore", () => {
   });
 
   it("uses the Keychain provider index instead of probing every known provider on cold load", async () => {
-    keychain.set("__ade_provider_index__", JSON.stringify(["cursor"]));
-    keychain.set("cursor", "crsr_keychain_key");
+    keychain.set("__ade_provider_index__", JSON.stringify(["xai"]));
+    keychain.set("xai", "xai_keychain_key");
 
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
 
-    expect(store.getApiKey("cursor")).toBe("crsr_keychain_key");
-    expect(store.listStoredProviders()).toEqual(["cursor"]);
+    expect(store.getApiKey("xai")).toBe("xai_keychain_key");
+    expect(store.listStoredProviders()).toEqual(["xai"]);
     expect(securityAccountsFor("find-generic-password")).toEqual([
       "__ade_provider_index__",
-      "cursor",
+      "xai",
     ]);
   });
 
   it("reads an unindexed Keychain provider on demand without scanning unrelated providers", async () => {
-    keychain.set("cursor", "crsr_unindexed_key");
+    keychain.set("xai", "xai_unindexed_key");
 
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
 
-    expect(store.getApiKey("cursor")).toBe("crsr_unindexed_key");
-    expect(store.listStoredProviders()).toEqual(["cursor"]);
+    expect(store.getApiKey("xai")).toBe("xai_unindexed_key");
+    expect(store.listStoredProviders()).toEqual(["xai"]);
     expect(securityAccountsFor("find-generic-password")).toEqual([
       "__ade_provider_index__",
-      "cursor",
+      "xai",
     ]);
     expect(securityCommandCalls("add-generic-password")).toEqual([]);
   });
@@ -413,7 +413,7 @@ describe("apiKeyStore", () => {
     fs.writeFileSync(path.join(secretsDir, "api-keys.v1.bin"), Buffer.from("old-encrypted"));
     safeStorageState.available = true;
     safeStorageState.decrypted = JSON.stringify({
-      cursor: "crsr_old_key",
+      xai: "xai_old_key",
       openai: "openai_old_key",
     });
     const credentialStore = new MemoryCredentialStore();
@@ -421,34 +421,34 @@ describe("apiKeyStore", () => {
 
     store.initApiKeyStore(tempRoot, { credentialStore });
 
-    expect(store.getApiKey("cursor")).toBe("crsr_old_key");
+    expect(store.getApiKey("xai")).toBe("xai_old_key");
     expect(store.getApiKey("openai")).toBe("openai_old_key");
-    expect(credentialStore.values.get("ai.api_key.cursor.v1")).toBe("crsr_old_key");
+    expect(credentialStore.values.get("ai.api_key.xai.v1")).toBe("xai_old_key");
     expect(credentialStore.values.get("ai.api_key.openai.v1")).toBe("openai_old_key");
 
     store.deleteApiKey("openai");
     store.initApiKeyStore(tempRoot, { credentialStore });
 
     expect(store.getApiKey("openai")).toBeNull();
-    expect(store.listStoredProviders()).toEqual(["cursor"]);
+    expect(store.listStoredProviders()).toEqual(["xai"]);
   });
 
   it("migrates legacy Keychain API keys into a provided credential store", async () => {
-    keychain.set("__ade_provider_index__", JSON.stringify(["cursor"]));
-    keychain.set("cursor", "crsr_keychain_key");
+    keychain.set("__ade_provider_index__", JSON.stringify(["xai"]));
+    keychain.set("xai", "xai_keychain_key");
     const credentialStore = new MemoryCredentialStore();
     const store = await loadStoreModule();
 
     store.initApiKeyStore(tempRoot, { credentialStore });
 
-    expect(store.getApiKey("cursor")).toBe("crsr_keychain_key");
-    expect(credentialStore.values.get("ai.api_key.cursor.v1")).toBe("crsr_keychain_key");
-    expect(JSON.parse(credentialStore.values.get("ai.api_key.index.v1") ?? "[]")).toEqual(["cursor"]);
+    expect(store.getApiKey("xai")).toBe("xai_keychain_key");
+    expect(credentialStore.values.get("ai.api_key.xai.v1")).toBe("xai_keychain_key");
+    expect(JSON.parse(credentialStore.values.get("ai.api_key.index.v1") ?? "[]")).toEqual(["xai"]);
 
-    store.deleteApiKey("cursor");
+    store.deleteApiKey("xai");
     store.initApiKeyStore(tempRoot, { credentialStore });
 
-    expect(store.getApiKey("cursor")).toBeNull();
+    expect(store.getApiKey("xai")).toBeNull();
   });
 
   it("stores, lists, returns, and deletes API keys through a provided credential store", async () => {
@@ -458,26 +458,26 @@ describe("apiKeyStore", () => {
     store.initApiKeyStore(tempRoot, { credentialStore });
 
     store.storeApiKey(" OpenAI ", " sk-test-key ");
-    store.storeApiKey("CURSOR", " crsr_test_key ");
+    store.storeApiKey("XAI", " xai_test_key ");
 
     expect(store.getApiKey("openai")).toBe("sk-test-key");
     expect(store.getAllApiKeys()).toEqual({
-      cursor: "crsr_test_key",
+      xai: "xai_test_key",
       openai: "sk-test-key",
     });
-    expect(store.listStoredProviders().sort()).toEqual(["cursor", "openai"]);
+    expect(store.listStoredProviders().sort()).toEqual(["openai", "xai"]);
     expect(credentialStore.values.get("ai.api_key.openai.v1")).toBe("sk-test-key");
-    expect(credentialStore.values.get("ai.api_key.cursor.v1")).toBe("crsr_test_key");
-    expect(JSON.parse(credentialStore.values.get("ai.api_key.index.v1") ?? "[]")).toEqual(["cursor", "openai"]);
+    expect(credentialStore.values.get("ai.api_key.xai.v1")).toBe("xai_test_key");
+    expect(JSON.parse(credentialStore.values.get("ai.api_key.index.v1") ?? "[]")).toEqual(["openai", "xai"]);
     expect(keychain.size).toBe(0);
 
     store.deleteApiKey("OPENAI");
 
     expect(store.getApiKey("openai")).toBeNull();
-    expect(store.getAllApiKeys()).toEqual({ cursor: "crsr_test_key" });
-    expect(store.listStoredProviders()).toEqual(["cursor"]);
+    expect(store.getAllApiKeys()).toEqual({ xai: "xai_test_key" });
+    expect(store.listStoredProviders()).toEqual(["xai"]);
     expect(credentialStore.values.has("ai.api_key.openai.v1")).toBe(false);
-    expect(JSON.parse(credentialStore.values.get("ai.api_key.index.v1") ?? "[]")).toEqual(["cursor"]);
+    expect(JSON.parse(credentialStore.values.get("ai.api_key.index.v1") ?? "[]")).toEqual(["xai"]);
   });
 
   it("synthesizes a default credential summary from the legacy provider index", async () => {
@@ -689,14 +689,14 @@ describe("apiKeyStore", () => {
 
   it("does not treat malformed credential migration metadata as a decryption failure", async () => {
     const credentialStore = new MemoryCredentialStore();
-    credentialStore.setSync("ai.api_key.index.v1", JSON.stringify(["cursor"]));
-    credentialStore.setSync("ai.api_key.cursor.v1", "crsr_test_key");
+    credentialStore.setSync("ai.api_key.index.v1", JSON.stringify(["xai"]));
+    credentialStore.setSync("ai.api_key.xai.v1", "xai_test_key");
     credentialStore.setSync("ai.credentials.legacy_projects_migrated.v1", "{broken-json");
     const store = await loadStoreModule();
 
     store.initApiKeyStore(tempRoot, { credentialStore });
 
-    expect(store.getApiKey("cursor")).toBe("crsr_test_key");
+    expect(store.getApiKey("xai")).toBe("xai_test_key");
     expect(store.getApiKeyStoreStatus()).toMatchObject({
       decryptionFailed: false,
     });
@@ -720,13 +720,13 @@ describe("apiKeyStore", () => {
     safeStorageState.decrypted = "{}";
     const store = await loadStoreModule();
     store.initApiKeyStore(tempRoot);
-    store.storeApiKey("cursor", "crsr_test_key");
+    store.storeApiKey("xai", "xai_test_key");
 
     safeStorageState.available = false;
     process.env.ADE_API_KEY_STORE_DISABLE_KEYCHAIN = "1";
 
-    expect(() => store.deleteApiKey("cursor")).not.toThrow();
-    expect(store.getApiKey("cursor")).toBeNull();
+    expect(() => store.deleteApiKey("xai")).not.toThrow();
+    expect(store.getApiKey("xai")).toBeNull();
     expect(store.listStoredProviders()).toEqual([]);
   });
 
@@ -778,9 +778,9 @@ describe("apiKeyStore", () => {
       getAccountVault: () => vault as never,
     });
 
-    store.storeApiKey("cursor", "crsr-device-key", { deviceOnly: true });
+    store.storeApiKey("xai", "xai-device-key", { deviceOnly: true });
 
-    expect(store.getApiKey("cursor")).toBe("crsr-device-key");
+    expect(store.getApiKey("xai")).toBe("xai-device-key");
     expect(vault.set).not.toHaveBeenCalled();
   });
 
@@ -932,7 +932,7 @@ describe("apiKeyStore", () => {
     });
     await expect(keys.listAccountProviderApiKeys()).rejects.toMatchObject({ code: "host_unavailable" });
     root = tempRoot;
-    store.storeApiKey("cursor", "fixture-device-only");
+    store.storeApiKey("xai", "fixture-device-only");
     expect(await keys.listAccountProviderApiKeys()).toMatchObject([{ provider: "anthropic", availableHere: false, availableOnCloud: true }]);
     expect(get).not.toHaveBeenCalledWith("all", "provider_api_key", "anthropic");
     expect(set).not.toHaveBeenCalled();
@@ -1374,7 +1374,7 @@ describe("apiKeyStore credential launch homes", () => {
     delete process.env.ANTHROPIC_API_KEY;
     delete process.env.OPENAI_API_KEY;
     delete process.env.GOOGLE_API_KEY;
-    delete process.env.CURSOR_API_KEY;
+    delete process.env.XAI_API_KEY;
     setPlatform("darwin");
     tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-api-key-launch-homes-"));
   });
@@ -1414,16 +1414,16 @@ describe("apiKeyStore credential launch homes", () => {
       getAccountUserId: () => accountUserId,
       launchHomeAdeDir: tempRoot,
     });
-    store.storeApiKey("cursor", "device-key", { deviceOnly: true });
+    store.storeApiKey("xai", "device-key", { deviceOnly: true });
     store.storeApiKey("openai", "hydrated-key", { deviceOnly: true, source: "account", accountUserId: "account-a" });
-    expect(store.getApiKeyProvenance("cursor")).toEqual({ source: "device", accountUserId: null });
+    expect(store.getApiKeyProvenance("xai")).toEqual({ source: "device", accountUserId: null });
     expect(store.getApiKeyProvenance("openai")).toEqual({ source: "account", accountUserId: "account-a" });
     const purgedHome = path.join(tempRoot, "provider-homes", "credential", "openai-default");
     fs.mkdirSync(purgedHome, { recursive: true });
     fs.writeFileSync(path.join(purgedHome, "opencode.json"), "raw key");
     accountUserId = null;
     store.purgeAccountApiKeys();
-    expect(store.getApiKey("cursor")).toBe("device-key");
+    expect(store.getApiKey("xai")).toBe("device-key");
     expect(store.getApiKey("openai")).toBeNull();
     expect(fs.existsSync(purgedHome)).toBe(false);
   });

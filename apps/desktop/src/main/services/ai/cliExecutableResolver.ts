@@ -344,12 +344,6 @@ function getWindowsKnownBinDirs(env: NodeJS.ProcessEnv, command: string): string
     command === "kimi" && env.KIMI_CODE_HOME?.trim()
       ? path.join(env.KIMI_CODE_HOME.trim(), "bin")
       : "",
-    // Cursor's Windows installer (cursor.com/install, PowerShell) writes
-    // `agent.cmd`/`cursor-agent.cmd` (+ `.ps1`) into %LOCALAPPDATA%\cursor-agent
-    // and adds that directory to the persisted user PATH only.
-    (command === "agent" || command === "cursor-agent") && localAppData
-      ? path.join(localAppData, "cursor-agent")
-      : "",
   ]);
 }
 
@@ -808,7 +802,7 @@ export function augmentPathWithKnownCliDirs(
 ): string {
   return mergePathEntries(
     pathValue,
-    ...["claude", "codex", "agent", "cursor-agent", "droid", "opencode"].map((command) =>
+    ...["claude", "codex", "agent", "droid", "opencode"].map((command) =>
       getKnownBinDirs(command, env).join(pathListDelimiter())),
   );
 }
@@ -1429,7 +1423,7 @@ export async function warmExecutableDirCacheAsync(env: NodeJS.ProcessEnv = proce
   await readNpmPrefixBinDirsAsync(env);
   const dirs = uniqueNonEmpty([
     ...splitPathEntries(getPathEnvValue(env)),
-    ...["claude", "codex", "cursor-agent", "droid", "opencode", "git", "gh"].flatMap((command) =>
+    ...["claude", "codex", "droid", "opencode", "git", "gh"].flatMap((command) =>
       getWindowsKnownBinDirs(env, command)),
     ...cachedWindowsPersistedPathDirs(),
   ]);

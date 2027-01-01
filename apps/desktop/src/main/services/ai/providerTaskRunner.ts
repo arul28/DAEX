@@ -25,10 +25,6 @@ import { parseStructuredOutput } from "./utils";
 import { runOpenCodeTextPrompt } from "../opencode/openCodeSession";
 import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
-
-import { assertCursorSdkSupportedOnThisPlatform } from "./cursorSdkLoader";
-import { runCursorSdkLocalPrompt } from "../chat/cursorSdkPool";
-import { resolveCursorSdkModelSelectionParams } from "../chat/cursorModelSelection";
 import { claudeBackgroundUtilityEnv, claudeBackgroundUtilityFlags, codexStandardSpeedFlags } from "../../../shared/backgroundUtilityModel";
 import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
 import { openProviderTaskMcpOff } from "../mcp/providerTaskMcpOff";
@@ -458,66 +454,6 @@ async function runCodexTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskR
 }
 
 /**
- * Run a one-off Cursor task on the same forked SDK worker pool every other
- * Cursor feature uses.
- *
- * Every Cursor one-off runs on the pooled worker: it gets worker isolation, the
- * sandbox-unsupported fallback, agent retries, trimmed setting sources, a
- * throwaway state root, and an agent that is closed instead of leaked. Never
- * call `Agent.create` in the host process.
- *
- * A one-shot is a tool-less text task, so it always runs under the pool's fixed
- * `CURSOR_SDK_ONESHOT_POLICY` and `args.permissionMode` decides nothing here.
- *
- * `args.sessionId` is deliberately ignored here. It exists for the Claude
- * branch's `--session-id`, no caller feeds a previous Cursor agent id back in,
- * and a one-shot must not resume a conversation.
- */
-async function runCursorTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskRunnerResult> {
-  const prompt = appendStructuredOutputInstruction(args.prompt, args.jsonSchema);
-  const combinedPrompt = args.system?.trim()
-    ? `${args.system.trim()}\n\n${prompt}`
-    : prompt;
-  const apiKey = args.auth?.find(
-    (entry): entry is Extract<DetectedAuth, { type: "api-key" }> =>
-      entry.type === "api-key" && entry.provider === "cursor",
-  )?.key?.trim() || getApiKey("cursor")?.trim();
-  if (!apiKey) {
-    throw new Error("Cursor tasks require a Cursor API key. Add one in Settings > Providers.");
-  }
-  // The pool forks a worker before it can report an unsupported platform, so
-  // keep the win32-arm64 blocker on the near side of the fork.
-  assertCursorSdkSupportedOnThisPlatform();
-  // Standard speed and lowest reasoning effort for background tasks. The
-  // in-memory catalog maps them to the model's own parameters; a model without
-  // them (or no catalog loaded yet) sends nothing, and a chat name never waits
-  // on a catalog fetch.
-  const effort = resolveTaskReasoningEffort(args);
-  const modelParams = args.backgroundUtility || effort
-    ? resolveCursorSdkModelSelectionParams({
-      modelSdkId: args.descriptor.providerModelId,
-      ...(effort ? { reasoningEffort: effort } : {}),
-      ...(args.backgroundUtility ? { serviceTier: "standard" } : {}),
-    })
-    : undefined;
-  const result = await runCursorSdkLocalPrompt({
-    projectRoot: args.cwd,
-    workspacePath: args.cwd,
-    apiKey,
-    modelSdkId: args.descriptor.providerModelId,
-    ...(modelParams?.length ? { modelParams } : {}),
-    promptText: combinedPrompt,
-    feature: args.feature,
-    timeoutMs: args.timeoutMs ?? 120_000,
-  });
-  return {
-    text: result.text,
-    structuredOutput: args.jsonSchema ? parseStructuredOutput(result.text) : null,
-    sessionId: result.agentId,
-  };
-}
-
-/**
  * One prompt through a short-lived `muse serve` host: start a session, run a
  * single turn, collect the reply, close. The host has no file-writing or shell
  * tools, so a title or summary can never touch the workspace.
@@ -698,9 +634,6 @@ export async function runProviderTask(args: ProviderTaskRunnerArgs): Promise<Pro
   if (args.descriptor.family === "openai" && args.descriptor.isCliWrapped) {
     return await runCodexTask(args);
   }
-  if (args.descriptor.family === "cursor") {
-    return await runCursorTask(args);
-  }
   if (args.descriptor.family === "muse") {
     return await runMuseTask(args);
   }
@@ -727,7 +660,7 @@ export async function runProviderTask(args: ProviderTaskRunnerArgs): Promise<Pro
     case "antigravity":
       return await runAntigravityTask(args);
     default:
-      // Claude, Codex, Cursor and Muse were routed above by family.
+      // Claude, Codex and Muse were routed above by family.
       throw new Error(`${BRAND.NAME} has no one-shot runner for ${cliProvider} model '${args.descriptor.id}'.`);
   }
 }

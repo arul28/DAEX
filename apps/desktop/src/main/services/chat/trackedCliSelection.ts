@@ -41,7 +41,7 @@ export function cliConnectionKeyVersion(value: unknown): string | undefined {
 export function cliCloudKeyVersion(input: Record<string, unknown>): string | undefined {
   const version = input.cloudKeyVersion;
   if (version === undefined) return undefined;
-  if (!isCloudKeyVersion(version) || (input.provider !== "claude" && input.provider !== "codex")
+  if (!isCloudKeyVersion(version) || (input.provider !== "claude" && input.provider !== "codex" && input.provider !== "grok")
     || input.credentialId !== "default" || conflictsWithNativeKey(input) || input.connectionKeyVersion !== undefined) {
     throw new AdeExpectedError("Choose the Cloud API key again before starting this CLI session.", "user");
   }
@@ -142,11 +142,15 @@ export function trackedCliSelection(input: CliSelection) {
   const mode = "cli" as const;
   const google = provider === "antigravity" && input.disableAutomaticApiKey === true;
   const github = provider === "copilot" && input.disableAutomaticApiKey === true;
+  const grokSub = provider === "grok" && input.disableAutomaticApiKey === true;
   if (github && (credentialId || presetId || instanceId || cloudKeyVersion || connectionKeyVersion)) {
     throw new AdeExpectedError("Choose GitHub sign-in or a token for Copilot.", "user");
   }
   if (google && (credentialId || presetId || instanceId)) {
     throw new AdeExpectedError("Choose Google sign-in or a key for Antigravity.", "user");
+  }
+  if (grokSub && (credentialId || presetId || instanceId || cloudKeyVersion || connectionKeyVersion)) {
+    throw new AdeExpectedError("Choose Grok Build sign-in or an API key for Grok Build.", "user");
   }
   const selectedModel = modelId ?? model;
   const openCodeSelection = parseOpenCodeModelSelection(input.openCodeSelection, selectedModel) ?? undefined;
@@ -167,7 +171,7 @@ export function trackedCliSelection(input: CliSelection) {
   const harness = sessionHarnessSelection({ provider, presetId, credentialId, instanceId, model, modelId, mode });
   return {
     provider, mode,
-    ...(google || github ? { disableAutomaticApiKey: true } : {}),
+    ...(google || github || grokSub ? { disableAutomaticApiKey: true } : {}),
     presetId: harness.presetId ?? null,
     ...(direct ? {} : { credentialId: credentialId ?? null, instanceId: instanceId ?? null,
       openCodeSelection, cloudKeyVersion, connectionKeyVersion }),
@@ -209,7 +213,7 @@ export function trackedCliResumeSelection(
     // launch copy, which would otherwise hide a conflicting mirror.
     if (metadata?.provider !== provider || instanceId != null
       || conflictsWithNativeKey(metadata) || (launch && conflictsWithNativeKey(launch))
-      || (provider === "antigravity" && "disableAutomaticApiKey" in metadata && metadata.disableAutomaticApiKey === true)
+      || ((provider === "antigravity" || provider === "grok") && "disableAutomaticApiKey" in metadata && metadata.disableAutomaticApiKey === true)
       || (metadata.connectionKeyVersion !== undefined && metadata.connectionKeyVersion !== connectionKeyVersion)) {
       throw new AdeExpectedError("The saved CLI key is inconsistent. Choose the key again.", "user");
     }
@@ -267,13 +271,19 @@ export type CliConnectionAdmission = {
 
 /** Only new sessions consult the switches. A smart-balance pick remains an
  * implicit choice even after it resolves to a specific account. */
-export async function admitNewCliConnection(input: CliSelection, pickedInstanceId?: string | null): Promise<CliConnectionAdmission> {
+export async function admitNewCliConnection(
+  input: CliSelection,
+  pickedInstanceId?: string | null,
+  options?: { implicitKeyFallback?: boolean },
+): Promise<CliConnectionAdmission> {
   const selection = trackedCliSelection(input);
   const version = selection.connectionKeyVersion;
   const request = {
     ...selection,
     instanceId: selection.instanceId || pickedInstanceId,
-    implicit: selection.disableAutomaticApiKey ? false : !selection.instanceId && pickedInstanceId ? true : undefined,
+    implicit: options?.implicitKeyFallback
+      ? true
+      : selection.disableAutomaticApiKey ? false : !selection.instanceId && pickedInstanceId ? true : undefined,
     keyVersion: version ?? selection.cloudKeyVersion,
   };
   const recheck = await assertNewSessionConnection(request);

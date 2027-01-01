@@ -452,7 +452,6 @@ function isSessionLiveNow(
 }
 
 function toolTypeForProvider(provider: ExternalSessionProvider): TerminalToolType {
-  if (provider === "cursor") return "cursor-cli";
   return provider;
 }
 
@@ -588,8 +587,6 @@ async function forkCommandFor(args: {
     const envPrefix = Object.entries(launch.env ?? {}).map(([key, value]) => commandArrayToLine([`${key}=${value}`]));
     return [...envPrefix, `${launch.startupCommand} --fork-session`].join(" ");
   }
-
-  if (args.provider === "cursor") throw new Error("Cursor sessions cannot be forked.");
   throw new Error(`${COPY_REFUSAL_LABELS[args.provider] ?? args.provider} sessions cannot be copied.`);
 }
 
@@ -2041,10 +2038,6 @@ export function createExternalSessionsService(args: ExternalSessionsServiceArgs)
         laneId,
         chatSummary: result.chatSummary,
       };
-    }
-
-    if (provider === "cursor" && importArgs.mode === "fork") {
-      throw new Error("Cursor external sessions do not support fork import.");
     }
 
     let runCwd = laneCwd;

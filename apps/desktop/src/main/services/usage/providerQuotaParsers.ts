@@ -237,35 +237,6 @@ function windowFromUsageNode(
   return quotaWindow({ provider, windowType, percentUsed: percent, resetsAt, nowMs, windowDurationMs, email });
 }
 
-export function parseCursorUsageSummary(payload: unknown, nowMs: number): {
-  windows: UsageWindow[];
-  plan: string | null;
-  email: string | null;
-} {
-  const root = asRecord(payload);
-  const individual = asRecord(root?.individualUsage) ?? asRecord(root?.individual_usage);
-  const planNode = asRecord(individual?.plan) ?? asRecord(root?.plan);
-  const percent = wholePercent(planNode?.totalPercentUsed)
-    ?? wholePercent(planNode?.total_percent_used)
-    ?? ratioPercent(planNode?.used, planNode?.limit);
-  if (!root || percent == null) return { windows: [], plan: null, email: null };
-  const email = stringField(root, "email");
-  const plan = stringField(root, "membershipType", "membership_type");
-  const resetsAt = isoField(root, "billingCycleEnd", "billing_cycle_end");
-  return {
-    windows: [quotaWindow({
-      provider: "cursor",
-      windowType: "monthly",
-      percentUsed: percent,
-      resetsAt,
-      nowMs,
-      email,
-    })],
-    plan,
-    email,
-  };
-}
-
 export function parseCopilotQuota(payload: unknown, nowMs: number, email?: string | null): {
   windows: UsageWindow[];
   plan: string | null;

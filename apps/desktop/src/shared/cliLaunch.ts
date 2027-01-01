@@ -62,19 +62,7 @@ import { balanceTitleDelimiters } from "./titleDelimiters";
 export { PI_THINKING_LEVELS } from "./piThinkingLevels";
 
 export type CliProvider =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 export type LaunchProfile = CliProvider | "shell";
 export type TrackedCliLaunchCommand = {
   command?: string;
@@ -300,7 +288,7 @@ export function buildCliIdentityResumeMetadata(
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
   };
-  const explicitLogin = (args.provider === "antigravity" || args.provider === "copilot") && args.disableAutomaticApiKey === true;
+  const explicitLogin = (args.provider === "antigravity" || args.provider === "copilot" || args.provider === "grok") && args.disableAutomaticApiKey === true;
   if (!explicitLogin && Object.keys(identity).length === 0) return null;
 
   return {
@@ -346,7 +334,6 @@ export function buildPtyContinuationLaunchFields(
 export const LAUNCH_PROFILES = [
   "claude",
   "codex",
-  "cursor",
   "droid",
   "opencode",
   "pi",
@@ -374,7 +361,6 @@ export function sanitizeTrackedCliResumeTargetId(value: string | null | undefine
 export const LAUNCH_PROFILE_TOOL_TYPE: Record<LaunchProfile, TerminalToolType> = {
   claude: "claude",
   codex: "codex",
-  cursor: "cursor-cli",
   droid: "droid",
   opencode: "opencode",
   pi: "pi",
@@ -392,7 +378,6 @@ export const LAUNCH_PROFILE_TOOL_TYPE: Record<LaunchProfile, TerminalToolType> =
 export const LAUNCH_PROFILE_TITLE: Record<LaunchProfile, string> = {
   claude: "Claude Code",
   codex: "Codex",
-  cursor: "Grok Build",
   droid: "Factory Droid CLI",
   opencode: "OpenCode CLI",
   pi: "Pi CLI",
@@ -592,7 +577,6 @@ export function deriveTrackedCliInitialInputSessionMeta(args: {
 const LAUNCH_PROFILE_TOOL_TYPES: Record<LaunchProfile, readonly TerminalToolType[]> = {
   claude: ["claude", "claude-orchestrated", "claude-chat"],
   codex: ["codex", "codex-orchestrated", "codex-chat"],
-  cursor: ["cursor-cli", "cursor"],
   droid: ["droid", "droid-chat"],
   opencode: ["opencode", "opencode-orchestrated", "opencode-chat"],
   pi: ["pi"],
@@ -1456,7 +1440,7 @@ export function buildTrackedCliLaunchCommand(args: {
 
   // These TUIs take instructions in the first message. An empty launch
   // must stay idle until a person or parent actually sends a task.
-  if (!initialPrompt && ["cursor", "muse", "kimi", "devin", "antigravity"].includes(args.provider)) {
+  if (!initialPrompt && [ "muse", "kimi", "devin", "antigravity"].includes(args.provider)) {
     agentSkillEnv = mergeLaunchEnv(agentSkillEnv, {
       DAEX_CLI_GUIDANCE: cliSystemGuidanceBlock(sessionGuidance, activityGuidance),
     });
@@ -1493,7 +1477,7 @@ export function buildTrackedCliLaunchCommand(args: {
     // "The command line is too long." The guidance blob is already ~2KB of
     // that 8191-character budget, so an ordinary pasted prompt reaches the
     // cliff. Deliver it through the PTY once the TUI is ready instead — the
-    // same transport Codex and Cursor already use. POSIX shells do none of
+    // same transport Codex already uses. POSIX shells do none of
     // this rewriting and have no such limit, so they keep the prompt in argv.
     const promptRidesInArgv = Boolean(initialPrompt) && currentPlatform() !== "win32";
     if (initialPrompt && promptRidesInArgv) {
@@ -1570,11 +1554,6 @@ export function buildTrackedCliLaunchCommand(args: {
     };
   }
 
-  if (args.provider === "cursor") {
-    // Local Cursor terminals run the unified Grok Build CLI. Cloud chats stay on the SDK.
-    return buildTrackedCliLaunchCommand({ ...args, provider: "grok" });
-  }
-
   if (args.provider === "droid") {
     // DAEX's guidance goes in Droid's own system prompt (`--append-system-prompt-file`,
     // a temp file the launch line writes), so the first message is the
@@ -1600,7 +1579,7 @@ export function buildTrackedCliLaunchCommand(args: {
       // newline. Argv through a shell is simply the wrong transport, and the ADE
       // preamble is ~2KB over 16 lines so *every* Windows launch lost the user's
       // text. Type it into the TUI after launch instead, exactly as Codex and
-      // Cursor already do. POSIX keeps the prompt in argv where it round-trips.
+      // other agents already do. POSIX keeps the prompt in argv where it round-trips.
       const startupCommand = droidPowerShellCommand({
         permissionMode,
         droidPermissionMode: args.droidPermissionMode,
@@ -1680,14 +1659,13 @@ export function buildTrackedCliLaunchCommand(args: {
       ...museMcpServerConfigFlags(args.museMcpServers ?? args.userMcp?.muse),
     ];
     // Muse has no system-prompt flag, so DAEX's guidance rides the first user
-    // message, typed in once Muse's composer is up, as for Codex and Cursor.
+    // message, typed in once Muse's composer is up, as for Codex.
     // Never in argv: a launch held for sign-in, or one that waited for DAEX's
     // copy of Muse, is typed into a shell as one line, and the shell echoed
     // the whole guidance onto the screen. Typing waits for the composer
     // (`providerReadyMarkerVisible`), so it never answers the "Do you trust
     // this workspace?" dialog (which `--trust-workspace` skips anyway) or
-    // Muse's own sign-in screen. An empty launch stays idle, as Cursor's
-    // does: guidance alone as a first message would run a turn on it.
+    // Muse's own sign-in screen. An empty launch stays idle. Guidance alone as a first message would run a turn on it.
     return {
       command: MUSE_CLI_COMMAND,
       args: commandArgs,
@@ -1737,10 +1715,10 @@ export function buildTrackedCliLaunchCommand(args: {
 
   if (args.provider === "kimi") {
     // Kimi's interactive TUI takes no argv prompt at all, so the prompt is
-    // typed in after launch — the Cursor branch's shape. It has no flag for
+    // typed in after launch. It has no flag for
     // system text either, so ADE's guidance rides in front of that first
     // message, and an empty launch stays idle rather than submitting guidance
-    // as work, exactly as Cursor's does. Kimi also cannot be
+    // as work. Kimi also cannot be
     // handed a session id at launch; the id is captured from its sessions
     // directory afterwards, so no `assignedSessionId` is returned here.
     const commandArgs = [
@@ -1767,7 +1745,7 @@ export function buildTrackedCliLaunchCommand(args: {
       commandArgs.push(...preassignedSessionIdArgs("grok", assignedSessionId));
     }
     commandArgs.push(...grokModelFlags(modelForLaunch));
-    commandArgs.push(...grokReasoningEffortFlags(args.reasoningEffort));
+    commandArgs.push(...grokReasoningEffortFlags(args.reasoningEffort, modelForLaunch));
     commandArgs.push(...permissionModeToGrokFlags(permissionMode));
     commandArgs.push("--rules", sessionGuidance);
     // The prompt rides argv on every platform: `grok [PROMPT]...` is the
@@ -1859,7 +1837,7 @@ export function buildTrackedCliLaunchCommand(args: {
     // safe transport for it on Windows too. Devin discovers AGENTS.md and
     // `.agents/skills/` in the lane itself, but neither names the `ade`
     // commands, so ADE's guidance rides in front of the first message. An
-    // empty launch stays idle, as Cursor's does (Ask and Plan send `/ask` or `/plan`).
+    // empty launch stays idle (Ask and Plan send `/ask` or `/plan`).
     const devinFirstMessage = devinFirstMessageForMode(
       devinMode,
       initialPrompt ? workTabCliPrompt(initialPrompt, sessionGuidance, activityGuidance) : null,
@@ -1976,10 +1954,6 @@ export function buildTrackedCliSessionActivityGuidance(args: {
       // config-toml deliberately delegates tool permission to external config.
       supported = mode !== "config-toml";
       break;
-    case "cursor":
-      supported = args.hasInitialPrompt === true
-        && (mode === "default" || mode === "edit" || mode === "auto" || mode === "full-auto");
-      break;
     case "droid": {
       const droidMode = args.droidPermissionMode ?? droidPermissionModeFromLegacyPermissionMode(mode);
       supported = droidMode === "auto-low" || droidMode === "auto-medium" || droidMode === "auto-high";
@@ -2031,16 +2005,6 @@ function normalizeDroidCliModel(model: string | null | undefined): string | null
   const slash = normalized.indexOf("/");
   if (slash > 0 && normalized.slice(0, slash).toLowerCase() === "droid") {
     return normalized.slice(slash + 1).trim() || null;
-  }
-  return normalized;
-}
-
-export function resolveCursorCliModelForLaunch(model: string | null | undefined): string {
-  const normalized = normalizeCliFlagValue(model);
-  if (!normalized) return "auto";
-  const slash = normalized.indexOf("/");
-  if (slash > 0 && normalized.slice(0, slash).toLowerCase() === "cursor") {
-    return normalized.slice(slash + 1).trim() || "auto";
   }
   return normalized;
 }
@@ -2498,23 +2462,8 @@ export function resolveKimiCliModelForLaunch(model: string | null | undefined): 
 
 export function resolveGrokCliModelForLaunch(model: string | null | undefined): string | null {
   const raw = normalizeCliFlagValue(model);
-  if (!raw) return null;
-  const row = getModelById(raw);
-  // Local Cursor terminals now run Grok Build. Cursor-only ids (composer, auto)
-  // must not be passed to the Grok CLI; a Cursor-routed Grok id still can.
-  if (row?.family === "cursor") {
-    const cliId = row.providerModelId.trim() || raw;
-    if (!/grok/i.test(cliId) && !/grok/i.test(row.id)) return null;
-    return stripRegistryPrefix(cliId, "xai", "grok");
-  }
-  const lower = raw.toLowerCase();
-  if (lower === "auto" || lower.startsWith("composer") || (lower.startsWith("cursor/") && !/grok/i.test(lower))) {
-    return null;
-  }
-  if (lower.startsWith("cursor/") && /grok/i.test(lower)) {
-    return stripRegistryPrefix(raw.slice(raw.indexOf("/") + 1), "xai", "grok");
-  }
-  return stripRegistryPrefix(model, "xai", "grok");
+  if (!raw || raw.toLowerCase() === "auto") return null;
+  return stripRegistryPrefix(raw, "xai", "grok");
 }
 
 export function resolveCopilotCliModelForLaunch(model: string | null | undefined): string | null {
@@ -2610,14 +2559,10 @@ export function antigravityEffortFlags(
 
 const GROK_REASONING_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 
-/**
- * ADE's effort as a Grok effort value, or `null` when Grok has no such tier.
- * The ACP session's `reasoning_effort` option and the TUI flag take the same
- * values.
- */
-export function resolveGrokReasoningEffort(reasoningEffort: string | null | undefined): string | null {
-  // ADE's ladder runs past Grok's: tiers above xhigh land on its highest
-  // rather than being passed through and rejected.
+/** Preserve an explicit Max on models offering it. Never upgrade xhigh to Max. */
+export function resolveGrokReasoningEffort(reasoningEffort: string | null | undefined, offersMax = false): string | null {
+  if (offersMax) return resolveProviderReasoningEffort(reasoningEffort, ["low", "medium", "high", "max"], {});
+  // Older models take xhigh as the highest tier.
   return resolveProviderReasoningEffort(reasoningEffort, GROK_REASONING_EFFORTS, {
     max: "xhigh",
     ultra: "xhigh",
@@ -2626,8 +2571,14 @@ export function resolveGrokReasoningEffort(reasoningEffort: string | null | unde
   });
 }
 
-export function grokReasoningEffortFlags(reasoningEffort: string | null | undefined): string[] {
-  const effort = resolveGrokReasoningEffort(reasoningEffort);
+// Before a session exists the CLI only has the model id. Leave the context
+// window alone. Once connected the ACP option itself decides what is valid.
+function grokLaunchEffort(reasoningEffort: string | null | undefined, model: string | null | undefined): string | null {
+  return resolveGrokReasoningEffort(reasoningEffort, resolveGrokCliModelForLaunch(model) === "grok-5-beta");
+}
+
+export function grokReasoningEffortFlags(reasoningEffort: string | null | undefined, model?: string | null): string[] {
+  const effort = grokLaunchEffort(reasoningEffort, model);
   return effort ? ["--reasoning-effort", effort] : [];
 }
 
@@ -2658,7 +2609,7 @@ export function grokSessionConfigEnv(
 ): Record<string, string> {
   const resolvedModel = resolveGrokCliModelForLaunch(model);
   if (!resolvedModel) return {};
-  const effort = resolveGrokReasoningEffort(reasoningEffort);
+  const effort = grokLaunchEffort(reasoningEffort, resolvedModel);
   return grokConfigOverlay(inheritedOverlay, "models", { default: resolvedModel, ...(effort ? { default_reasoning_effort: effort } : {}) });
 }
 
@@ -3432,22 +3383,6 @@ function buildProviderResumeLaunchCommand(
     };
   }
 
-  if (metadata.provider === "cursor") {
-    // Old Cursor CLI ids stay on Cursor CLI. A Grok session id is not a Cursor chat id.
-    const cursorTargetId = sanitizeTrackedCliResumeTargetId(metadata.targetId);
-    const cursorPermission = overrides.permissionMode ?? metadata.launch.permissionMode;
-    const cursorModel = normalizeCliFlagValue(overrides.model ?? metadata.launch.model);
-    const parts = ["cursor-agent"];
-    if (cursorPermission === "plan") parts.push("--mode", "plan");
-    if (cursorModel) parts.push("--model", cursorModel);
-    if (cursorTargetId) parts.push("--resume", cursorTargetId);
-    return {
-      command: parts[0]!,
-      args: parts.slice(1),
-      startupCommand: commandArrayToLine(parts, { platform: "linux" }),
-    };
-  }
-
   if (metadata.provider === "droid") {
     const droidPermissionCeiling = overrides.droidPermissionCeiling
       ?? droidCeilingAfterPick(metadata.launch, overrides.permissionMode);
@@ -3536,7 +3471,7 @@ function buildProviderResumeLaunchCommand(
     ];
     // Only a captured session id resumes. `muse resume --last` means "the most
     // recent session in this workspace", which can be another terminal's or an
-    // ADE chat's (the same hazard Pi and Cursor refuse). Without an id this is
+    // ADE chat's (the same hazard Pi refuses). Without an id this is
     // a fresh launch, and the prompt rides argv as on any fresh launch.
     if (targetId) {
       parts.push("resume", targetId);
@@ -3602,7 +3537,7 @@ function buildProviderResumeLaunchCommand(
       "grok",
       "--no-alt-screen",
       ...grokModelFlags(modelForLaunch),
-      ...grokReasoningEffortFlags(reasoningEffort),
+      ...grokReasoningEffortFlags(reasoningEffort, modelForLaunch),
       ...permissionModeToGrokFlags(permissionMode),
     ];
     if (targetId) parts.push(overrides.freshSession ? "-s" : "-r", targetId);
@@ -3789,7 +3724,6 @@ export function resolveLaunchFields<P extends LaunchProfile>(args: {
 const FREE_PROMPT_PROVIDERS: ReadonlySet<string> = new Set([
   "claude",
   "codex",
-  "cursor",
   "droid",
   "opencode",
   "pi",
@@ -3807,8 +3741,6 @@ export function agentCliReadsFreePrompt(provider: string | null | undefined): bo
  * (`cliFolderTrust.ts` decides when, and leaves Pi's and Grok's off when the
  * person saved "don't trust"). Each one, from the pinned CLI:
  *
- * - Cursor 2026.11.22: `--trust`, "Trust the current workspace without
- *   prompting"; the TUI then saves the workspace's trust itself.
  * - Muse 1.4.7: `--trust-workspace`, "Trust this workspace for this run; does
  *   not save trust" (chat passes the same flag).
  * - Devin 3000.15.14: `--respect-workspace-trust false` skips the check
@@ -3824,7 +3756,6 @@ export function agentCliReadsFreePrompt(provider: string | null | undefined): bo
  * and DAEX answers Antigravity's dialog on screen (`LAUNCH_DIALOG_ANSWERS`).
  */
 export const CLI_FOLDER_TRUST_ARGS: Readonly<Partial<Record<CliProvider, readonly string[]>>> = {
-  cursor: ["--trust"],
   muse: ["--trust-workspace"],
   devin: ["--respect-workspace-trust=false"],
   pi: ["--approve"],
@@ -3842,7 +3773,7 @@ export function missingCliFolderTrustArgs(args: readonly string[], trustArgs: re
 /**
  * `pairs` (`--flag value`, repeated) without the pairs `args` already
  * carries as `--flag value` or `--flag=value`. For repeatable flags that take
- * a path (Pi's `--skill`, Cursor's `--add-dir`): a flag the person already
+ * a path (Pi's `--skill`): a flag the person already
  * passes with another value keeps theirs and gets DAEX's beside it.
  */
 export function missingCliFlagValueArgs(args: readonly string[], pairs: readonly string[]): string[] {

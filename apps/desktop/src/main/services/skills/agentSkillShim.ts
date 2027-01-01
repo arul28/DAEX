@@ -5,41 +5,40 @@ import { isPathInside, pathKey } from "../shared/pathCompare";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
 
 /**
- * Cursor's own agent-skill discovery, fed from an ADE-owned private directory.
+ * Agent-skill discovery fed from a DAEX-owned private shim directory.
  *
- * Cursor scans `<root>/.agents/skills/<name>/SKILL.md` for every workspace root
- * it is given (`LocalAgentOptions.dirs`, merged with `cwd`). ADE's bundled
- * skills live in the app's read-only resources, which is not a workspace root,
- * so they are copied into a private shim root that ADE then passes as an extra
- * `dirs` entry.
+ * Antigravity and Devin scan `<root>/.agents/skills/<name>/SKILL.md` for each
+ * workspace root they are given. DAEX's bundled skills live in the app's
+ * read-only resources, which is not a workspace root, so they are copied into
+ * a private shim root that DAEX passes as an extra workspace directory.
  *
  * Copies, not symlinks, on purpose:
- *   - Cursor's skill walker follows symlinks but then drops any skill whose
- *     `realpath` falls outside the allowed roots (the workspace roots
- *     themselves). A symlink into `/Applications/ADE.app/...` is discovered and
- *     then discarded unless the app's resources directory is ALSO handed over
- *     as a workspace root — which would widen Cursor's request-context
- *     workspace metadata and ADE's own path gates over the whole app bundle.
+ *   - Skill walkers that follow symlinks drop any skill whose `realpath` falls
+ *     outside the allowed workspace roots. A symlink into `/Applications/ADE.app/...`
+ *     is discovered and then discarded unless the app's resources directory is
+ *     also handed over as a workspace root — which would widen workspace
+ *     metadata and DAEX's own path gates over the whole app bundle.
  *   - Symlink creation on Windows needs Developer Mode or SeCreateSymbolicLink.
  *     A copy behaves identically on every platform.
  *
  * The bundle is ~120 KB, so re-copying is cheap; it is still content-hashed so
  * an unchanged bundle does not rewrite the tree on every chat launch. The
- * hashing shape follows `legacySkillCleanupService.ts`, which is ADE's existing
+ * hashing shape follows `legacySkillCleanupService.ts`, which is DAEX's existing
  * precedent for "is this skill copy still the one we wrote?".
  *
- * This is NOT an install into a provider-global skill home (`~/.cursor/skills`
- * and friends). The shim root is ADE-owned and keyed per lane, so concurrent
- * chats cannot rebuild a tree another session is using; see
- * docs/features/agents/README.md, "Bundled skill distribution".
+ * This is NOT an install into a provider-global skill home. The shim root is
+ * DAEX-owned and keyed per lane, so concurrent chats cannot rebuild a tree
+ * another session is using; see docs/features/agents/README.md, "Bundled skill
+ * distribution".
  */
 
-/** Cursor's non-third-party project skill layout: `<root>/.agents/skills`. */
+/** Non-third-party project skill layout: `<root>/.agents/skills`. */
 const SHIM_SKILLS_SEGMENTS = [".agents", "skills"] as const;
 /**
- * Stamp lives at the shim root, never inside `.agents/skills` — Cursor reads
- * every child of the skills directory, so a manifest in there would be parsed
- * as a (broken) skill.
+ * Stamp lives at the shim root, never inside `.agents/skills` — skill walkers
+ * inspect every child of the skills directory, so a manifest inside it would be
+ * parsed as a broken skill. The historical filename is kept so existing lane
+ * shims for Antigravity and Devin stay warm across upgrades.
  */
 const SHIM_STAMP_FILE = ".ade-cursor-skill-shim.json";
 const SHIM_STAMP_VERSION = 2;
@@ -67,7 +66,7 @@ const skillDirHashCache = new Map<string, CachedSkillDirHash>();
 const bundledRootCache = new Map<string, CachedBundledRoot>();
 const shimBuildTails = new Map<string, Promise<void>>();
 
-export function clearCursorAgentSkillShimCacheForTests(): void {
+export function clearAgentSkillShimCacheForTests(): void {
   skillDirHashCache.clear();
   bundledRootCache.clear();
 }
@@ -137,8 +136,8 @@ async function serializeByShimRoot<T>(shimRoot: string, fn: () => Promise<T>): P
   }
 }
 
-export type CursorAgentSkillShim = {
-  /** Workspace root to pass in `LocalAgentOptions.dirs`. */
+export type AgentSkillShim = {
+  /** Workspace root to pass as an extra skill directory. */
   root: string;
   /** Skill directory names materialized under `<root>/.agents/skills`. */
   skillNames: string[];
@@ -146,8 +145,8 @@ export type CursorAgentSkillShim = {
   refreshed: boolean;
 };
 
-export type CursorAgentSkillShimOutcome =
-  | ({ ok: true } & CursorAgentSkillShim)
+export type AgentSkillShimOutcome =
+  | ({ ok: true } & AgentSkillShim)
   | { ok: false; reason: string };
 
 type DiscoveredSkill = { name: string; dir: string; root: string };
@@ -160,16 +159,16 @@ export function adeHomeDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /**
- * `<adeHome>/agent-skill-shims/cursor/<lane-key>`.
+ * `<adeHome>/agent-skill-shims/cursor/<lane-key>` (historical subdir name kept
+ * so existing Antigravity and Devin lane shims stay warm without a cold rewrite).
  *
- * Keyed per lane, not one shared root: two Cursor chats can be mid-launch at
- * once, and a rebuild replaces `skillsDir`. A shared root across lanes let one
- * launch delete the tree another live session had just been handed — on Windows
- * an open handle makes that `rmSync` throw `EPERM`, degrading a launch that
- * should have worked. Same rule and same `pathKey` input as
- * `qwenAdeSkillDefaultsPath`.
+ * Keyed per lane, not one shared root: two chats can be mid-launch at once, and
+ * a rebuild replaces `skillsDir`. A shared root across lanes let one launch
+ * delete the tree another live session had just been handed — on Windows an
+ * open handle makes that `rmSync` throw `EPERM`, degrading a launch that should
+ * have worked. Same rule and same `pathKey` input as `qwenAdeSkillDefaultsPath`.
  */
-export function cursorAgentSkillShimRoot(args: {
+export function agentSkillShimRoot(args: {
   env?: NodeJS.ProcessEnv;
   laneWorktreePath: string;
 }): string {
@@ -182,7 +181,7 @@ export function cursorAgentSkillShimRoot(args: {
   return path.join(adeHomeDir(env), "agent-skill-shims", "cursor", key);
 }
 
-export function cursorAgentSkillShimSkillsDir(shimRoot: string): string {
+export function agentSkillShimSkillsDir(shimRoot: string): string {
   return path.join(shimRoot, ...SHIM_SKILLS_SEGMENTS);
 }
 
@@ -201,7 +200,7 @@ function assertInsideSkillRoot(resolvedPath: string, rootRealPath: string, sourc
  * `fs.cpSync(..., { dereference: true })` copies whatever a symlink points at.
  * A skill directory comes from a repo-controlled root (the lane's
  * `.agents/skills`), so a nested link to `~/.ssh/id_rsa` would otherwise be
- * materialized into the shim — a directory Cursor is then allowed to read.
+ * materialized into the shim — a directory the agent is then allowed to read.
  * Top-level skill directories may be links (that is why the copy dereferences),
  * so containment is checked against the root rather than banning links.
  */
@@ -417,9 +416,9 @@ async function computeSkillDirDigestAsync(dir: string, nowMs: number): Promise<s
 }
 
 /**
- * The skill directories Cursor can load from a single root, in sorted order.
+ * The skill directories an agent can load from a single root, in sorted order.
  * A candidate must be a real directory holding a real `SKILL.md`; anything else
- * would materialize into a root Cursor silently skips.
+ * would materialize into a root the agent silently skips.
  */
 function discoverSkillsInRootSync(root: string): DiscoveredSkill[] {
   let entries: fs.Dirent[];
@@ -432,7 +431,7 @@ function discoverSkillsInRootSync(root: string): DiscoveredSkill[] {
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     const name = entry.name;
     // `.claude-plugin` and other dotted siblings are packaging metadata, not
-    // skills, and a dotted directory is pruned by Cursor's own scan anyway.
+    // skills, and a dotted directory is pruned by the agent's own scan anyway.
     if (name.startsWith(".")) continue;
     const dir = path.join(root, name);
     try {
@@ -574,7 +573,7 @@ function stampMatches(stamp: StampFile | null, hash: string, skills: readonly Di
   if (!stampHeaderMatches(stamp, hash, skills)) return false;
   for (const skill of skills) {
     // A matching stamp over a tree someone deleted underneath us is not a
-    // reason to hand Cursor an empty root.
+    // reason to hand the agent an empty root.
     try {
       if (!fs.statSync(path.join(skillsDir, skill.name, "SKILL.md")).isFile()) return false;
     } catch {
@@ -605,21 +604,21 @@ async function stampMatchesAsync(
 
 /**
  * Materialize the bundled skills into the shim root and return the root to pass
- * as an extra Cursor workspace dir.
+ * as an extra agent workspace dir.
  *
- * Never throws: a shim ADE cannot write is a degraded chat launch, not a failed
+ * Never throws: a shim DAEX cannot write is a degraded chat launch, not a failed
  * one. The caller logs `reason` and falls back to the env var plus prompt
  * pointer it shipped before this existed.
  */
-export function prepareCursorAgentSkillShim(args: {
+export function prepareAgentSkillShim(args: {
   skillRoots: readonly string[];
   shimRoot: string;
-}): CursorAgentSkillShimOutcome {
+}): AgentSkillShimOutcome {
   try {
     const { skills, hash } = discoverAndHashSkillsSync(args.skillRoots);
     if (!skills.length) return { ok: false, reason: "no_bundled_skills" };
 
-    const skillsDir = cursorAgentSkillShimSkillsDir(args.shimRoot);
+    const skillsDir = agentSkillShimSkillsDir(args.shimRoot);
     const stampPath = path.join(args.shimRoot, SHIM_STAMP_FILE);
     const skillNames = skills.map((skill) => skill.name);
 
@@ -634,10 +633,10 @@ export function prepareCursorAgentSkillShim(args: {
     fs.rmSync(skillsDir, { recursive: true, force: true });
     fs.mkdirSync(skillsDir, { recursive: true });
     for (const skill of skills) {
-      // Real copies, resolved link-by-link with containment: Cursor drops any
-      // skill whose realpath escapes the roots it was given, and Windows cannot
-      // recreate symlinks — but a link that escapes the skill's own root is
-      // refused rather than materialized into a Cursor-readable directory.
+      // Real copies, resolved link-by-link with containment: agents drop any
+      // skill whose realpath escapes the roots they were given, and Windows cannot
+      // recreate symlinks — and a link that escapes the skill's own root is
+      // refused rather than materialized into an agent-readable directory.
       copySkillTree(skill.dir, path.join(skillsDir, skill.name), fs.realpathSync(skill.root));
     }
     fs.writeFileSync(stampPath, serializeStamp(hash, skillNames));
@@ -648,21 +647,21 @@ export function prepareCursorAgentSkillShim(args: {
 }
 
 /**
- * Non-blocking counterpart to `prepareCursorAgentSkillShim` for async agent
- * launch paths (Cursor SDK, Antigravity, Devin). Serializes per `shimRoot` and
+ * Non-blocking counterpart to `prepareAgentSkillShim` for async agent
+ * launch paths (Antigravity, Devin). Serializes per `shimRoot` and
  * stages copies into a sibling directory before publishing so concurrent
  * launches in the same lane cannot interleave deletions and copies. Never throws.
  */
-export async function prepareCursorAgentSkillShimAsync(args: {
+export async function prepareAgentSkillShimAsync(args: {
   skillRoots: readonly string[];
   shimRoot: string;
-}): Promise<CursorAgentSkillShimOutcome> {
+}): Promise<AgentSkillShimOutcome> {
   return await serializeByShimRoot(args.shimRoot, async () => {
     try {
       const { skills, hash } = await discoverAndHashSkillsAsync(args.skillRoots);
       if (!skills.length) return { ok: false, reason: "no_bundled_skills" };
 
-      const skillsDir = cursorAgentSkillShimSkillsDir(args.shimRoot);
+      const skillsDir = agentSkillShimSkillsDir(args.shimRoot);
       const stampPath = path.join(args.shimRoot, SHIM_STAMP_FILE);
       const skillNames = skills.map((skill) => skill.name);
 
@@ -695,11 +694,11 @@ export async function prepareCursorAgentSkillShimAsync(args: {
   });
 }
 
-export type CursorAgentSkillDirsDecision = {
-  /** Value for `LocalAgentOptions.dirs`. Empty when nothing is delivered. */
+export type AgentSkillDirsDecision = {
+  /** Extra workspace dirs to pass to the agent. Empty when nothing is delivered. */
   dirs: string[];
   delivered: boolean;
-  /** Count of ADE skill roots considered, for `agent_chat.skill_delivery`. */
+  /** Count of DAEX skill roots considered, for `agent_chat.skill_delivery`. */
   rootCount: number;
   skillCount: number;
   refreshed: boolean;
@@ -707,15 +706,14 @@ export type CursorAgentSkillDirsDecision = {
 };
 
 /**
- * Whether Cursor will actually load project-layer extensibility for a session.
+ * Whether a session's setting sources allow loading project-layer skills.
  *
- * `LocalAgentOptions.dirs` only reaches the skill walker when the SDK resolves
- * `includeProjectExtensibility` true, and it derives that from
- * `local.settingSources` containing `project` (or `all`). Orchestration leads
- * run on `["user","team","mdm"]` (`cursorSdkSettingSources`), so handing them
- * `dirs` would materialize a shim that Cursor then ignores.
+ * Extra workspace skill dirs are only read when project-layer extensibility is
+ * enabled (`settingSources` includes `"project"` or `"all"`). Orchestration
+ * leads run on `["user","team","mdm"]`, so materializing a shim for them would
+ * be ignored.
  */
-export function cursorLoadsProjectSkills(settingSources: readonly string[]): boolean {
+export function loadsProjectSkills(settingSources: readonly string[]): boolean {
   return settingSources.includes("all") || settingSources.includes("project");
 }
 
@@ -723,12 +721,12 @@ function declineSkillDirsDecision(args: {
   personalSession: boolean;
   settingSources: readonly string[];
   skillRoots: readonly string[];
-}): CursorAgentSkillDirsDecision | null {
+}): AgentSkillDirsDecision | null {
   const base = { dirs: [] as string[], delivered: false, rootCount: args.skillRoots.length, skillCount: 0, refreshed: false };
   // A personal chat has no project, lane, or repository identity; ADE's skills
   // are all project work tools. Same rule Codex runs (`agentSkillRoots`).
   if (args.personalSession) return { ...base, reason: "personal_session" };
-  if (!cursorLoadsProjectSkills(args.settingSources)) {
+  if (!loadsProjectSkills(args.settingSources)) {
     return { ...base, reason: "project_setting_source_disabled" };
   }
   if (!args.skillRoots.length) return { ...base, reason: "no_existing_roots" };
@@ -737,8 +735,8 @@ function declineSkillDirsDecision(args: {
 
 function outcomeToSkillDirsDecision(
   rootCount: number,
-  outcome: CursorAgentSkillShimOutcome,
-): CursorAgentSkillDirsDecision {
+  outcome: AgentSkillShimOutcome,
+): AgentSkillDirsDecision {
   if (!outcome.ok) {
     return { dirs: [], delivered: false, rootCount, skillCount: 0, refreshed: false, reason: outcome.reason };
   }
@@ -752,37 +750,37 @@ function outcomeToSkillDirsDecision(
 }
 
 /**
- * The full decision for one Cursor chat launch: who gets ADE's bundled skills
- * through Cursor's native discovery, and what `dirs` to pass.
+ * The full decision for one chat launch: who gets DAEX's bundled skills through
+ * native `.agents/skills` discovery, and what `dirs` to pass.
  *
  * Never throws. Every "no" carries a `reason` so a chat that silently loses its
  * skills is visible in `agent_chat.skill_delivery` instead of being inferred
  * from transcripts.
  */
-export function resolveCursorAgentSkillDirs(args: {
+export function resolveAgentSkillDirs(args: {
   personalSession: boolean;
   settingSources: readonly string[];
   skillRoots: readonly string[];
   shimRoot: string;
-}): CursorAgentSkillDirsDecision {
+}): AgentSkillDirsDecision {
   const declined = declineSkillDirsDecision(args);
   if (declined) return declined;
-  const outcome = prepareCursorAgentSkillShim({ skillRoots: args.skillRoots, shimRoot: args.shimRoot });
+  const outcome = prepareAgentSkillShim({ skillRoots: args.skillRoots, shimRoot: args.shimRoot });
   return outcomeToSkillDirsDecision(args.skillRoots.length, outcome);
 }
 
 /**
- * Async counterpart to `resolveCursorAgentSkillDirs` for non-blocking chat
- * launches (Cursor SDK, Antigravity, Devin). Never throws.
+ * Async counterpart to `resolveAgentSkillDirs` for non-blocking chat
+ * launches (Antigravity, Devin). Never throws.
  */
-export async function resolveCursorAgentSkillDirsAsync(args: {
+export async function resolveAgentSkillDirsAsync(args: {
   personalSession: boolean;
   settingSources: readonly string[];
   skillRoots: readonly string[];
   shimRoot: string;
-}): Promise<CursorAgentSkillDirsDecision> {
+}): Promise<AgentSkillDirsDecision> {
   const declined = declineSkillDirsDecision(args);
   if (declined) return declined;
-  const outcome = await prepareCursorAgentSkillShimAsync({ skillRoots: args.skillRoots, shimRoot: args.shimRoot });
+  const outcome = await prepareAgentSkillShimAsync({ skillRoots: args.skillRoots, shimRoot: args.shimRoot });
   return outcomeToSkillDirsDecision(args.skillRoots.length, outcome);
 }

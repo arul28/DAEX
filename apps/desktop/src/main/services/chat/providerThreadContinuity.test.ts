@@ -44,20 +44,6 @@ const ADAPTERS: Array<{
     expectedProvider: "claude",
   },
   {
-    name: "cursor sdk",
-    first: { provider: "cursor", cursorSdkAgentId: "agent-1" },
-    rotated: { provider: "cursor", cursorSdkAgentId: "agent-2" },
-    unopened: { provider: "cursor" },
-    expectedProvider: "cursor",
-  },
-  {
-    name: "cursor cloud",
-    first: { provider: "cursor", cursorCloudAgentId: "cloud-1" },
-    rotated: { provider: "cursor", cursorCloudAgentId: "cloud-2" },
-    unopened: { provider: "cursor" },
-    expectedProvider: "cursor",
-  },
-  {
     name: "pi",
     first: { provider: "pi", piSessionId: "pi-1" },
     rotated: { provider: "pi", piSessionId: "pi-2" },
@@ -95,14 +81,6 @@ const ADAPTERS: Array<{
 ];
 
 describe("providerThreadRef", () => {
-  it("prefers the cursor SDK agent over the cloud agent, and falls back to it", () => {
-    expect(providerThreadRef({
-      provider: "cursor",
-      cursorSdkAgentId: "agent-1",
-      cursorCloudAgentId: "cloud-1",
-    }).ref).toBe("agent-1");
-    expect(providerThreadRef({ provider: "cursor", cursorCloudAgentId: "cloud-1" }).ref).toBe("cloud-1");
-  });
 
   it("falls back to pi's session file when the session id is not written yet", () => {
     expect(providerThreadRef({ provider: "pi", piSessionFile: "/tmp/pi.jsonl" }).ref).toBe("/tmp/pi.jsonl");

@@ -244,7 +244,7 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
     const rows = cloudKeyApiStoreRows(id);
     // Match savedKeyToken on the computer. A unified scope exclusion
     // revokes Cloud use even if a legacy mirror is still readable.
-    const native = id === "codex" || id === "antigravity" || id === "copilot";
+    const native = !!nativeKeyProvider(id);
     const excluded = native && rows && (withheld.has(rows.own) || withheld.has(rows.cloud));
     const hasApiStoreRow = rows ? (apiStoreFound.has(rows.cloud) || apiStoreFound.has(rows.own)) : false;
     // An integration-only legacy key is not a credential the native chat
@@ -417,7 +417,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
 
   // Only old provider_login rows are removed here. Saved API keys have a separate lifecycle.
   let removedLegacyLogins = false;
-  if (request.method === "DELETE" && (id === "codex" || id === "antigravity" || id === "copilot")) {
+  if (request.method === "DELETE" && (id === "codex" || id === "antigravity" || id === "copilot" || id === "grok")) {
     const listed = await readVaultKeyList(env, authorization, SCOPE, PROVIDER_LOGIN_KIND);
     const items = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization) : null;
     if (!items) return unavailable();
@@ -481,7 +481,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       const value = JSON.stringify({
         keyUpdatedAt: row.updatedAt, keyRevision: row.keyRevision, keyVersion: crypto.randomUUID(),
         useWhenSignedOut, useForCloudChats: false, rejectedAt: null, rejectedReason: null,
-        label: id === "codex" ? "Codex" : id === "antigravity" ? "Antigravity" : "GitHub Copilot", maskedTail: "••••" + cleaned.key.slice(-4),
+        label: id === "grok" ? "Grok Build" : id === "codex" ? "Codex" : id === "antigravity" ? "Antigravity" : "GitHub Copilot", maskedTail: "••••" + cleaned.key.slice(-4),
       });
       if (!await writeItem(env, authorization, { kind: KEY_KIND, key, value })) return unavailable();
     }

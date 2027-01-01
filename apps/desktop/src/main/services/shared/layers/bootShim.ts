@@ -313,7 +313,7 @@ function isModuleNotFoundError(error: unknown): boolean {
 /**
  * Finds a package in the locked roots, for an `import` its ES module build
  * first. Node reads a CommonJS file's named exports out of its source, and
- * finds none in a webpack bundle (`@cursor/sdk`): that import has only `default`.
+ * finds none in a webpack bundle: that import has only `default`.
  */
 function resolveInsideLockedRoots(
   specifier: string,

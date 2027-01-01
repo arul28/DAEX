@@ -6,10 +6,8 @@ import {
   createAgentChatService,
   createScheduledWorkDb,
   createService,
-  cursorModelsListMock,
   installRealTranscriptParser,
   mockState,
-  parkCursorSend,
   path,
   waitFor,
   waitForEvent,
@@ -911,9 +909,9 @@ describe("createAgentChatService", () => {
           // Any other step is fine on the same chat.
           const accepted = service.setFallbackChain({
             sessionId: child.id,
-            chain: { steps: [{ modelId: "cursor/composer-2" }], end: "stop" },
+            chain: { steps: [{ modelId: "xai/grok-4-6" }], end: "stop" },
           });
-          expect(accepted.fallbackChain?.steps.map((step) => step.modelId)).toEqual(["cursor/composer-2"]);
+          expect(accepted.fallbackChain?.steps.map((step) => step.modelId)).toEqual(["xai/grok-4-6"]);
 
           // A chat of its own runs the free model, so its chain may name one.
           const ownChain = service.setFallbackChain({
@@ -924,39 +922,35 @@ describe("createAgentChatService", () => {
         });
 
         // The whole move, through the real switch: the same chat leaves Codex
-        // for Cursor with its conversation, continues there, and when Cursor
+        // for OpenCode with its conversation, continues there, and when OpenCode
         // runs out too the chain's end decides.
         it.each(["stop", "wait"] as const)("moves the chat to its backup on another provider, continues there, then applies the %s end", async (end) => {
-          const previousCursorKey = process.env.CURSOR_API_KEY;
-          process.env.CURSOR_API_KEY = "cursor-test-key";
-          // Cursor is set up here: its key works and its catalog lists the model.
-          cursorModelsListMock.mockResolvedValue([{ id: "composer-2" }]);
+          const previousOpenAiKey = process.env.OPENAI_API_KEY;
+          process.env.OPENAI_API_KEY = "openai-test-key";
           try {
             const scheduledWork = createScheduledWorkDb();
             const { service, session, events } = await codexChat(scheduledWork);
             service.setFallbackChain({
               sessionId: session.id,
-              chain: { steps: [{ modelId: "cursor/composer-2" }], end },
+              chain: { steps: [{ modelId: "opencode/openai/gpt-5.4" }], end },
             });
-            // Cursor is out of usage too: the continuation turn hits its limit.
-            mockState.cursorSendPromptError = new Error(
-              "Cursor SDK send failed: Cursor rate limited this request: [internal] Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM",
-            );
+            // OpenCode is out of usage too: the continuation turn hits its limit.
+            mockState.openCodePromptError = new Error("429 Too Many Requests: rate limit exceeded");
 
             await failTurnAtUsageLimit(service, session.id, `turn-chain-move-${end}`, new Date(Date.now() + 30 * 60_000).toISOString());
 
             await vi.waitFor(() => {
-              expect(mockState.cursorSdkSendCalls.some((call) => String(call.promptText ?? "").includes("Continue where you stopped. The last turn ended at Codex GPT-5.4's usage limit"))).toBe(true);
+              expect(mockState.openCodePromptCalls.some((call) => String(call.text ?? "").includes("Continue where you stopped. The last turn ended at Codex GPT-5.4's usage limit"))).toBe(true);
             }, { timeout: 10_000, interval: 25 });
-            const continued = mockState.cursorSdkSendCalls.find((call) => String(call.promptText ?? "").includes("Continue where you stopped. The last turn ended at Codex GPT-5.4's usage limit"));
-            expect(String(continued?.promptText)).toContain("this chat now runs on Cursor");
+            const continued = mockState.openCodePromptCalls.find((call) => String(call.text ?? "").includes("Continue where you stopped. The last turn ended at Codex GPT-5.4's usage limit"));
+            expect(String(continued?.text)).toContain("this chat now runs on OpenCode");
             // DAEX wrote it: only the person's own message may end a question left open.
             expect(events.find((event) => event.event.type === "user_message" && event.event.text.startsWith("Continue where you stopped"))?.event)
               .toMatchObject({ metadata: { hostContinuation: { reason: "usage_limit_move" } } });
-            // The conversation came along: the limited turn's own prompt is replayed to Cursor.
-            expect(String(continued?.promptText)).toContain("Ship the fix.");
+            // The conversation came along: the limited turn's own prompt is replayed to OpenCode.
+            expect(String(continued?.text)).toContain("Ship the fix.");
             expect(events.some((event) => event.sessionId === session.id && event.event.type === "system_notice"
-              && /^Codex ran out\. Continued on Cursor/.test(event.event.message))).toBe(true);
+              && /^Codex ran out\. Continued on OpenCode/.test(event.event.message))).toBe(true);
 
             await vi.waitFor(async () => {
               const summary = await service.getSessionSummary(session.id);
@@ -965,7 +959,7 @@ describe("createAgentChatService", () => {
             }, { timeout: 10_000, interval: 25 });
             const summary = await service.getSessionSummary(session.id);
             // Same chat, now on the backup, which keeps its place and the model it left.
-            expect(summary).toMatchObject({ provider: "cursor", modelId: "cursor/composer-2" });
+            expect(summary).toMatchObject({ provider: "opencode", modelId: "opencode/openai/gpt-5.4" });
             expect(summary?.fallbackChain?.steps).toHaveLength(1);
             expect(summary?.fallbackChainState).toMatchObject({
               stepIndex: 0,
@@ -973,16 +967,16 @@ describe("createAgentChatService", () => {
               pendingMove: null,
               limited: expect.arrayContaining([
                 expect.objectContaining({ provider: "codex", resetKnown: true }),
-                expect.objectContaining({ provider: "cursor" }),
+                expect.objectContaining({ provider: "opencode" }),
               ]),
             });
             // Stop arms nothing; wait leaves the ordinary resume path in charge.
             if (end === "stop") expect(summary?.usageLimitResume?.state).toBe("opted_out");
             else expect(summary?.usageLimitResume?.state).not.toBe("opted_out");
           } finally {
-            mockState.cursorSendPromptError = null;
-            if (previousCursorKey === undefined) delete process.env.CURSOR_API_KEY;
-            else process.env.CURSOR_API_KEY = previousCursorKey;
+            mockState.openCodePromptError = null;
+            if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+            else process.env.OPENAI_API_KEY = previousOpenAiKey;
           }
         });
 
@@ -998,17 +992,19 @@ describe("createAgentChatService", () => {
           ["policyCapacityUnavailable", true, false],
           ["serverOverloaded", true, true],
         ] as const)("moves on an overloaded failure (%s) only when the chain has it on (%s), backup overloaded too (%s)", async (codexErrorInfo, overloadedOn, backupOverloaded) => {
-          const previousCursorKey = process.env.CURSOR_API_KEY;
-          process.env.CURSOR_API_KEY = "cursor-test-key";
-          cursorModelsListMock.mockResolvedValue([{ id: "composer-2" }, { id: "composer-2.5" }]);
-          if (backupOverloaded) mockState.cursorSendPromptError = new Error("Cursor SDK send failed: 503 Service Unavailable: the server is overloaded");
+          const previousOpenAiKey = process.env.OPENAI_API_KEY;
+          process.env.OPENAI_API_KEY = "openai-test-key";
+          if (backupOverloaded) mockState.openCodePromptError = new Error("503 Service Unavailable: the server is overloaded");
           try {
             const scheduledWork = createScheduledWorkDb();
             const { service, session } = await codexChat(scheduledWork);
             service.setFallbackChain({
               sessionId: session.id,
               chain: {
-                steps: [{ modelId: "cursor/composer-2" }, ...(backupOverloaded ? [{ modelId: "cursor/composer-2.5" }] : [])],
+                steps: [
+                  { modelId: "opencode/openai/gpt-5.4" },
+                  ...(backupOverloaded ? [{ modelId: "opencode/openai/gpt-5.5" }] : []),
+                ],
                 end: "stop",
                 ...(overloadedOn ? { triggers: ["overloaded"] } : {}),
               },
@@ -1028,34 +1024,34 @@ describe("createAgentChatService", () => {
               expect(summary).toMatchObject({ provider: "codex", modelId: "openai/gpt-5.4" });
               expect(summary?.fallbackChainState?.pendingMove ?? null).toBeNull();
               expect(summary?.fallbackChainState?.lastMove ?? null).toBeNull();
-              expect(mockState.cursorSdkSendCalls).toHaveLength(0);
+              expect(mockState.openCodePromptCalls).toHaveLength(0);
               return;
             }
             await vi.waitFor(() => {
-              expect(mockState.cursorSdkSendCalls.some((call) => String(call.promptText ?? "")
+              expect(mockState.openCodePromptCalls.some((call) => String(call.text ?? "")
                 .includes("The last turn failed on Codex GPT-5.4 (provider overloaded)"))).toBe(true);
             }, { timeout: 10_000, interval: 25 });
             if (backupOverloaded) {
               // Step 1's continuation failed overloaded too: the chat went on to step 2.
               await vi.waitFor(async () => {
                 const summary = await service.getSessionSummary(session.id);
-                expect(summary).toMatchObject({ provider: "cursor", modelId: "cursor/composer-2.5" });
+                expect(summary).toMatchObject({ provider: "opencode", modelId: "opencode/openai/gpt-5.5" });
                 expect(summary?.fallbackChainState).toMatchObject({
                   stepIndex: 1,
                   limited: expect.arrayContaining([
                     expect.objectContaining({ provider: "codex", failure: "overloaded" }),
-                    expect.objectContaining({ provider: "cursor", failure: "overloaded" }),
+                    expect.objectContaining({ provider: "opencode", failure: "overloaded" }),
                   ]),
                 });
               }, { timeout: 10_000, interval: 25 });
               await vi.waitFor(() => {
-                expect(mockState.cursorSdkSendCalls.some((call) => String(call.promptText ?? "")
-                  .includes("The last turn failed on Cursor Composer 2 (provider overloaded)"))).toBe(true);
+                expect(mockState.openCodePromptCalls.some((call) => String(call.text ?? "")
+                  .includes("The last turn failed on OpenCode"))).toBe(true);
               }, { timeout: 10_000, interval: 25 });
               return;
             }
             const summary = await service.getSessionSummary(session.id);
-            expect(summary).toMatchObject({ provider: "cursor", modelId: "cursor/composer-2" });
+            expect(summary).toMatchObject({ provider: "opencode", modelId: "opencode/openai/gpt-5.4" });
             expect(summary?.fallbackChainState).toMatchObject({
               stepIndex: 0,
               lastMove: expect.objectContaining({ outcome: "moved" }),
@@ -1063,9 +1059,9 @@ describe("createAgentChatService", () => {
               limited: [expect.objectContaining({ provider: "codex", resetKnown: false, failure: "overloaded" })],
             });
           } finally {
-            mockState.cursorSendPromptError = null;
-            if (previousCursorKey === undefined) delete process.env.CURSOR_API_KEY;
-            else process.env.CURSOR_API_KEY = previousCursorKey;
+            mockState.openCodePromptError = null;
+            if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+            else process.env.OPENAI_API_KEY = previousOpenAiKey;
           }
         });
 
@@ -1075,15 +1071,10 @@ describe("createAgentChatService", () => {
         // child is still doing. Once the chain settles without continuing, the
         // report goes out — exactly once.
         it("holds a limited child's failed report while its chain continues the work, and sends it once when the chain ends", async () => {
-          const previousCursorKey = process.env.CURSOR_API_KEY;
-          process.env.CURSOR_API_KEY = "cursor-test-key";
-          cursorModelsListMock.mockResolvedValue([{ id: "composer-2" }]);
-          mockState.onCursorSendPrompt = (pooled) => {
-            pooled.bridge.onEvent?.({
-              type: "assistant",
-              message: { content: [{ type: "text", text: "Finished on the backup model." }] },
-            }, { runtime: "local", runId: "cursor-sdk-run-1" });
-          };
+          const previousOpenAiKey = process.env.OPENAI_API_KEY;
+          process.env.OPENAI_API_KEY = "openai-test-key";
+          let releaseCreate!: () => void;
+          mockState.openCodeSessionCreateBarrier = new Promise<void>((resolve) => { releaseCreate = resolve; });
           try {
             const scheduledWork = createScheduledWorkDb();
             const events: AgentChatEventEnvelope[] = [];
@@ -1114,9 +1105,8 @@ describe("createAgentChatService", () => {
             const movingChild = await spawnChild();
             service.setFallbackChain({
               sessionId: movingChild.id,
-              chain: { steps: [{ modelId: "cursor/composer-2" }], end: "stop" },
+              chain: { steps: [{ modelId: "opencode/openai/gpt-5.4" }], end: "stop" },
             });
-            const releaseSend = parkCursorSend();
             await failTurnAtUsageLimit(
               service,
               movingChild.id,
@@ -1124,13 +1114,13 @@ describe("createAgentChatService", () => {
               new Date(Date.now() + 30 * 60_000).toISOString(),
             );
             await vi.waitFor(() => {
-              expect(mockState.cursorSdkSendCalls.some((call) =>
-                String(call.promptText ?? "").includes("Continue where you stopped"))).toBe(true);
+              expect(events.some((event) => event.sessionId === movingChild.id && event.event.type === "system_notice"
+                && /^Codex ran out\. Continued on OpenCode/.test(event.event.message))).toBe(true);
             }, { timeout: 10_000, interval: 25 });
             // The limited turn's done is behind us and the chain is still on
             // this task: the parent has not been told the turn failed.
             expect(reportsFor(movingChild.id)).toHaveLength(0);
-            releaseSend();
+            releaseCreate();
             await vi.waitFor(() => {
               expect(reportsFor(movingChild.id)).toHaveLength(1);
             }, { timeout: 10_000, interval: 25 });
@@ -1167,9 +1157,10 @@ describe("createAgentChatService", () => {
             });
             expect(reportsFor(endingChild.id)).toHaveLength(1);
           } finally {
-            mockState.onCursorSendPrompt = null;
-            if (previousCursorKey === undefined) delete process.env.CURSOR_API_KEY;
-            else process.env.CURSOR_API_KEY = previousCursorKey;
+            mockState.openCodeSessionCreateBarrier = null;
+            releaseCreate();
+            if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+            else process.env.OPENAI_API_KEY = previousOpenAiKey;
           }
         });
 

@@ -28,9 +28,9 @@ import {
 } from "../../shared/modelPermissions";
 
 const OSC_133_REGEX = /\u001b\]133;([ABCD])(?:;[^\u0007\u001b]*)?(?:\u0007|\u001b\\)/g;
-const RESUME_BACKTICK_REGEX = /`([^`\r\n]*(?:claude|codex|cursor-agent|droid|opencode|pi|qwen|kimi|grok|copilot)\s+[^`\r\n]*(?:--resume|-r|resume|--continue|-c|--session|-s)[^`\r\n]*)`/gi;
+const RESUME_BACKTICK_REGEX = /`([^`\r\n]*(?:claude|codex|droid|opencode|pi|qwen|kimi|grok|copilot)\s+[^`\r\n]*(?:--resume|-r|resume|--continue|-c|--session|-s)[^`\r\n]*)`/gi;
 const RESUME_HINT_PREFIX_REGEX = /\b(?:resume|continue)\s+with\s+(.+)$/i;
-const RESUME_COMMAND_LINE_REGEX = /^(?:.*?(?:[%$#❯›]\s+))?((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+)*(?:claude|codex|cursor-agent|droid|opencode|pi)\s+.+)$/i;
+const RESUME_COMMAND_LINE_REGEX = /^(?:.*?(?:[%$#❯›]\s+))?((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+)*(?:claude|codex|droid|opencode|pi)\s+.+)$/i;
 
 export const sanitizeResumeTargetId = sanitizeTrackedCliResumeTargetId;
 
@@ -44,14 +44,6 @@ const MUSE_EXIT_RESUME_HINT_REGEX = /\brun\s+(muse\s+resume\s+[0-9a-f]{8}-[0-9a-
 // Drawn with cursor positioning, not on its own line, so it is not anchored.
 const MUSE_RESUMED_SESSION_REGEX = /\bresumed session ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
 
-/**
- * The Cursor CLI's exit hint, "To resume this session: agent --resume=<id>"
- * (2026.10.16 to 2026.12.23 print the same line). The command word is the
- * name the CLI was started as (`CURSOR_INVOKED_AS`): `agent` when DAEX runs
- * the pinned `node index.js`, `cursor-agent` or `agent` from the launchers.
- * The status bar is drawn onto the same line after it, so it is not anchored.
- */
-const CURSOR_EXIT_RESUME_HINT_REGEX = /\bTo resume this session:\s+(?:\S*[\\/])?(?:cursor-)?agent(?:-local)?(?:\.(?:exe|cmd|ps1))?\s+--resume(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
 
 /**
  * Devin's exit hint (3000.15.14; `devin` off Windows): "devin.exe -r <id>",
@@ -203,7 +195,6 @@ function toolFromCommand(raw: string): TerminalToolType | null {
   const normalized = stripLeadingEnvAssignments(raw).trim().toLowerCase();
   if (/^claude(?:\s|$)/.test(normalized)) return "claude";
   if (/^codex(?:\s|$)/.test(normalized)) return "codex";
-  if (/^cursor-agent(?:\s|$)/.test(normalized)) return "cursor-cli";
   if (/^droid(?:\s|$)/.test(normalized)) return "droid";
   if (/^opencode(?:\s|$)/.test(normalized)) return "opencode";
   if (/^qwen(?:\s|$)/.test(normalized)) return "qwen";
@@ -222,9 +213,6 @@ function toolFromCommand(raw: string): TerminalToolType | null {
 export function providerFromTool(toolType: TerminalToolType | null | undefined): TerminalResumeProvider | null {
   if (toolType === "claude" || toolType === "claude-orchestrated" || toolType === "claude-chat") return "claude";
   if (toolType === "codex" || toolType === "codex-orchestrated" || toolType === "codex-chat") return "codex";
-  // Frozen `cursor-cli` lineage stays Cursor when a row has no provider.
-  // A new Grok Build launch records `provider: "grok"` on the row itself.
-  if (toolType === "cursor-cli") return "cursor";
   if (toolType === "droid") return "droid";
   if (toolType === "opencode" || toolType === "opencode-orchestrated" || toolType === "opencode-chat") return "opencode";
   if (toolType === "pi" || toolType === "pi-chat") return "pi";
@@ -269,26 +257,6 @@ function extractTrackedCliPermissionMode(command: string, provider: TerminalResu
     if (normalized.includes("approval_policy=untrusted") || normalized.includes("sandbox_mode=read-only")) return "plan";
     if (normalized.includes("approval_policy=") || normalized.includes("sandbox_mode=") || normalized.includes("--ask-for-approval") || normalized.includes("--sandbox")) return "plan";
     return "config-toml";
-  }
-
-  if (provider === "cursor") {
-    // Local Cursor terminals now launch the Grok Build CLI. Historical
-    // `cursor-agent` lines still parse with Cursor's own flags.
-    if (/^grok(?:\s|$)/i.test(normalized) || /(?:^|\s)--permission-mode(?:\s|=)/i.test(normalized)) {
-      const permission = extractCliFlagValue(normalized, "--permission-mode")?.toLowerCase();
-      if (permission === "bypasspermissions") return "full-auto";
-      if (permission === "auto") return "auto";
-      if (permission === "acceptedits") return "edit";
-      if (permission === "plan") return "plan";
-      if (permission === "default") return "default";
-      return "default";
-    }
-    if (normalized.includes("--force") || normalized.includes("--yolo")) return "full-auto";
-    if (normalized.includes("--mode plan") || normalized.includes("--plan")) return "plan";
-    if (normalized.includes("--auto-review")) return "auto";
-    // Edit launches as `--mode ask` (`permissionModeToCursorFlags`).
-    if (normalized.includes("--mode ask")) return "edit";
-    return "default";
   }
 
   if (provider === "droid") {
@@ -409,13 +377,7 @@ export function parseTrackedCliLaunchConfig(
   startupCommand: string,
   toolType: TerminalToolType | null | undefined,
 ): TerminalResumeLaunchConfig | null {
-  // An old Cursor CLI row still starts `cursor-agent`; a new one starts `grok`.
-  const startup = startupCommand.trim();
-  const provider = /^cursor-agent(?:\s|$)/i.test(startup)
-    ? "cursor"
-    : toolType === "cursor-cli" && /^grok(?:\s|$)/i.test(startup)
-      ? "grok"
-      : providerFromTool(toolType);
+  const provider = providerFromTool(toolType);
   if (!provider) return null;
   const normalized = startupCommand.trim();
   if (!normalized.length) return null;
@@ -435,7 +397,7 @@ export function parseTrackedCliLaunchConfig(
     ?? extractCliFlagValue(normalized, "--model")
     // `-m` is the short `--model` for these CLIs (Codex and OpenCode too), so
     // a launch that used it records its model as well.
-    ?? (provider === "qwen" || provider === "kimi" || provider === "grok" || provider === "cursor" || provider === "codex" || provider === "opencode"
+    ?? (provider === "qwen" || provider === "kimi" || provider === "grok" || provider === "codex" || provider === "opencode"
       ? extractCliFlagValue(normalized, "-m")
       : null);
   const reasoningEffort = droidStringSetting(droidSettings, "reasoningEffort")
@@ -615,13 +577,6 @@ function parseProviderResumeTarget(provider: TerminalResumeProvider, command: st
     return sanitizeResumeTargetId(raw) ?? undefined;
   }
 
-  if (provider === "cursor") {
-    const match = command.match(/^cursor-agent\b.*?(?:--resume(?:=|\s+)([^\s]+)|--continue\b|\bresume\b)(?:\s|$)/i);
-    if (!match) return undefined;
-    if (match[1] == null) return null;
-    return sanitizeResumeTargetId(match[1]) ?? undefined;
-  }
-
   if (provider === "droid") {
     const droidCommand = extractWrappedProviderCommand(command, "droid");
     const match = droidCommand.match(
@@ -743,13 +698,7 @@ export function parseTrackedCliResumeCommand(
   const command = stripLeadingEnvAssignments(normalized);
   const cmdTool = toolFromCommand(command);
   const preferredProvider = providerFromTool(preferredTool);
-  // `cursor-agent` is an old Cursor CLI resume. A new `cursor-cli` row resumes
-  // `grok`, so the command itself names the provider.
-  const cmdProvider = /^cursor-agent(?:\s|$)/i.test(command)
-    ? "cursor"
-    : cmdTool ? providerFromTool(cmdTool) : null;
-  // The command names the CLI. A new Cursor CLI row resumes `grok`; an old one
-  // still resumes `cursor-agent` and must not be rewritten as `grok -r`.
+  const cmdProvider = cmdTool ? providerFromTool(cmdTool) : null;
   const provider = cmdProvider ?? preferredProvider;
   if (!provider) return null;
 
@@ -785,9 +734,6 @@ function prefersTool(raw: string, preferredTool: TerminalToolType | null | undef
   if (!canonicalPreferredTool) return true;
   const cmdTool = toolFromCommand(raw);
   if (!cmdTool) return true;
-  // A new Cursor CLI terminal runs Grok, so its exit hint is `grok -r`.
-  // An old one still prints `cursor-agent`.
-  if (canonicalPreferredTool === "cursor-cli" && (cmdTool === "grok" || cmdTool === "cursor-cli")) return true;
   return cmdTool === canonicalPreferredTool;
 }
 
@@ -811,9 +757,6 @@ export function normalizeResumeCommand(
 export function defaultResumeCommandForTool(toolType: TerminalToolType | null | undefined): string | null {
   if (toolType === "claude" || toolType === "claude-orchestrated") return "claude --resume";
   if (toolType === "codex" || toolType === "codex-orchestrated") return "codex resume";
-  // Null for Cursor too, for the same reason as Pi below: `--continue` reopens
-  // the most recent chat, which need not be this terminal's.
-  if (toolType === "cursor-cli") return null;
   if (toolType === "droid") return "droid --resume";
   if (toolType === "opencode" || toolType === "opencode-orchestrated") return "opencode --continue";
   if (toolType === "qwen") return "qwen --continue";
@@ -862,8 +805,6 @@ export function extractResumeCommandFromOutput(
         if (museExit) return [museExit];
         const museResumed = trimmed.match(MUSE_RESUMED_SESSION_REGEX)?.[1];
         if (museResumed) return [`muse resume ${museResumed}`];
-        const cursorExit = trimmed.match(CURSOR_EXIT_RESUME_HINT_REGEX)?.[1];
-        if (cursorExit) return [`cursor-agent --resume=${cursorExit.toLowerCase()}`];
         const hinted = trimmed.match(RESUME_HINT_PREFIX_REGEX)?.[1]?.trim();
         if (hinted && toolFromCommand(hinted)) return [hinted];
         const command = (

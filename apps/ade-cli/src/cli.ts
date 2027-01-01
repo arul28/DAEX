@@ -190,7 +190,6 @@ import { createMachineDesktopHostForMachine } from "./services/machineDesktop/ma
 import { enrollSignedInAccountScreens } from "./services/machineDesktop/machineDesktopPhysicalConsent";
 import { setProcessMachineDesktopHost } from "./services/machineDesktop/machineDesktopProcessHost";
 import path from "node:path";
-import { CURSOR_HOOK_RUNNER_COMMAND, runCursorHookScript } from "../../desktop/src/main/services/chat/cursorSdkHooks";
 import {
   extendSdkWorkerConnectAttemptTimeout,
   SDK_WORKER_COMMANDS,
@@ -205,12 +204,6 @@ import {
   resolveLayerRuntime,
 } from "../../desktop/src/main/services/shared/layers";
 import { YAML } from "../../desktop/src/main/services/shared/lazyPackages";
-import {
-  CURSOR_CLOUD_HELP,
-  CursorCloudUsageError,
-  runCursorCloud,
-} from "./cursorCloud";
-import { GROK_BUILD_CLOUD_VISIBLE } from "../../desktop/src/shared/grokBuildCloud";
 import {
   CliDeeplinkUsageError,
   openUrlViaOs,
@@ -367,7 +360,6 @@ import { prBriefHints } from "../../desktop/src/shared/prBrief";
 import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import { PR_THREAD_CLOSEOUT_RULE } from "../../desktop/src/shared/prWatch";
 import { prBodyHasUploadedProof, prBodyProofIds } from "../../desktop/src/shared/prBodyProof";
-import { effectiveCursorModeId } from "../../desktop/src/shared/cursorModes";
 import { INHERITED_PROVIDER_HOME_ENV_KEYS, stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../../desktop/src/shared/parentAgentEnv";
 import {
   accountMachineDisplayName,
@@ -403,7 +395,6 @@ import { withTimeout } from "../../desktop/src/main/services/ai/utils";
 import { resolveClaudeCodeExecutable } from "../../desktop/src/main/services/ai/claudeCodeExecutable";
 import { resolveCodexExecutable } from "../../desktop/src/main/services/ai/codexExecutable";
 import { resolveDroidExecutable } from "../../desktop/src/main/services/ai/droidExecutable";
-import { resolvePinnedCursorAgentCli } from "../../desktop/src/main/services/ai/pinnedProviderTools";
 import { resolveOpenCodeBinaryPath } from "../../desktop/src/main/services/opencode/openCodeBinaryManager";
 import type { SyncHostStartupLoopDeps } from "./services/sync/syncHostStartupLoop";
 import type { ProjectSecretStorage } from "../../desktop/src/shared/types/projectSecrets";
@@ -1762,7 +1753,6 @@ export type CliPlan =
   | { kind: "init"; targetPath: string | null }
   | { kind: "share-screen"; action: ShareScreenAction; control: boolean; durationMs: number | null }
   | { kind: "machines-capabilities"; includeProjects: boolean }
-  | { kind: "cursor-cloud"; rest: string[] }
   | { kind: "deeplink"; rest: string[] }
   | { kind: "skill"; rest: string[] }
   | {
@@ -2164,9 +2154,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex update                                   Update ${BRAND.NAME} on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every ${BRAND.NAME} service action
-${GROK_BUILD_CLOUD_VISIBLE ? `    $ daex cursor cloud agents | runs | artifacts | repos | models | me
-                                                    Drive Cursor Cloud agents via @cursor/sdk
-` : ""}
+${("")}
 
   Global options:
     --project-root <path>   ${BRAND.NAME} project root. Inside a lane worktree, this resolves to the parent project.
@@ -2221,12 +2209,6 @@ export function topLevelHelpText(): string {
   if (!automationsCliEnabled()) {
     text = text.replace(
       /    \$ (?:ade|daex) automations list \| create \| run \| runs +Manage automation rules\n/,
-      "",
-    );
-  }
-  if (!GROK_BUILD_CLOUD_VISIBLE) {
-    text = text.replace(
-      /    \$ (?:ade|daex) cursor cloud agents \| runs \| artifacts \| repos \| models \| me\n                                                    Drive Cursor Cloud agents via @cursor\/sdk\n/,
       "",
     );
   }
@@ -2304,9 +2286,8 @@ function withoutHiddenCloudHelp(text: string | undefined): string | undefined {
 }
 
 function helpPagesWithoutCloud(): Record<string, string> {
-  const { cloud: _cloud, cursor: _cursor, ...pages } = HELP_BY_COMMAND;
-  const withoutCursor = GROK_BUILD_CLOUD_VISIBLE ? { ...pages, cursor: HELP_BY_COMMAND.cursor } : pages;
-  return Object.fromEntries(Object.entries(withoutCursor).map(([key, text]) => [key, withoutHiddenCloudHelp(text)]));
+  const { cloud: _cloud, ...pages } = HELP_BY_COMMAND;
+  return Object.fromEntries(Object.entries(pages).map(([key, text]) => [key, withoutHiddenCloudHelp(text)]));
 }
 
 function commandHelpText(key: string): string | undefined {
@@ -2319,9 +2300,6 @@ function commandHelpText(key: string): string | undefined {
   }
   if (key === "cloud" || key.startsWith("cloud ")) {
     return cliCloudEnabled ? HELP_BY_COMMAND[key] : undefined;
-  }
-  if ((key === "cursor" || key.startsWith("cursor ")) && !GROK_BUILD_CLOUD_VISIBLE) {
-    return undefined;
   }
   if (
     key === "screen" || key === "windows-desktop" || key === "windows-desk"
@@ -2514,12 +2492,12 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     --agent                Launch nothing; print contextPath, playbookPath,
                            playbookSource, suggestedPrompt and the detected
                            agent CLIs. Use this from inside an agent session.
-    --provider <name>      claude | codex | cursor-agent | opencode | droid | muse.
+    --provider <name>      claude | codex | opencode | droid | muse.
     --text                 Human-readable output.
     --json                 Structured JSON output (default).
 
   Notes:
-    Detection order is claude, codex, cursor-agent, opencode, droid, muse. With no
+    Detection order is claude, codex, opencode, droid, muse. With no
     agent CLI installed, triage prints the --agent output and exits 0 — the
     files are the deliverable, the launch is a convenience.
     When an agent is launched the terminal belongs to it: the file paths are
@@ -3026,7 +3004,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
 
   Inspect and populate the pinned agent-CLI cache. ${BRAND.NAME} pins exact,
   checksum-verified versions of every agent it runs (Claude Code, Codex,
-  OpenCode, Copilot, Droid, Grok, Qwen Code, Kimi, Devin, Pi, Muse, ...) and
+  OpenCode, Copilot, Droid, Grok Build, Qwen Code, Kimi, Devin, Pi, Muse, ...) and
   downloads them into a machine-level cache shared by the desktop app, the
   brain, and every channel. ${BRAND.NAME} never runs an agent CLI you installed yourself.
 
@@ -3146,8 +3124,8 @@ ${NEW_CLOUD_WHERE_HELP}  Billing follows the route. A subscription (Claude, Chat
                            reports back (the default). --no-report: it stays
                            linked to that agent's chat but does not report back,
                            until that agent sends it more work.
-    --provider <name>      Chat: claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
-                           CLI: claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity; CLI mode also accepts shell.
+    --provider <name>      Chat: claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
+                           CLI: claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity; CLI mode also accepts shell.
     --model <id>           Required (not for a plain shell). The model id:
                            daex chat models --provider <p> --text, or
                            daex harness routes --text for any model in any harness.
@@ -3974,7 +3952,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                             its first line break: send multi-line text this way.
 
   Create flags:
-    --provider <name>       claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
+    --provider <name>       claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
     --model <id>            Required. The model id (daex chat models --provider <p> --text).
     --reasoning-effort <v>  Reasoning tier when the selected model supports it.
                             Common tiers: minimal, low, medium, high, xhigh, ultra, ultracode.
@@ -4044,13 +4022,13 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat create --lane <lane> --provider codex --model openai/gpt-5.6-sol --reasoning-effort xhigh --no-fast --permissions full-auto
     $ daex chat create --lane <lane> --provider claude --model anthropic/claude-opus-5 --effort high --permissions plan
     $ daex chat create --lane <lane> --provider claude --model anthropic/claude-opus-5 --effort max --prompt "fix"
-    $ daex chat create --lane <lane> --provider cursor --model cursor/<model> --standard --print-config --json
+    $ daex chat create --lane <lane> --provider grok --model xai/grok-4-6 --effort high --print-config --json
     $ daex chat create --from-linear-issue ENG-431 --provider codex --model openai/gpt-5.6-sol --prompt "Work this issue"
 
   Flags:
     --personal              Use machine-owned chats instead of a project/lane chat.
     --lane <lane>           Lane/worktree for the chat.
-    --provider <name>       claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
+    --provider <name>       claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
     --model <id>            Required. The model id (daex chat models --provider <p> --text;
                             daex harness routes --text for any model in any harness).
     --reasoning-effort <v>  Reasoning tier when supported by the model.
@@ -4106,7 +4084,6 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     codex default     -> codexSandbox=workspace-write, codexApprovalPolicy=on-request.
     codex auto        -> codexSandbox=workspace-write, codexApprovalPolicy=auto-review.
     claude full-auto  -> bypassPermissions.
-    cursor full-auto  -> full-auto native mode.
     droid full-auto   -> auto-high autonomy.
     opencode full-auto -> allow permissions.
 
@@ -4122,11 +4099,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                        that types it at the next free prompt (its id cancels it:
                        daex chat wait --cancel <id>); --interrupt presses the
                        CLI's cancel key first. Text only: no images. Qwen, Kimi,
-                       Grok, Copilot, Antigravity and Devin: typed at once (${BRAND.NAME}
+                       Grok Build, Copilot, Antigravity and Devin: typed at once (${BRAND.NAME}
                        cannot tell when their prompt is free).
       steer            Typed now, even mid-turn; the CLI decides what to do with it.
       interrupt        Presses the provider's cancel key (Esc; Esc twice for
-                       OpenCode; Ctrl-C for Cursor). The process keeps running.
+                       OpenCode). The process keeps running.
       restart          Relaunches the CLI in its row, resuming its conversation.
       update           --title, --pin/--unpin; --model, --effort, --fast and
                        --permission-mode relaunch it with resume (refused mid-turn,
@@ -4134,8 +4111,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
       switch-account   Claude and Codex: relaunch under the other account, resumed.
       generate-names   The title, from its first prompt and output.
       pending/respond  While the CLI waits at its own permission prompt: --approve,
-                       --approve-session or --deny press Claude Code's, Codex's or
-                       Cursor's own key; other CLIs are answered in the terminal.
+                       --approve-session or --deny press Claude Code's or Codex's
+                       own key. Answer other CLIs in the terminal.
 `,
   "prs labels": `${ADE_BANNER}
   PR labels
@@ -4184,17 +4161,12 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat recover <session> --turn <turn-id> --action nudge
     $ daex chat recover <session> --turn <turn-id> --action retry
     $ daex chat recover <session> --turn <turn-id> --action resume
-    $ daex chat recover <session> --turn <turn-id> --action resume-turn
 
   Actions:
     wait    Keep the current turn alive and restart its stalled-turn watchdog.
     nudge   Ask the current provider turn for a short status update.
     retry   Interrupt, then retry on the same provider runtime.
     resume  Restart the provider runtime, resume the chat, then retry.
-    resume-turn
-            Continue a stopped, failed or crashed Cursor turn (local chats)
-            from its last saved step; --turn is that turn. When Cursor can't,
-            the agent is asked to pick up your last request instead.
 `,
   "chat fallback": `${ADE_BANNER}
   Chat fallback chain
@@ -4245,10 +4217,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Smart balance (Claude only), when on, moves accounts first and keeps the model.
   Setting a chain on a chat already paused at a limit moves it now. The chain
   moves with the chat to another machine. "Don't continue" does not stop it.
-  Can fall FROM: Claude, Codex, Cursor, OpenCode, Copilot, Droid, Antigravity.
-  Pi, Muse, Qwen, Kimi, Grok and Devin report no usage limit: a chain can fall
+  Can fall FROM: Claude, Codex, OpenCode, Copilot, Droid, Antigravity.
+  Pi, Muse, Qwen, Kimi, Grok Build and Devin report no usage limit: a chain can fall
   TO them, not past them. On the CTO's chat, steps must be Claude, Codex,
-  Cursor, OpenCode or Copilot models (the CTO runs only there). A chat that
+  OpenCode, Antigravity or Copilot models (the CTO runs only there). A chat that
   reports back to another chat carries its own chain. Not for side chats or
   provider CLIs in a terminal.
 `,
@@ -5987,9 +5959,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex new chat --mode cli --lane <lane> --custom-provider "Opus at work" --model claude-opus-5-5
     $ daex chat create --lane <lane> --provider claude --model claude-opus-5-5 --credential openrouter
   --custom-provider, --credential and --via each say where the model runs; pass
-  at most one. A Custom provider runs one model, so --model must be its own. In CLI
-  mode a Custom provider on Cursor launches the native CLI instead: Cursor
-  takes no key or endpoint from the launch.
+  at most one. A Custom provider runs one model, so --model must be its own.
 
   Use any model you pay for in any harness, with nothing saved:
     $ daex chat create --lane <lane> --provider claude --via opencode-go --model deepseek-v4.1-flash
@@ -5999,7 +5969,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Any model you pay for, inside any harness
 
   A harness is the agent program ${BRAND.NAME} runs (the --provider list: claude, codex,
-  opencode, droid, pi, cursor, ...). Every launch names its model with --model.
+  opencode, droid, pi, grok, ...). Every launch names its model with --model.
 
   See the accounts, OpenCode sign-ins and keys available to each harness.
   A Claude account works only in Claude Code, on the computer signed in.
@@ -6407,7 +6377,7 @@ ${ASC_HELP}`,
   When to ask: if the person named the server ("add the GitHub MCP"), raise
   the card at once. If it was your own idea, ask in words first and raise the
   card only after they say yes. Chats pick up changes on the next idle turn.
-  Start a new chat in Cursor Cloud. Relaunch open provider terminals.
+  Relaunch open provider terminals.
 `,
   linear: `${ADE_BANNER}
   Linear workflows
@@ -6603,8 +6573,6 @@ ${ASC_HELP}`,
   Run filter:
     --status <queued|running|succeeded|failed|cancelled|paused|all>
 `,
-  cursor: `${ADE_BANNER}
-${CURSOR_CLOUD_HELP.cloud}`,
   update: `${ADE_BANNER}
   Update
 
@@ -7244,48 +7212,6 @@ function peekFirstPositional(args: string[]): string | null {
   return args.find((arg) => arg !== "--" && !arg.startsWith("-")) ?? null;
 }
 
-function buildCursorHelp(args: string[]): string {
-  if (!GROK_BUILD_CLOUD_VISIBLE) throw new CliUsageError(unknownCommandMessage("cursor"));
-  // Accepts forms like:
-  //   ade cursor --help                  -> top-level cloud help
-  //   ade cursor cloud --help            -> top-level cloud help
-  //   ade cursor cloud agents --help     -> agents group help
-  //   ade help cursor cloud agents       -> agents group help
-  const positionals: string[] = [];
-  for (const token of args) {
-    if (token === "--" || token.startsWith("-")) continue;
-    positionals.push(token.toLowerCase());
-  }
-  // Drop a leading "cursor" / "cloud" if present so we land on the group token.
-  while (
-    positionals.length &&
-    (positionals[0] === "cursor" || positionals[0] === "cloud")
-  ) {
-    positionals.shift();
-  }
-  const group = positionals[0];
-  const aliasMap: Record<string, string> = {
-    agents: "agents",
-    agent: "agents",
-    runs: "runs",
-    run: "runs",
-    artifacts: "artifacts",
-    artifact: "artifacts",
-    repos: "repos",
-    repo: "repos",
-    repositories: "repos",
-    models: "models",
-    model: "models",
-    me: "me",
-    whoami: "me",
-    user: "me",
-  };
-  if (group && aliasMap[group] && CURSOR_CLOUD_HELP[aliasMap[group]]) {
-    return `${ADE_BANNER}${CURSOR_CLOUD_HELP[aliasMap[group]]}`;
-  }
-  return `${ADE_BANNER}${CURSOR_CLOUD_HELP.cloud}`;
-}
-
 function buildExpoHelp(args: string[]): string {
   const { apple } = expoCommandAsApple(args);
   return buildIosSimulatorHelp([apple === "scaffold" ? "expo-init" : apple ?? "expo"]);
@@ -7446,8 +7372,7 @@ type ChatRecoveryCliAction =
   | "wait"
   | "nudge"
   | "retry_same_runtime"
-  | "restart_resume"
-  | "resume_turn";
+  | "restart_resume";
 
 type UnprocessedMessageCliAction = "run_next" | "dismiss";
 
@@ -7494,10 +7419,8 @@ function normalizeChatRecoveryCliAction(value: string | null): ChatRecoveryCliAc
   ) {
     return "restart_resume";
   }
-  // A stopped, failed or crashed Cursor turn, continued where it stopped.
-  if (normalized === "resume_turn" || normalized === "continue") return "resume_turn";
   throw new CliUsageError(
-    "chat recover --action must be wait, nudge, retry, resume, or resume-turn.",
+    "chat recover --action must be wait, nudge, retry, or resume.",
   );
 }
 
@@ -11465,10 +11388,6 @@ function permissionModePreview(permissionMode: string, droidPermissionMode?: str
             ? "auto"
             : "default",
     codex: codexPermissionPreview(mode),
-    // Preview the mode the created session actually persists. `edit` used to
-    // preview as `ask`, which no create path has ever produced: Cursor runs
-    // both `edit` and `default` as `agent`.
-    cursorMode: effectiveCursorModeId(null, mode),
     droidPermissionMode: droidPermissionMode
       ?? droidPermissionModeFromLegacyPermissionMode(mode)
       ?? "auto-medium",
@@ -30382,10 +30301,6 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     if (primaryHelpKey === "apple") {
       return buildHelpPlan(buildIosSimulatorHelp(args), helpCatalogTopic(helpKey), options);
     }
-    if (primaryHelpKey === "cursor") {
-      if (!GROK_BUILD_CLOUD_VISIBLE) throw new CliUsageError(unknownCommandMessage("cursor"));
-      return buildHelpPlan(buildCursorHelp(args), helpCatalogTopic(helpKey), options);
-    }
     if (primaryHelpKey === "app-control") {
       return buildHelpPlan(buildAppControlHelp(args), helpCatalogTopic(helpKey), options);
     }
@@ -30409,14 +30324,6 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     if (key === "apple") {
       return buildHelpPlan(
         buildIosSimulatorHelp(nestedHelpArgs),
-        helpKey ? helpCatalogTopic(helpKey) : null,
-        options,
-      );
-    }
-    if (key === "cursor") {
-      if (!GROK_BUILD_CLOUD_VISIBLE) throw new CliUsageError(unknownCommandMessage("cursor"));
-      return buildHelpPlan(
-        buildCursorHelp(nestedHelpArgs),
         helpKey ? helpCatalogTopic(helpKey) : null,
         options,
       );
@@ -30929,7 +30836,6 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "updates"
   )
     return buildUpdatePlan(args);
-  if (primary === "cursor") return buildCursorPlan(args);
   if (primary === "issue") return buildIssuePlan(args);
   if (primary === "jira") return buildJiraPlan(args);
   if (primary === "github" || primary === "gh") return buildGithubPlan(args);
@@ -30946,7 +30852,7 @@ function unknownCommandMessage(primary: string): string {
   const lower = primary.toLowerCase();
   // Only commands this build runs: a hidden one (`cloud` while it is off) is never offered.
   const known = [...Object.keys(HELP_BY_COMMAND), ...Object.keys(CLI_COMMAND_ALIASES), "expo", "help", "version"]
-    .filter((key) => key !== lower && (cliCloudEnabled || (key !== "cloud" && !key.startsWith("cloud "))) && (GROK_BUILD_CLOUD_VISIBLE || (key !== "cursor" && !key.startsWith("cursor "))));
+    .filter((key) => key !== lower && (cliCloudEnabled || (key !== "cloud" && !key.startsWith("cloud "))));
   const near = primary.startsWith("-") ? null : nearestFlag(lower, known);
   return `Unknown command '${primary}'.${near ? ` Did you mean ${near}?` : ""} Run 'daex help'.`;
 }
@@ -30999,44 +30905,6 @@ function buildGithubPlan(args: string[]): CliPlan {
   throw new CliUsageError(
     "github supports issue, app-auth (status | login | clear), and actions.",
   );
-}
-
-
-/** The static runtime loads `@cursor/sdk` through this unknown Cloud subcommand. */
-function isCursorCloudSdkImportProbe(args: string[]): boolean {
-  const tokens = args
-    .filter((arg) => arg !== "--" && !arg.startsWith("-"))
-    .map((arg) => arg.toLowerCase());
-  return tokens.length === 3
-    && tokens[0] === "cloud"
-    && (tokens[1] === "agents" || tokens[1] === "agent")
-    && tokens[2] === "import-probe";
-}
-
-function buildCursorPlan(args: string[]): CliPlan {
-  // ade cursor <surface> <group> <sub> ... — only "cloud" is wired today.
-  // Hidden Cloud still loads the SDK for the runtime import probe; every
-  // user-facing Cloud command stays off.
-  if (!GROK_BUILD_CLOUD_VISIBLE && !isCursorCloudSdkImportProbe(args)) {
-    throw new CliUsageError(unknownCommandMessage("cursor"));
-  }
-  const surface = firstPositional(args);
-  if (!surface || surface === "help" || hasHelpFlag([surface])) {
-    return { kind: "help", text: HELP_BY_COMMAND.cursor ?? topLevelHelpText() };
-  }
-  if (surface !== "cloud") {
-    throw new CliUsageError(
-      `Unknown 'daex cursor' surface '${surface}'. The only supported surface is 'cloud'.`,
-    );
-  }
-  if (hasHelpFlag(args)) {
-    const group = peekFirstPositional(args)?.toLowerCase();
-    if (group && CURSOR_CLOUD_HELP[group]) {
-      return { kind: "help", text: `${ADE_BANNER}${CURSOR_CLOUD_HELP[group]}` };
-    }
-    return { kind: "help", text: HELP_BY_COMMAND.cursor ?? topLevelHelpText() };
-  }
-  return { kind: "cursor-cloud", rest: args };
 }
 
 function commandExists(command: string): boolean {
@@ -31300,7 +31168,6 @@ function checkProviderReadiness(value: unknown): ReadinessCheck {
     claude: resolveClaudeCodeExecutable().source !== "fallback-command",
     codex: resolveCodexExecutable().source !== "fallback-command",
     opencode: resolveOpenCodeBinaryPath() != null,
-    cursor: resolvePinnedCursorAgentCli() != null,
     droid: resolveDroidExecutable().source !== "fallback-command",
   };
   const apiKeyProviders = [...new Set([
@@ -42146,19 +42013,16 @@ async function runServe(
       // Scope disposal ends chat sessions, but shared SDK workers and pooled
       // ACP servers outlive sessions on idle timers unless ended here.
       const [
-        { disposeAllCursorSdkConnections },
         { disposeAllCopilotSdkConnections },
         { disposeAllDroidSdkConnections },
         { disposeAllPiSdkConnections, waitForPiSdkCredentialWrites },
         { acpSessionPool },
       ] = await Promise.all([
-        import("../../desktop/src/main/services/chat/cursorSdkPool"),
         import("../../desktop/src/main/services/chat/copilotSdkPool"),
         import("../../desktop/src/main/services/chat/droidSdkPool"),
         import("../../desktop/src/main/services/chat/piSdkPool"),
         import("../../desktop/src/main/services/chat/acpHost/acpSessionPool"),
       ]);
-      await disposeAllCursorSdkConnections();
       disposeAllCopilotSdkConnections();
       disposeAllDroidSdkConnections();
       disposeAllPiSdkConnections();
@@ -43212,14 +43076,14 @@ async function runServe(
       startBackgroundAgentToolsFetch(headlessProjectLogger);
     });
   }
-
   // A brain that died without unwinding (the loop watchdog SIGKILLs it) left
-  // SDK workers, OpenCode servers, ACP children, or deleted-lane servers behind.
-  // Reap dead-owner orphans on startup and periodically in the background.
-  void import("../../desktop/src/main/services/chat/cursorSdkWorkerOrphans")
-    .then(({ recoverCursorSdkWorkerOrphans }) => recoverCursorSdkWorkerOrphans({ logger: headlessProjectLogger }))
+  // SDK workers (Copilot, Droid, Pi), OpenCode servers, ACP children, or
+  // deleted-lane servers behind. Reap dead-owner orphans on startup and
+  // periodically in the background.
+  void import("../../desktop/src/main/services/chat/sdkWorkerOrphans")
+    .then(({ recoverSdkWorkerOrphans }) => recoverSdkWorkerOrphans({ logger: headlessProjectLogger }))
     .catch((error) => {
-      headlessProjectLogger.warn("brain.startup.cursor_sdk_orphan_sweep_failed", {
+      headlessProjectLogger.warn("brain.startup.sdk_worker_orphan_sweep_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
     });
@@ -44541,7 +44405,7 @@ export function formatUsageLimits(value: unknown): string {
           : `this chat runs on ${usageProviderTextLabel(chat.provider)} account ${chatAccountName}`]
       : []),
     "",
-    renderTable(headers, rows, "No provider limits on this machine. Providers that report limits: Claude, Codex, Cursor, Copilot, Grok, OpenCode, Kimi, Muse.", {
+    renderTable(headers, rows, "No provider limits on this machine. Providers that report limits: Claude, Codex, Copilot, Grok Build, OpenCode, Kimi, Muse.", {
       fullColumns: ["account"],
     }),
   ];
@@ -47183,7 +47047,6 @@ const CHAT_MODEL_FAMILY_PROVIDERS: Record<string, string> = {
   openai: "codex",
   // DAEX has no `gemini` provider: Google's models run in Antigravity.
   google: "antigravity",
-  cursor: "cursor",
   factory: "droid",
   opencode: "opencode",
   qwen: "qwen",
@@ -52906,8 +52769,7 @@ async function runChatRecoverCommand(
         action: plan.action,
       });
     } catch (error) {
-      // `resume_turn` has no legacy twin: an older host cannot resume a turn.
-      if (!isUnsupportedRecoveryActionError(error) || plan.action === "resume_turn") throw error;
+      if (!isUnsupportedRecoveryActionError(error)) throw error;
       const legacyResult = await runRecoveryAction("recoverCodexTurn", {
         sessionId: plan.sessionId,
         turnId: plan.turnId,
@@ -53716,8 +53578,7 @@ async function runParsedCli(
         version: VERSION,
         pages: (() => {
           const pages = cliCloudEnabled ? HELP_BY_COMMAND : helpPagesWithoutCloud();
-          if (GROK_BUILD_CLOUD_VISIBLE) return pages;
-          const { cursor: _cursor, ...rest } = pages;
+          const { ...rest } = pages;
           return rest;
         })(),
         aliases: CLI_COMMAND_ALIASES,
@@ -53846,22 +53707,6 @@ async function runParsedCli(
   console.info = writeDiagnostic;
   console.warn = writeDiagnostic;
   try {
-    if (plan.kind === "cursor-cloud") {
-      // Cursor Cloud talks to @cursor/sdk directly. No ADE runtime endpoint / no headless
-      // RPC. The function handles its own --json/--text/--compact parsing on
-      // the remaining tokens.
-      try {
-        const result = await runCursorCloud(
-          plan.rest,
-          parsed.options.text ? "text" : "json",
-        );
-        return result;
-      } catch (error) {
-        if (error instanceof CursorCloudUsageError)
-          throw new CliUsageError(error.message);
-        throw error;
-      }
-    }
     if (plan.kind === "rpc-stdio") {
       await runNativeRpcStdio(parsed.options);
       return { output: "", exitCode: 0 };
@@ -54424,13 +54269,6 @@ async function main(): Promise<void> {
   console.info = writeDiagnostic;
   console.warn = writeDiagnostic;
   try {
-    // Cursor's hook wrapper runs ADE's hook scripts through this on the
-    // standalone runtime (cursorSdkHooks.ts), before any argument parsing: the
-    // hook's own `--socket <path>` is not an `ade` flag.
-    if (process.argv[2] === CURSOR_HOOK_RUNNER_COMMAND) {
-      await runCursorHookScript(process.argv[3]);
-      return;
-    }
     // Git's credential helper for clones made on an ADE Cloud computer
     // (services/github/gitCredentialHelper.ts): answered here, with no brain
     // and no argument parsing, because git calls it on every push. A missing

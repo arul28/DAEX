@@ -19,6 +19,14 @@
  * they come before `agent`. `--no-leader` is agent scoped, so it sits between
  * `agent` and `stdio`.
  *
+ * ## Unified CLI 2.0.31
+ *
+ * The native transport still advertises image prompts, HTTP and SSE MCP,
+ * resume and close. A session can advertise just model, without any effort
+ * option. Agent, Plan and Ask are session modes, distinct from the permission
+ * flag. DAEX retains its own plan workflow and permission checks. The older
+ * observations below document why those checks exist.
+ *
  * ## Verified rules
  *
  * 1. Grok merges permission RULES from several sources and evaluates MODE
@@ -107,6 +115,7 @@ import {
   transportGatedMcpInjection,
   withOptionalEnv,
 } from "./shared";
+import { cloudPreviewModel } from "../../../../../shared/modelRegistry";
 import { GROK_CONFIG_OVERLAY_ENV, grokConfigOverlay, grokReasoningEffortFlags, resolveGrokReasoningEffort } from "../../../../../shared/cliLaunch";
 import { providerMakesImages } from "../../../ai/providerMachineSettings";
 import { readGrokAccount } from "./acpAccounts";
@@ -122,7 +131,7 @@ import {
   readGrokSessionNotification,
   readGrokTaskBackgroundedNotification,
 } from "./grokTelemetry";
-import { grokSupervisionEnv } from "../../../../../shared/grokSupervision";
+import { GROK_SIGN_IN_ENV, grokSupervisionEnv, withoutGrokCloudKeys } from "../../../../../shared/grokSupervision";
 import { GROK_NO_AUTO_UPDATE_ARG, pinnedToolSelfUpdateEnv } from "../../../../../shared/pinnedToolSpawnEnv";
 
 export { GROK_CLAUDE_MARKER_OVERRIDE_ENV, grokSupervisionEnv } from "../../../../../shared/grokSupervision";
@@ -439,16 +448,6 @@ export const grokRewind: AcpRewind = {
 /** Config option ids Grok 1.0.40 advertises at `session/new` and `session/resume`. */
 export const GROK_CONFIG_OPTION_IDS = ["model", "reasoning_effort"] as const;
 
-/** A leftover Cloud API key must not sign in local Grok Build. */
-function withoutCloudApiKeys(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env = { ...base };
-  for (const name of Object.keys(env)) {
-    const upper = name.toUpperCase();
-    if (upper === "CURSOR_API_KEY" || upper === "GROK_BUILD_API_KEY") delete env[name];
-  }
-  return env;
-}
-
 function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
   const args = [
     GROK_NO_AUTO_UPDATE_ARG,
@@ -468,8 +467,10 @@ function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
   // the session (`--reasoning-effort low` opened at `medium`), so there the
   // effort rides `session/set_config_option`, and a change to this flag alone
   // does not restart a session that advertises the option (`spawnFlag`).
-  if (context.modelId?.length) args.push("-m", context.modelId);
-  args.push(...grokReasoningEffortFlags(context.reasoningEffort));
+  // Start previews on the agent's own default so a rejected flag cannot
+  // prevent session/new from returning the account's actual choices.
+  if (context.modelId?.length && !cloudPreviewModel("grok", context.modelId)) args.push("-m", context.modelId);
+  args.push(...grokReasoningEffortFlags(context.reasoningEffort, context.modelId));
   args.push("stdio");
   return {
     command: context.binaryPath,
@@ -479,7 +480,7 @@ function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
     // explicit override and the default ~/.grok path consistent with the
     // diagnostics/auth-probe surfaces. The supervision marker must travel
     // alongside --permission-mode or neither half works.
-    env: withOptionalEnv(withoutCloudApiKeys(context.baseEnv), {
+    env: withOptionalEnv(withoutGrokCloudKeys(context.baseEnv), {
       GROK_HOME: context.configHome,
       ...(context.permissionMode === "auto-edit" ? { [GROK_ACCEPT_EDITS_POOL_ENV]: "1" } : {}),
       ...grokSupervisionEnv(),
@@ -510,6 +511,26 @@ export const grokDialect = defineAcpDialect({
     params: ({ sessionId, text }) => ({ sessionId, text }),
     advertised: () => true,
   },
+  // 2.0.31 pushes the goal itself. A tentative active goal can be followed
+  // by { goal: null, notCreated: true } when no ongoing work was established.
+  goalNotification: {
+    method: "x.ai/agent_host/goal",
+    read: (params) => {
+      const event = grokRecord(params);
+      if (event?.goal === null) return null;
+      const goal = grokRecord(event?.goal);
+      const objective = grokString(goal?.objective);
+      const status = grokString(goal?.status);
+      return objective && status
+        ? {
+            objective,
+            status,
+            updatedAtMs: grokTimeMs(goal?.updatedAt ?? goal?.updated_at),
+            lastReason: grokString(goal?.lastReason, goal?.last_reason, goal?.reason),
+          }
+        : undefined;
+    },
+  },
   // `_x.ai/subagent/cancel { sessionId, subagentId }` answers
   // `{ subagentId, cancelled, outcome: { kind } }` (1.0.92, probed with an
   // unknown id: `cancelled: false, outcome.kind: "not_found"`). The id is the
@@ -520,7 +541,9 @@ export const grokDialect = defineAcpDialect({
     method: "_x.ai/subagent/cancel",
     params: ({ sessionId, subagentId }) => ({ sessionId, subagentId }),
     refusal: (result) => {
-      const record = result && typeof result === "object" ? result as Record<string, unknown> : null;
+      // Unified 2.0.31 wraps the cancellation receipt in a second result.
+      const outer = grokRecord(result);
+      const record = grokRecord(outer?.result) ?? outer;
       if (record?.cancelled === true) return null;
       const outcome = record?.outcome && typeof record.outcome === "object" ? record.outcome as Record<string, unknown> : null;
       const kind = typeof outcome?.kind === "string" ? outcome.kind : null;
@@ -544,7 +567,7 @@ export const grokDialect = defineAcpDialect({
     mechanism: "grok-plugin-dirs",
     meta: (dirs) => ({ pluginDirs: [...dirs] }),
   },
-  poolEnvKeys: ["GROK_HOME", "XAI_API_KEY", GROK_ACCEPT_EDITS_POOL_ENV],
+  poolEnvKeys: ["GROK_HOME", ...GROK_SIGN_IN_ENV, GROK_CONFIG_OVERLAY_ENV, GROK_ACCEPT_EDITS_POOL_ENV],
   oneProcessPerSession: false,
   // Grok corrupts binary assets when it proxies reads through the client text
   // file system. This must stay false.
@@ -606,7 +629,9 @@ export const grokDialect = defineAcpDialect({
   authProbe: {
     methodId: null,
     loginCommand: "grok login",
-    // A stored session token outranks the environment key.
+    // session/new works when the CLI accepts the key. Calling authenticate
+    // after a refusal can open an interactive sign-in instead.
+    probeMayAuthenticate: false,
     apiKeyEnvVars: ["XAI_API_KEY"],
   },
 
@@ -645,7 +670,7 @@ export const grokDialect = defineAcpDialect({
   // logged, and the session keeps running on its own effort.
   reasoningEffortOption: {
     configId: "reasoning_effort",
-    toAgentValue: resolveGrokReasoningEffort,
+    toAgentValue: (effort, option) => resolveGrokReasoningEffort(effort, option?.options?.some(({ id }) => id === "max")),
     spawnFlag: "--reasoning-effort",
   },
 });

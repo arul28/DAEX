@@ -728,8 +728,6 @@ export const AUTOMATION_TRIGGER_TYPES = [
   // The ADE Linear agent: someone delegated an issue to ADE, or @mentioned ADE.
   "linear.agent_delegated",
   "linear.agent_mentioned",
-  "cursor.cloud_finished",
-  "cursor.cloud_error",
   "github-webhook",
   "webhook",
 ] as const;
@@ -1387,7 +1385,7 @@ export type AiFeatureUsageRow = {
 
 export type AiDetectedAuth = {
   type: "cli-subscription" | "api-key" | "oauth" | "openrouter" | "local";
-  cli?: "claude" | "codex" | "cursor" | "droid" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
+  cli?: "claude" | "codex" | "droid" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
   provider?: string;
   source?: "config" | "env" | "store" | "file";
   endpointSource?: "auto" | "config";
@@ -1401,19 +1399,7 @@ export type AiDetectedAuth = {
 };
 
 export type AiProviderCredentialSource =
-  | "macos-keychain"
-  | "claude-credentials-file"
-  | "codex-auth-file"
-  | "cursor-admin-env"
-  | "cursor-env"
-  | "cursor-api-key-store"
-  | "cursor-oauth"
-  | "factory-env"
-  | "pi-auth-file"
-  | "pi-models-file"
-  | "muse-auth-file"
-  | "muse-env"
-  | "muse-api-key-store";
+  "macos-keychain" | "claude-credentials-file" | "codex-auth-file" | "factory-env" | "pi-auth-file" | "pi-models-file" | "muse-auth-file" | "muse-env" | "muse-api-key-store";
 
 export type AiProviderConnectionSource = {
   kind: "cli" | "local-credentials";
@@ -1428,7 +1414,7 @@ export type AiProviderConnectionSource = {
 export type AiProviderConnectionStatus = {
   /** Observed authentication on this computer, independent of saved account keys. */
   authMethod?: "subscription" | "api_key" | "custom" | "google" | "unknown";
-  provider: "claude" | "codex" | "cursor" | "droid" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
+  provider: "claude" | "codex" | "droid" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
   authAvailable: boolean;
   runtimeDetected: boolean;
   runtimeAvailable: boolean;
@@ -1485,7 +1471,6 @@ export type AiProviderSignInCheck = {
 export type AiProviderConnections = {
   claude: AiProviderConnectionStatus;
   codex: AiProviderConnectionStatus;
-  cursor: AiProviderConnectionStatus;
   droid: AiProviderConnectionStatus;
   pi?: AiProviderConnectionStatus;
   /** Optional like `pi`: an older host on a cross-machine call has no arm for it. */
@@ -1535,7 +1520,7 @@ export type PinnedToolStatusArgs = {
   open?: boolean;
   /** The person picked or @-mentioned one of its models: that machine starts a missing copy now. */
   picked?: boolean;
-  /** With `picked`: the model is for a terminal, whose CLI can be another tool than the chat's (Cursor, Copilot). */
+  /** With `picked`: the model is for a terminal, whose CLI can be another tool than the chat's (Copilot). */
   cli?: boolean;
 };
 
@@ -1550,7 +1535,7 @@ export type PinnedToolStatusArgs = {
 export type PinnedProviderToolStatus = {
   /** ADE provider id (`claude`, `codex`, `qwen`, `muse`, ...). */
   provider: string;
-  /** Tools-cache name (`claude-code`, `cursor-cli`, `qwen`, ...). */
+  /** Tools-cache name (`claude-code`, `qwen`, ...). */
   tool: string;
   /** How sentences name it ("Claude Code", "the Copilot runtime"). */
   label: string;
@@ -1680,245 +1665,6 @@ export type AiProviderModelListArgs = {
 export type AiProviderModelListResult =
   | { ok: true; models: string[] }
   | { ok: false; message: string };
-
-export type CursorCloudRepository = {
-  url: string;
-};
-
-export type CursorCloudModelParameter = {
-  id: string;
-  value: string;
-};
-
-export type CursorCloudServiceTier = "fast" | "standard";
-
-export type CursorCloudAgentSummary = {
-  agentId: string;
-  name: string;
-  summary: string;
-  status?: "running" | "finished" | "error";
-  archived?: boolean;
-  lastModified?: number | null;
-  createdAt?: number | null;
-  repos?: string[];
-  webUrl?: string | null;
-};
-
-export type CursorCloudRunSummary = {
-  runId: string;
-  agentId: string;
-  status: string;
-  modelId?: string | null;
-  /** Exact Cursor model variant parameters used by this run. */
-  modelParams?: CursorCloudModelParameter[];
-  durationMs?: number | null;
-  result?: unknown;
-  git?: unknown;
-};
-
-export type CursorCloudListAgentsResult = {
-  items: CursorCloudAgentSummary[];
-  nextCursor?: string;
-};
-
-export type CursorCloudListRunsResult = {
-  items: CursorCloudRunSummary[];
-  nextCursor?: string;
-};
-
-export type CursorCloudCreateRunRequest = {
-  promptText: string;
-  repoUrl: string;
-  idempotencyKey?: string | null;
-  startingRef?: string | null;
-  modelId?: string | null;
-  /** Explicit reasoning selection from ADE's model controls. */
-  reasoningEffort?: string | null;
-  /** Explicit service tier selection from ADE's model controls. */
-  fastMode?: boolean | null;
-  /** Explicit Cursor service tier. Null/absent leaves the tier unset. */
-  serviceTier?: CursorCloudServiceTier | null;
-  workOnCurrentBranch?: boolean;
-  autoCreatePR?: boolean;
-  skipReviewerRequest?: boolean;
-  /** Existing PR url to attach the cloud agent to. */
-  prUrl?: string | null;
-  /** ADE chat session id used to open the local mirror; not sent as cloud.metadata. */
-  sessionId?: string | null;
-  /** ADE lane id used to open the local mirror; not sent as cloud.metadata. */
-  laneId?: string | null;
-  /**
-   * Canonical ADE projects.id. Callers should omit this and let main look it
-   * up; never invent a new id. Not sent as cloud.metadata.
-   */
-  projectId?: string | null;
-  /** Linear identifier such as ADE-12. Kept on the ADE session; not sent as cloud.metadata. */
-  linearIssueId?: string | null;
-  /** Project secret names to inject as cloud.envVars. Values are resolved in main. */
-  secretNames?: string[];
-  /** Persist secretNames as the next preselection for this lane. */
-  rememberSecretNames?: boolean;
-};
-
-export type CursorCloudCreateRunResult = {
-  agent: CursorCloudAgentSummary;
-  run: CursorCloudRunSummary;
-};
-
-export type CursorCloudFollowUpRequest = {
-  agentId: string;
-  prompt: string;
-  /** Stable key for safe redelivery of this turn. */
-  idempotencyKey?: string | null;
-  modelId?: string | null;
-  serviceTier?: CursorCloudServiceTier | null;
-};
-
-export type CursorCloudFollowUpResult = {
-  runId: string;
-  status: string;
-};
-
-export type CursorAgentUsageCost = {
-  rawCostCents: number | null;
-  chargedCents: number | null;
-  /** Dollars for Settings. Never copy this onto chat transcript events. */
-  costUsd: number | null;
-};
-
-export type CursorAgentUsage = {
-  agentId: string;
-  runId?: string | null;
-  inputTokens: number | null;
-  outputTokens: number | null;
-  cacheReadTokens: number | null;
-  cacheWriteTokens: number | null;
-  totalTokens: number | null;
-  reasoningTokens: number | null;
-  cost: CursorAgentUsageCost | null;
-};
-
-export type CursorAgentUsageRequest = {
-  agentId: string;
-  runId?: string | null;
-};
-
-export type CursorCloudArtifactSummary = {
-  path: string;
-  sizeBytes?: number;
-  updatedAt?: string | null;
-  mimeType?: string | null;
-};
-
-export type CursorCloudArtifactDownload = {
-  path: string;
-  /** Base64-encoded artifact contents over IPC. */
-  contents: string;
-  mimeType: string | null;
-  sizeBytes: number;
-};
-
-/**
- * Precise run-level status for a fleet row. The agent list only reports
- * running/finished/error; creating/cancelled/expired come from the latest run.
- */
-export type CursorCloudFleetRunStatus =
-  | "creating"
-  | "running"
-  | "finished"
-  | "error"
-  | "cancelled"
-  | "expired";
-
-export type CursorCloudFleetOwnership = {
-  sessionId: string | null;
-  sessionTitle: string | null;
-  laneId: string | null;
-  laneName: string | null;
-  /** Linear identifier such as ADE-12, from the owning lane. */
-  linearIssueId: string | null;
-};
-
-export type CursorCloudFleetEntry = {
-  agent: CursorCloudAgentSummary;
-  /** Latest-run status when known; falls back to the agent list status. */
-  runStatus?: CursorCloudFleetRunStatus;
-  latestRunId: string | null;
-  branch: string | null;
-  prUrl: string | null;
-  modelId: string | null;
-  ownership: CursorCloudFleetOwnership;
-  /**
-   * Why this entry is in the fleet: a linked ADE session ("session"), a repo
-   * match against the project origin ("repo"), both, or an account-level row
-   * that is not linked to this project ("account").
-   */
-  matchedBy: "session" | "repo" | "both" | "account";
-};
-
-export type CursorCloudFleetRelayState = "unconfigured" | "ready" | "error";
-
-export type CursorCloudFleetResult = {
-  items: CursorCloudFleetEntry[];
-  relayState: CursorCloudFleetRelayState;
-  lastEventAt: string | null;
-  fetchedAt: string;
-};
-
-export type CursorCloudPullIntoLaneResult = {
-  status: "pulled" | "created_lane";
-  laneId: string;
-  laneName: string;
-  sessionId: string | null;
-  mergedBranch: string;
-};
-
-/** Relay wake for the fleet view; also drives the top-bar finish badge. */
-export type CursorCloudFleetEvent = {
-  agentId: string;
-  status: string;
-  summary: string;
-  branchName: string | null;
-  prUrl: string | null;
-  eventId: string;
-  createdAt: string;
-};
-
-export type CursorCloudOpenChatRequest = {
-  cloudAgentId: string;
-  laneId: string;
-  /** Preserve the launcher's exact Cursor model controls on a newly materialized chat. */
-  reasoningEffort?: string | null;
-  fastMode?: boolean | null;
-  serviceTier?: CursorCloudServiceTier | null;
-  /**
-   * Predetermined ADE session id, typically the same id stamped as
-   * cloud.metadata.ade_session_id at Agent.create.
-   */
-  sessionId?: string | null;
-  /** Cursor model id (with or without the `cursor/` prefix) for a newly created ADE session. */
-  modelId?: string | null;
-};
-
-export type CursorCloudOpenChatResult = {
-  sessionId: string;
-  session?: AgentChatSession;
-};
-
-export type CursorCloudWatchMirrorRequest = {
-  sessionId: string;
-  watching: boolean;
-};
-
-export type CursorCloudStreamRunRequest = {
-  agentId: string;
-  runId: string;
-  sessionId: string;
-};
-
-export type CursorCloudStreamRunResult = {
-  subscriptionId: string;
-};
 
 export type AiLocalProviderConfig = {
   enabled?: boolean;
@@ -2234,33 +1980,6 @@ export type PiAuthStatusEvent = {
   error?: string;
 };
 
-/**
- * Cursor.auth.login() progress. Never carries the minted API key — that stays
- * in ADE's encrypted store. `url` is the browser login page for SSH / no-browser
- * hosts to copy.
- */
-export type CursorSdkAuthEvent = {
-  providerId: "cursor";
-  state: "pending" | "success" | "error" | "cancelled" | "logged-out";
-  url?: string;
-  email?: string;
-  error?: string;
-};
-
-export type CursorSdkAuthStatus = {
-  sdkStatus: "logged-in" | "logged-out";
-  email?: string;
-  apiKeyExpiresAtMs?: number;
-  adeKeyPresent: boolean;
-  credentialSource?: AiProviderCredentialSource;
-  loginInProgress: boolean;
-  loginUrl?: string;
-};
-
-export type CursorSdkLoginResult =
-  | { ok: true; email?: string; apiKeyExpiresAtMs?: number }
-  | { ok: false; error: string };
-
 /** One saved harness preset, as an agent-facing row. */
 export type AiHarnessPresetSummary = {
   id: string;
@@ -2285,7 +2004,6 @@ export type AiSettingsStatus = {
   availableProviders: {
     claude: AiClaudeAvailability;
     codex: boolean;
-    cursor: boolean;
     droid: boolean;
     muse?: boolean;
     qwen?: boolean;
@@ -2298,7 +2016,6 @@ export type AiSettingsStatus = {
   models: {
     claude: AiModelDescriptor[];
     codex: AiModelDescriptor[];
-    cursor: AiModelDescriptor[];
     droid: AiModelDescriptor[];
     muse?: AiModelDescriptor[];
     qwen?: AiModelDescriptor[];
@@ -2410,7 +2127,6 @@ export type AiInProcessPermissionSettings = {
 export type AiProviderPermissions = {
   claude?: AgentChatPermissionMode;
   codex?: AgentChatPermissionMode;
-  cursor?: AgentChatPermissionMode;
   droid?: AgentChatPermissionMode;
   opencode?: AgentChatPermissionMode;
   pi?: AgentChatPermissionMode;
@@ -2474,7 +2190,7 @@ export type SessionIntelligenceConfig = {
 };
 
 export type AiChatConfig = {
-  defaultProvider?: "codex" | "claude" | "cursor" | "opencode" | "last_used";
+  defaultProvider?: "codex" | "claude" | "opencode" | "last_used";
   defaultApprovalPolicy?: "auto" | "approve_mutations" | "approve_all";
   sendOnEnter?: boolean;
   /** Reasoning effort for auto-title generation */
@@ -2609,7 +2325,6 @@ export type AiIntegrationStatus = {
   availableProviders: {
     claude: AiClaudeAvailability;
     codex: boolean;
-    cursor: boolean;
     droid: boolean;
     muse?: boolean;
     qwen?: boolean;
@@ -2622,7 +2337,6 @@ export type AiIntegrationStatus = {
   models: {
     claude: AgentChatModelInfo[];
     codex: AgentChatModelInfo[];
-    cursor: AgentChatModelInfo[];
     droid: AgentChatModelInfo[];
     muse?: AgentChatModelInfo[];
     qwen?: AgentChatModelInfo[];

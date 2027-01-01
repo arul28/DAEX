@@ -1,5 +1,5 @@
 /**
- * Failures inside the forked SDK workers (Cursor, Droid, Pi, Copilot), reported from
+ * Failures inside the forked SDK workers (Droid, Pi, Copilot), reported from
  * the parent.
  *
  * The workers carry no Sentry SDK of their own: loading one costs hundreds of
@@ -16,7 +16,7 @@ type WorkerLogMessage = { level?: string; message?: unknown; detail?: unknown };
 
 const UNHANDLED_ORIGINS = new Set(["uncaughtException", "unhandledRejection"]);
 
-export function captureWorkerFailure(worker: "cursor" | "droid" | "pi" | "copilot", message: WorkerLogMessage): void {
+export function captureWorkerFailure(worker: "droid" | "pi" | "copilot", message: WorkerLogMessage): void {
   const rawOrigin = (message.detail as { origin?: unknown } | null | undefined)?.origin;
   const origin = typeof rawOrigin === "string" && UNHANDLED_ORIGINS.has(rawOrigin) ? rawOrigin : null;
   if (message.level !== "error" && !origin) return;
@@ -31,7 +31,7 @@ export function captureWorkerFailure(worker: "cursor" | "droid" | "pi" | "copilo
 // An initialized worker can die between requests without sending a last
 // IPC message. Pending requests (including sends) already reject into
 // provider or caller reporting, so leave their failures to those paths.
-export function trackWorkerExits(worker: "cursor" | "droid" | "pi") {
+export function trackWorkerExits(worker: "droid" | "pi") {
   let lastReportedLog = -Infinity;
   return {
     ready: false,

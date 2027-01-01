@@ -34,6 +34,8 @@ import {
 } from "../../../shared/cliLaunch";
 import { requirePinnedProviderCli } from "../pty/pinnedProviderCli";
 import { inspectAntigravityCredentials } from "./antigravityAuth";
+import { withGrokFallbackKey } from "./grokKeyFallback";
+import { grokSupervisionEnv, withoutGrokCloudKeys } from "../../../shared/grokSupervision";
 import { runAcpOneShotPrompt } from "../chat/acpHost/acpOneShotPrompt";
 import { resolvePiInstallation } from "./piInstallation";
 import { buildPiWorkerEnvironment } from "../chat/piSdkEnvironment";
@@ -55,16 +57,18 @@ async function runAcpOneShotTask(
     argv: string[];
     providerLabel: string;
     stdinText?: string;
+    baseEnv?: NodeJS.ProcessEnv;
     extraEnv?: Record<string, string>;
   },
 ): Promise<ProviderTaskRunnerResult> {
   const env = providerSelfUpdateEnv(config.provider);
+  const baseEnv = config.baseEnv ?? userProcessEnv();
   // Kimi and Grok start their config's MCP servers at launch, and a trusted
   // project's too, so they run on a copy without them in the scratch cwd.
   // Qwen's safe mode starts none, and it may find its key in the project's `.env`.
   const mcpOff = config.provider === "qwen"
     ? null
-    : openProviderTaskMcpOff(config.provider, { ...userProcessEnv(), ...env });
+    : openProviderTaskMcpOff(config.provider, { ...baseEnv, ...env });
   const result = await runCommand({
     command: config.resolved.path,
     // Qwen's pin is a Node plus its script; the script comes first.
@@ -72,6 +76,7 @@ async function runAcpOneShotTask(
     cwd: config.provider === "qwen" ? args.cwd : oneShotScratchCwd(),
     timeoutMs: args.timeoutMs,
     stdinText: config.stdinText,
+    baseEnv,
     env: { ...env, ...mcpOff?.env, ...config.extraEnv },
   }).finally(() => mcpOff?.close());
   if (result.exitCode !== 0) {
@@ -164,7 +169,7 @@ export async function runGrokTask(args: ProviderTaskRunnerArgs): Promise<Provide
   const model = resolveGrokCliModelForLaunch(args.descriptor.providerModelId);
   if (model) cliArgs.push("--model", model);
   const effort = resolveTaskReasoningEffort(args);
-  cliArgs.push(...grokReasoningEffortFlags(effort));
+  cliArgs.push(...grokReasoningEffortFlags(effort, model));
   if (args.jsonSchema) {
     cliArgs.push("--json-schema", JSON.stringify(args.jsonSchema));
   } else {
@@ -172,15 +177,20 @@ export async function runGrokTask(args: ProviderTaskRunnerArgs): Promise<Provide
   }
   cliArgs.push("--single", combinedPrompt);
   const resolved = await requirePinnedProviderExecutable("grok", () => resolveGrokExecutable());
+  const baseEnv = await withGrokFallbackKey(withoutGrokCloudKeys(userProcessEnv()));
   // Keep Grok's `--model` and `--reasoning-effort` out of the user's saved
   // `~/.grok/config.toml` even when `openProviderTaskMcpOff` falls back to the
-  // real config folder.
-  const extraEnv = grokSessionConfigEnv(
-    args.descriptor.providerModelId,
-    effort,
-    userProcessEnv()[GROK_CONFIG_OVERLAY_ENV],
-  );
-  return await runAcpOneShotTask(args, { provider: "grok", resolved, argv: cliArgs, providerLabel: "Grok", extraEnv });
+  // real config folder, and neutralize Claude permission imports alongside
+  // `--permission-mode plan`.
+  const extraEnv = {
+    ...grokSupervisionEnv(),
+    ...grokSessionConfigEnv(
+      args.descriptor.providerModelId,
+      effort,
+      baseEnv[GROK_CONFIG_OVERLAY_ENV],
+    ),
+  };
+  return await runAcpOneShotTask(args, { provider: "grok", resolved, argv: cliArgs, providerLabel: "Grok", baseEnv, extraEnv });
 }
 
 function combinedTaskPrompt(args: ProviderTaskRunnerArgs): string {

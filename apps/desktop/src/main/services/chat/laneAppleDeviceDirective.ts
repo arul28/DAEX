@@ -4,7 +4,7 @@ import { readLaneAppleDevice, type LaneDeviceStore } from "../ios/laneDeviceRows
  * The turn-time hint that tells an agent its lane has an ADE Apple device.
  *
  * The `ade-apple` skill carries the real rules, but agents only see a skill
- * index (the Cursor SDK prompt has a hard 3 KB budget), so a request like
+ * index, so a request like
  * "record yourself opening Safari" was answered from default knowledge:
  * `xcrun simctl io … recordVideo` and `open -a Simulator`. That opened a second
  * Simulator window on the owner's Mac and filed proof outside ADE's recorder.

@@ -304,13 +304,13 @@ describe("groups", () => {
       // A harness prefix and a build variant of the same Grok model.
       row({ provider: "grok", requestedModel: "xai/grok-4-5", servedModel: "grok-4.5-build", apiEquivalentUsd: 3 }),
       // A router pick is never a mismatch: the user asked the provider to choose.
-      row({ provider: "cursor", requestedModel: "auto", servedModel: "claude-sonnet-5", apiEquivalentUsd: 2 }),
+      row({ provider: "opencode", requestedModel: "auto", servedModel: "claude-sonnet-5", apiEquivalentUsd: 2 }),
       // A different model is.
       row({ provider: "codex", requestedModel: "gpt-6-sol", servedModel: "gpt-6-luna", apiEquivalentUsd: 1 }),
     ]));
     expect(report.groups.map((group) => [group.provider, group.servedMismatches])).toEqual([
       ["grok", 0],
-      ["cursor", 0],
+      ["opencode", 0],
       ["codex", 1],
     ]);
   });
@@ -420,7 +420,7 @@ describe("quota and prices", () => {
 describe("serialization", () => {
   it("serializes the same day to the same bytes whatever order its rows and readings arrive in", () => {
     const turns = Array.from({ length: 60 }, (_, index) => row({
-      provider: ["claude", "codex", "cursor"][index % 3]!,
+      provider: ["claude", "codex", "opencode"][index % 3]!,
       requestedModel: `m-${index % 7}`,
       reasoningEffort: index % 2 ? "high" : null,
       // Equal dollars in many groups: ties fall back to turns, then the dimensions.
@@ -530,7 +530,7 @@ function realisticDay(): AdeTurnUsageRecord[] {
     { provider: "codex", requestedModel: "gpt-6-luna", reasoningEffort: "medium", accountKey: "codex:a@example.com", account: { provider: "codex", kind: "subscription" }, surface: "automation" },
     { provider: "codex", requestedModel: "gpt-6-sol", reasoningEffort: "xhigh", accountKey: "codex:key", account: { provider: "codex", kind: "api_key" } },
     { provider: "opencode", requestedModel: "anthropic/claude-sonnet-5", accountKey: "opencode:local", account: { provider: "opencode", kind: "api_key", upstream: "anthropic" } },
-    { provider: "cursor", requestedModel: "auto", servedModel: "claude-sonnet-5", accountKey: "cursor:local", account: { provider: "cursor", kind: "subscription" }, costUsd: 0.04, costSource: "provider" },
+    { provider: "opencode", requestedModel: "auto", servedModel: "claude-sonnet-5", accountKey: "opencode:local", account: { provider: "opencode", kind: "subscription" }, costUsd: 0.04, costSource: "provider" },
     { provider: "copilot", requestedModel: "gpt-6-luna", accountKey: "copilot:local", account: { provider: "copilot", kind: "subscription" }, planUsage: [{ unit: "premium_request", amount: 1 }] },
   ];
   return Array.from({ length: 200 }, (_, index) => {

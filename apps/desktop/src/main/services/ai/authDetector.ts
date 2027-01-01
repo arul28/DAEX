@@ -2,6 +2,7 @@
 // Auth Detector — discovers available authentication methods
 // ---------------------------------------------------------------------------
 
+import { GROK_SIGN_IN_ENV } from "../../../shared/grokSupervision";
 import { statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -22,7 +23,7 @@ import { resolveDroidExecutable } from "./droidExecutable";
 import { resolveClaudeCodeExecutable } from "./claudeCodeExecutable";
 import { resolveCodexExecutable } from "./codexExecutable";
 import { resolveAcpExecutable, resolveCopilotSdkRuntime } from "./acpExecutables";
-import { pinnedToolForProvider, pinnedToolPresence, resolvePinnedCursorAgentCli } from "./pinnedProviderTools";
+import { pinnedToolForProvider, pinnedToolPresence, } from "./pinnedProviderTools";
 import { pinnedToolInstallGeneration } from "../../../../../ade-cli/src/services/tools/onDemand";
 import type { PinnedToolState } from "../../../../../ade-cli/src/services/tools/pinnedTool";
 import { loadQwenUserSettings } from "./qwenUserSettings";
@@ -36,7 +37,6 @@ import {
   reportProviderRuntimeFailure,
   reportProviderRuntimeReady,
 } from "./providerRuntimeHealth";
-import { getCursorAccount, listCursorApiModels } from "./cursorCloudApi";
 import { expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { isOfflineFetchError } from "../../../shared/sentry/expectedFailure";
 import { forwardLogToSentry } from "../../../shared/sentry/logBridge";
@@ -45,16 +45,7 @@ import { savedLoginUsability } from "./providerCredentialSources";
 import { BRAND } from "../../../shared/brand";
 
 type CliName =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "droid" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 
 /**
  * ACP CLIs whose auth state is read from disk, not from a spawn: see
@@ -97,20 +88,16 @@ export type CliAuthStatus = {
   authUnknown?: boolean;
   authenticated: boolean;
   verified: boolean;
-  /** Optional Cursor CLI diagnostic only — not used for Cursor SDK auth. */
-  paidPlan?: boolean;
 };
 
 export type DetectedAuth =
   | {
       type: "cli-subscription";
-      cli: "claude" | "codex" | "cursor" | "droid" | "muse" | "copilot" | AcpCliName;
+      cli: "claude" | "codex" | "droid" | "muse" | "copilot" | AcpCliName;
       path: string;
       authenticated: boolean;
       verified: boolean;
       login?: string;
-      /** Cursor: false when CLI reports hobby/free tier (chat may still open with a notice). */
-      paidPlan?: boolean;
     }
   | { type: "api-key"; provider: string; key: string; source: ApiKeySource }
   | { type: "openrouter"; key: string; source: ApiKeySource }
@@ -134,10 +121,6 @@ const CLI_AUTH_PROBES: Record<CliName, string[][]> = {
   ],
   codex: [
     ["login", "status"],
-  ],
-  cursor: [
-    ["status", "--json"],
-    ["status"],
   ],
   // Documented flags only. `droid --help` on v0.186.0 lists exec/daemon/search/
   // update/mcp/plugin/computer/help and nothing else, so anything that is not a
@@ -181,20 +164,15 @@ async function inspectAcpCliCredentials(
   };
 
   if (cli === "grok") {
-    // A stored session token outranks XAI_API_KEY inside Grok itself, but
-    // either one means the CLI can start. GROK_HOME is vendor-supported and
-    // must be the same path used by the ACP host and diagnostics.
-    if (env.XAI_API_KEY?.trim()) return { authenticated: true, verified: false };
-    if (await grokAuthFileUsable(path.join(grokConfigHome({ env, homeDir: home }), "auth.json"))) {
+    const cloud = isAdeCloudComputer(env);
+    const hasSignInEnv = GROK_SIGN_IN_ENV.some((name) =>
+      !(cloud && (name === "XAI_API_KEY" || name === "GROK_CODE_XAI_API_KEY")) && env[name]?.trim(),
+    );
+    if (hasSignInEnv || await grokAuthFileUsable(path.join(grokConfigHome({ env, homeDir: home }), "auth.json"))) {
       return { authenticated: true, verified: false };
     }
-    try {
-      const { getApiCredentialKey } = await import("./apiKeyStore");
-      if (getApiCredentialKey("xai")?.trim()) return { authenticated: true, verified: false };
-    } catch {
-      // The key store is main-process only; the files above decide.
-    }
-    return { authenticated: false, verified: false };
+    const { grokFallbackVersion } = await import("./grokKeyFallback");
+    return { authenticated: Boolean(grokFallbackVersion(env)), verified: false };
   }
 
   if (cli === "qwen") {
@@ -433,19 +411,6 @@ function hasPattern(text: string, patterns: RegExp[]): boolean {
 /** The spawn ADE's copy of a CLI needs: its entry, plus a script for a JS CLI on a pinned Node. */
 type PinnedCliCommand = { command: string; leadingArgs: string[] };
 
-const PINNED_CURSOR_CLI_CACHE_TTL_MS = 10_000;
-let cachedPinnedCursorCli: { at: number; value: ReturnType<typeof resolvePinnedCursorAgentCli> } | null = null;
-
-function getCachedPinnedCursorAgentCli(): ReturnType<typeof resolvePinnedCursorAgentCli> {
-  const now = Date.now();
-  if (cachedPinnedCursorCli && now - cachedPinnedCursorCli.at < PINNED_CURSOR_CLI_CACHE_TTL_MS) {
-    return cachedPinnedCursorCli.value;
-  }
-  const value = resolvePinnedCursorAgentCli();
-  cachedPinnedCursorCli = { at: now, value };
-  return value;
-}
-
 /**
  * Where ADE's own copy of a provider CLI is, through the resolver that
  * provider's runtime uses, or null when this machine has none. Never a PATH,
@@ -460,11 +425,6 @@ function pinnedCliCommand(cli: CliName): PinnedCliCommand | null {
       case "droid": return resolveDroidExecutable({ env });
       // Copilot chats run on ADE's SDK runtime; that is the install that matters.
       case "copilot": return resolveCopilotSdkRuntime({ env });
-      case "cursor": {
-        // Diagnostic only: Cursor chat runs on the bundled @cursor/sdk.
-        const pinned = getCachedPinnedCursorAgentCli();
-        return pinned ? { path: pinned.command, source: "tools-cache", args: pinned.leadingArgs } : null;
-      }
       default: return resolveAcpExecutable(cli, { env });
     }
   })();
@@ -477,7 +437,6 @@ function probeEnv(cli: CliName): NodeJS.ProcessEnv {
   return {
     ...process.env,
     ...providerSelfUpdateEnv(cli),
-    ...(cli === "cursor" ? getCachedPinnedCursorAgentCli()?.env : {}),
   };
 }
 
@@ -623,62 +582,6 @@ function inferCursorPaidPlanFromJson(json: Record<string, unknown>): boolean {
   return true;
 }
 
-async function inspectCursorCliAuthentication(pinned: PinnedCliCommand): Promise<{
-  authenticated: boolean;
-  verified: boolean;
-  paidPlan: boolean;
-}> {
-  const probes = CLI_AUTH_PROBES.cursor ?? [];
-  let sawUnsupported = false;
-  const env = probeEnv("cursor");
-
-  for (const args of probes) {
-    try {
-      const result = await spawnAsync(pinned.command, [...pinned.leadingArgs, ...args], { timeout: 8_000, env });
-      if (result.notFound) break;
-      const stdout = result.stdout ?? "";
-      const normalized = `${stdout}\n${result.stderr ?? ""}`.trim().toLowerCase();
-
-      // Try structured JSON auth first
-      const jsonAuth = parseJsonAuthStatus(stdout);
-      if (jsonAuth) {
-        const paidPlan = inferCursorPaidPlanFromJson(jsonAuth.json);
-        return {
-          authenticated: jsonAuth.authenticated,
-          verified: true,
-          paidPlan,
-        };
-      }
-
-      if (hasPattern(normalized, STRONG_UNAUTH_INDICATORS)) {
-        return { authenticated: false, verified: true, paidPlan: false };
-      }
-      if (hasPattern(normalized, AUTH_INDICATORS)) {
-        return { authenticated: true, verified: true, paidPlan: true };
-      }
-      if (hasPattern(normalized, WEAK_UNAUTH_INDICATORS)) {
-        return { authenticated: false, verified: true, paidPlan: false };
-      }
-
-      if (result.status === 0 && normalized.length === 0) {
-        return { authenticated: true, verified: true, paidPlan: true };
-      }
-
-      if (hasPattern(normalized, UNSUPPORTED_INDICATORS)) {
-        sawUnsupported = true;
-      }
-    } catch {
-      // continue
-    }
-  }
-
-  if (sawUnsupported) {
-    return { authenticated: true, verified: false, paidPlan: true };
-  }
-
-  return { authenticated: false, verified: false, paidPlan: false };
-}
-
 /**
  * Best-effort check for a Factory credential ADE can see without launching droid,
  * and which kind: an API key ADE can read, or the CLI's encrypted sign-in.
@@ -792,7 +695,6 @@ export const ENV_KEY_MAP: Record<string, string> = {
   XAI_API_KEY: "xai",
   GROQ_API_KEY: "groq",
   TOGETHER_API_KEY: "together",
-  CURSOR_API_KEY: "cursor",
   MOONSHOT_API_KEY: "moonshotai",
 };
 
@@ -1118,67 +1020,6 @@ function isOpenAiModelAvailabilityFailure(status: number, body: string): boolean
   return patterns.some((pattern) => pattern.test(body));
 }
 
-async function verifyCursorApiKey(
-  key: string,
-  verifiedAt: string,
-): Promise<ApiKeyVerificationResult> {
-  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-  try {
-    // The two GETs `Cursor.me` and `Cursor.models.list` make, without loading
-    // the SDK into this process for a key check.
-    const user = await Promise.race([
-      (async () => {
-        const account = await getCursorAccount(key);
-        const models = await listCursorApiModels(key);
-        if (!Array.isArray(models) || models.length === 0) {
-          throw new Error("Cursor model verification returned no available models.");
-        }
-        return account;
-      })(),
-      new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(
-          // Cursor's API not answering is the network or Cursor, not a broken key or runtime.
-          () => reject(markExpected(new Error("Verification timed out."), "network")),
-          API_KEY_VERIFY_TIMEOUT_MS,
-        );
-      }),
-    ]);
-    reportProviderRuntimeReady("cursor");
-    return {
-      provider: "cursor",
-      ok: true,
-      message: user.userEmail
-        ? `Connection verified for ${user.userEmail}.`
-        : "Connection verified successfully.",
-      endpoint: "Cursor.me + Cursor.models.list",
-      statusCode: null,
-      verifiedAt,
-    };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const authFailed = /auth|unauthorized|forbidden|invalid|api key/i.test(message);
-    if (authFailed) {
-      reportProviderRuntimeAuthFailure("cursor", "Cursor rejected the configured API key. Check the key from the Cursor dashboard API page.");
-    } else if (expectedErrorKind(error) === "network" || isOfflineFetchError(error)) {
-      // The check never got an answer, so it says nothing about the runtime:
-      // its health stays as it was, and the person sees the message below.
-      forwardLogToSentry("warn", "provider.cursor.verify_unreachable", { message });
-    } else {
-      reportProviderRuntimeFailure("cursor", message);
-    }
-    return {
-      provider: "cursor",
-      ok: false,
-      message: authFailed ? "Authentication failed. Check API key." : `Verification request failed: ${message}`,
-      endpoint: "Cursor.me + Cursor.models.list",
-      statusCode: null,
-      verifiedAt,
-    };
-  } finally {
-    if (timeoutHandle) clearTimeout(timeoutHandle);
-  }
-}
-
 export async function verifyProviderApiKey(
   provider: string,
   key: string,
@@ -1203,10 +1044,6 @@ export async function verifyProviderApiKey(
       statusCode: null,
       verifiedAt,
     };
-  }
-
-  if (normalizedProvider === "cursor") {
-    return verifyCursorApiKey(keyText, verifiedAt);
   }
 
   const request = buildApiVerificationRequest(normalizedProvider, keyText);
@@ -1448,7 +1285,7 @@ export async function detectCliAuthStatuses(options?: { force?: boolean; skipAut
     await refreshProcessPathFromShell();
   }
 
-  const cliChecks: CliName[] = ["claude", "codex", "cursor", "droid", "copilot", ...ACP_CLI_NAMES];
+  const cliChecks: CliName[] = ["claude", "codex", "droid", "copilot", ...ACP_CLI_NAMES];
 
   // Resolve each CLI's synchronous binary/presence check with an event-loop
   // yield between CLIs so cold manifest/fs lookups never stall Brain RPCs,
@@ -1530,16 +1367,6 @@ export async function detectCliAuthStatuses(options?: { force?: boolean; skipAut
           ...base,
           authenticated: true,
           verified: false,
-          ...(cli === "cursor" ? { paidPlan: true } : {}),
-        };
-      }
-      if (cli === "cursor") {
-        const auth = await inspectCursorCliAuthentication(pinned);
-        return {
-          ...base,
-          authenticated: auth.authenticated,
-          verified: auth.verified,
-          paidPlan: auth.paidPlan,
         };
       }
       if (cli === "droid") {
@@ -1588,7 +1415,6 @@ export async function detectAllAuth(
       path: cli.path ?? "",
       authenticated: cli.authenticated,
       verified: cli.verified,
-      ...(cli.cli === "cursor" && typeof cli.paidPlan === "boolean" ? { paidPlan: cli.paidPlan } : {}),
     });
   }
 
@@ -1679,7 +1505,6 @@ export async function detectAllAuth(
 
 export function resetLocalProviderDetectionCache(): void {
   cachedLocalProviders = null;
-  cachedPinnedCursorCli = null;
   clearLocalProviderInspectionCache();
 }
 

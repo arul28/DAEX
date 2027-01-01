@@ -39,7 +39,7 @@ describe("checkRemoteAdeCommand", () => {
     ["write", "connecting an integration through the connect card", ["integrations", "connect", "linear", "--reason", "x"]],
     ["write", "adding an MCP server through actions", ["actions", "run", "mcp_registry.request"]],
     ["write", "installing the ADE agent in Linear through actions", ["actions", "run", "linear_agent.startInstall"]],
-    ["write", "an AI provider sign-in through actions", ["actions", "run", "ai", "cursorAuthLogin"]],
+    ["write", "an AI provider sign-in through actions", ["actions", "run", "ai", "antigravitySignInStart"]],
     ["write", "signing OpenCode out", ["providers", "opencode", "accounts", "rm", "acct"]],
     ["write", "installing the Android SDK", ["android", "sdk", "install", "--folder", "/x"]],
     ["write", "the Android SDK folder behind a flag and its value", ["android", "sdk", "--folder", "/x", "use"]],

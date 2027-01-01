@@ -630,7 +630,7 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!answer || answer.unknown || account().getStatus().userId !== owner) return null;
-    return answer.signIns.filter(row => row.id === "claude" || row.id === "codex" || row.id === "antigravity")
+    return answer.signIns.filter(row => row.id === "claude" || row.id === "codex" || row.id === "antigravity" || row.id === "grok")
       .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }) =>
         ({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
   });

@@ -3,11 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  cursorStateDbPath,
   fetchFactorySessionCredits,
-  cursorSessionCookie,
   pollCopilotQuota,
-  pollCursorQuota,
   pollGrokQuota,
   pollKimiQuota,
   pollOpenCodeQuota,
@@ -88,76 +85,6 @@ describe("extra provider quota polls", () => {
       headers: { "content-type": "application/json" },
     }));
   }
-
-  it("does not call the network when Cursor has no local session", async () => {
-    const fetchImpl = fetchMock({});
-    const result = await pollCursorQuota({ reason: "automatic" }, {
-      nowMs: NOW,
-      env,
-      homeDir: home,
-      platform: "darwin",
-      fetchImpl,
-      readCursorSession: async () => ({ token: null, unreadable: false }),
-    });
-    expect(result).toEqual({ disposition: "not_signed_in", windows: [], errors: [] });
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it("skips an expired Cursor session token", async () => {
-    const fetchImpl = fetchMock({});
-    const result = await pollCursorQuota({ reason: "automatic" }, {
-      nowMs: NOW,
-      env,
-      homeDir: home,
-      platform: "darwin",
-      fetchImpl,
-      readCursorSession: async () => ({ token: jwt(Math.floor(NOW / 1000) - 120), unreadable: false }),
-    });
-    expect(result.disposition).toBe("not_signed_in");
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it("sends the Cursor session as a cookie and never echoes it in an error", async () => {
-    const token = "super-secret-cursor-token";
-    const fetchImpl = fetchMock({}, 401);
-    const result = await pollCursorQuota({ reason: "user" }, {
-      nowMs: NOW,
-      env,
-      homeDir: home,
-      platform: "linux",
-      fetchImpl,
-      readCursorSession: async () => ({ token, unreadable: false }),
-    });
-    expect(result.errors.join(" ")).not.toContain(token);
-    expect(result.errorKind).toBe("auth");
-    const init = fetchImpl.mock.calls[0]?.[1];
-    expect(JSON.stringify(init?.headers)).toContain(encodeURIComponent(token));
-    expect(init?.credentials).toBe("omit");
-  });
-
-  it("sends a Cursor access token as userId::token, which is the cookie the API accepts", async () => {
-    const token = jwt(Math.floor(NOW / 1000) + 3600, { sub: "github|12345678" });
-    expect(cursorSessionCookie(token)).toBe(`12345678::${token}`);
-    expect(cursorSessionCookie(`12345678::${token}`)).toBe(`12345678::${token}`);
-    expect(cursorSessionCookie("opaque-token")).toBe("opaque-token");
-
-    const fetchImpl = fetchMock({
-      membershipType: "pro",
-      individualUsage: { plan: { totalPercentUsed: 29 } },
-    });
-    const result = await pollCursorQuota({ reason: "automatic" }, {
-      nowMs: NOW,
-      env,
-      homeDir: home,
-      platform: "darwin",
-      fetchImpl,
-      readCursorSession: async () => ({ token, unreadable: false }),
-    });
-    const headers = fetchImpl.mock.calls[0]?.[1]?.headers as Record<string, string>;
-    expect(headers.Cookie).toBe(`WorkosCursorSessionToken=${encodeURIComponent(`12345678::${token}`)}`);
-    expect(result.windows[0]?.percentUsed).toBe(29);
-    expect(result.errors.join(" ")).not.toContain(token);
-  });
 
   it("polls Copilot only after a token exists, and skips gh when nothing is installed", async () => {
     const fetchImpl = fetchMock({});
@@ -538,21 +465,5 @@ describe("extra provider quota polls", () => {
       access_token: "expired",
       expires_at: "2026-09-21T15:00:00.000Z",
     }, NOW)).toBeNull();
-  });
-
-  it("places the Cursor session database per platform", () => {
-    expect(cursorStateDbPath({ homeDir: "/Users/ada", platform: "darwin", env: {} })).toContain(
-      "Library/Application Support/Cursor/User/globalStorage/state.vscdb",
-    );
-    expect(cursorStateDbPath({
-      homeDir: "/home/ada",
-      platform: "linux",
-      env: { XDG_CONFIG_HOME: "/xdg" },
-    })).toBe("/xdg/Cursor/User/globalStorage/state.vscdb");
-    expect(cursorStateDbPath({
-      homeDir: "C:\\Users\\ada",
-      platform: "win32",
-      env: { APPDATA: "C:\\Users\\ada\\AppData\\Roaming" },
-    })).toContain("Cursor");
   });
 });

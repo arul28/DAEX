@@ -109,7 +109,7 @@ describe("externalSessionsService", () => {
     });
     const statSync = vi.spyOn(fs, "statSync");
     try {
-      await expect(service.list({ providers: ["cursor", "droid"], scope: "all", sessionId: "../../outside" }))
+      await expect(service.list({ providers: [ "droid"], scope: "all", sessionId: "../../outside" }))
         .resolves.toEqual([]);
       await expect(service.list({ providers: ["codex"], scope: "all", sessionId: "not-a-uuid" }))
         .resolves.toEqual([]);
@@ -287,13 +287,6 @@ describe("externalSessionsService", () => {
       target: "cli",
       mode: "resume",
     })).rejects.toThrow(/opencode external session id is invalid/i);
-    await expect(service.importExternalSession({
-      provider: "cursor",
-      sessionId: "agent-77777777-7777-4777-8777-777777777777",
-      laneId: "lane-1",
-      target: "cli",
-      mode: "resume",
-    })).rejects.toThrow(/not resumable/i);
     expect(create).not.toHaveBeenCalled();
   });
 });

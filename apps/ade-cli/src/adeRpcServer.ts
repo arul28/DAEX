@@ -750,7 +750,7 @@ const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
       properties: {
         laneId: { type: "string", minLength: 1 },
-        provider: { type: "string", enum: ["claude", "codex", "muse", "cursor", "droid", "opencode", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity", "shell"] },
+        provider: { type: "string", enum: ["claude", "codex", "muse", "droid", "opencode", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity", "shell"] },
         permissionMode: { type: "string", enum: [...AGENT_CHAT_PERMISSION_MODE_VALUES], default: "default" },
         droidPermissionMode: { type: "string", enum: [...AGENT_CHAT_DROID_PERMISSION_MODE_VALUES] },
         musePermissionMode: { type: "string", enum: [...AGENT_CHAT_MUSE_PERMISSION_MODE_VALUES] },
@@ -781,7 +781,7 @@ const TOOL_SPECS: ToolSpec[] = [
         // A stored API key, for a model chosen from a provider key.
         credentialId: { type: "string", minLength: 1 },
         cloudKeyVersion: { type: "string", minLength: 1, maxLength: 70 },
-        disableAutomaticApiKey: { type: "boolean", description: "Keep an Antigravity or Copilot terminal on Google or GitHub sign-in." },
+        disableAutomaticApiKey: { type: "boolean", description: "Keep an Antigravity, Copilot, or Grok Build terminal on its account sign-in." },
         connectionKeyVersion: { type: "string", minLength: 1, maxLength: 256 },
         openCodeSelection: {
           type: "object", required: ["source", "id"], additionalProperties: false,
@@ -2828,7 +2828,7 @@ function parseCliSessionProvider(value: unknown): LaunchProfile {
   if (!isLaunchProfile(provider)) {
     throw new JsonRpcError(
       JsonRpcErrorCode.invalidParams,
-      "provider must be one of claude, codex, muse, cursor, droid, opencode, pi, qwen, kimi, grok, copilot, devin, antigravity, or shell",
+      "provider must be one of claude, codex, muse, droid, opencode, pi, qwen, kimi, grok, copilot, devin, antigravity, or shell",
     );
   }
   return provider;
@@ -10278,7 +10278,7 @@ async function runTool(args: {
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
         : null;
-      const disableAutomaticApiKey = (provider === "antigravity" || provider === "copilot") && toolArgs.disableAutomaticApiKey === true;
+      const disableAutomaticApiKey = (provider === "antigravity" || provider === "copilot" || provider === "grok") && toolArgs.disableAutomaticApiKey === true;
       const selection = { provider, presetId, credentialId, instanceId, model, cloudKeyVersion, connectionKeyVersion, openCodeSelection, disableAutomaticApiKey };
       const trackedPreset = await prepareTrackedCliPreset(selection);
       assertCliModelAllowed(trackedPreset?.model);

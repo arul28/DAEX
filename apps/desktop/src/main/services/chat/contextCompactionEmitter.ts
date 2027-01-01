@@ -26,7 +26,6 @@ const NATIVE_COMPACT_PROVIDERS: Record<Exclude<AgentChatCompactProvider, AcpChat
   claude: true,
   codex: true,
   opencode: true,
-  cursor: true,
   droid: true,
   copilot: true,
   pi: true,

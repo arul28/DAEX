@@ -13,16 +13,18 @@
  *    (`SIGN_IN_REFUSALS`), the terminal takes the same card.
  *
  * The strings are each CLI's own words, from its pinned build: the binary's
- * strings (Claude 2.x, Codex 0.172, Cursor 2026.11.22, Droid 1.23.0, Muse
+ * strings (Claude 2.x, Codex 0.172, Droid 1.23.0, Muse
  * 1.4.x, Grok 1.0.x, Devin 3000.15, Antigravity 1.5.x) or captured screens
  * (Kimi 2.8.1, Qwen 0.28.7, Copilot 1.0.117, Pi 1.7.0). Matched lowercase, as
  * substrings of the screen text with ANSI stripped.
  */
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { TerminalResumeProvider } from "../../../shared/types";
 import { factoryConfigHome, qwenConfigHome, readEnvCaseInsensitive } from "../shared/providerConfigHomes";
 import { captureError } from "../../../shared/sentry/capture";
+import { GROK_SIGN_IN_ENV } from "../../../shared/grokSupervision";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { loadQwenUserSettings } from "../ai/qwenUserSettings";
 import { claudeLoginMenuOnScreen } from "./turnSignals/firstRunPrompts";
@@ -47,8 +49,7 @@ async function nonEmptyFile(target: string): Promise<boolean> {
  * `env` is the launch's: its config-home overrides decide which
  * files count. Never throws; a read that fails is "unknown".
  *
- * Local Cursor terminals use the Grok Build CLI, so they share Grok's sign-in
- * check. Not gated before launch (always "unknown"): OpenCode
+ * Not gated before launch (always "unknown"): OpenCode
  * (it opens on its free models signed out, so there is nothing to hold), and
  * Pi (any provider key, a local model or a models.json makes it usable). Their
  * signed-out screens still bring the card.
@@ -106,18 +107,10 @@ export async function readCliLaunchSignIn(
         }
         return "signed-in";
       }
-      case "grok":
-      case "cursor": {
-        if (envSet(env, "XAI_API_KEY")) return "signed-in";
+      case "grok": {
+        if (GROK_SIGN_IN_ENV.some((name) => Boolean(readEnvCaseInsensitive(env, name)?.trim()))) return "signed-in";
         const { readAgentCliSavedLogin } = await import("../ai/authDetector");
-        if ((await readAgentCliSavedLogin("grok", env)).signedIn) return "signed-in";
-        try {
-          const { getApiCredentialKey } = await import("../ai/apiKeyStore");
-          if (getApiCredentialKey("xai")?.trim()) return "signed-in";
-        } catch {
-          // The key store is main-process only; the files above decide.
-        }
-        return "signed-out";
+        return (await readAgentCliSavedLogin("grok", env)).signedIn ? "signed-in" : "signed-out";
       }
       case "kimi": {
         const { readAgentCliSavedLogin } = await import("../ai/authDetector");
@@ -189,6 +182,7 @@ export async function readCliLaunchSignIn(
   return "unknown";
 }
 
+
 /**
  * What each CLI draws when it opens signed out, or a line it prints when its
  * saved sign-in no longer works. Read only while the CLI starts: until its
@@ -196,7 +190,7 @@ export async function readCliLaunchSignIn(
  *
  * Claude: onboarding "Select login method:" (claude strings). Codex 0.172:
  * the onboarding's "Sign in with Device Code" and "Use an OpenAI API key".
- * Cursor 2026.11.22: "Press any key to log in...". Droid 1.23.0: "Please
+ * Droid 1.23.0: "Please
  * login with your Factory account to continue." (a saved login that no
  * longer works) and "Please log in using /login or set a valid
  * FACTORY_API_KEY". Pi 1.7.0: "No models
@@ -211,7 +205,6 @@ export async function readCliLaunchSignIn(
 export const SIGNED_OUT_SCREENS: Partial<Record<TerminalResumeProvider, readonly string[]>> = {
   claude: ["select login method:"],
   codex: ["sign in with device code", "use an openai api key"],
-  cursor: ["sign in with grok.com"],
   // Its dead-login screen ("… Press Enter to try again"), and the "Not
   // authenticated. / Authentication failed." lines.
   droid: ["please login with your factory account", "please log in using /login"],
@@ -243,7 +236,6 @@ export function signedOutScreenIn(provider: TerminalResumeProvider, text: string
 export const SIGN_IN_REFUSALS: Partial<Record<TerminalResumeProvider, RegExp>> = {
   claude: /(?:api error: 401|invalid api key|not logged in|session has expired|session expired)[^\n]*please run \/login[^\n]*/i,
   codex: /your (?:access token|authentication session) could not be refreshed[^\n]*/i,
-  cursor: /sign in with grok\.com/i,
   grok: /sign in with grok(?: build)?|not logged in\.\s*run grok login/i,
   droid: /authentication failed\. [^\n]*/i,
   muse: /not logged in: run \/login[^\n]*/i,

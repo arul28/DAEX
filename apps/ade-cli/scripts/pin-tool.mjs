@@ -541,56 +541,6 @@ async function pinCopilotCli(resolvedVersion) {
   return { version: resolvedVersion, source: `npm @github/copilot@${resolvedVersion} platform packages`, targets };
 }
 
-/**
- * Cursor's own install script names the build it installs
- * (`downloads.cursor.com/lab/<YYYY.MM.DD-commit>/`); the CLI's updater asks an
- * authenticated API for the same thing.
- */
-async function latestCursorCli() {
-  const script = await fetchText("https://cursor.com/install");
-  const match = /https:\/\/downloads\.cursor\.com\/lab\/(\d{4}\.\d{1,2}\.\d{1,2}-[0-9a-f]+)\//.exec(script);
-  if (!match) fail("https://cursor.com/install names no downloads.cursor.com/lab/<version>/ build.");
-  return match[1];
-}
-
-/**
- * Cursor's agent CLI package: its own Node plus the bundled CLI under one
- * `dist-package/` root. Cursor publishes no checksum, so like Antigravity the
- * pin is the sha256 of what this script downloads, and re-pinning a pinned
- * version must reproduce it.
- */
-async function pinCursorCli(version, existing) {
-  if (!/^\d{4}\.\d{1,2}\.\d{1,2}-[0-9a-f]+$/.test(version)) fail(`cursor-cli versions look like 2026.10.16-e3cb207, got ${version}.`);
-  const paths = {
-    "darwin-arm64": "darwin/arm64/agent-cli-package.tar.gz",
-    "darwin-x64": "darwin/x64/agent-cli-package.tar.gz",
-    "linux-arm64": "linux/arm64/agent-cli-package.tar.gz",
-    "linux-x64": "linux/x64/agent-cli-package.tar.gz",
-    "win32-x64": "windows/x64/agent-cli-package.zip",
-  };
-  const targets = {};
-  for (const target of TARGETS) {
-    const url = `https://downloads.cursor.com/lab/${version}/${paths[target]}`;
-    note(`hashing ${url}`);
-    const { digest: sha256, size } = await hashDownload(url);
-    const previous = existing?.version === version ? existing.targets?.[target] : null;
-    if (previous && (previous.sha256 !== sha256 || previous.size !== size)) {
-      fail(`${url} changed since it was pinned: was ${previous.sha256} (${previous.size} B), now ${sha256} (${size} B).`);
-    }
-    targets[target] = {
-      format: "archive",
-      package: `cursor-agent-${target}`,
-      version,
-      url,
-      archive: url.endsWith(".zip") ? "zip" : "tar.gz",
-      stripComponents: 1,
-      sha256,
-      size,
-    };
-  }
-  return { version, source: "downloads.cursor.com/lab (sha256 computed by tools:pin)", targets };
-}
-
 /** The Node release line ADE ships for JS-only CLIs. Pi needs >= 22.19. */
 const NODE_MAJOR = 24;
 
@@ -772,7 +722,6 @@ const TOOLS = {
   antigravity: { latest: () => latestGithubVersion(ANTIGRAVITY_REPO, /^v?(\d+\.\d+\.\d+)$/), pin: pinAntigravity },
   pi: { latest: () => npmLatest(PI_PACKAGE), pin: pinPi },
   "copilot-cli": { latest: () => npmLatest("@github/copilot"), pin: pinCopilotCli },
-  "cursor-cli": { latest: latestCursorCli, pin: pinCursorCli },
   ffmpeg: { latest: latestFfmpeg, pin: pinFfmpeg },
   node: { latest: latestNode, pin: pinNode },
   asc: { latest: () => latestGithubVersion(ASC_REPO, /^v?(\d+\.\d+\.\d+)$/), pin: pinAsc },

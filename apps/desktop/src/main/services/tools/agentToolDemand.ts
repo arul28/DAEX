@@ -152,15 +152,6 @@ function providerSignals(tool: string, env: NodeJS.ProcessEnv, home: string, pla
         || exists(path.join(geminiHome, "antigravity-acp"))
         || exists(path.join(geminiHome, "antigravity-cli"));
     }
-    case "cursor-cli": {
-      // cli-config.json lives under CURSOR_CONFIG_DIR (default ~/.cursor); the
-      // login is auth.json in Cursor's per-platform config dir.
-      const configDir = env.CURSOR_CONFIG_DIR?.trim() ? path.resolve(env.CURSOR_CONFIG_DIR.trim()) : path.join(home, ".cursor");
-      return onPath("cursor-agent", env)
-        || hasEnv(env, ["CURSOR_API_KEY", "CURSOR_API_KEY_FILE"])
-        || exists(path.join(configDir, "cli-config.json"))
-        || exists(cursorAuthFile(env, home, platform));
-    }
     // Node is only ADE's runtime for Pi's terminal CLI, so it follows Pi.
     case "pi":
     case "node": {
@@ -170,13 +161,6 @@ function providerSignals(tool: string, env: NodeJS.ProcessEnv, home: string, pla
     default:
       return null;
   }
-}
-
-/** Where Cursor's CLI keeps its login (`getAuthFilePath` in the shipped CLI). */
-function cursorAuthFile(env: NodeJS.ProcessEnv, home: string, platform: NodeJS.Platform): string {
-  if (platform === "win32") return path.join(env.APPDATA?.trim() || path.join(home, "AppData", "Roaming"), "Cursor", "auth.json");
-  if (platform === "darwin") return path.join(home, ".cursor", "auth.json");
-  return path.join(env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config"), "cursor", "auth.json");
 }
 
 /** A tool that ran this recently is kept current at launch; older use waits for the next one. */

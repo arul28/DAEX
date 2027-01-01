@@ -56,7 +56,6 @@ function assertProvider(value: string): ExternalSessionProvider {
   switch (value) {
     case "claude":
     case "codex":
-    case "cursor":
     case "droid":
     case "opencode":
     case "pi":

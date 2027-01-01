@@ -1,6 +1,6 @@
 /**
  * Normalize a git remote URL to a canonical "host/owner/repo" key so
- * lane remotes (`git@github.com:owner/repo.git`), project origins, and Cursor
+ * lane remotes (`git@github.com:owner/repo.git`), project origins, and the agent
  * Cloud repo URLs (`https://github.com/owner/repo`) all compare equal.
  *
  * Shared between the main process (fleet scoping, pull-into-lane) and the

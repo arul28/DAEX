@@ -140,7 +140,6 @@ import {
   type SyncResultTooLargeError,
 } from "./syncProtocol";
 import { projectAttachmentsDir } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
-import { assertCursorCloudRenameAllowed } from "../../../../desktop/src/shared/cursorCloudNaming";
 import type { AttachmentUploadRegistry, AttachmentUploadTicket } from "./attachmentUploadService";
 import type { SyncPairingRecord } from "./syncPairingStore";
 import { codedError, encodeCodedErrorMessage, parseCodedErrorMessage } from "../../../../desktop/src/shared/codedError";
@@ -442,7 +441,6 @@ import { buildAiSettingsStatus, getUnavailableAiStatus, isDatabaseClosedError } 
 import type { createAiIntegrationService } from "../../../../desktop/src/main/services/ai/aiIntegrationService";
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
 import { redactOutgoingChatText } from "../../../../desktop/src/main/utils/redaction";
-import type { createCursorCloudFleetService } from "../../../../desktop/src/main/services/chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../../../../desktop/src/main/services/chat/cloudAgentsService";
 import { resolveSmartLinkImage, resolveSmartLinkPreview } from "../../../../desktop/src/main/services/chat/smartLinkPreviewService";
 import { getSourceFaviconService } from "../../../../desktop/src/main/services/chat/sourceFaviconService";
@@ -454,6 +452,7 @@ import {
   updateDraft,
 } from "../../../../desktop/src/main/services/chat/draftService";
 import { launchAgentChatCli } from "../../../../desktop/src/main/services/chat/agentChatCliLaunch";
+import { grokSignedOutFallback } from "../../../../desktop/src/main/services/ai/grokKeyFallback";
 import { ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL, DEFAULT_API_CREDENTIAL_ID, isAntigravityKeyProvider } from "../../../../desktop/src/shared/types/apiCredentials";
 import { PROVIDER_CONTEXT_PROVIDER_IDS } from "../../../../desktop/src/shared/types/providerContext";
 import { HARNESS_CREDENTIAL_STORE_PROVIDER } from "../../../../desktop/src/shared/harnessCredentialProviders";
@@ -503,7 +502,6 @@ import {
   parseChatLaunchIdArgs,
   parseResumeCloudCliSignInArgs,
   parseChatLaunchQueueMessageArgs,
-  parseCursorConfigValues,
 } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import {
   runDefaultLaneEnvironmentSetup,
@@ -540,7 +538,6 @@ import type { UsageTrackingHost } from "../../../../desktop/src/main/services/us
 import type { JevService } from "../../../../desktop/src/main/services/jev/jevService";
 import type { ProductAnalyticsService } from "../../../../desktop/src/main/services/analytics/productAnalyticsService";
 import { parseProductAnalyticsCapture } from "../../../../desktop/src/shared/types/productAnalytics";
-import { CURSOR_CLOUD_ARTIFACT_MAX_BYTES } from "../../../../desktop/src/shared/cursorCloudArtifactLimits";
 import { deleteSessionRowWithRuntimeCleanup } from "../../../../desktop/src/main/services/sessions/deleteTerminalSession";
 import { dismissPendingInputBeforeSettle, settleTerminalSession } from "../../../../desktop/src/main/services/sessions/settleTerminalSession";
 import type { createSessionDeltaService } from "../../../../desktop/src/main/services/sessions/sessionDeltaService";
@@ -602,10 +599,9 @@ export class SyncRemoteCommandResultTooLargeError extends Error {
 // so a phone sees one contract whichever of them answers.
 
 /**
- * Cursor Cloud lifecycle writes are available to the interactive mobile/web
- * clients, but not to another desktop or VPS peer acting as a read-only
- * viewer. Bootstrap metadata is caller-controlled, so only the server-recorded
- * pairing identity can grant this authority.
+ * Interactive mobile and web controllers can perform operations unavailable
+ * to a read-only desktop or VPS viewer. Only the server-recorded pairing
+ * identity can grant this authority.
  */
 export function isInteractiveControllerPeer(
   peer: { pairingRecord: SyncPairingRecord | null },
@@ -809,7 +805,6 @@ type SyncRemoteCommandServiceArgs = {
   /** The tools each session uses now: the rows' `toolUse` marks. */
   sessionToolUse?: Pick<SessionToolUseRecord, "withToolUse"> | null;
   chatLaunchService?: ChatLaunchService | null;
-  cursorCloudFleetService?: ReturnType<typeof createCursorCloudFleetService> | null;
   /** The `cloud` action domain (the phone's ADE Cloud page); null with no project runtime yet. */
   cloudActions?: () => Record<string, unknown> | null;
   /**
@@ -1187,13 +1182,6 @@ function formatDeeplinkParseError(error: ParseError): string {
 
 function asOptionalBoolean(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
-}
-
-function asOptionalCursorCloudServiceTier(value: unknown): "fast" | "standard" | null | undefined {
-  if (value === undefined) return undefined;
-  if (value === null) return null;
-  if (value === "fast" || value === "standard") return value;
-  throw new Error("Cursor Cloud serviceTier must be 'fast', 'standard', null, or omitted.");
 }
 
 function asOptionalNumber(value: unknown): number | undefined {
@@ -1953,29 +1941,6 @@ function parseCrossMachineTargetArgs(
     }
     return parsed as T;
   };
-  const parseConfigValues = (): AgentChatPrepareCrossMachineHandoffArgs["cursorConfigValues"] | undefined => {
-    if (!("cursorConfigValues" in value)) return undefined;
-    if (value.cursorConfigValues == null) return null;
-    if (!isRecord(value.cursorConfigValues)) {
-      throw new Error(`${action} cursorConfigValues must be an object or null.`);
-    }
-    const entries = Object.entries(value.cursorConfigValues).map(([rawKey, entryValue]) => {
-      const key = rawKey.trim();
-      if (
-        !key
-        || !(
-          typeof entryValue === "string"
-          || typeof entryValue === "boolean"
-          || (typeof entryValue === "number" && Number.isFinite(entryValue))
-        )
-      ) {
-        throw new Error(`${action} cursorConfigValues contains an invalid entry.`);
-      }
-      return [key, entryValue] as const;
-    });
-    return Object.fromEntries(entries);
-  };
-
   const continuationPrompt = parseNullableString("continuationPrompt");
   const reasoningEffort = parseNullableString("reasoningEffort");
   const fastMode = parseBoolean("fastMode");
@@ -1993,8 +1958,6 @@ function parseCrossMachineTargetArgs(
   // `balance` from an older phone is Fusion Standard.
   const copilotAutoTier = copilotAutoTierInput === undefined ? undefined : normalizeCopilotAutoTier(copilotAutoTierInput) ?? undefined;
   const permissionMode = parseEnum("permissionMode", ["default", "auto", "plan", "edit", "full-auto", "config-toml"] as const);
-  const cursorModeId = parseNullableString("cursorModeId");
-  const cursorConfigValues = parseConfigValues();
   const mode = parseHandoffMode(value.mode, action);
   const includeChanges = parseBoolean("includeChanges");
   return {
@@ -2015,8 +1978,6 @@ function parseCrossMachineTargetArgs(
     ...(copilotContextTier !== undefined ? { copilotContextTier } : {}),
     ...(copilotAutoTier !== undefined ? { copilotAutoTier } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),
-    ...(cursorModeId !== undefined ? { cursorModeId } : {}),
-    ...(cursorConfigValues !== undefined ? { cursorConfigValues } : {}),
     ...(includeChanges !== undefined ? { includeChanges } : {}),
   };
 }
@@ -2358,9 +2319,6 @@ async function summarizeChatSessionForRemote(
     ...(session.copilotPermissionMode ? { copilotPermissionMode: session.copilotPermissionMode } : {}),
     ...(session.copilotContextTier ? { copilotContextTier: session.copilotContextTier } : {}),
     ...(session.copilotAutoTier ? { copilotAutoTier: session.copilotAutoTier } : {}),
-    ...(session.cursorModeSnapshot ? { cursorModeSnapshot: session.cursorModeSnapshot } : {}),
-    ...(session.cursorModeId !== undefined ? { cursorModeId: session.cursorModeId } : {}),
-    ...(session.cursorConfigValues ? { cursorConfigValues: session.cursorConfigValues } : {}),
     ...(session.identityKey ? { identityKey: session.identityKey } : {}),
     ...(session.surface ? { surface: session.surface } : {}),
     automationId: session.automationId ?? null,
@@ -2532,7 +2490,7 @@ function parseAgentChatLaunchCliArgs(value: Record<string, unknown>): Parameters
     ...(isAgentChatDevinPermissionMode(devinPermissionMode) ? { devinPermissionMode } : {}),
     ...(asTrimmedString(value.instanceId) ? { instanceId: asTrimmedString(value.instanceId) } : {}),
     ...(asTrimmedString(value.presetId) ? { presetId: asTrimmedString(value.presetId) } : {}),
-    ...((value.provider === "antigravity" || value.provider === "copilot") && value.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+    ...((value.provider === "antigravity" || value.provider === "copilot" || value.provider === "grok") && value.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
     ...(value.cloudKeyVersion !== undefined ? { cloudKeyVersion: cliCloudKeyVersion(value) } : {}),
     ...(value.connectionKeyVersion !== undefined ? { connectionKeyVersion: cliConnectionKeyVersion(value.connectionKeyVersion) } : {}),
     ...(openCodeSelection ? { openCodeSelection } : {}),
@@ -2833,7 +2791,7 @@ function parseStartCliSessionArgs(value: Record<string, unknown>): SyncStartCliS
     ...(value.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
     instanceId: asTrimmedString(value.instanceId),
     presetId: asTrimmedString(value.presetId),
-    ...((value.provider === "antigravity" || value.provider === "copilot") && value.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+    ...((value.provider === "antigravity" || value.provider === "copilot" || value.provider === "grok") && value.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
     ...(value.cloudKeyVersion !== undefined ? { cloudKeyVersion: cliCloudKeyVersion(value) } : {}),
     ...(value.connectionKeyVersion !== undefined ? { connectionKeyVersion: cliConnectionKeyVersion(value.connectionKeyVersion) } : {}),
     ...(openCodeSelection ? { openCodeSelection } : {}),
@@ -3642,10 +3600,6 @@ function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>) {
   if ("copilotContextTier" in value) parsed.copilotContextTier = value.copilotContextTier == null ? undefined : asTrimmedString(value.copilotContextTier) as AgentChatUpdateSessionArgs["copilotContextTier"];
   // A cleared Auto profile is an explicit null: it returns the chat to SDK routing.
   if ("copilotAutoTier" in value) parsed.copilotAutoTier = value.copilotAutoTier == null ? null : asTrimmedString(value.copilotAutoTier) as AgentChatUpdateSessionArgs["copilotAutoTier"];
-  if ("cursorModeId" in value) parsed.cursorModeId = value.cursorModeId == null ? null : asTrimmedString(value.cursorModeId) ?? null;
-  if ("cursorConfigValues" in value) {
-    parsed.cursorConfigValues = parseCursorConfigValues(value.cursorConfigValues);
-  }
   if ("manuallyNamed" in value) parsed.manuallyNamed = value.manuallyNamed === true;
   // Claude session tag (desktop's "Set tag…"). Empty or null clears it.
   if ("tag" in value) parsed.tag = value.tag == null ? null : asTrimmedString(value.tag) ?? null;
@@ -4092,32 +4046,22 @@ function parseLaneIdArgs(value: Record<string, unknown>, action: string): { lane
   return parseConflictLaneArgs(value, action);
 }
 
-function parseCursorModelSource(value: unknown): "sdk" | "cli" | "all" | null {
-  const source = asTrimmedString(value);
-  return source === "sdk" || source === "cli" || source === "all" ? source : null;
-}
-
 function parseChatModelsArgs(value: Record<string, unknown>): {
   provider: AgentChatProvider;
   activateRuntime?: boolean;
-  cursorSource?: "sdk" | "cli" | "all";
 } {
-  const cursorSource = parseCursorModelSource(value.cursorSource);
   return {
     provider: (asTrimmedString(value.provider) ?? "codex") as AgentChatProvider,
     ...(value.activateRuntime === true ? { activateRuntime: true } : {}),
-    ...(cursorSource ? { cursorSource } : {}),
   };
 }
 
 function parseChatModelCatalogArgs(value: Record<string, unknown>): AgentChatModelCatalogArgs {
   const mode = asTrimmedString(value.mode) as AgentChatModelCatalogMode | null;
   const refreshProvider = asTrimmedString(value.refreshProvider) as AgentChatModelCatalogRefreshProvider | null;
-  const cursorSource = parseCursorModelSource(value.cursorSource);
   return {
     ...(mode === "cached" || mode === "refresh-stale" || mode === "force" ? { mode } : {}),
     ...(refreshProvider && MODEL_CATALOG_REFRESH_PROVIDERS.includes(refreshProvider) ? { refreshProvider } : {}),
-    ...(cursorSource ? { cursorSource } : {}),
     ...(value.userRefresh === true ? { userRefresh: true } : {}),
   };
 }
@@ -5355,12 +5299,6 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("work.updateSessionMeta", { viewerAllowed: true, queueable: true }, async (payload) => {
     const parsed = parseUpdateSessionMetaArgs(payload);
-    await assertCursorCloudRenameAllowed(
-      args.agentChatService
-        ? (sessionId) => args.agentChatService!.getSessionSummary(sessionId)
-        : null,
-      parsed,
-    );
     args.sessionService.updateMeta(parsed);
     return { ok: true };
   });
@@ -5635,16 +5573,29 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ? await resolveCodexComputerUseMcpConfig()
       : null;
 
-    const trackedPreset = provider === "shell" ? null : await prepareTrackedCliPreset(parsed);
+    let launchArgs = parsed;
+    let implicitGrokKeyFallback = false;
+    if (provider === "grok" && !context.author
+      && !launchArgs.disableAutomaticApiKey && !launchArgs.presetId && !launchArgs.credentialId
+      && !launchArgs.instanceId && !launchArgs.connectionKeyVersion && !launchArgs.cloudKeyVersion) {
+      const laneEnv = (await args.ptyService.getLaneRuntimeEnv?.(launchArgs.laneId)) ?? {};
+      const fallbackVersion = await grokSignedOutFallback({ ...process.env, ...laneEnv });
+      if (fallbackVersion) {
+        implicitGrokKeyFallback = true;
+        launchArgs = { ...launchArgs, credentialId: "default", connectionKeyVersion: fallbackVersion };
+      }
+    }
+
+    const trackedPreset = provider === "shell" ? null : await prepareTrackedCliPreset(launchArgs);
     assertCliModelAllowed(trackedPreset?.model);
     const remotePreset = trackedPreset?.preset;
     // A named account wins; otherwise a new CLI session starts where a new
     // chat would. A resolved preset or a stored key brings its own sign-in.
-    const namedInstanceId = remotePreset ? null : (parsed.instanceId?.trim() || null);
-    const pickModelId = trackedPreset?.model || parsed.modelId || parsed.model || null;
+    const namedInstanceId = remotePreset ? null : (launchArgs.instanceId?.trim() || null);
+    const pickModelId = trackedPreset?.model || launchArgs.modelId || launchArgs.model || null;
     let accountReservation: { instanceId: string | undefined; release: () => void } | null = null;
     let pickedInstanceId: string | null = null;
-    if (provider !== "shell" && !namedInstanceId && !remotePreset && !parsed.credentialId && !parsed.openCodeSelection && !parsed.connectionKeyVersion) {
+    if (provider !== "shell" && !namedInstanceId && !remotePreset && !launchArgs.credentialId && !launchArgs.openCodeSelection && !launchArgs.connectionKeyVersion) {
       if (args.agentChatService?.reserveNewCliSessionAccount) {
         accountReservation = args.agentChatService.reserveNewCliSessionAccount(provider, pickModelId);
         pickedInstanceId = accountReservation.instanceId ?? null;
@@ -5659,9 +5610,13 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     let launch: Partial<TrackedCliLaunchCommand>;
     try {
     const connectionAdmission = provider !== "shell"
-      ? await admitNewCliConnection(parsed, pickedInstanceId)
+      ? await admitNewCliConnection(
+          launchArgs,
+          pickedInstanceId,
+          implicitGrokKeyFallback ? { implicitKeyFallback: true } : undefined,
+        )
       : undefined;
-    resolvedInstance = provider === "shell" || remotePreset || parsed.openCodeSelection || parsed.connectionKeyVersion
+    resolvedInstance = provider === "shell" || remotePreset || launchArgs.openCodeSelection || launchArgs.connectionKeyVersion
       ? null
       : resolveProviderInstanceForLaunch(provider, requestedInstanceId);
     if (resolvedInstance?.id && resolvedInstance.id !== provider) {
@@ -5701,11 +5656,11 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
           fastMode: parsed.fastMode ?? null,
           ...(provider === "codex" && parsed.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
           ...(resolvedInstance ? { instanceId: resolvedInstance.id } : {}),
-          ...(parsed.presetId ? { presetId: parsed.presetId } : {}),
-          ...(parsed.credentialId ? { credentialId: parsed.credentialId } : {}),
-          disableAutomaticApiKey: parsed.disableAutomaticApiKey,
-          ...(parsed.openCodeSelection ? { openCodeSelection: parsed.openCodeSelection } : {}),
-          ...(parsed.connectionKeyVersion ? { connectionKeyVersion: parsed.connectionKeyVersion } : {}),
+          ...(launchArgs.presetId ? { presetId: launchArgs.presetId } : {}),
+          ...(launchArgs.credentialId ? { credentialId: launchArgs.credentialId } : {}),
+          disableAutomaticApiKey: launchArgs.disableAutomaticApiKey,
+          ...(launchArgs.openCodeSelection ? { openCodeSelection: launchArgs.openCodeSelection } : {}),
+          ...(launchArgs.connectionKeyVersion ? { connectionKeyVersion: launchArgs.connectionKeyVersion } : {}),
         });
 
     function resolveLaunch(): Partial<TrackedCliLaunchCommand> {
@@ -9832,7 +9787,7 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     const envVar = asTrimmedString(payload.envVar);
     const protocol = payload.protocol;
     if (envVar && !(provider === ANTIGRAVITY_AGENT_PLATFORM_KEY_CREDENTIAL && envVar === "GOOGLE_API_KEY")
-      && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CURSOR_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|COPILOT_GITHUB_TOKEN|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
+      && !/^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|FACTORY_API_KEY|META_API_KEY|MOONSHOT_API_KEY|XAI_API_KEY|COPILOT_GITHUB_TOKEN|GITHUB_TOKEN|WINDSURF_API_KEY|GEMINI_API_KEY)$/.test(envVar)) {
       throw new Error("Unsupported provider key.");
     }
     const requestedId = payload.credentialId === undefined ? undefined : requireCredentialId(provider, payload.credentialId);
@@ -9841,7 +9796,6 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     // Keep those saves on the native default slot so older phones can still rotate a key.
     const defaultSlot = singleKey || provider === "anthropic" || provider === "openai" || provider === "copilot";
     const hasDefault = !defaultSlot && listApiCredentials(provider).some(row => row.source === "store" && row.credentialId === DEFAULT_API_CREDENTIAL_ID);
-    if (hasDefault && provider === "cursor") throw new Error("Replace the saved Cursor key in Settings on that computer.");
     const baseUrl = asTrimmedString(payload.baseUrl);
     const target = baseUrl ? requestedId : singleKey ? DEFAULT_API_CREDENTIAL_ID : requestedId ?? (hasDefault ? undefined : DEFAULT_API_CREDENTIAL_ID);
     const credentialId = storeApiCredential({
@@ -9953,177 +9907,8 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     (await pinnedProviderTools()).startPinnedProviderToolDownload(
       requireString(payload.provider, "ai.pinnedToolDownload requires provider."),
     ), "runtime");
-  register("ai.listCursorCloudRepositories", { viewerAllowed: true }, async (payload) =>
-    requireService(args.aiIntegrationService, "AI integration service not available.").listCursorCloudRepositories({
-      refresh: payload.refresh === true,
-    }));
-  register("ai.listCursorCloudAgents", { viewerAllowed: true }, async (payload) =>
-    requireService(args.aiIntegrationService, "AI integration service not available.").listCursorCloudAgents({
-      includeArchived: payload.includeArchived !== false,
-      limit: typeof payload.limit === "number" ? payload.limit : undefined,
-      cursor: typeof payload.cursor === "string" ? payload.cursor : undefined,
-    }));
-  register("ai.listCursorCloudRuns", { viewerAllowed: true }, async (payload) =>
-    requireService(args.aiIntegrationService, "AI integration service not available.").listCursorCloudRuns({
-      agentId: requireString(payload.agentId, "ai.listCursorCloudRuns requires agentId."),
-      limit: typeof payload.limit === "number" ? payload.limit : undefined,
-      cursor: typeof payload.cursor === "string" ? payload.cursor : undefined,
-    }));
-  register("ai.createCursorCloudRun", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    const serviceTier = asOptionalCursorCloudServiceTier(payload.serviceTier);
-    const result = await requireService(args.aiIntegrationService, "AI integration service not available.").createCursorCloudRun(
-      {
-        ...payload,
-        ...(serviceTier !== undefined ? { serviceTier } : {}),
-      } as Parameters<ReturnType<typeof createAiIntegrationService>["createCursorCloudRun"]>[0],
-    );
-    args.cursorCloudFleetService?.invalidateCache();
-    return result;
-  });
-  register("ai.getCursorCloudLaneSecretNames", { viewerAllowed: true }, async (payload) =>
-    requireService(args.aiIntegrationService, "AI integration service not available.").getCursorCloudLaneSecretNames(
-      requireString(payload.laneId, "ai.getCursorCloudLaneSecretNames requires laneId."),
-    ));
-  register("ai.archiveCursorCloudAgent", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    await requireService(args.aiIntegrationService, "AI integration service not available.").archiveCursorCloudAgent(
-      requireString(payload.agentId, "ai.archiveCursorCloudAgent requires agentId."),
-    );
-    args.cursorCloudFleetService?.invalidateCache();
-  });
-  register("ai.unarchiveCursorCloudAgent", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    await requireService(args.aiIntegrationService, "AI integration service not available.").unarchiveCursorCloudAgent(
-      requireString(payload.agentId, "ai.unarchiveCursorCloudAgent requires agentId."),
-    );
-    args.cursorCloudFleetService?.invalidateCache();
-  });
-  register("ai.deleteCursorCloudAgent", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    await requireService(args.aiIntegrationService, "AI integration service not available.").deleteCursorCloudAgent(
-      requireString(payload.agentId, "ai.deleteCursorCloudAgent requires agentId."),
-    );
-    args.cursorCloudFleetService?.invalidateCache();
-  });
-  register("ai.getCursorCloudAgent", { viewerAllowed: true }, async (payload) =>
-    requireService(args.aiIntegrationService, "AI integration service not available.").getCursorCloudAgent(
-      requireString(payload.agentId, "ai.getCursorCloudAgent requires agentId."),
-    ));
-  register("ai.getCursorAgentUsage", { viewerAllowed: true }, async (payload) =>
-    requireService(args.aiIntegrationService, "AI integration service not available.").getCursorAgentUsage({
-      agentId: requireString(payload.agentId, "ai.getCursorAgentUsage requires agentId."),
-      ...(typeof payload.runId === "string" ? { runId: payload.runId } : {}),
-    }));
-  register("ai.listCursorCloudArtifacts", { viewerAllowed: true }, async (payload) =>
-    requireService(args.aiIntegrationService, "AI integration service not available.").listCursorCloudArtifacts(
-      requireString(payload.agentId, "ai.listCursorCloudArtifacts requires agentId."),
-    ));
-  register("ai.downloadCursorCloudArtifact", { viewerAllowed: true }, async (payload) => {
-    const artifact = await requireService(args.aiIntegrationService, "AI integration service not available.").downloadCursorCloudArtifact({
-      agentId: requireString(payload.agentId, "ai.downloadCursorCloudArtifact requires agentId."),
-      path: requireString(payload.path, "ai.downloadCursorCloudArtifact requires path."),
-    });
-    if (
-      !Number.isSafeInteger(artifact.sizeBytes)
-      || artifact.sizeBytes < 0
-      || artifact.sizeBytes > CURSOR_CLOUD_ARTIFACT_MAX_BYTES
-    ) {
-      throw new Error(
-        `Cursor Cloud artifact is too large to transfer (max ${CURSOR_CLOUD_ARTIFACT_MAX_BYTES} bytes).`,
-      );
-    }
-    return artifact;
-  });
-  register("ai.cursorCloudStreamRun", { viewerAllowed: true, queueable: false }, async (payload) => {
-    const agentId = requireString(payload.agentId, "ai.cursorCloudStreamRun requires agentId.");
-    const runId = requireString(payload.runId, "ai.cursorCloudStreamRun requires runId.");
-    return { subscriptionId: `cursor-cloud-stream-${agentId}-${runId}` };
-  });
-  register("ai.cancelCursorCloudRun", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    await requireService(args.agentChatService, "Agent chat service not available.").cancelCursorCloudRun({
-      agentId: requireString(payload.agentId, "ai.cancelCursorCloudRun requires agentId."),
-      runId: requireString(payload.runId, "ai.cancelCursorCloudRun requires runId."),
-    });
-    args.cursorCloudFleetService?.invalidateCache();
-  });
-  register("ai.cursorCloudFollowUp", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    const serviceTier = asOptionalCursorCloudServiceTier(payload.serviceTier);
-    const result = await requireService(args.agentChatService, "Agent chat service not available.").cursorCloudFollowUp({
-      agentId: requireString(payload.agentId, "ai.cursorCloudFollowUp requires agentId."),
-      prompt: requireString(payload.prompt, "ai.cursorCloudFollowUp requires prompt."),
-      ...(typeof payload.idempotencyKey === "string" ? { idempotencyKey: payload.idempotencyKey } : {}),
-      ...(typeof payload.modelId === "string" || payload.modelId === null ? { modelId: payload.modelId as string | null } : {}),
-      ...(serviceTier !== undefined ? { serviceTier } : {}),
-    });
-    args.cursorCloudFleetService?.invalidateCache();
-    return result;
-  });
-  register("ai.openCursorCloudChat", { viewerAllowed: true, queueable: false }, async (payload) => {
-    const sessionId = asTrimmedString(payload.sessionId);
-    const modelId = asTrimmedString(payload.modelId);
-    const reasoningEffort = asTrimmedString(payload.reasoningEffort);
-    const fastMode = asOptionalBoolean(payload.fastMode);
-    const serviceTier = asOptionalCursorCloudServiceTier(payload.serviceTier);
-    return requireService(args.agentChatService, "Agent chat service not available.").openCursorCloudChat({
-      cloudAgentId: requireString(payload.cloudAgentId, "ai.openCursorCloudChat requires cloudAgentId."),
-      laneId: requireString(payload.laneId, "ai.openCursorCloudChat requires laneId."),
-      ...(sessionId ? { sessionId } : {}),
-      ...(modelId ? { modelId } : {}),
-      // `asTrimmedString` returns null, never undefined, so this has to test
-      // for null: forwarding it would clear the session's reasoning effort on
-      // every mobile, web, and relay call that omits the field.
-      ...(reasoningEffort !== null ? { reasoningEffort } : {}),
-      ...(fastMode !== undefined ? { fastMode } : {}),
-      ...(serviceTier !== undefined ? { serviceTier } : {}),
-    });
-  });
-  register("ai.watchCursorCloudMirror", { viewerAllowed: true, queueable: false }, async (payload) => {
-    if (typeof payload.watching !== "boolean") {
-      throw new Error("ai.watchCursorCloudMirror requires watching to be a boolean.");
-    }
-    requireService(args.agentChatService, "Agent chat service not available.").watchCursorCloudMirror({
-      sessionId: requireString(payload.sessionId, "ai.watchCursorCloudMirror requires sessionId."),
-      watching: payload.watching,
-    });
-  });
-  register("ai.cursorCloudFleet", { viewerAllowed: true }, async (payload) => {
-    const fleetService = requireService(args.cursorCloudFleetService, "Cursor Cloud fleet not available.");
-    return fleetService.getFleet({
-      includeArchived: payload.includeArchived !== false,
-      limit: typeof payload.limit === "number" ? payload.limit : undefined,
-    });
-  });
-  // Keep the runtime-action spelling used by the desktop preload alongside
-  // the historical fleet command used by iOS clients.
-  register("ai.getCursorCloudFleet", { viewerAllowed: true }, async (payload) => {
-    const fleetService = requireService(args.cursorCloudFleetService, "Cursor Cloud fleet not available.");
-    return fleetService.getFleet({
-      includeArchived: payload.includeArchived !== false,
-      limit: typeof payload.limit === "number" ? payload.limit : undefined,
-    });
-  });
-  // Lane resolution can import a new lane (host state mutation), so like
-  // pull it is refused for read-only viewers.
-  register("ai.cursorCloudResolveLane", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
-    const fleetService = requireService(args.cursorCloudFleetService, "Cursor Cloud fleet not available.");
-    return fleetService.resolveLaneForAgent(
-      requireString(payload.agentId, "ai.cursorCloudResolveLane requires agentId."),
-    );
-  });
-  // Pull mutates host lane worktrees (fetch + merge), so like chat.launchCli
-  // it is refused for read-only viewers and never queued — it must run now,
-  // against lane state as it exists at request time.
-  register("ai.cursorCloudPullIntoLane", { viewerAllowed: false, controllerAllowed: true }, async (payload) => {
-    const fleetService = requireService(args.cursorCloudFleetService, "Cursor Cloud fleet not available.");
-    return fleetService.pullIntoLane(
-      requireString(payload.agentId, "ai.cursorCloudPullIntoLane requires agentId."),
-    );
-  });
-  register("ai.cursorCloudStopRun", { viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload) => {
-    const fleetService = requireService(args.cursorCloudFleetService, "Cursor Cloud fleet not available.");
-    return fleetService.stopAgentRun(
-      requireString(payload.agentId, "ai.cursorCloudStopRun requires agentId."),
-    );
-  });
 
-  // Cloud agents (Devin Cloud and Cursor Cloud): one contract for both
+  // Cloud agents (Devin Cloud): one contract for both
   // providers, the same one the desktop reaches over `ade.cloudAgents.*`. The
   // list is read-only; open can create a lane and a chat, and stop, archive
   // and launch act on the provider, so those are refused for viewers and run
@@ -10168,9 +9953,9 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
 }
 
-function requireCloudAgentProvider(value: unknown, action: string): "devin" | "cursor" {
-  if (value === "devin" || value === "cursor") return value;
-  throw new Error(`${action} requires provider 'devin' or 'cursor'.`);
+function requireCloudAgentProvider(value: unknown, action: string): "devin" {
+  if (value === "devin") return value;
+  throw new Error(`${action} requires provider 'devin'.`);
 }
 
 function requireCloudAgentId(value: unknown, action: string): string {

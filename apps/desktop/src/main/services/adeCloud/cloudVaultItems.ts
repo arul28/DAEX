@@ -56,7 +56,7 @@ const PERSONAL_KEY_ITEMS: ReadonlySet<string> = new Set(NATIVE_KEYS);
 const CLOUD_KEY_ITEMS: ReadonlySet<string> = new Set(NATIVE_KEYS.map((key) => `${key}#ade-cloud`));
 const KEY_DESCRIPTION_ITEMS: ReadonlySet<string> = new Set([...PERSONAL_KEY_ITEMS, ...CLOUD_KEY_ITEMS].map(providerKeyMetadataKey));
 /** The older Cloud copies of these keys: a key change removes them and never reads them. */
-const OLD_CLOUD_KEY_ITEMS: ReadonlySet<string> = new Set((["codex", "antigravity", "copilot"] as const).map(cloudSignInVaultKey));
+const OLD_CLOUD_KEY_ITEMS: ReadonlySet<string> = new Set((["codex", "antigravity", "copilot", "grok"] as const).map(cloudSignInVaultKey));
 
 function isPersonalKey(scope: unknown, kind: unknown, key: unknown): boolean {
   return scope === ACCOUNT_SCOPE_ALL && kind === CLOUD_KEY_API_STORE_KIND && typeof key === "string" && PERSONAL_KEY_ITEMS.has(key);

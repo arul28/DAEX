@@ -1139,6 +1139,157 @@ describe("createSyncRemoteCommandService", () => {
       expect(call?.startupCommand).toContain("--permission-mode auto");
     });
 
+    it("preserves remote disableAutomaticApiKey and validates key versions for Grok Build CLI launches", async () => {
+      const cloudKeyVersion = "vault:" + "a".repeat(64);
+      laneService.getLaneWorktreePath = vi.fn().mockReturnValue("/repo/lane-1");
+      agentChatService.reserveNewCliSessionAccount = vi.fn().mockReturnValue({ instanceId: undefined, release: vi.fn() });
+      await service.execute(makePayload("work.startCliSession", {
+        laneId: "lane-1",
+        provider: "grok",
+        disableAutomaticApiKey: true,
+      }));
+      expect(ptyService.create.mock.calls.at(-1)?.[0]?.resumeMetadata).toMatchObject({
+        provider: "grok",
+        launch: expect.objectContaining({ disableAutomaticApiKey: true }),
+      });
+
+      await service.execute(makePayload("chat.launchCli", {
+        laneId: "lane-1",
+        provider: "grok",
+        kickoffPrompt: "Inspect auth",
+        disableAutomaticApiKey: true,
+      }));
+      expect(ptyService.create.mock.calls.at(-1)?.[0]?.resumeMetadata).toMatchObject({
+        provider: "grok",
+        launch: expect.objectContaining({ disableAutomaticApiKey: true }),
+      });
+
+      await expect(service.execute(makePayload("work.startCliSession", {
+        laneId: "lane-1",
+        provider: "grok",
+        disableAutomaticApiKey: true,
+        credentialId: "default",
+      }))).rejects.toThrow(/Grok Build sign-in or an API key/);
+      await expect(service.execute(makePayload("chat.launchCli", {
+        laneId: "lane-1",
+        provider: "grok",
+        kickoffPrompt: "Inspect auth",
+        disableAutomaticApiKey: true,
+        credentialId: "default",
+      }))).rejects.toThrow(/Grok Build sign-in or an API key/);
+
+      await expect(service.execute(makePayload("work.startCliSession", {
+        laneId: "lane-1",
+        provider: "grok",
+        credentialId: "default",
+        cloudKeyVersion: "not-a-cloud-version",
+      }))).rejects.toThrow(/Cloud API key/);
+      await expect(service.execute(makePayload("chat.launchCli", {
+        laneId: "lane-1",
+        provider: "grok",
+        kickoffPrompt: "Inspect auth",
+        credentialId: "default",
+        cloudKeyVersion: "not-a-cloud-version",
+      }))).rejects.toThrow(/Cloud API key/);
+      const ptyCallsBeforeMismatch = ptyService.create.mock.calls.length;
+      await expect(service.execute(makePayload("chat.launchCli", {
+        laneId: "lane-1",
+        provider: "grok",
+        kickoffPrompt: "Inspect auth",
+        credentialId: "default",
+        cloudKeyVersion,
+      }))).rejects.toThrow(/API key|key/i);
+      expect(ptyService.create.mock.calls.length).toBe(ptyCallsBeforeMismatch);
+
+      // Remote CLI parity: signed-out personal Mac adopts saved xAI fallback for owner launches,
+      // respects disableAutomaticApiKey and lane .env custom endpoints, and rechecks useWhenSignedOut.
+      const apiKeyStore = await import("../ai/apiKeyStore");
+      const fallbackVersion = "d".repeat(32);
+      let useWhenSignedOut = true;
+      const prevCloudId = process.env.DAEX_CLOUD_INSTANCE_ID;
+      const prevHostId = process.env.ADE_HOST_INSTANCE_ID;
+      const prevGrokHome = process.env.GROK_HOME;
+      const prevXai = process.env.XAI_API_KEY;
+      const prevCodeXai = process.env.GROK_CODE_XAI_API_KEY;
+      const prevGrokAuth = process.env.GROK_AUTH;
+      const prevCursorAuth = process.env.CURSOR_AUTH_TOKEN;
+      const prevBase = process.env.GROK_XAI_API_BASE_URL;
+      process.env.DAEX_CLOUD_INSTANCE_ID = "";
+      process.env.ADE_HOST_INSTANCE_ID = "";
+      process.env.GROK_HOME = "/tmp/nonexistent-grok-home-parity-test";
+      process.env.XAI_API_KEY = "";
+      process.env.GROK_CODE_XAI_API_KEY = "";
+      process.env.GROK_AUTH = "";
+      process.env.CURSOR_AUTH_TOKEN = "";
+      process.env.GROK_XAI_API_BASE_URL = "";
+      const summarySpy = vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockImplementation((provider) => (
+        provider === "xai"
+          ? {
+              provider: "xai", credentialId: "default", source: "store" as const, label: "xAI",
+              createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+              keyVersion: fallbackVersion, useWhenSignedOut,
+            }
+          : null
+      ));
+      const keySpy = vi.spyOn(apiKeyStore, "getApiCredentialKey").mockImplementation((provider) => (
+        provider === "xai" ? "xai-dummy-remote-key" : null
+      ));
+      let laneEnv: Record<string, string> = {};
+      ptyService.getLaneRuntimeEnv = vi.fn(async () => laneEnv);
+      try {
+        await service.execute(makePayload("work.startCliSession", {
+          laneId: "lane-1",
+          provider: "grok",
+        }));
+        const remoteFallbackCall = ptyService.create.mock.calls.at(-1);
+        expect(remoteFallbackCall?.[0]?.resumeMetadata).toMatchObject({ provider: "grok", credentialId: "default" });
+        expect(remoteFallbackCall?.[0]?.env?.XAI_API_KEY).toBe("xai-dummy-remote-key");
+        expect(remoteFallbackCall?.[1]?.connectionAdmission?.nativeKey).toEqual({
+          provider: "grok", credentialId: "default", connectionKeyVersion: fallbackVersion,
+        });
+        useWhenSignedOut = false;
+        expect(() => remoteFallbackCall?.[1]?.connectionAdmission?.recheck()).toThrow(/Automatic use of the xAI key was turned off/);
+        useWhenSignedOut = true;
+
+        // Explicit disableAutomaticApiKey never adopts fallback.
+        await service.execute(makePayload("work.startCliSession", {
+          laneId: "lane-1",
+          provider: "grok",
+          disableAutomaticApiKey: true,
+        }));
+        expect(ptyService.create.mock.calls.at(-1)?.[0]?.env?.XAI_API_KEY).toBeUndefined();
+
+        // Lane .env custom endpoint suppresses fallback.
+        laneEnv = { GROK_XAI_API_BASE_URL: "https://lane-custom-remote.invalid" };
+        await service.execute(makePayload("work.startCliSession", {
+          laneId: "lane-1",
+          provider: "grok",
+        }));
+        expect(ptyService.create.mock.calls.at(-1)?.[0]?.env?.XAI_API_KEY).toBeUndefined();
+        laneEnv = {};
+
+        // chat.launchCli adopts fallback for person launches and skips for agent launches.
+        await service.execute(makePayload("chat.launchCli", {
+          laneId: "lane-1",
+          provider: "grok",
+          kickoffPrompt: "Run check",
+        }));
+        expect(ptyService.create.mock.calls.at(-1)?.[0]?.env?.XAI_API_KEY).toBe("xai-dummy-remote-key");
+      } finally {
+        summarySpy.mockRestore();
+        keySpy.mockRestore();
+        const restore = (k: string, v: string | undefined) => { if (v === undefined) delete process.env[k]; else process.env[k] = v; };
+        restore("DAEX_CLOUD_INSTANCE_ID", prevCloudId);
+        restore("ADE_HOST_INSTANCE_ID", prevHostId);
+        restore("GROK_HOME", prevGrokHome);
+        restore("XAI_API_KEY", prevXai);
+        restore("GROK_CODE_XAI_API_KEY", prevCodeXai);
+        restore("GROK_AUTH", prevGrokAuth);
+        restore("CURSOR_AUTH_TOKEN", prevCursorAuth);
+        restore("GROK_XAI_API_BASE_URL", prevBase);
+      }
+    });
+
     it("work.stopRuntime disposes pty if session has a ptyId", async () => {
       sessionService.get.mockReturnValue({ ptyId: "pty-42" });
       const result = await service.execute(makePayload("work.stopRuntime", {

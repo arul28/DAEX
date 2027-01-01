@@ -5,7 +5,6 @@ import {
   chooseProviderOption,
   claudeProviderOptions,
   copilotProviderOptions,
-  cursorProviderOptions,
   droidProviderOptions,
   fullAccessAllowOption,
   museProviderOptions,
@@ -86,11 +85,6 @@ const SHAPES: Array<{
     accept: "approve-once", acceptForSession: "approve-once", decline: "reject", fullAccess: "approve-once",
   },
   {
-    name: "Cursor",
-    options: cursorProviderOptions(["allow_once", "allow_always", "reject_once"]),
-    accept: "allow_once", acceptForSession: "allow_always", decline: "reject_once", fullAccess: "allow_once",
-  },
-  {
     name: "Droid",
     options: droidProviderOptions(["proceed_once", "proceed_auto_run", "proceed_always", "cancel"]),
     accept: "proceed_once", acceptForSession: "proceed_always", decline: "cancel", fullAccess: "proceed_once",
@@ -152,7 +146,6 @@ const pick = (options: ProviderOption[], decision: AgentChatApprovalDecision, pi
 describe("chat respond --option on provider approvals", () => {
   it.each<[PendingInputRequest["source"], PendingInputRequest["kind"], boolean, string, string]>([
     ["droid", "permissions", false, "proceed_always_project", "cancel"],
-    ["cursor", "permissions", false, "allow_always", "reject_once"],
     ["acp", "approval", true, "remember", "never"],
     ["muse", "permissions", false, "project-rule", "abort"],
     ["acp", "permissions", true, "remember", "never"],
@@ -216,25 +209,6 @@ describe("chat respond --option on provider approvals", () => {
     expect(effectivePendingInputDecision(request, { decision })).toBe("accept_for_session");
     expect(effectivePendingInputDecision(request, { decision, answers: { selection: "run" } })).toBe("accept");
     expect(effectivePendingInputDecision(request, { decision, responseText: "stop" })).toBe("decline");
-  });
-
-  it("keeps a one-use Cursor pick narrow beside a note and preserves explicit decisions", () => {
-    const request: PendingInputRequest = {
-      source: "cursor", kind: "permissions", requestId: "call", questions: [],
-      allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false,
-      options: ["allow_once", "allow_always", "reject_once"].map((value) => ({ value, label: value })),
-    };
-    const sessionId = "chat-1";
-    const provider = requestProviderOptions(request).options;
-    const once = resolvePendingInputResponse([request], true, { sessionId, options: ["1"], text: "allow_always" });
-    expect(pick(provider, once.decision, pickedOptionCandidates(once, provider))).toBe("allow_once");
-    expect(effectivePendingInputDecision(request, once)).toBe("accept");
-    expect(effectivePendingInputDecision(request, { decision: "cancel" })).toBe("cancel");
-    for (const decision of ["accept", "accept_for_session", "decline", "cancel"] as const) {
-      expect(resolvePendingInputResponse([request], true, { sessionId, decision })).toEqual({
-        itemId: "call", kind: "permissions", decision,
-      });
-    }
   });
 });
 

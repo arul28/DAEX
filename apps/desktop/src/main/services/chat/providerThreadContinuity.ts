@@ -24,8 +24,6 @@ export type ThreadPointerFields = {
   copilotSdkSessionId?: string | null;
   piSessionId?: string | null;
   piSessionFile?: string | null;
-  cursorSdkAgentId?: string | null;
-  cursorCloudAgentId?: string | null;
   acpSessionId?: string | null;
   museSessionId?: string | null;
 };
@@ -69,12 +67,6 @@ export function persistedPointerState(state: ThreadPointerFields): PersistedPoin
       return { provider: state.provider, pointer: normalizedPersistedPointer(state.piSessionId ?? state.piSessionFile) };
     case "muse":
       return { provider: state.provider, pointer: normalizedPersistedPointer(state.museSessionId) };
-    case "cursor":
-      return {
-        provider: state.provider,
-        pointer: normalizedPersistedPointer(state.cursorSdkAgentId)
-          ?? normalizedPersistedPointer(state.cursorCloudAgentId),
-      };
     default:
       return { provider: "opencode", pointer: normalizedPersistedPointer(state.providerSessionId) };
   }

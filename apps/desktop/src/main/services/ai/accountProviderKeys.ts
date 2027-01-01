@@ -98,8 +98,8 @@ function personalCloudAccess(account: Account, slot: CloudSlot) {
  * has no checked-write base here. Use a computer that holds it instead. */
 function cloudReplacement(account: Account, rows: Awaited<ReturnType<typeof accountRows>>, provider: NativeKeyProvider) {
   const slot = cloudNativeKeySlot(rows, provider);
-  if (!slot || provider === "anthropic" || provider === "xai") return null;
-  const legacyName = cloudSignInVaultKey(provider === "openai" ? "codex" : provider === "copilot" ? "copilot" : "antigravity");
+  if (!slot || provider === "anthropic") return null;
+  const legacyName = cloudSignInVaultKey(provider === "openai" ? "codex" : provider === "copilot" ? "copilot" : provider === "xai" ? "grok" : "antigravity");
   const legacy = rows.find(row => row.kind === "integration" && row.key === legacyName);
   const meta = rows.find(row => row.kind === "integration" && row.key === slot.metadata);
   const revisions = [slot.dedicated, meta, legacy];
@@ -232,7 +232,7 @@ async function removeRows(account: Account, provider: NativeKeyProvider): Promis
   const cloudId = provider === "openai" ? "codex"
     : provider === "antigravity-gemini" ? "antigravity"
       : provider === "copilot" ? "copilot"
-        : null;
+        : provider === "xai" ? "grok" : null;
   const legacyKey = cloudId ? cloudSignInVaultKey(cloudId) : null;
   const rows = await accountRows(account);
   if (cloudNativeKeySlot(rows, provider)) throw staleKey();

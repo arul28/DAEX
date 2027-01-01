@@ -2,8 +2,6 @@ import {
   scanClaudeLogs,
   scanCodexLogs,
   scanCopilotLogs,
-  scanCursorAgentLogs,
-  scanCursorLogs,
   scanDroidLogs,
   scanGeminiLogs,
   scanOpenClawLogs,
@@ -24,8 +22,6 @@ import { scanGrokLogs, scanPiLogs, scanQwenLogs } from "./ledgers/acpProviderLed
 export const usageLedgerScanners = [
   { provider: "claude", dependency: "scanClaudeLogs", scan: scanClaudeLogs },
   { provider: "codex", dependency: "scanCodexLogs", scan: scanCodexLogs },
-  { provider: "cursor", dependency: "scanCursorLogs", scan: scanCursorLogs },
-  { provider: "cursor-agent", dependency: "scanCursorAgentLogs", scan: scanCursorAgentLogs },
   { provider: "openclaw", dependency: "scanOpenClawLogs", scan: scanOpenClawLogs },
   { provider: "opencode", dependency: "scanOpenCodeLogs", scan: scanOpenCodeLogs },
   { provider: "droid", dependency: "scanDroidLogs", scan: scanDroidLogs },

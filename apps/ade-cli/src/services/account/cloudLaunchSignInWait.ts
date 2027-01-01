@@ -7,6 +7,7 @@
 
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { stripUnboundCloudKeys } from "../../../../desktop/src/main/services/adeCloud/cloudSignInBoot";
+import { GROK_SIGN_IN_ENV } from "../../../../desktop/src/shared/grokSupervision";
 import { nativeKeyProvider, cloudProviderKeyEligible, providerKeyEligible, providerKeyErrorName } from "../../../../desktop/src/shared/types/apiCredentials";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -199,13 +200,6 @@ function readJsonObjectSync(filePath: string, logger?: WarnLogger): Record<strin
     }
     return null;
   }
-}
-
-function hasCarriedCursorSignIn(env: NodeJS.ProcessEnv, logger?: WarnLogger): boolean {
-  const home = envHomeDir(env);
-  if (!home) return false;
-  const auth = readJsonObjectSync(path.join(home, ".cursor", "sdk", "auth.json"), logger);
-  return typeof auth?.apiKey === "string" && auth.apiKey.trim().length > 0;
 }
 
 function hasCarriedPiSignIn(env: NodeJS.ProcessEnv, logger?: WarnLogger): boolean {
@@ -477,6 +471,29 @@ export function createProviderReady(
       }
       return "missing";
     }
+    if (provider === "grok") {
+      if (useKey) {
+        if (blocked) return refusal;
+        if (key?.source === "store" && !key.baseUrl
+          && (await launchPlan("grok", { cli: options?.cli, model: options?.model, credentialId: selected || DEFAULT_API_CREDENTIAL_ID })).status === "ready") {
+          if (!selected) options?.useStoredKey?.(DEFAULT_API_CREDENTIAL_ID);
+          return "ready";
+        }
+        return { kind: "failed", error: "The selected xAI API key is unavailable on this computer." };
+      }
+      const loginEnv = { ...env };
+      if (isAdeCloudComputer(env)) stripUnboundCloudKeys("grok", loginEnv);
+      if (GROK_SIGN_IN_ENV.some((name) => loginEnv[name]?.trim())) return "ready";
+      if (readCliSignIns) {
+        const status = (await readCliSignIns({ force: options?.fresh === true })).find((entry) => entry.cli === "grok");
+        if (status) return !status.authenticated ? "missing" : status.verified ? "ready" : "unknown";
+      }
+      const auth = await detectAuth({ force: options?.fresh === true, skipCliAuthProbe: true });
+      const cli = auth.find((entry) => entry.type === "cli-subscription" && entry.cli === "grok");
+      if (cli?.type !== "cli-subscription") return "unknown";
+      if (!cli.authenticated) return "missing";
+      return cli.verified ? "ready" : "unknown";
+    }
     const row = cloudRemoteSignInOf(provider);
     const spec = row?.accountSignIn ? cloudSignInSpec(row.accountSignIn) : null;
     let codexTarget: { configHome: string; isBase: boolean } | null = null;
@@ -594,10 +611,6 @@ export function createProviderReady(
         && await hasLocalOpenCodeAccount(openCodeSource, env)) return "ready";
       if (provider === "pi" && hasCarriedPiSignIn(env, logger)) return "ready";
       return "missing";
-    }
-    if (provider === "cursor") {
-      if (auth.some((entry) => entry.type === "api-key" && /cursor/i.test(entry.provider))) return "ready";
-      return hasCarriedCursorSignIn(env, logger) ? "ready" : "missing";
     }
     const cli = auth.find((entry) => entry.type === "cli-subscription" && entry.cli === provider);
     if (cli?.type !== "cli-subscription") return "unknown";

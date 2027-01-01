@@ -196,7 +196,6 @@ import {
   resolveProjectIconPath,
   setProjectIconOverrideFromSelection,
 } from "../projects/projectIconResolver";
-import { assertCursorCloudRenameAllowed } from "../../../shared/cursorCloudNaming";
 import { launchAgentChatCli } from "../chat/agentChatCliLaunch";
 import { isAgentChatSubagentControlAction } from "../chat/museSessionSupport";
 import { getTurnFileDiffFromGit } from "../chat/turnFileDiff";
@@ -796,9 +795,6 @@ import type {
   PiAuthStatusEvent,
   PiLoginMethod,
   PiLoginProvider,
-  CursorSdkAuthEvent,
-  CursorSdkAuthStatus,
-  CursorSdkLoginResult,
   SyncDesktopConnectionDraft,
   SyncCloudRelayStatus,
   SyncDeviceRecord,
@@ -889,31 +885,12 @@ import type {
   GenerateRedirectUrisArgs,
   EncodeOAuthStateArgs,
   DecodeOAuthStateArgs,
-  CursorCloudAgentSummary,
-  CursorCloudArtifactDownload,
-  CursorCloudArtifactSummary,
-  CursorCloudCreateRunRequest,
-  CursorCloudCreateRunResult,
-  CursorCloudFollowUpRequest,
-  CursorCloudFollowUpResult,
-  CursorCloudListAgentsResult,
-  CursorCloudListRunsResult,
-  CursorCloudRepository,
-  CursorCloudOpenChatRequest,
-  CursorCloudOpenChatResult,
-  CursorCloudWatchMirrorRequest,
-  CursorCloudStreamRunResult,
-  CursorCloudFleetResult,
-  CursorCloudFleetEvent,
-  CursorCloudPullIntoLaneResult,
   CloudAgentArchiveArgs,
   CloudAgentLaunchArgs,
   CloudAgentList,
   CloudAgentListArgs,
   CloudAgentOpenResult,
   CloudAgentRef,
-  CursorAgentUsage,
-  CursorAgentUsageRequest,
   AgentToolsCacheSnapshot,
   AutoUpdatePreferences,
   UpdateInstallImpact,
@@ -1021,13 +998,6 @@ import {
   submitPiLoginPrompt,
   type PiLoginResult,
 } from "../ai/piAuthService";
-import {
-  addCursorSdkAuthStatusListener,
-  cancelCursorSdkLogin,
-  getCursorSdkAuthStatus,
-  loginCursorSdk,
-  logoutCursorSdk,
-} from "../ai/cursorSdkAuth";
 import { getLastFetchedAt as getModelsDevLastFetchedAt, refreshNow as refreshModelsDevNow } from "../ai/modelsDevService";
 import { listHarnessRouteCatalog } from "../chat/harnessRouteCatalog";
 import { testHarnessRoute } from "../chat/harnessRouteTest";
@@ -1209,8 +1179,6 @@ import type { createAutomationService } from "../automations/automationService";
 import type { createAutomationPlannerService } from "../automations/automationPlannerService";
 import type { createAutomationIngressService } from "../automations/automationIngressService";
 import type { LinearIngressService, LinearIngressStatus } from "../automations/linearIngressService";
-import type { CursorCloudIngressService } from "../automations/cursorCloudIngressService";
-import type { CursorCloudFleetService } from "../chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../chat/cloudAgentsService";
 import type { createGithubPollingService } from "../automations/githubPollingService";
 // Matches main.ts: in packaged/non-in-process builds, project action registries
@@ -1618,8 +1586,6 @@ export type AppContext = {
   automationPlannerService: ReturnType<typeof createAutomationPlannerService> | null;
   automationIngressService?: ReturnType<typeof createAutomationIngressService> | null;
   linearIngressService?: LinearIngressService | null;
-  cursorCloudIngressService?: CursorCloudIngressService | null;
-  cursorCloudFleetService?: CursorCloudFleetService | null;
   cloudAgentsService?: CloudAgentsService | null;
   githubPollingService?: ReturnType<typeof createGithubPollingService> | null;
   projectConfigService: ReturnType<typeof createProjectConfigService> | null;
@@ -1711,13 +1677,11 @@ function getUnavailableAiStatus(): AiSettingsStatus {
         },
       },
       codex: false,
-      cursor: false,
       droid: false,
     },
     models: {
       claude: [],
       codex: [],
-      cursor: [],
       droid: [],
     },
     detectedAuth: [],
@@ -1735,17 +1699,6 @@ function getUnavailableAiStatus(): AiSettingsStatus {
       },
       codex: {
         provider: "codex",
-        authAvailable: false,
-        runtimeDetected: false,
-        runtimeAvailable: false,
-        usageAvailable: false,
-        path: null,
-        blocker: "AI integration service unavailable.",
-        lastCheckedAt: new Date(0).toISOString(),
-        sources: [],
-      },
-      cursor: {
-        provider: "cursor",
         authAvailable: false,
         runtimeDetected: false,
         runtimeAvailable: false,
@@ -1827,7 +1780,6 @@ async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: s
   const hasConfirmedSubscriptionProvider =
     providerConnections.claude.authAvailable ||
     providerConnections.codex.authAvailable ||
-    providerConnections.cursor.authAvailable ||
     providerConnections.droid.authAvailable ||
     cliStatuses.some((entry) => entry.installed && entry.authenticated);
 
@@ -1838,13 +1790,11 @@ async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: s
     availableProviders: {
       claude: buildClaudeAvailabilityFromConnection(providerConnections.claude),
       codex: connectionListable(providerConnections.codex),
-      cursor: connectionListable(providerConnections.cursor),
       droid: connectionListable(providerConnections.droid),
     },
     models: {
       claude: [],
       codex: [],
-      cursor: [],
       droid: [],
     },
     detectedAuth: redactedCliAuthFromStatuses(cliStatuses),
@@ -6925,54 +6875,6 @@ export function registerIpc({
     cancelPiLogin(arg);
   });
 
-  addCursorSdkAuthStatusListener((event: CursorSdkAuthEvent) => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      try {
-        win.webContents.send(IPC.aiCursorAuthEvent, event);
-      } catch {
-        // ignore broadcast failures
-      }
-    }
-  });
-
-  handle(IPC.aiCursorAuthStatus, async (): Promise<CursorSdkAuthStatus> => {
-    return await getCursorSdkAuthStatus();
-  });
-
-  handle(IPC.aiCursorAuthLogin, async (): Promise<CursorSdkLoginResult> => {
-    const ctx = getCtx();
-    const result = await loginCursorSdk();
-    if (result.ok) {
-      noteProviderLoginChanged("cursor");
-      try {
-        ctx.aiIntegrationService?.invalidateProviderReadinessCaches();
-      } catch (error) {
-        ctx.logger.warn("ai.cursor_auth_cache_invalidation_failed", {
-          error: getErrorMessage(error),
-        });
-      }
-    }
-    return result;
-  });
-
-  handle(IPC.aiCursorAuthLogout, async (): Promise<{ ok: boolean; error?: string }> => {
-    const ctx = getCtx();
-    const result = await logoutCursorSdk();
-    if (result.ok) noteProviderLoginChanged("cursor");
-    try {
-      ctx.aiIntegrationService?.invalidateProviderReadinessCaches();
-    } catch (error) {
-      ctx.logger.warn("ai.cursor_auth_cache_invalidation_failed", {
-        error: getErrorMessage(error),
-      });
-    }
-    return result;
-  });
-
-  handle(IPC.aiCursorAuthCancel, async (): Promise<void> => {
-    cancelCursorSdkLogin();
-  });
-
   handle(IPC.aiListHarnessRoutes, async (): Promise<HarnessRouteCatalog> => listHarnessRouteCatalog());
 
   handle(
@@ -7024,220 +6926,6 @@ export function registerIpc({
       entries: parseProjectSecretEnv(await fs.promises.readFile(selectedPath, "utf8")),
     };
   });
-
-  handle(
-    IPC.aiCursorCloudListRepositories,
-    async (_event, arg?: { refresh?: boolean }): Promise<CursorCloudRepository[]> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return ctx.aiIntegrationService.listCursorCloudRepositories({ refresh: arg?.refresh === true });
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudListAgents,
-    async (_event, arg: { includeArchived?: boolean; limit?: number; cursor?: string | null }): Promise<CursorCloudListAgentsResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return ctx.aiIntegrationService.listCursorCloudAgents(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudListRuns,
-    async (_event, arg: { agentId: string; limit?: number; cursor?: string | null }): Promise<CursorCloudListRunsResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return ctx.aiIntegrationService.listCursorCloudRuns(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudCreateRun,
-    async (_event, arg: CursorCloudCreateRunRequest): Promise<CursorCloudCreateRunResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      const result = await ctx.aiIntegrationService.createCursorCloudRun(arg);
-      ctx.cursorCloudFleetService?.invalidateCache();
-      return result;
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudGetLaneSecretNames,
-    async (_event, arg: { laneId: string }): Promise<string[]> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return ctx.aiIntegrationService.getCursorCloudLaneSecretNames(arg.laneId);
-    },
-  );
-
-  handle(IPC.aiCursorCloudArchiveAgent, async (_event, arg: { agentId: string }): Promise<void> => {
-    const ctx = getCtx();
-    requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-    await ctx.aiIntegrationService.archiveCursorCloudAgent(arg.agentId);
-    ctx.cursorCloudFleetService?.invalidateCache();
-  });
-
-  handle(IPC.aiCursorCloudUnarchiveAgent, async (_event, arg: { agentId: string }): Promise<void> => {
-    const ctx = getCtx();
-    requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-    await ctx.aiIntegrationService.unarchiveCursorCloudAgent(arg.agentId);
-    ctx.cursorCloudFleetService?.invalidateCache();
-  });
-
-  handle(IPC.aiCursorCloudDeleteAgent, async (_event, arg: { agentId: string }): Promise<void> => {
-    const ctx = getCtx();
-    requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-    await ctx.aiIntegrationService.deleteCursorCloudAgent(arg.agentId);
-    ctx.cursorCloudFleetService?.invalidateCache();
-  });
-
-  handle(
-    IPC.aiCursorCloudGetAgent,
-    async (_event, arg: { agentId: string }): Promise<CursorCloudAgentSummary | null> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return await ctx.aiIntegrationService.getCursorCloudAgent(arg.agentId);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudGetUsage,
-    async (_event, arg: CursorAgentUsageRequest): Promise<CursorAgentUsage> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return await ctx.aiIntegrationService.getCursorAgentUsage(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudListArtifacts,
-    async (_event, arg: { agentId: string }): Promise<CursorCloudArtifactSummary[]> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      const items = await ctx.aiIntegrationService.listCursorCloudArtifacts(arg.agentId);
-      return items.map((entry) => ({
-        path: entry.path,
-        ...(typeof entry.sizeBytes === "number" ? { sizeBytes: entry.sizeBytes } : {}),
-        ...(entry.updatedAt !== undefined ? { updatedAt: entry.updatedAt } : {}),
-        ...(entry.mimeType !== undefined ? { mimeType: entry.mimeType } : {}),
-      }));
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudDownloadArtifact,
-    async (_event, arg: { agentId: string; path: string }): Promise<CursorCloudArtifactDownload> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return await ctx.aiIntegrationService.downloadCursorCloudArtifact(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudCancelRun,
-    async (_event, arg: { agentId: string; runId: string }): Promise<void> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["agentChatService"] as const);
-      await ctx.agentChatService.cancelCursorCloudRun(arg);
-      ctx.cursorCloudFleetService?.invalidateCache();
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudFollowUp,
-    async (_event, arg: CursorCloudFollowUpRequest): Promise<CursorCloudFollowUpResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["agentChatService"] as const);
-      const result = await ctx.agentChatService.cursorCloudFollowUp(arg);
-      ctx.cursorCloudFleetService?.invalidateCache();
-      return result;
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudOpenChat,
-    async (_event, arg: CursorCloudOpenChatRequest): Promise<CursorCloudOpenChatResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["agentChatService"] as const);
-      return await ctx.agentChatService.openCursorCloudChat({
-        cloudAgentId: arg.cloudAgentId,
-        laneId: arg.laneId,
-        ...(arg.sessionId ? { sessionId: arg.sessionId } : {}),
-        ...(arg.modelId ? { modelId: arg.modelId } : {}),
-        ...(arg.reasoningEffort !== undefined ? { reasoningEffort: arg.reasoningEffort } : {}),
-        ...(arg.fastMode !== undefined ? { fastMode: arg.fastMode } : {}),
-        ...(arg.serviceTier !== undefined ? { serviceTier: arg.serviceTier } : {}),
-      });
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudWatchMirror,
-    async (_event, arg: CursorCloudWatchMirrorRequest): Promise<void> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["agentChatService"] as const);
-      ctx.agentChatService.watchCursorCloudMirror({
-        sessionId: arg.sessionId,
-        watching: arg.watching,
-      });
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudFleet,
-    async (_event, arg?: { includeArchived?: boolean; limit?: number }): Promise<CursorCloudFleetResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["cursorCloudFleetService"] as const);
-      return await ctx.cursorCloudFleetService.getFleet(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudPullIntoLane,
-    async (_event, arg: { agentId: string }): Promise<CursorCloudPullIntoLaneResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["cursorCloudFleetService"] as const);
-      return await ctx.cursorCloudFleetService.pullIntoLane(arg.agentId);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudResolveLane,
-    async (_event, arg: { agentId: string }): Promise<{ laneId: string; laneName: string; created: boolean }> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["cursorCloudFleetService"] as const);
-      return await ctx.cursorCloudFleetService.resolveLaneForAgent(arg.agentId);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudStopRun,
-    async (_event, arg: { agentId: string }): Promise<{ stopped: boolean }> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["cursorCloudFleetService"] as const);
-      return await ctx.cursorCloudFleetService.stopAgentRun(arg.agentId);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudStreamRun,
-    async (_event, arg: unknown): Promise<CursorCloudStreamRunResult> => {
-      // Subscription is opportunistic: events flow through the existing session
-      // IPC channel as soon as the worker bridge is alive. The returned
-      // subscriptionId is an opaque correlation token only — it carries no
-      // routing semantics and the renderer cannot demultiplex concurrent runs
-      // by it.
-      const record = (arg ?? {}) as Record<string, unknown>;
-      const agentId = typeof record.agentId === "string" ? record.agentId.trim() : "";
-      const runId = typeof record.runId === "string" ? record.runId.trim() : "";
-      if (!agentId || !runId) {
-        throw new Error("Cursor Cloud stream request requires agentId and runId.");
-      }
-      return { subscriptionId: `cursor-cloud-stream-${agentId}-${runId}` };
-    },
-  );
 
   handle(IPC.cloudAgentsList, async (_event, arg: CloudAgentListArgs): Promise<CloudAgentList> => {
     const ctx = getCtx();
@@ -9627,12 +9315,6 @@ export function registerIpc({
 
   handle(IPC.sessionsUpdateMeta, async (_event, arg: UpdateSessionMetaArgs): Promise<TerminalSessionSummary | null> => {
     const ctx = ensureSessionContext();
-    await assertCursorCloudRenameAllowed(
-      ctx.agentChatService
-        ? (sessionId) => ctx.agentChatService!.getSessionSummary(sessionId)
-        : null,
-      arg,
-    );
     return ctx.sessionService.updateMeta(arg);
   });
 

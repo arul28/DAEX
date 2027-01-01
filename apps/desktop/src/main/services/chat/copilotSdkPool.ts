@@ -1,3 +1,4 @@
+import { sdkOwnerPidArg } from "./sdkWorkerGuards";
 import { createHash, randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -14,7 +15,6 @@ import { copilotVersionRejectionMessage, detectCopilotVersionRejection } from ".
 import { getPinnedToolStatus } from "../../../../../ade-cli/src/services/tools/pinnedTool";
 import { pinnedToolSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { terminateChildProcessTree } from "../shared/utils";
-import { cursorSdkOwnerPidArg } from "./cursorSdkWorkerGuards";
 import { startSdkWorker } from "./sdkWorkerProcess";
 import type {
   AgentChatCopilotAutoTier,
@@ -190,7 +190,7 @@ async function create(init: CopilotSdkWorkerInit, logger?: Logger, initLimitMs?:
   const child = startSdkWorker({
     worker: "copilot",
     workerPath: resolveWorkerPath,
-    argv: [cursorSdkOwnerPidArg(process.pid)],
+    argv: [sdkOwnerPidArg(process.pid)],
     cwd: process.cwd(),
     env: { ...init.baseEnv },
   });

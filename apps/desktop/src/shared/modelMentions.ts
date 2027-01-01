@@ -293,7 +293,6 @@ export const HARNESS_LABELS: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex",
   opencode: "OpenCode",
-  cursor: "Cursor",
   droid: "Droid",
   pi: "Pi",
   muse: "Muse Code",

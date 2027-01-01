@@ -11,7 +11,6 @@ const mockState = vi.hoisted(() => ({
 vi.mock("node:child_process", () => ({
   spawn: (...args: unknown[]) => mockState.spawn(...args),
 }));
-vi.mock("./cursorSdkAuth", () => ({ getCursorSdkAuthSnapshot: async () => ({ adeKeyPresent: false }) }));
 vi.mock("./museAuth", () => ({ inspectMuseCredentials: () => ({ source: null }) }));
 
 import * as codexRpc from "../usage/codexAppServerRpc";

@@ -195,9 +195,9 @@ describe("searchService", () => {
   // it has no hit until it is sent; the sent row then owns the hit.
   it.each([
     ["Codex", ["queued", "accepted", "processed", "unprocessed"], 2],
-    ["Cursor inline", ["accepted", "inline"], 1],
-    ["Cursor refused then sent", ["accepted", "queued", "delivered"], 3],
-    ["Cursor refused and still staged", ["accepted", "queued"], null],
+    ["OpenCode inline", ["accepted", "inline"], 1],
+    ["OpenCode refused then sent", ["accepted", "queued", "delivered"], 3],
+    ["OpenCode refused and still staged", ["accepted", "queued"], null],
   ] as const)("indexes at most one searchable hit across a %s steer's lifecycle rows", async (_label, states, anchorEvent) => {
     const session = makeSession({ id: "chat-steer-lifecycle", title: "Steer lifecycle" });
     sessions.push(session);
@@ -511,14 +511,14 @@ describe("searchService", () => {
     expect(lane!.deepLink).toContain("lane");
   });
 
-  it("indexes cursor-chat sessions (toolType 'cursor') as chat", async () => {
-    sessions.push(makeSession({ id: "cursor-1", title: "Cursor chat", toolType: "cursor" }));
-    writeChatLine("cursor-1", { type: "user_message", text: "cursor quimby message" }, "2026-07-05T10:00:00.000Z");
-    service.notifyChatEvent("cursor-1");
+  it("indexes Grok Build sessions as chat", async () => {
+    sessions.push(makeSession({ id: "grok-1", title: "Grok Build chat", toolType: "grok" }));
+    writeChatLine("grok-1", { type: "user_message", text: "grok quimby message" }, "2026-07-05T10:00:00.000Z");
+    service.notifyChatEvent("grok-1");
     await service.processPendingNow();
 
     const result = await service.query({ query: "quimby" });
-    expect(result.results.some((item) => item.kind === "chat" && item.sessionId === "cursor-1")).toBe(true);
+    expect(result.results.some((item) => item.kind === "chat" && item.sessionId === "grok-1")).toBe(true);
   });
 
   it("keeps a peer's new session indexed while the backfill list is in flight", async () => {

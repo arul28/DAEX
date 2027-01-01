@@ -1,17 +1,13 @@
 import { compareTextInsensitive } from "./formatting";
 import { PROVIDER_DISPLAY_NAME } from "./providers";
 import {
-  CURSOR_CLI_LINE_ORDER,
   DROID_CLI_LINE_ORDER,
   MODEL_REGISTRY,
-  cursorCliLineGroupFromSdkId,
-  cursorCliLineGroupLabel,
   droidCliLineGroupFromModelId,
   droidCliLineGroupLabel,
   formatPiProviderLabel,
   liveCopilotModelIdsInOrder,
   resolveProviderGroupForModel,
-  type CursorCliLineGroup,
   type DroidCliLineGroup,
   type ModelDescriptor,
   type ModelProviderGroup,
@@ -54,7 +50,6 @@ export const MODEL_PICKER_PROVIDER_ORDER = [
   "claude",
   "codex",
   "muse",
-  "cursor",
   "devin",
   "antigravity",
   "opencode",
@@ -73,7 +68,6 @@ const PROVIDER_LABELS: Record<string, string> = {
   anthropic: "Anthropic",
   openai: "OpenAI",
   "openai-codex": "OpenAI Codex",
-  cursor: "Cursor",
   factory: "Factory Droid",
   pi: "Pi",
   muse: PROVIDER_DISPLAY_NAME.muse,
@@ -116,7 +110,6 @@ export const PROVIDER_ORDER: string[] = [
   "openrouter",
   "ollama",
   "lmstudio",
-  "cursor",
   "factory",
   "pi",
   "muse",
@@ -130,7 +123,6 @@ const PROVIDER_GROUP_ORDER = Object.fromEntries(
 export const PROVIDER_GROUP_COLORS = SHARED_PROVIDER_GROUP_COLORS as Record<ProviderGroupKey, string>;
 
 
-const CURSOR_SECTION_PREFIX = "__cursor_line__:";
 const DROID_SECTION_PREFIX = "__droid_line__:";
 const OPENCODE_PROVIDER_PREFIX = "__ocprov__:";
 const PI_PROVIDER_PREFIX = "__piprov__:";
@@ -196,7 +188,6 @@ export function classifyProviderGroup(model: ModelDescriptor): ProviderGroupKey 
 const PROVIDER_GROUP_LABELS: Record<ProviderGroupKey, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
   droid: "Droid",
   pi: "Pi",
   muse: "Muse",
@@ -219,9 +210,6 @@ export function subsectionKeyForModel(model: ModelDescriptor, group: ProviderGro
   // Checked first: a key-backed row belongs under its key on whatever provider
   // page it came from, including providers that have their own sectioning.
   if (model.credentialId?.trim()) return credentialSubsectionKey(model.credentialId.trim());
-  if (model.family === "cursor" && group === "cursor") {
-    return `${CURSOR_SECTION_PREFIX}${cursorCliLineGroupFromSdkId(model.providerModelId)}`;
-  }
   if (model.family === "factory" && group === "droid") {
     return `${DROID_SECTION_PREFIX}${droidCliLineGroupFromModelId(model.providerModelId)}`;
   }
@@ -248,10 +236,6 @@ export function subsectionLabel(family: string, key: string): string {
     const pid = key.slice(OPENCODE_PROVIDER_PREFIX.length);
     return providerLabel(pid);
   }
-  if (family === "cursor" && key.startsWith(CURSOR_SECTION_PREFIX)) {
-    const group = key.slice(CURSOR_SECTION_PREFIX.length) as CursorCliLineGroup;
-    return cursorCliLineGroupLabel(group);
-  }
   if (family === "factory" && key.startsWith(DROID_SECTION_PREFIX)) {
     const group = key.slice(DROID_SECTION_PREFIX.length) as DroidCliLineGroup;
     return droidCliLineGroupLabel(group);
@@ -268,11 +252,6 @@ export function subsectionSortOrder(family: string, key: string): number {
     const pid = key.slice(OPENCODE_PROVIDER_PREFIX.length);
     const index = PROVIDER_ORDER.indexOf(pid);
     return index === -1 ? PROVIDER_ORDER.length + 10 : index;
-  }
-  if (family === "cursor" && key.startsWith(CURSOR_SECTION_PREFIX)) {
-    const group = key.slice(CURSOR_SECTION_PREFIX.length) as CursorCliLineGroup;
-    const index = CURSOR_CLI_LINE_ORDER.indexOf(group);
-    return index === -1 ? CURSOR_CLI_LINE_ORDER.length + 50 : index;
   }
   if (family === "factory" && key.startsWith(DROID_SECTION_PREFIX)) {
     const group = key.slice(DROID_SECTION_PREFIX.length) as DroidCliLineGroup;

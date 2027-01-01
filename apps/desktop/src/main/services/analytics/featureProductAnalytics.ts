@@ -146,8 +146,8 @@ export function coarseProviderFamily(value: unknown): string {
     case "claude":
     case "anthropic":
       return "claude";
-    case "cursor":
-      return "cursor";
+    case "grok":
+      return "grok";
     case "droid":
       return "droid";
     case "opencode":
@@ -576,7 +576,7 @@ export function captureTurnResumedAnalytics(args: {
   outcome: Extract<FeatureAnalyticsOutcome, "completed" | "re_asked">;
   provider: unknown;
 }): void {
-  // One event per resume: the product question is the share Cursor really
+  // One event per resume: the product question is the share the agent really
   // continues, which an hourly dedupe would flatten. The suffix is local only.
   captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "turn_resumed", dedupeSuffix: randomUUID() });
 }

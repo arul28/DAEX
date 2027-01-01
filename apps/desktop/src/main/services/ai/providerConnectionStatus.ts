@@ -21,15 +21,9 @@ import {
 import { antigravityAccountLabel } from "./antigravityStatusEmail";
 import { peekAntigravityKeyringPresent, readAntigravitySettings } from "./antigravityAuth";
 import { getAllApiKeys } from "./apiKeyStore";
-import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
 import { museBinaryBlocker, resolveMuseExecutable } from "./museExecutable";
 import { getProviderRuntimeHealth } from "./providerRuntimeHealth";
-import { isCursorAdminApiKey } from "./utils";
-import {
-  CURSOR_WINDOWS_ARM_BLOCKER,
-  isCursorProviderSupported,
-} from "../../../shared/providerPlatformSupport";
 import type { PiInstallation, PiProfileInventory } from "./piInstallation";
 import { decodePiRegistryId } from "../../../shared/modelRegistry";
 import { nowIso } from "../shared/utils";
@@ -170,7 +164,7 @@ function copilotRuntimeMissingBlocker(cli: CliAuthStatus | null, authAvailable: 
 }
 
 function createUnavailableStatus(
-  provider: "claude" | "codex" | "cursor" | "droid" | "pi" | "muse" | "copilot" | AcpProviderId,
+  provider: "claude" | "codex" | "droid" | "pi" | "muse" | "copilot" | AcpProviderId,
   checkedAt: string,
 ): AiProviderConnectionStatus {
   return {
@@ -430,7 +424,6 @@ export async function buildProviderConnections(
     || (codexStrictKeyring && codexKeyring === "unavailable");
   const claudeRuntimeHealth = getProviderRuntimeHealth("claude");
   const codexRuntimeHealth = getProviderRuntimeHealth("codex");
-  const cursorRuntimeHealth = getProviderRuntimeHealth("cursor");
   const piRuntimeHealth = getProviderRuntimeHealth("pi");
 
   type LocalCredentialSource = { source?: "claude-credentials-file" | "macos-keychain" | "codex-auth-file" } | null;
@@ -506,7 +499,7 @@ export async function buildProviderConnections(
     if (health.state === "ready") status.signInState = "signed-in";
     if (health.state === "auth-failed" || health.state === "runtime-failed") {
       status.runtimeAvailable = false;
-      if (status.provider !== "cursor") {
+      {
         status.usageAvailable = false;
       }
       status.blocker = health.message
@@ -521,7 +514,7 @@ export async function buildProviderConnections(
   }
 
   function buildStatus(args: {
-    provider: "claude" | "codex" | "cursor" | "droid";
+    provider: "claude" | "codex" | "droid";
     flags: ReturnType<typeof deriveProviderFlags>;
     usageAvailable: boolean;
     cli: CliAuthStatus | null;
@@ -616,106 +609,8 @@ export async function buildProviderConnections(
       : !ignoreBaseLogin("codex") && codexKeyring !== "present" && fileMethod ? fileMethod
       : codex.accountPlan ? "subscription" : "unknown";
   }
-
-  // Windows on ARM ships no @cursor/sdk runtime, so Cursor is reported as hard
-  // unavailable before any key or runtime-health work happens. See
-  // shared/providerPlatformSupport.ts for the reason and the revisit condition.
-  // This is the authoritative decision point: `availableProviders.cursor`, the
-  // cursor-family model filter and every settings/onboarding surface downstream
-  // all derive from the connection built here.
-  const cursorSupported = isCursorProviderSupported(process.platform, process.arch);
-
-  const cursorCli = cliStatuses.find((entry) => entry.cli === "cursor") ?? null;
-  const cursorEnvKey = process.env.CURSOR_API_KEY?.trim() ?? "";
-  const cursorAdminEnvKey = process.env.CURSOR_ADMIN_API_KEY?.trim() ?? "";
-  const cursorEnvAuth = Boolean(cursorEnvKey);
-  const cursorEnvUsageAuth = isCursorAdminApiKey(cursorEnvKey);
-  const cursorAdminEnvAuth = Boolean(cursorAdminEnvKey);
-  const cursorAdminUsageAuth = isCursorAdminApiKey(cursorAdminEnvKey);
-  const cursorAuthSnapshot = await getCursorSdkAuthSnapshot();
-  let cursorStoredAuth = cursorAuthSnapshot.adeKeyPresent;
-  let cursorStoredUsageAuth = false;
-  let cursorStoreUnavailable = cursorAuthSnapshot.storeUnavailable;
-  if (cursorStoredAuth) {
-    try {
-      const storedCursorKey = getAllApiKeys().cursor?.trim() ?? "";
-      cursorStoredUsageAuth = isCursorAdminApiKey(storedCursorKey);
-    } catch {
-      cursorStoreUnavailable = true;
-    }
+  {
   }
-  // ADE store first, then CURSOR_API_KEY. An OAuth-minted stored key counts as
-  // connected; ~/.cursor/sdk/auth.json alone does not.
-  const cursorSdkAuth = Boolean(cursorAuthSnapshot.adeKeyPresent || cursorEnvAuth);
-  const cursorUsageAuth = Boolean(cursorEnvUsageAuth || cursorStoredUsageAuth || cursorAdminUsageAuth);
-  const cursorAuthAvailable = Boolean(cursorSdkAuth || cursorUsageAuth);
-  const cursorCredsSource = cursorAuthSnapshot.credentialSource
-    ?? (cursorEnvAuth
-      ? "cursor-env" as const
-      : cursorStoredAuth
-        ? "cursor-api-key-store" as const
-        : cursorAdminEnvAuth
-          ? "cursor-admin-env" as const
-          : undefined);
-  // The SDK package is bundled with the app, but Cursor chat is only runtime
-  // ready after verification/model discovery proves the SDK can load and the
-  // key can access agent models.
-  const cursorFlags = {
-    runtimeDetected: cursorSupported,
-    cliAuthenticated: false,
-    cliExplicitlyUnauthenticated: false,
-    localCredsDetected: cursorSupported && cursorAuthAvailable,
-    authAvailable: cursorSupported && cursorAuthAvailable,
-    runtimeAvailable: cursorSupported && cursorRuntimeHealth?.state === "ready",
-  };
-
-  let cursorBlocker: string | null;
-  if (!cursorSupported) {
-    cursorBlocker = CURSOR_WINDOWS_ARM_BLOCKER;
-  } else if (cursorFlags.runtimeAvailable) {
-    cursorBlocker = null;
-  } else if (cursorSdkAuth) {
-    cursorBlocker = "Verify the Cursor API key to enable Cursor chat.";
-  } else if (cursorAdminUsageAuth) {
-    cursorBlocker = "Cursor Admin API key is configured for usage; add a Cursor agent API key for Cursor runtime access.";
-  } else if (cursorAdminEnvAuth) {
-    cursorBlocker = "CURSOR_ADMIN_API_KEY is set but does not look like a Cursor Admin API key.";
-  } else if (cursorStoreUnavailable) {
-    cursorBlocker = `${BRAND.NAME} could not read the Cursor API key store yet. Retry after the key store is ready.`;
-  } else {
-    cursorBlocker = "Sign in with Cursor or enter a Cursor API key from https://cursor.com/dashboard/api.";
-  }
-
-  const cursor: AiProviderConnectionStatus = {
-    ...createUnavailableStatus("cursor", checkedAt),
-    authAvailable: cursorFlags.authAvailable,
-    runtimeDetected: cursorFlags.runtimeDetected,
-    runtimeAvailable: cursorFlags.runtimeAvailable,
-    usageAvailable: cursorSupported && cursorUsageAuth,
-    path: cursorSupported ? "@cursor/sdk" : null,
-    ...(cursorAuthSnapshot.email ? { accountEmail: cursorAuthSnapshot.email } : {}),
-    sources: cursorSupported
-      ? [
-        {
-          kind: "local-credentials",
-          detected: cursorAuthAvailable,
-          source: cursorCredsSource,
-        },
-        {
-          kind: "cli",
-          detected: Boolean(cursorCli?.installed),
-          authenticated: cursorCli?.authenticated,
-          verified: cursorCli?.verified,
-          path: cursorCli?.path ?? null,
-        },
-      ]
-      : [],
-    blocker: cursorBlocker,
-  };
-  cursor.signInState = cursorFlags.authAvailable ? "signed-in" : "signed-out";
-  // Runtime health can only promote the connection, so it must not run once the
-  // platform gate has decided Cursor is unavailable.
-  if (cursorSupported) applyRuntimeHealth(cursor, cursorRuntimeHealth);
 
   const droidCli = cliStatuses.find((entry) => entry.cli === "droid") ?? null;
   const factoryEnvAuth = Boolean(process.env.FACTORY_API_KEY?.trim());
@@ -949,7 +844,6 @@ export async function buildProviderConnections(
   const connections: AiProviderConnections = {
     claude,
     codex,
-    cursor,
     droid,
     ...(pi ? { pi } : {}),
     muse,

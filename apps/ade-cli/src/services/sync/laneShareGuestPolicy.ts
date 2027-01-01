@@ -603,7 +603,6 @@ export type LaneShareSessionModes = {
   musePermissionMode?: string | null;
   devinPermissionMode?: string | null;
   acpPermissionMode?: string | null;
-  cursorModeId?: string | null;
 };
 
 const CLAUDE_ACCESS_TO_MODE: Record<string, string> = {
@@ -660,9 +659,6 @@ export function laneShareEffectiveModes(session: LaneShareSessionModes): string[
       return withPlan(session.musePermissionMode ? ownMode(MUSE_TO_MODE, session.musePermissionMode) : legacy);
     case "copilot":
       return withPlan(session.copilotPermissionMode ? ownMode(COPILOT_TO_MODE, session.copilotPermissionMode) : legacy);
-    case "cursor":
-      if (session.cursorModeId === undefined) return withPlan(legacy);
-      return withPlan(session.cursorModeId === null ? "default" : ownMode(CURSOR_TO_MODE, session.cursorModeId));
     case "pi":
       return withPlan(legacy);
     case "devin":
@@ -684,7 +680,6 @@ function ownMode(map: Readonly<Record<string, string>>, value: string): string |
 const DROID_TO_MODE: Record<string, string> = { "read-only": "plan", "auto-low": "edit", "auto-medium": "default", "auto-high": "full-auto" };
 const MUSE_TO_MODE: Record<string, string> = { denyUnmatched: "plan", promptUnmatched: "edit", onRequest: "default", allowAll: "full-auto" };
 const COPILOT_TO_MODE: Record<string, string> = { plan: "plan", ask: "default", assisted: "auto", "auto-edit": "edit", "full-auto": "full-auto" };
-const CURSOR_TO_MODE: Record<string, string> = { "full-auto": "full-auto", plan: "plan", ask: "edit", agent: "default" };
 const OPENCODE_TO_MODE: Record<string, string> = { plan: "plan", edit: "edit", auto: "auto", "full-auto": "full-auto", "config-toml": "config-toml" };
 
 /**
@@ -794,7 +789,6 @@ const GUEST_CHAT_SUMMARY_FIELDS = [
   "copilotPermissionMode",
   "musePermissionMode",
   "devinPermissionMode",
-  "cursorModeId",
   "acpPermissionMode",
   // Composer and header state: enum and boolean values.
   "executionMode",

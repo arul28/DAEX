@@ -12,7 +12,6 @@ import { sharedNodeBuiltins } from "../../scripts/build/sharedNodeBuiltins";
 
 const external = [
   "@anthropic-ai/claude-agent-sdk",
-  "@cursor/sdk",
   "chokidar",
   "node-pty",
   // `node:sqlite` is not listed: sharedNodeBuiltins makes every `node:`
@@ -76,7 +75,6 @@ export default defineConfig([
       bootstrap: "src/bootstrap.ts",
       adeRpcServer: "src/adeRpcServer.ts",
       ptyHostWorker: "../desktop/src/main/services/pty/ptyHostWorker.ts",
-      cursorSdkWorker: "../desktop/src/main/services/chat/cursorSdkWorker.ts",
       droidSdkWorker: "../desktop/src/main/services/chat/droidSdkWorker.ts",
       copilotSdkWorker: "../desktop/src/main/services/chat/copilotSdkWorker.ts",
       piSdkWorker: "../desktop/src/main/services/chat/piSdkWorker.ts",
@@ -123,7 +121,7 @@ export default defineConfig([
     // listed so any direct bundle-visible import is inlined (existing shared
     // desktop `createRequire`/`loadPackage` loaders keep their lazy-load path).
     // Native addons and external CLI binaries (koffi, node-pty, chokidar,
-    // @anthropic-ai/claude-agent-sdk, @cursor/sdk, @openai/codex, @opencode/cli)
+    // @anthropic-ai/claude-agent-sdk, @openai/codex, @opencode/cli)
     // stay external.
     noExternal: [
       "@factory/droid-sdk",

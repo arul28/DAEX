@@ -1,7 +1,7 @@
 /**
  * usageTrackingService.ts
  *
- * Polls live usage for Claude, Codex, Cursor, Copilot, Grok, and OpenCode.
+ * Polls live usage for Claude, Codex, Copilot, Grok, and OpenCode.
  * Scans local provider ledgers for ADE-supported runtime cost/token aggregation.
  * Computes pacing relative to provider reset windows.
  */
@@ -138,8 +138,6 @@ import {
   scanClaudeLogs,
   scanCodexLogs,
   scanCopilotLogs,
-  scanCursorAgentLogs,
-  scanCursorLogs,
   scanDroidLogs,
   scanGeminiLogs,
   scanOpenClawLogs,
@@ -153,7 +151,6 @@ import {
   usageLedgerScanners,
   type UsageLedgerScannerOverrides,
 } from "./usageLedgerScanners";
-import { listCursorBilledUsage } from "./cursorBilledUsageStore";
 import { isPathInside, pathComparisonKey, pathKey } from "../shared/pathCompare";
 import {
   MAX_LIVE_QUOTA_ACCOUNTS,
@@ -211,7 +208,6 @@ import type {
 } from "./usageProviderStrategies";
 import {
   pollCopilotQuota,
-  pollCursorQuota,
   pollGrokQuota,
   pollKimiQuota,
   pollOpenCodeQuota,
@@ -1941,8 +1937,6 @@ function aggregateCosts(
 const PROVIDER_SCOPE_SUPPORT: Readonly<Record<string, boolean>> = {
   claude: true,
   codex: true,
-  cursor: false,
-  "cursor-agent": true,
   openclaw: true,
   opencode: true,
   droid: true,
@@ -1956,8 +1950,6 @@ const PROVIDER_SCOPE_SUPPORT: Readonly<Record<string, boolean>> = {
 };
 
 const PROVIDER_ESTIMATION: Readonly<Partial<Record<string, AdeUsageEstimationKind>>> = {
-  cursor: "mixed",
-  "cursor-agent": "chars",
   droid: "distribution",
 };
 
@@ -2958,7 +2950,6 @@ function calculatePacingByProvider(windows: UsageWindow[]): UsageSnapshot["pacin
 const USAGE_PROVIDER_LABEL: Record<UsageProvider, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
   copilot: "Copilot",
   grok: "Grok",
   opencode: "OpenCode",
@@ -2974,8 +2965,6 @@ const USAGE_PROVIDER_LABEL: Record<UsageProvider, string> = {
 const LEDGER_PROVIDER_DISPLAY_NAME: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
-  "cursor-agent": "Cursor Agent",
   openclaw: "OpenClaw",
   opencode: "OpenCode",
   droid: "Droid",
@@ -3419,7 +3408,6 @@ type LocalMachineIdentity = { machineKey: string; label: string; platform: strin
 type UsageTrackingDependencies = UsageLedgerScannerOverrides & {
   pollClaudeUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollCodexUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
-  pollCursorUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollCopilotUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollGrokUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollOpenCodeUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
@@ -3669,8 +3657,6 @@ function defaultTranscriptRoots(
     // transcript corpus on this machine.
     claude: [claudeConfigHome(), ...listInstances("claude").map((instance) => instance.configHome)],
     codex: [codexConfigHome(), ...listInstances("codex").map((instance) => instance.configHome)],
-    cursor: [path.join(home, ".cursor")],
-    "cursor-agent": [path.join(home, ".cursor")],
     // `FACTORY_HOME_OVERRIDE` is the variable Droid's own binary honours (it
     // appends `.factory` to it); `FACTORY_DIR` is kept as a secondary root so
     // an install that set it keeps being fingerprinted.
@@ -3879,7 +3865,6 @@ export function createUsageTrackingService({
     }
     return poll(context ?? { reason: "automatic" });
   };
-  const runCursorUsagePoll = dependencies?.pollCursorUsage ?? defaultExtraPoll(pollCursorQuota);
   const runCopilotUsagePoll = dependencies?.pollCopilotUsage ?? defaultExtraPoll(pollCopilotQuota);
   const runGrokUsagePoll = dependencies?.pollGrokUsage ?? defaultExtraPoll(pollGrokQuota);
   const runOpenCodeUsagePoll = dependencies?.pollOpenCodeUsage ?? defaultExtraPoll(pollOpenCodeQuota);
@@ -3895,7 +3880,6 @@ export function createUsageTrackingService({
   const providerStrategies: UsageProviderStrategy[] = [
     { provider: "claude", poll: (context) => runClaudeUsagePoll(context) },
     { provider: "codex", poll: (context) => runCodexUsagePoll(context) },
-    { provider: "cursor", poll: (context) => runCursorUsagePoll(context) },
     { provider: "copilot", poll: (context) => runCopilotUsagePoll(context) },
     { provider: "grok", poll: (context) => runGrokUsagePoll(context) },
     { provider: "opencode", poll: (context) => runOpenCodeUsagePoll(context) },
@@ -3910,32 +3894,9 @@ export function createUsageTrackingService({
    */
   const hasInjectedLedgerScanners = usageLedgerScanners.some((scanner) => Boolean(dependencies?.[scanner.dependency]));
   const emptyLedgerScan = async (): Promise<TokenEntry[]> => [];
-  /**
-   * Adds the Cursor rows `getUsage` billed to the Cursor scan, one per message
-   * id. Constructor `db` is only the in-process default scope. The brain
-   * builds the tracker with no database and attaches each project's db
-   * afterward, so the billed rows live on those scopes, not on the
-   * closed-over constructor handle.
-   */
-  const withCursorBilledUsage = (scan: () => Promise<TokenEntry[]>) => async (): Promise<TokenEntry[]> => {
-    const scanned = await scan();
-    const billedById = new Map<string, TokenEntry>();
-    for (const scope of allScopes()) {
-      if (!scope.db) continue;
-      for (const entry of listCursorBilledUsage(scope.db)) {
-        billedById.set(entry.messageId, entry);
-      }
-    }
-    if (billedById.size === 0) return scanned;
-    const seen = new Set(scanned.map((entry) => entry.messageId));
-    return [
-      ...scanned,
-      ...[...billedById.values()].filter((entry) => !seen.has(entry.messageId)),
-    ];
-  };
   const inProcessLedgerScanners = usageLedgerScanners.map((scanner) => {
     const scan = dependencies?.[scanner.dependency] ?? emptyLedgerScan;
-    return { provider: scanner.provider, scan: scanner.provider === "cursor" ? withCursorBilledUsage(scan) : scan };
+    return { provider: scanner.provider, scan: (scan) };
   });
   const scanGitHubStatsForRange = dependencies?.scanGitHubStats
     ?? ((range: ResolvedAdeUsageRange, root?: string | null) => scanGithubActivityStats(root ?? null, range));
@@ -6939,8 +6900,6 @@ export const _testing = {
   discoverClaudeProjectDirs,
   scanClaudeLogs,
   scanCodexLogs,
-  scanCursorLogs,
-  scanCursorAgentLogs,
   scanOpenClawLogs,
   scanOpenCodeLogs,
   scanDroidLogs,

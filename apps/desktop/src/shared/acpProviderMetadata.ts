@@ -43,7 +43,7 @@ export const ACP_PROVIDER_METADATA: Readonly<Record<AcpProviderId, AcpProviderMe
     label: "Grok Build",
     statusLabel: "Grok Build",
     loginCommand: "grok login",
-    loginHint: "grok login or set XAI_API_KEY",
+    loginHint: "grok login",
     configHomeEnv: "GROK_HOME",
   },
   devin: {

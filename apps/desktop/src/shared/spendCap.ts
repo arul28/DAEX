@@ -135,12 +135,6 @@ export const SPEND_CAP_PROVIDERS: readonly SpendCapProviderRow[] = [
     cli: { dollars: "none", percentWindows: ["five_hour", "weekly"], why: CLI_NO_DOLLARS },
   },
   {
-    provider: "cursor",
-    label: "Cursor",
-    chat: { dollars: "none", percentWindows: ["monthly"], why: "Every Cursor run bills the Cursor plan." },
-    cli: { dollars: "none", percentWindows: ["monthly"], why: "Every Cursor run bills the Cursor plan." },
-  },
-  {
     provider: "droid",
     label: "Droid",
     chat: { dollars: "estimate", percentWindows: [], why: "Factory credits are not a plan window DAEX can read." },

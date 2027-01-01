@@ -985,143 +985,6 @@ describe("createAgentChatService", () => {
       );
     });
 
-    it("forks a Cursor chat onto a fresh agent replaying the full source transcript", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const { service, aiIntegrationService } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await service.sendMessage({
-        sessionId: source.id,
-        text: "Investigate the flaky migration test.",
-      }, { awaitDispatch: true });
-      await vi.waitFor(() => {
-        expect(source.status).toBe("idle");
-      });
-      const sourcePersisted = readPersistedChatState(source.id);
-      expect(sourcePersisted.cursorSdkAgentId).toBe("cursor-sdk-agent-1");
-
-      const result = await service.handoffSession({
-        sourceSessionId: source.id,
-        targetModelId: "cursor/composer-2",
-        mode: "fork",
-      });
-      const persisted = readPersistedChatState(result.session.id);
-
-      expect(result.usedFallbackSummary).toBe(false);
-      expect(result.session.provider).toBe("cursor");
-      expect(result.session.id).not.toBe(source.id);
-      // Cursor threads cannot be resumed twice: the fork must start agentless.
-      expect(persisted.cursorSdkAgentId).toBeUndefined();
-      expect(sourcePersisted.recentConversationEntries?.length).toBeGreaterThan(0);
-      // The tail is rebuilt by the shared fork path's transcript import, so the
-      // Cursor seeding must not copy the entries as well — that doubled it.
-      expect(persisted.recentConversationEntries ?? []).toEqual([]);
-      // Cursor has no fork API, so the fork carries the whole conversation as a
-      // transcript replay rather than a 20-line tail.
-      expect(persisted.pendingTranscriptReplay).toContain(COMPACT_REPLAY_HEADER);
-      expect(persisted.pendingTranscriptReplay).toContain("Investigate the flaky migration test.");
-      expect(result.replayFork).toBeUndefined();
-      // No brief was generated — fork carries the conversation, not a summary.
-      expect(aiIntegrationService.summarizeTerminal).not.toHaveBeenCalledWith(
-        expect.objectContaining({ taskType: "handoff_summary" }),
-      );
-    });
-
-    it("forks a Cursor chat onto another provider by replaying the full transcript", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const { service, aiIntegrationService } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await service.sendMessage({
-        sessionId: source.id,
-        text: "Keep the banner aligned with the composer.",
-      }, { awaitDispatch: true });
-      await vi.waitFor(() => {
-        expect(source.status).toBe("idle");
-      });
-
-      const result = await service.handoffSession({
-        sourceSessionId: source.id,
-        targetModelId: "openai/gpt-5.5",
-        mode: "fork",
-      });
-      const persisted = readPersistedChatState(result.session.id);
-
-      expect(result.usedFallbackSummary).toBe(false);
-      expect(result.session.provider).toBe("codex");
-      expect(persisted.pendingTranscriptReplay).toContain("Keep the banner aligned with the composer.");
-      expect(persisted.pendingTranscriptReplay).toContain(COMPACT_REPLAY_HEADER);
-      expect(aiIntegrationService.summarizeTerminal).not.toHaveBeenCalledWith(
-        expect.objectContaining({ taskType: "handoff_summary" }),
-      );
-    });
-
-    it("caps a Cursor-to-Codex replay below the app-server input limit", async () => {
-      const CODEX_APP_SERVER_INPUT_MAX_CHARS = 1_048_576;
-      installRealTranscriptParser();
-      const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      writeTestTranscriptEnvelopes(source.id, [
-        {
-          sessionId: source.id,
-          sequence: 1,
-          timestamp: "2026-07-10T11:00:00.000Z",
-          event: { type: "user_message", text: `oldest ${"o".repeat(600_000)}` },
-        },
-        {
-          sessionId: source.id,
-          sequence: 2,
-          timestamp: "2026-07-10T11:01:00.000Z",
-          event: { type: "user_message", text: `newest ${"n".repeat(600_000)}` },
-        },
-      ]);
-
-      const result = await service.handoffSession({
-        sourceSessionId: source.id,
-        targetModelId: "openai/gpt-5.5",
-        mode: "fork",
-      });
-      const persisted = readPersistedChatState(result.session.id);
-
-      expect(result.replayFork?.truncated).toBe(true);
-      expect(persisted.pendingTranscriptReplay?.length).toBeLessThanOrEqual(CODEX_REPLAY_MAX_CHARS);
-      expect(persisted.pendingTranscriptReplay).toContain("newest");
-      expect(persisted.pendingTranscriptReplay).not.toContain("oldest");
-
-      await service.sendMessage({
-        sessionId: result.session.id,
-        text: `Continue from the replay. ${"f".repeat(500_000)}`,
-      }, { awaitDispatch: true });
-      const turnStart = await vi.waitFor(() => {
-        const payload = mockState.codexRequestPayloads
-          .slice()
-          .reverse()
-          .find((candidate) => candidate.method === "turn/start");
-        expect(payload).toBeDefined();
-        return payload as {
-          params?: { input?: Array<{ text?: unknown }> };
-        };
-      });
-      const textInputs = turnStart?.params?.input
-        ?.flatMap((entry) => typeof entry.text === "string" ? [entry.text] : []) ?? [];
-      const replayInputChars = textInputs.reduce((total, text) => total + text.length, 0);
-      expect(replayInputChars).toBeLessThanOrEqual(CODEX_APP_SERVER_INPUT_MAX_CHARS);
-      expect(textInputs.join("\n")).toContain("Continue from the replay.");
-    });
-
     it("says how much of the handoff the target model received", async () => {
       installRealTranscriptParser();
       const events: AgentChatEventEnvelope[] = [];
@@ -1130,9 +993,9 @@ describe("createAgentChatService", () => {
       });
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3].map((sequence) => ({
         sessionId: source.id,
@@ -1216,9 +1079,9 @@ describe("createAgentChatService", () => {
       });
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3, 4].map((sequence) => ({
         sessionId: source.id,
@@ -1339,9 +1202,9 @@ describe("createAgentChatService", () => {
       });
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3, 4].map((sequence) => ({
         sessionId: source.id,
@@ -1440,9 +1303,9 @@ describe("createAgentChatService", () => {
       });
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3].map((sequence) => ({
         sessionId: source.id,
@@ -1568,9 +1431,9 @@ describe("createAgentChatService", () => {
       const { service } = createService({ onChatHandoffReplay });
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [{
         sessionId: source.id,
@@ -1637,9 +1500,9 @@ describe("createAgentChatService", () => {
       const { service } = createService();
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [{
         sessionId: source.id,
@@ -1707,9 +1570,9 @@ describe("createAgentChatService", () => {
       });
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3, 4].map((sequence) => ({
         sessionId: source.id,
@@ -1828,9 +1691,9 @@ describe("createAgentChatService", () => {
       });
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [1, 2, 3, 4].map((sequence) => ({
         sessionId: source.id,
@@ -1865,9 +1728,9 @@ describe("createAgentChatService", () => {
       const { service } = createService();
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [
         {
@@ -1907,9 +1770,9 @@ describe("createAgentChatService", () => {
       const { service } = createService();
       const source = await service.createSession({
         laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
+        provider: "grok",
+        model: "grok-4.6",
+        modelId: "xai/grok-4-6",
       });
       writeTestTranscriptEnvelopes(source.id, [
         {
@@ -1988,122 +1851,6 @@ describe("createAgentChatService", () => {
       expect(aiIntegrationService.summarizeTerminal).not.toHaveBeenCalledWith(
         expect.objectContaining({ taskType: "handoff_summary" }),
       );
-    });
-
-    it("gives a forked Cursor chat's first send the source conversation as context", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await service.sendMessage({
-        sessionId: source.id,
-        text: "Investigate the flaky migration test.",
-      }, { awaitDispatch: true });
-      await vi.waitFor(() => {
-        expect(source.status).toBe("idle");
-      });
-
-      const result = await service.handoffSession({
-        sourceSessionId: source.id,
-        targetModelId: "cursor/composer-2",
-        mode: "fork",
-      });
-      mockState.cursorSdkSendCalls = [];
-      await service.sendMessage({
-        sessionId: result.session.id,
-        text: "Keep going.",
-      }, { awaitDispatch: true });
-
-      const forkedPrompt = String(mockState.cursorSdkSendCalls.at(-1)?.promptText ?? "");
-      expect(forkedPrompt).toContain("Forked Cursor chat");
-      expect(forkedPrompt).toContain(COMPACT_REPLAY_HEADER);
-      expect(forkedPrompt).toContain("Keep going.");
-      // Exactly once: the replay and the seeding header must not both carry the
-      // conversation, or every line of it shows up twice.
-      expect(forkedPrompt.split("Investigate the flaky migration test.").length - 1).toBe(1);
-      // The fresh agent is created rather than resumed.
-      expect(mockState.cursorSdkAcquireCalls.at(-1)?.agentId).toBeNull();
-    });
-
-    it("replays a forked transcript into a Cursor target exactly once, across a restart", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await service.sendMessage({
-        sessionId: source.id,
-        text: "Replay this Cursor transcript exactly once.",
-      }, { awaitDispatch: true });
-      await vi.waitFor(() => {
-        expect(source.status).toBe("idle");
-      });
-
-      const result = await service.handoffSession({
-        sourceSessionId: source.id,
-        targetModelId: "cursor/composer-2",
-        mode: "fork",
-      });
-      expect(readPersistedChatState(result.session.id).pendingTranscriptReplay)
-        .toContain("Replay this Cursor transcript exactly once.");
-
-      mockState.cursorSdkSendCalls = [];
-      await service.sendMessage({
-        sessionId: result.session.id,
-        text: "Continue from there.",
-      }, { awaitDispatch: true });
-      expect(String(mockState.cursorSdkSendCalls.at(-1)?.promptText ?? ""))
-        .toContain("Replay this Cursor transcript exactly once.");
-      // Consumption must be durable, not just in memory.
-      expect(readPersistedChatState(result.session.id).pendingTranscriptReplay).toBeNull();
-
-      const restarted = createService().service;
-      mockState.cursorSdkSendCalls = [];
-      await restarted.sendMessage({
-        sessionId: result.session.id,
-        text: "Keep going.",
-      }, { awaitDispatch: true });
-      const secondPrompt = String(mockState.cursorSdkSendCalls.at(-1)?.promptText ?? "");
-      expect(secondPrompt).not.toContain(COMPACT_REPLAY_HEADER);
-      expect(secondPrompt).not.toContain("Replay this Cursor transcript exactly once.");
-    });
-
-    it("discloses truncation when a forked Cursor transcript exceeds the context window", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const { service } = createService();
-      const source = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      for (let index = 0; index < 6; index += 1) {
-        await service.sendMessage({
-          sessionId: source.id,
-          text: `Turn ${index}: ${"x".repeat(220_000)}`,
-        }, { awaitDispatch: true });
-        await vi.waitFor(() => {
-          expect(source.status).toBe("idle");
-        });
-      }
-
-      const result = await service.handoffSession({
-        sourceSessionId: source.id,
-        targetModelId: "cursor/composer-2",
-        mode: "fork",
-      });
-
-      expect(result.replayFork?.truncated).toBe(true);
-      expect(result.replayFork?.truncatedTurnCount).toBeGreaterThan(0);
-      expect(readPersistedChatState(result.session.id).pendingTranscriptReplay)
-        .toContain(COMPACT_REPLAY_HEADER);
     });
 
     it("replays a forked transcript into a Codex target exactly once, across a restart", async () => {
@@ -3653,7 +3400,7 @@ describe("createAgentChatService", () => {
 
       it.each([
         ["move", {}],
-        ["replay without the source login", { mode: "fork", sourceProvider: "cursor" }],
+        ["replay without the source login", { mode: "fork", sourceProvider: "grok" }],
       ] as const)("offers a fast-forward for a clean lane behind the source on %s", async (kind, route) => {
         installCrossMachineDestinationLaneGitFixture({ behindBy: 3 });
         authorizeClaude();
@@ -3791,8 +3538,6 @@ describe("createAgentChatService", () => {
         opencodePermissionMode: "full-auto",
         droidPermissionMode: "agi",
         permissionMode: "full-auto",
-        cursorModeId: "plan",
-        cursorConfigValues: { privateSetting: "machine-local" },
       });
 
       const inherited = await service.prepareCrossMachineHandoff({
@@ -3811,7 +3556,6 @@ describe("createAgentChatService", () => {
         opencodePermissionMode: "full-auto",
         droidPermissionMode: "agi",
         permissionMode: "full-auto",
-        cursorModeId: "plan",
       });
 
       const overridden = await service.prepareCrossMachineHandoff({
@@ -3827,7 +3571,6 @@ describe("createAgentChatService", () => {
         opencodePermissionMode: "edit",
         droidPermissionMode: "auto-low",
         permissionMode: "edit",
-        cursorModeId: null,
       });
       expect(overridden.capsule.target).toEqual({
         targetModelId: "opencode/openai/gpt-5.4-mini",
@@ -3840,9 +3583,7 @@ describe("createAgentChatService", () => {
         opencodePermissionMode: "edit",
         droidPermissionMode: "auto-low",
         permissionMode: "edit",
-        cursorModeId: null,
       });
-      expect(overridden.capsule.target).not.toHaveProperty("cursorConfigValues");
     });
 
     it("removes credentials from remote URLs, titles, and lane names before transfer", async () => {
