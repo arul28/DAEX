@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.162] - 2027-01-01
+
+DAEX 1.2.162 adds Qwen4 and live GitHub Copilot model catalogs, redesigns new-lane setup and delete cards, eliminates major iPhone hangs, and hardens DAEX Cloud reliability and cleanup.
+
+### New
+
+- Add Qwen4 models and load GitHub Copilot models from the live models.dev catalog (#4327).
+- Show every affected Lead and lane in one grouped confirmation card before deleting (#4356).
+- Redesign the new-lane setup card, inline sign-in flow and attachment thumbnails (#4336).
+
+### Improved
+
+- Reuse verified npm workspace installs when starting new DAEX Cloud lanes (#4343).
+- Switch models or connections on resting chats immediately after restarting DAEX (#4351).
+- Refresh idle chats when updating MCP servers without starting an unwanted turn (#4328).
+- Keep project reopening, chat lists, scheduled work saves and transcript searches responsive under heavy load (#4335, #4337, #4338, #4345).
+- Guard Linux and Mac DAEX Cloud computers against idle wake loops, runaway timed wakes and hung sessions, and enforce Free 3-day idle cleanup reliably (#4362, #4368).
+- Reduce DAEX Cloud database contention during polling and background maintenance (#4371).
+- Clarify refusal messages, enforce account protections consistently and strengthen anti-abuse safeguards across DAEX Cloud (#4331, #4333, #4350, #4363, #4365).
+- Track daily platform spend, balances and Free Models health in internal analytics (#4355).
+
+### Fixed
+
+- Recover automatically on the web app when an open tab loads stale files after a deploy (#4367, #4374).
+- Fix account deletion on desktop and web and enforce hosted project retention (#4329).
+- Let agents drive headless Chromium on Linux machines without DAEX Desktop installed (#4342).
+- Keep active chats connected when sync startup times out and keep settings, chat defaults and Scouts up to date across devices (#4346, #4352).
+- Honor GitHub rate limits across overlapping REST and GraphQL requests (#4340).
+- Stop cancelled DAEX Cloud iPhone retries and ignore taps after an expired wait (#4341).
+- Stop error reporting when a parent chat is deleted and prevent duplicate Cloud provider key sync requests (#4330, #4339, #4380).
+- Handle signed-out push relay notifications cleanly, run large archive unpacking off the main thread and improve startup, stall and timeout diagnostics (#4347, #4348, #4353, #4354, #4357, #4360, #4361, #4366, #4380).
+
+### iOS
+
+- Eliminate main-thread hangs during live chat updates, crash scrubbing and reconnects for smoother scrolling and faster switching (#4376).
+- Align guardrail refusal messages, DAEX Voice blocks, project verification and crash reporting on iPhone (#4334).
+
+### Windows
+
+- Move credential helpers, account lookups and uncontended sync lock reads off the startup path so DAEX opens faster on Windows (#4344, #4359, #4364).
+
 ## [1.2.161] - 2026-12-31
 
 DAEX 1.2.161 lets you review pull requests while your Cloud computer sleeps, loads earlier Lead messages on iPhone, and keeps Windows responsive while OpenCode starts.
@@ -3541,7 +3582,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.161...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.162...HEAD
+[1.2.162]: https://github.com/arul28/DAEX/compare/v1.2.161...v1.2.162
 [1.2.161]: https://github.com/arul28/DAEX/compare/v1.2.160...v1.2.161
 [1.2.160]: https://github.com/arul28/DAEX/compare/v1.2.159...v1.2.160
 [1.2.159]: https://github.com/arul28/DAEX/compare/v1.2.158...v1.2.159
