@@ -192,6 +192,9 @@ function withPidKillFallback(
 }
 
 function userId(): string {
+  // Node always reports uid -1 on Windows. Keep the same lock name without
+  // blocking the brain on a Windows account lookup during each status check.
+  if (process.platform === "win32") return "-1";
   try {
     return String(typeof process.getuid === "function" ? process.getuid() : os.userInfo().uid);
   } catch {
