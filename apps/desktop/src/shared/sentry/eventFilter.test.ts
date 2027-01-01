@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Renderer from "@sentry/electron/renderer";
 import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
+import { notePinnedConnectionFailure } from "../../renderer/webclient/pinnedConnectionOperation";
+import { createWebClientSentryHooks } from "../../renderer/webclient/sentry";
 import { initRendererSentry } from "../../renderer/sentry/initRenderer";
 import { exceptionPayloadFromSentryEvent } from "../../main/services/analytics/exceptionProductAnalytics";
 import { IPC } from "../ipc";
@@ -21,7 +23,7 @@ import {
 import { verifyAgentElementTarget } from "../agentObservation";
 import { runtimeActionFingerprint } from "./grouping";
 import { codedError } from "../codedError";
-import { AdeExpectedError } from "../expectedError";
+import { AdeExpectedError, markExpected } from "../expectedError";
 import { runtimeActionReplyError } from "../runtimeActionReplyError";
 import { isExpectedOutcome } from "./expectedFailure";
 import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString } from "./scrub";
@@ -276,6 +278,40 @@ describe("createSentryEventHooks", () => {
     expect(hooks.beforeSend(unhandled, { originalException: marked })).not.toBeNull();
     expect(hooks.beforeSend({ ...handled, level: "fatal" }, { originalException: marked })).not.toBeNull();
     expect(hooks.beforeSend(handled, { originalException: new Error(message) })).not.toBeNull();
+  });
+
+  it("reports only a fixed operation on the matching unhandled web rejection", async () => {
+    const sent: TestEvent[] = [];
+    const client = new BrowserClient({
+      dsn: "https://public@example.invalid/1", integrations: [], stackParser: defaultStackParser,
+      ...createWebClientSentryHooks(),
+      transport: () => ({
+        send: async (envelope) => { sent.push(envelope[1][0]![1] as TestEvent); return { statusCode: 200 }; },
+        flush: async () => true,
+      }),
+    });
+    const message = "The machine is not connected.";
+    const known = markExpected(new Error(message), "network");
+    const unknown = markExpected(new Error(message), "network");
+    notePinnedConnectionFailure(known, ["terminal", "list"]);
+    notePinnedConnectionFailure(unknown, ["terminal", "list", "private-member"]);
+    try {
+      // The browser SDK supplies the rejected object separately from the event.
+      for (const originalException of [unknown, new Error(message), known]) {
+        client.captureEvent({
+          exception: { values: [{ type: "Error", value: message }] },
+          extra: { attempts: 1 }, fingerprint: ["existing"],
+        }, { originalException, mechanism: { handled: false, type: "auto.browser.global_handlers.onunhandledrejection" } });
+      }
+      await client.flush();
+      expect(sent.map((event) => event.extra)).toEqual([
+        { attempts: 1, pinnedOperation: "other" }, { attempts: 1 }, { attempts: 1, pinnedOperation: "terminal_list" },
+      ]);
+      expect(sent.every((event) => event.fingerprint?.[0] === "existing")).toBe(true);
+      expect(JSON.stringify(sent)).not.toContain("private-member");
+    } finally {
+      await client.close();
+    }
   });
 
   // No server filter on our Sentry plan: a build the update gate blocks drops
