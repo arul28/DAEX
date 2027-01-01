@@ -256,12 +256,13 @@ const isMcpSetting = (key: string) => key === "mcp.servers" || key === "mcp.acce
   || key.startsWith("mcp.access.") || (key.startsWith("device.") && key.endsWith(".mcp.off"));
 const localMcpAccessKey = /^mcp\.access\.[a-z0-9_-]+\.project_[a-z0-9_-]+$/;
 const MCP_SETTING_KEYS = "(setting_key in ('mcp.servers', 'mcp.access', 'mcp.off') or setting_key glob 'mcp.access.*' or setting_key glob 'device.*.mcp.off')";
-// Conditional routes use the relay timestamp as the row's revision. Advance it
-// by at least 1 ms on every rewrite/delete even when concurrent requests
-// (including legacy writes) share a clock millisecond, while preserving
-// millisecond ISO-8601 ordering for account-settings cursors.
-const NEXT_UPDATED_AT = "coalesce(strftime('%Y-%m-%dT%H:%M:%fZ', account_settings.updated_at, '+0.001 seconds'), '')";
-const UPSERT_UPDATED_AT = `max(excluded.updated_at, ${NEXT_UPDATED_AT})`;
+// Every write and delete allocates an account-wide monotonic timestamp at
+// commit time via the (user_id, updated_at) index. This guarantees two
+// concurrent writes to the same key in one millisecond always get distinct
+// revisions AND a later-committing write to another key can never land behind
+// an already-issued incremental pull cursor.
+const ACCOUNT_NEXT_UPDATED_AT =
+  "coalesce((select strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds') from account_settings where user_id = ? order by updated_at desc limit 1), '')";
 
 async function handleRead(
   env: AttentionRelayEnv,
@@ -275,6 +276,11 @@ async function handleRead(
   if (url.searchParams.has("scope") && !scope) {
     return json({ ok: false, error: "invalid scope" }, { status: 400 });
   }
+  const keyParam = url.searchParams.get("key");
+  const settingKey = keyParam?.trim() ? parseSettingKey(keyParam) : null;
+  if (keyParam != null && !settingKey) {
+    return json({ ok: false, error: "invalid key" }, { status: 400 });
+  }
 
   const query = buildAccountPageQuery({
     userId,
@@ -283,14 +289,18 @@ async function handleRead(
     keyColumns: SETTING_KEY_COLUMNS,
     limit: MAX_SETTINGS_PER_READ,
   });
+  const bindings = settingKey
+    ? [...query.bindings.slice(0, -1), settingKey, query.bindings[query.bindings.length - 1]]
+    : query.bindings;
   const rows = await env.DB.prepare(`
     select scope_key, setting_key, value_json, updated_at, changed_at, writer_device_id, deleted
     from account_settings
     where ${query.where}
+      ${settingKey ? "and setting_key = ?" : ""}
       ${url.searchParams.get("mcp") === "1" ? "and " + MCP_SETTING_KEYS : ""}
     order by ${query.orderBy}
     limit ?
-  `).bind(...query.bindings).all<{
+  `).bind(...bindings).all<{
     scope_key: string;
     setting_key: string;
     value_json: string;
@@ -368,8 +378,9 @@ async function writeMcpSettings(
   const refusal = await settingsAtCapacity(env, userId, writes.length);
   if (refusal) return refusal;
   const updatedAt = new Date().toISOString();
-  // Materialize the precondition once, before either upsert. A tombstone is
-  // absent, as in GET. Alias rows can be guarded without being rewritten.
+  // Materialize the precondition and commit-time monotonic stamp once, before
+  // either upsert. A tombstone is absent, as in GET. Alias rows can be guarded
+  // without being rewritten.
   const result = await env.DB.prepare(`
     with changed(already) as materialized (
       select exists(
@@ -379,18 +390,21 @@ async function writeMcpSettings(
           and old.setting_key = json_extract(expected.value, '$.key') and old.deleted = 0
         where old.updated_at is not json_extract(expected.value, '$.revision')
       )
+    ),
+    stamp(ts) as materialized (
+      select max(?, ${ACCOUNT_NEXT_UPDATED_AT})
     )
     insert into account_settings(
       user_id, scope_key, setting_key, value_json, updated_at, changed_at, writer_device_id, deleted
     )
     select ?, json_extract(item.value, '$.scope'), json_extract(item.value, '$.key'),
-      json_extract(item.value, '$.valueJson'), ?, json_extract(item.value, '$.changedAt'), ?, 0
+      json_extract(item.value, '$.valueJson'), (select ts from stamp), json_extract(item.value, '$.changedAt'), ?, 0
     from json_each(?) as item where (select already from changed) = 0
     on conflict(user_id, scope_key, setting_key) do update set
-      value_json = excluded.value_json, updated_at = ${UPSERT_UPDATED_AT},
+      value_json = excluded.value_json, updated_at = excluded.updated_at,
       changed_at = excluded.changed_at, writer_device_id = excluded.writer_device_id, deleted = 0
     returning updated_at
-  `).bind(JSON.stringify(guards), userId, userId, updatedAt, writer, JSON.stringify(writes)).all<{ updated_at: string }>();
+  `).bind(JSON.stringify(guards), userId, updatedAt, userId, userId, writer, JSON.stringify(writes)).all<{ updated_at: string }>();
   if (result.results.length !== writes.length) {
     return json({ ok: false, error: "Connections changed on another device. Reload and review them before saving." }, { status: 409 });
   }
@@ -425,11 +439,11 @@ function settingWriteStatement(
       insert into account_settings(
         user_id, scope_key, setting_key, value_json, updated_at, changed_at, writer_device_id, deleted
       )
-      select ?, ?, ?, ?, ?, ?, ?, 0
+      select ?, ?, ?, ?, max(?, ${ACCOUNT_NEXT_UPDATED_AT}), ?, ?, 0
       where ${scoutGuarded ? LIVE_SCOUT_GUARD_SQL : "1"}
       on conflict(user_id, scope_key, setting_key) do update set
         value_json = excluded.value_json,
-        updated_at = ${UPSERT_UPDATED_AT},
+        updated_at = excluded.updated_at,
         changed_at = excluded.changed_at,
         writer_device_id = excluded.writer_device_id,
         deleted = 0
@@ -441,6 +455,7 @@ function settingWriteStatement(
       write.key,
       write.valueJson,
       updatedAt,
+      userId,
       write.changedAt,
       writerDeviceId,
       ...(scoutGuarded ? liveScoutGuardBinds(userId, write) : []),
@@ -450,7 +465,7 @@ function settingWriteStatement(
     return env.DB.prepare(`
       update account_settings
       set value_json = ?,
-        updated_at = max(?, ${NEXT_UPDATED_AT}),
+        updated_at = max(?, ${ACCOUNT_NEXT_UPDATED_AT}),
         changed_at = ?,
         writer_device_id = ?,
         deleted = 0
@@ -462,6 +477,7 @@ function settingWriteStatement(
     `).bind(
       write.valueJson,
       updatedAt,
+      userId,
       write.changedAt,
       writerDeviceId,
       userId,
@@ -475,11 +491,11 @@ function settingWriteStatement(
     insert into account_settings(
       user_id, scope_key, setting_key, value_json, updated_at, changed_at, writer_device_id, deleted
     )
-    select ?, ?, ?, ?, ?, ?, ?, 0
+    select ?, ?, ?, ?, max(?, ${ACCOUNT_NEXT_UPDATED_AT}), ?, ?, 0
     where ${scoutGuarded ? LIVE_SCOUT_GUARD_SQL : "1"}
     on conflict(user_id, scope_key, setting_key) do update set
       value_json = excluded.value_json,
-      updated_at = ${UPSERT_UPDATED_AT},
+      updated_at = excluded.updated_at,
       changed_at = excluded.changed_at,
       writer_device_id = excluded.writer_device_id,
       deleted = 0
@@ -491,6 +507,7 @@ function settingWriteStatement(
     write.key,
     write.valueJson,
     updatedAt,
+    userId,
     write.changedAt,
     writerDeviceId,
     ...(scoutGuarded ? liveScoutGuardBinds(userId, write) : []),
@@ -677,11 +694,11 @@ async function handleDelete(
   const result = await env.DB.prepare(`
     update account_settings
     set deleted = 1, value_json = 'null',
-      updated_at = max(?, ${NEXT_UPDATED_AT}),
+      updated_at = max(?, ${ACCOUNT_NEXT_UPDATED_AT}),
       writer_device_id = ?
     where user_id = ? and scope_key = ? and setting_key = ? and deleted = 0
       and (updated_at <= ? or writer_device_id = ?)
-  `).bind(updatedAt, deviceId, userId, scope, key, threshold, deviceId).run();
+  `).bind(updatedAt, userId, deviceId, userId, scope, key, threshold, deviceId).run();
   const deleted = (result.meta?.changes ?? 0) > 0;
   if (!deleted && url.searchParams.has("writtenAt")) {
     const row = await readSettingRow(env, userId, scope, key);

@@ -565,6 +565,30 @@ describe("webclient accountSettings adapter", () => {
       expect(lose.ok).toBe(false);
       expect("rejected" in lose && lose.rejected && lose.conflict).toBe(true);
       expect("current" in lose ? lose.current?.value : null).toEqual({ ...stored.value, enabled: true });
+
+      // A delayed conflict response carrying an older revision must NOT roll back a newer cached revision or notify subscribers.
+      const onChangedStale = vi.fn();
+      const offStale = ns.onChanged?.(onChangedStale);
+      const olderRow = { ...stored, value: { v: 1, enabled: false, inUse: {}, off: ["old"] }, updatedAt: "2026-12-03T12:00:00.001Z" };
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, {
+        ok: true,
+        written: 0,
+        updatedAt: null,
+        results: [{ status: "stale", current: olderRow }],
+      }));
+      const delayedConflict = await ns.set({
+        scope: ACCOUNT_SCOPE_ALL,
+        key: PROVIDER_LOGINS_CLOUD_SETTING,
+        value: { ...stored.value, enabled: false },
+        ifRevision: "2026-12-03T12:00:00.000Z",
+      });
+      expect(delayedConflict).toMatchObject({ ok: false, rejected: true, conflict: true, current: olderRow });
+      expect(onChangedStale).not.toHaveBeenCalled();
+      expect(await ns.get({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING })).toEqual({
+        ok: true,
+        value: { ...stored.value, enabled: true },
+      });
+      offStale?.();
     } finally {
       vi.useRealTimers();
     }

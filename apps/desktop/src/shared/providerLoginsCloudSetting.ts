@@ -211,7 +211,7 @@ export function mergeCloudSetting(
 const MAX_CLOUD_SHARING_CAS_ATTEMPTS = 5;
 
 export type CloudSharingSettingsStore = {
-  list: (args?: { scope?: string | null; fresh?: boolean }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
+  list: (args?: { scope?: string | null; key?: string | null; fresh?: boolean }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
   set: (
     args: { scope: string; key: string; value: unknown } & AccountSettingsWriteOptions,
   ) => Promise<AccountSettingsResult<null>>;
@@ -232,14 +232,14 @@ export async function saveCloudSignInSharingEnabled(
   | { ok: true; value: Record<string, unknown> }
   | { ok: false; reason: "read_failed" | "write_failed" | "conflict" }
 > {
-  const initial = await store.list({ scope: ACCOUNT_SCOPE_ALL, fresh: true });
+  const initial = await store.list({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, fresh: true });
   if (!initial.ok) return { ok: false, reason: "read_failed" };
   let currentRow: AccountSettingRow | null | undefined =
     initial.value.find((row) => row.key === PROVIDER_LOGINS_CLOUD_SETTING) ?? null;
 
   for (let attempt = 0; attempt < MAX_CLOUD_SHARING_CAS_ATTEMPTS; attempt += 1) {
     if (currentRow === undefined) {
-      const refreshed = await store.list({ scope: ACCOUNT_SCOPE_ALL, fresh: true });
+      const refreshed = await store.list({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, fresh: true });
       if (!refreshed.ok) return { ok: false, reason: "read_failed" };
       currentRow = refreshed.value.find((row) => row.key === PROVIDER_LOGINS_CLOUD_SETTING) ?? null;
     }

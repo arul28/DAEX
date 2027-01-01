@@ -24,8 +24,12 @@ function reportRelayFailure(method: string, status: number, error?: unknown): vo
   forwardSignalToSentry("web.account_settings_relay_failed", { method, status }, `account_settings_relay_failed:${method}`, "info");
 }
 
-/** Pages one settings read follows at most (the relay serves 1,000 rows a page). */
-const SETTINGS_MAX_PAGES = 5;
+/**
+ * Pages one settings read follows at most (the relay serves 1,000 rows a page).
+ * Live rows cap at 5,000, but GET also includes retained tombstones, so allow
+ * ample pages for accounts with long deletion histories.
+ */
+const SETTINGS_MAX_PAGES = 25;
 /** Maximum items in one batched PUT (matches `MAX_SETTINGS_PER_WRITE` in push-relay). */
 const SETTINGS_MAX_BATCH = 200;
 /**
@@ -290,7 +294,7 @@ export function createAccountSettingsNamespace(
     }
     const cacheKey = scope ?? "";
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (fresh) {
+      if ((fresh || attempt > 0) && cache.writesInFlight.size > 0) {
         await waitForWrites(lease);
         if (!accountClient.isSessionLeaseCurrent(lease)) return null;
       }
@@ -401,6 +405,48 @@ export function createAccountSettingsNamespace(
     return null;
   };
 
+  /** Key-targeted fresh read (`?key=`), falling back to filtered pagination on older relays that ignore `key`. */
+  const readFreshKey = async (scope: string | null | undefined, key: string): Promise<AccountSettingRow[] | null> => {
+    if (!accountClient) return null;
+    const lease = accountClient.captureSessionLease();
+    if (!lease) {
+      clearCache();
+      return null;
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await waitForWrites(lease);
+      if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+      const genAtStart = cache.generation;
+      const rows: AccountSettingRow[] = [];
+      let cursor: string | null = null;
+      let complete = true;
+      for (let page = 0; page < SETTINGS_MAX_PAGES; page += 1) {
+        const query = new URLSearchParams();
+        if (scope) query.set("scope", scope);
+        query.set("key", key);
+        if (cursor) query.set("since", cursor);
+        const answer = await relay("GET", `/attention/account/settings?${query.toString()}`, undefined, undefined, lease) as RelaySettingsPage | null;
+        if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+        if (!answer || !Array.isArray(answer.settings)) return null;
+        for (const value of answer.settings) {
+          const row = settingRowOf(value);
+          if (row && row.key === key && (!scope || row.scope === scope)) rows.push(row);
+        }
+        if (!answer.truncated) break;
+        if (!answer.cursor || answer.cursor === cursor || page + 1 === SETTINGS_MAX_PAGES) {
+          reportRelayFailure("GET", 200, new Error("Incomplete account settings page"));
+          complete = false;
+          break;
+        }
+        cursor = answer.cursor;
+      }
+      if (!complete) return null;
+      if (cache.generation !== genAtStart) continue;
+      return rows;
+    }
+    return null;
+  };
+
   const notify = () => {
     for (const listener of changed) {
       try {
@@ -506,14 +552,11 @@ export function createAccountSettingsNamespace(
           const currentRow = settingRowOf(itemResult.current);
           const isAbsent = itemResult.current === null
             || (Boolean(itemResult.current) && typeof itemResult.current === "object" && (itemResult.current as { deleted?: unknown }).deleted === true);
-          if (currentRow) {
-            patchCachedRow(lease, currentRow);
-            anyCacheChanged = true;
-          } else if (isAbsent) {
-            deleteCachedRow(lease, item.scope, item.key);
-            anyCacheChanged = true;
-          }
           const current = currentRow ?? (isAbsent ? null : undefined);
+          // Do not overwrite `scopeCache` or notify subscribers from a conflict
+          // response: a delayed conflict can carry an older revision than a
+          // newer write already cached by another adapter. Return `current` to
+          // the writer so it can merge and retry.
           const outcome: WriteOutcome = {
             ok: false as const,
             rejected: true as const,
@@ -668,8 +711,13 @@ export function createAccountSettingsNamespace(
 
   return {
     list: async (args) => {
+      if (args?.key && args.fresh) {
+        const rows = await readFreshKey(args.scope ?? null, args.key);
+        return rows ? { ok: true as const, value: rows } : unavailable;
+      }
       const rows = await listRows(args?.scope ?? null, args?.fresh);
-      return rows ? { ok: true as const, value: rows } : unavailable;
+      if (!rows) return unavailable;
+      return { ok: true as const, value: args?.key ? rows.filter((row) => row.key === args.key) : rows };
     },
     get: async (args) => {
       if (infra && isSeenKey(args) && brainServesSeen()) {

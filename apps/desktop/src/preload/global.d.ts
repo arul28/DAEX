@@ -6147,7 +6147,7 @@ declare global {
        */
       accountSettings?: {
         /** Hosted web bypasses cached and already dispatched reads and rejects invalidated snapshots. */
-        list: (args?: { scope?: string | null; fresh?: boolean }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
+        list: (args?: { scope?: string | null; key?: string | null; fresh?: boolean }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
         get: (args: { scope: string; key: string; fresh?: boolean }) => Promise<AccountSettingsResult<unknown>>;
         set: (
           args: { scope: string; key: string; value: unknown } & AccountSettingsWriteOptions,

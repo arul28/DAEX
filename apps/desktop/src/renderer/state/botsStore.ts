@@ -65,6 +65,7 @@ let snapshot: Snapshot = {
 const listeners = new Set<() => void>();
 let inFlight: Promise<void> | null = null;
 let rereadQueued = false;
+let appliedRefreshSeq = 0;
 let subscribed = false;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 type QueuedSendEntry = {
@@ -236,6 +237,7 @@ async function read(): Promise<void> {
     const pins = samePins(read, snapshot.pins) ? snapshot.pins : read;
     const readGroups = result.value.groups ?? EMPTY_GROUPS;
     const groups = sameGroups(readGroups, snapshot.groups) ? snapshot.groups : readGroups;
+    appliedRefreshSeq += 1;
     emit({ ids, byId, load: "ready", message: null, badges: countBadges(byId), pins, groups, merged: result.value.merged ?? EMPTY_MERGED, deleted: retained.length ? [...deleted, ...retained] : deleted });
   } catch (error) {
     if (!isAccountReadCurrent(stamp)) return;
@@ -563,6 +565,7 @@ export async function writeBotPart(write: BotRegistryWrite): Promise<void> {
   }
   const held = snapshot.byId.get(write.botId) ?? null;
   const stamp = accountReadStamp();
+  const refreshAtStart = appliedRefreshSeq;
   const next = held && applyWrite(held, write);
   const optimisticDeleted = held && next === "deleted" ? noteBotDeleted(held) : null;
   if (next && next !== "deleted") {
@@ -575,17 +578,26 @@ export async function writeBotPart(write: BotRegistryWrite): Promise<void> {
     result = await api.registryWrite(write);
     if (!result.ok) throw new Error(result.message ?? "Couldn't save.");
   } finally {
-    // Roll back even if the bridge threw, but never undo a newer refresh.
+    // Roll back even if the bridge threw, but never undo a newer refresh or
+    // status/field updates made by other events while this write was in flight.
     const failedHere = !result?.ok && isAccountReadCurrent(stamp);
     if (failedHere && held && result?.confirmedDeleted) {
       if (snapshot.byId.has(held.id)) noteBotDeleted(held);
-    } else if (failedHere && held && next && (optimisticDeleted
-      ? snapshot.deleted.includes(optimisticDeleted) && !snapshot.byId.has(held.id)
-      : snapshot.byId.get(held.id) === next)) {
-      const byId = new Map(snapshot.byId);
-      byId.set(held.id, held);
-      const ids = snapshot.ids.includes(held.id) ? snapshot.ids : [...snapshot.ids, held.id];
-      emit({ ...snapshot, ids, byId, deleted: snapshot.deleted.filter((gone) => gone.id !== held.id), badges: countBadges(byId) });
+    } else if (failedHere && held && next && optimisticDeleted) {
+      if (snapshot.deleted.includes(optimisticDeleted) && !snapshot.byId.has(held.id)) {
+        const byId = new Map(snapshot.byId);
+        byId.set(held.id, held);
+        const ids = snapshot.ids.includes(held.id) ? snapshot.ids : [...snapshot.ids, held.id];
+        emit({ ...snapshot, ids, byId, deleted: snapshot.deleted.filter((gone) => gone.id !== held.id), badges: countBadges(byId) });
+      }
+    } else if (failedHere && held && next && next !== "deleted" && appliedRefreshSeq === refreshAtStart) {
+      const current = snapshot.byId.get(held.id);
+      const reverted = current ? revertFailedWrite(current, held, next, write) : null;
+      if (reverted) {
+        const byId = new Map(snapshot.byId);
+        byId.set(held.id, reverted);
+        emit({ ...snapshot, byId, badges: countBadges(byId) });
+      }
     }
     if (failedHere && result && "rejected" in result) scheduleRead();
   }
@@ -672,6 +684,50 @@ export async function updateBotGroups(update: (groups: readonly BotGroup[]) => r
     if (snapshot.groups === next) emit({ ...snapshot, groups: held });
     throw new Error(result.message ?? "Couldn't save the group.");
   }
+}
+
+function writeFields(write: BotRegistryWrite): ReadonlyArray<keyof BotSummary> {
+  switch (write.part) {
+    case "bot":
+      return [...(Object.keys(write.value) as Array<keyof BotSummary>), "deletedAt"];
+    case "project":
+      return ["project"];
+    case "home":
+      return ["home"];
+    case "brain":
+      return ["brain"];
+    case "mute":
+      return ["muted"];
+    case "read":
+      return ["readSeq"];
+    case "status":
+      return ["status"];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Restore only the fields `write` optimistically changed that still hold `next`'s
+ * values, preserving intervening `patchStatus` updates or concurrent edits to
+ * other fields. Returns null when nothing owned by `write` remains to revert.
+ */
+function revertFailedWrite(
+  current: BotSummary,
+  held: BotSummary,
+  next: BotSummary,
+  write: BotRegistryWrite,
+): BotSummary | null {
+  if (current === next) return held;
+  const reverted: Record<string, unknown> = { ...current };
+  let changed = false;
+  for (const field of writeFields(write)) {
+    if (Object.is(current[field], next[field]) && !Object.is(current[field], held[field])) {
+      reverted[field] = held[field];
+      changed = true;
+    }
+  }
+  return changed ? (reverted as BotSummary) : null;
 }
 
 function applyWrite(bot: BotSummary, write: BotRegistryWrite): BotSummary | "deleted" | null {

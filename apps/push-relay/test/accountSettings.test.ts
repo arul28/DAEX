@@ -522,6 +522,26 @@ describe("account settings store", () => {
     });
     expect(missingScoutCas.status).toBe(200);
     expect(missingScoutCas.body).toMatchObject({ ok: true, written: 0, results: [{ status: "stale", current: null }] });
+
+    // 7. Account-wide commit-time monotonicity: rewriting key A at frozen T advances the account clock,
+    // so a later insert of key B at the same clock T commits AFTER A's cursor and is never hidden from incremental pulls.
+    const pullBeforeB = await call("GET", path);
+    const cursorBeforeB = pullBeforeB.body.cursor as string;
+    const insertB = await call("PUT", path, {
+      deviceId: "device-2",
+      settings: [{ scope: "all", key: "appearance.theme", value: "dark" }],
+    });
+    expect(insertB.status).toBe(200);
+    const pullAfterB = await call("GET", `${path}?since=${encodeURIComponent(cursorBeforeB)}`);
+    expect(pullAfterB.body.settings).toEqual([
+      expect.objectContaining({ scope: "all", key: "appearance.theme", value: "dark" }),
+    ]);
+
+    // 8. Key-targeted GET (`?scope=all&key=...`) returns only that key and rejects malformed keys with 400.
+    const singleKey = await call("GET", `${path}?scope=all&key=${encodeURIComponent(target.key)}`);
+    expect(singleKey.status).toBe(200);
+    expect(singleKey.body.settings).toEqual([expect.objectContaining({ scope: "all", key: target.key })]);
+    expect((await call("GET", `${path}?scope=all&key=../bad`)).status).toBe(400);
   });
 
   it("stays backwards-compatible with older clients omitting ifRevision while protecting concurrent CAS writers", async () => {
