@@ -107,15 +107,98 @@ const IOS_ASSET_ICONSET_EXTENSIONS = new Set([".appiconset", ".imageset"]);
 /** Cap synchronous source-file reads (index.html, __root.tsx, Contents.json) so multi-MB bundles cannot stall the event loop. */
 const ICON_SOURCE_MAX_BYTES = 256 * 1024;
 
-// Two-stage linear extraction: disjoint tag/object scans prevent O(N^2) backtracking
-// on large HTML files without `}` or repeated unclosed `<link ` / `{` tokens.
-const LINK_TAG_RE = /<link(?=[\t\n\f\r ])[^<>]*>/gi;
-const HTML_ATTR_RE = /(?<![\w:.-])([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-const OBJ_BLOCK_RE = /\{[^{}]*\}/g;
-const OBJ_PROP_RE =
-  /(?:"(rel|href)"|'(rel|href)'|(?<![\w$-])(rel|href))\s*:\s*(?:"([^"]*)"|'([^']*)')|"[^"]*"|'[^']*'/gi;
+// Strictly linear, regex-free scanners for HTML `<link>` tags and JS/TSX head-config
+// link objects (skipping comments, strings, and nested expressions/objects without
+// O(N^2) backtracking on malformed or unclosed inputs).
+const MAX_OBJECT_SCAN_DEPTH = 64;
 
 type ProjectIconOverride = string | null | undefined;
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function isHtmlAttrNameChar(code: number): boolean {
+  return (code >= 48 && code <= 57) // 0-9
+    || (code >= 65 && code <= 90) // A-Z
+    || (code >= 97 && code <= 122) // a-z
+    || code === 95 // _
+    || code === 58 // :
+    || code === 46 // .
+    || code === 45; // -
+}
+
+function extractHtmlLinkIconHrefs(
+  source: string,
+  collect: (rel: string | null, rawHref: string | null) => void,
+): void {
+  let i = 0;
+  while (i < source.length) {
+    const lt = source.indexOf("<", i);
+    if (lt < 0 || lt + 5 >= source.length) break;
+    // Match `<link` followed by ASCII whitespace (case-insensitive).
+    if (
+      (source.charCodeAt(lt + 1) | 32) !== 108 // l
+      || (source.charCodeAt(lt + 2) | 32) !== 105 // i
+      || (source.charCodeAt(lt + 3) | 32) !== 110 // n
+      || (source.charCodeAt(lt + 4) | 32) !== 107 // k
+      || !isAsciiWhitespace(source.charCodeAt(lt + 5))
+    ) {
+      i = lt + 1;
+      continue;
+    }
+
+    // Find the closing `>` before any new `<` so disjoint tag ranges keep the scan O(N).
+    let tagEnd = lt + 6;
+    while (tagEnd < source.length) {
+      const ch = source.charCodeAt(tagEnd);
+      if (ch === 62 || ch === 60) break; // > or <
+      tagEnd += 1;
+    }
+    if (tagEnd >= source.length || source.charCodeAt(tagEnd) !== 62) {
+      i = tagEnd;
+      continue;
+    }
+
+    let rel: string | null = null;
+    let href: string | null = null;
+    let pos = lt + 6;
+    while (pos < tagEnd) {
+      while (pos < tagEnd && isAsciiWhitespace(source.charCodeAt(pos))) pos += 1;
+      if (pos >= tagEnd) break;
+      const nameStart = pos;
+      while (pos < tagEnd && isHtmlAttrNameChar(source.charCodeAt(pos))) pos += 1;
+      if (pos === nameStart) {
+        pos += 1;
+        continue;
+      }
+      const name = source.slice(nameStart, pos).toLowerCase();
+      while (pos < tagEnd && isAsciiWhitespace(source.charCodeAt(pos))) pos += 1;
+      if (pos >= tagEnd || source.charCodeAt(pos) !== 61) continue; // =
+      pos += 1;
+      while (pos < tagEnd && isAsciiWhitespace(source.charCodeAt(pos))) pos += 1;
+      if (pos >= tagEnd) break;
+      const quote = source.charCodeAt(pos);
+      if (quote === 34 || quote === 39) { // " or '
+        let close = pos + 1;
+        while (close < tagEnd && source.charCodeAt(close) !== quote) close += 1;
+        if (close >= tagEnd) {
+          // Unclosed quote inside this tag: stop scanning this tag without reading past tagEnd.
+          break;
+        }
+        const value = source.slice(pos + 1, close);
+        if (name === "rel" && rel === null) rel = value;
+        else if (name === "href" && href === null) href = value;
+        pos = close + 1;
+        if (rel !== null && href !== null) break;
+      } else {
+        while (pos < tagEnd && !isAsciiWhitespace(source.charCodeAt(pos))) pos += 1;
+      }
+    }
+    collect(rel, href);
+    i = tagEnd + 1;
+  }
+}
 
 function hasIconRelToken(relValue: string): boolean {
   // `rel` is an unordered, whitespace-separated token list; any `icon` token marks an icon link.
@@ -130,6 +213,229 @@ function stripHrefQuery(rawHref: string): string {
   return queryIndex >= 0 ? rawHref.slice(0, queryIndex) : rawHref;
 }
 
+function isJsIdentChar(code: number): boolean {
+  return (code >= 48 && code <= 57) // 0-9
+    || (code >= 65 && code <= 90) // A-Z
+    || (code >= 97 && code <= 122) // a-z
+    || code === 95 // _
+    || code === 36 // $
+    || code === 45; // -
+}
+
+function skipWsAndJsComments(source: string, start: number): number {
+  let i = start;
+  while (i < source.length) {
+    const ch = source.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12) {
+      i += 1;
+    } else if (ch === 47 && source.charCodeAt(i + 1) === 47) { // //
+      const nl = source.indexOf("\n", i + 2);
+      i = nl >= 0 ? nl + 1 : source.length;
+    } else if (ch === 47 && source.charCodeAt(i + 1) === 42) { // /*
+      const end = source.indexOf("*/", i + 2);
+      i = end >= 0 ? end + 2 : source.length;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function readJsQuotedLiteral(
+  source: string,
+  start: number,
+  noCloseBefore: number,
+): { value: string; next: number; failedAt?: undefined } | { value?: undefined; next?: undefined; failedAt: number } | null {
+  const quote = source.charCodeAt(start);
+  if (quote !== 34 && quote !== 39) return null; // " or '
+  if (start < noCloseBefore) return { failedAt: noCloseBefore };
+  let i = start + 1;
+  while (i < source.length) {
+    const ch = source.charCodeAt(i);
+    if (ch === 92) { // \
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return { value: source.slice(start + 1, i), next: i + 1 };
+    }
+    if (ch === 10 || ch === 13) return { failedAt: i };
+    i += 1;
+  }
+  return { failedAt: source.length };
+}
+
+function scanTemplateSegment(source: string, start: number): { kind: "expr" | "end"; next: number } {
+  let i = start;
+  while (i < source.length) {
+    const ch = source.charCodeAt(i);
+    if (ch === 92) { // \
+      i += 2;
+      continue;
+    }
+    if (ch === 96) return { kind: "end", next: i + 1 }; // `
+    if (ch === 36 && source.charCodeAt(i + 1) === 123) { // ${
+      return { kind: "expr", next: i + 2 };
+    }
+    i += 1;
+  }
+  return { kind: "end", next: source.length };
+}
+
+function extractObjectIconHrefs(
+  source: string,
+  collect: (rel: string | null, rawHref: string | null) => void,
+): void {
+  type ObjectFrame = { rel: string | null; href: string | null; atPropStart: boolean };
+  const stack: Array<ObjectFrame | null> = [];
+  const templateExprDepths: number[] = [];
+  let depth = 0;
+  let noCloseDoubleBefore = -1;
+  let noCloseSingleBefore = -1;
+  let i = 0;
+
+  const readQuoted = (start: number): { value: string; next: number } | null => {
+    const quote = source.charCodeAt(start);
+    const watermark = quote === 34 ? noCloseDoubleBefore : noCloseSingleBefore;
+    const res = readJsQuotedLiteral(source, start, watermark);
+    if (!res) return null;
+    if (res.failedAt !== undefined) {
+      if (quote === 34) noCloseDoubleBefore = Math.max(noCloseDoubleBefore, res.failedAt);
+      else noCloseSingleBefore = Math.max(noCloseSingleBefore, res.failedAt);
+      return null;
+    }
+    return res;
+  };
+
+  while (i < source.length) {
+    const ch = source.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12) {
+      i += 1;
+      continue;
+    }
+    if (ch === 47 && source.charCodeAt(i + 1) === 47) { // //
+      const nl = source.indexOf("\n", i + 2);
+      i = nl >= 0 ? nl + 1 : source.length;
+      continue;
+    }
+    if (ch === 47 && source.charCodeAt(i + 1) === 42) { // /*
+      const end = source.indexOf("*/", i + 2);
+      i = end >= 0 ? end + 2 : source.length;
+      continue;
+    }
+    if (ch === 96) { // `
+      const top = depth > 0 && depth <= MAX_OBJECT_SCAN_DEPTH ? stack[stack.length - 1] : null;
+      if (top) top.atPropStart = false;
+      const seg = scanTemplateSegment(source, i + 1);
+      i = seg.next;
+      if (seg.kind === "expr") {
+        depth += 1;
+        templateExprDepths.push(depth);
+        if (depth <= MAX_OBJECT_SCAN_DEPTH) stack.push(null);
+      }
+      continue;
+    }
+    if (ch === 123) { // {
+      const top = depth > 0 && depth <= MAX_OBJECT_SCAN_DEPTH ? stack[stack.length - 1] : null;
+      if (top) top.atPropStart = false;
+      depth += 1;
+      if (depth <= MAX_OBJECT_SCAN_DEPTH) stack.push({ rel: null, href: null, atPropStart: true });
+      i += 1;
+      continue;
+    }
+    if (ch === 125) { // }
+      i += 1;
+      if (depth === 0) continue;
+      const isTemplateExpr = templateExprDepths.length > 0 && templateExprDepths[templateExprDepths.length - 1] === depth;
+      const frame = depth <= MAX_OBJECT_SCAN_DEPTH ? stack.pop() : null;
+      depth -= 1;
+      if (isTemplateExpr) {
+        templateExprDepths.pop();
+        const seg = scanTemplateSegment(source, i);
+        i = seg.next;
+        if (seg.kind === "expr") {
+          depth += 1;
+          templateExprDepths.push(depth);
+          if (depth <= MAX_OBJECT_SCAN_DEPTH) stack.push(null);
+        }
+      } else if (frame) {
+        collect(frame.rel, frame.href);
+      }
+      continue;
+    }
+
+    const top = depth > 0 && depth <= MAX_OBJECT_SCAN_DEPTH ? stack[stack.length - 1] : null;
+
+    if (ch === 44) { // ,
+      if (top) top.atPropStart = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === 34 || ch === 39) { // " or '
+      const wasPropStart = Boolean(top?.atPropStart);
+      if (top) top.atPropStart = false;
+      const lit = readQuoted(i);
+      if (!lit) {
+        i += 1;
+        continue;
+      }
+      i = lit.next;
+      if (top && wasPropStart) {
+        const key = lit.value.toLowerCase();
+        if (key === "rel" || key === "href") {
+          const afterKey = skipWsAndJsComments(source, i);
+          if (source.charCodeAt(afterKey) === 58) { // :
+            const valStart = skipWsAndJsComments(source, afterKey + 1);
+            const val = readQuoted(valStart);
+            if (val) {
+              if (key === "rel" && top.rel === null) top.rel = val.value;
+              else if (key === "href" && top.href === null) top.href = val.value;
+              i = val.next;
+            } else {
+              i = valStart;
+            }
+          } else {
+            i = afterKey;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (isJsIdentChar(ch)) {
+      const wasPropStart = Boolean(top?.atPropStart);
+      if (top) top.atPropStart = false;
+      const start = i;
+      i += 1;
+      while (i < source.length && isJsIdentChar(source.charCodeAt(i))) i += 1;
+      if (top && wasPropStart) {
+        const key = source.slice(start, i).toLowerCase();
+        if (key === "rel" || key === "href") {
+          const afterKey = skipWsAndJsComments(source, i);
+          if (source.charCodeAt(afterKey) === 58) { // :
+            const valStart = skipWsAndJsComments(source, afterKey + 1);
+            const val = readQuoted(valStart);
+            if (val) {
+              if (key === "rel" && top.rel === null) top.rel = val.value;
+              else if (key === "href" && top.href === null) top.href = val.value;
+              i = val.next;
+            } else {
+              i = valStart;
+            }
+          } else {
+            i = afterKey;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (top) top.atPropStart = false;
+    i += 1;
+  }
+}
+
 function extractIconHrefs(source: string): string[] {
   // Every icon link in order, so one unusable href (a missing file, a CDN URL,
   // a `data:` URL) does not mask a later usable icon in the same file.
@@ -140,35 +446,8 @@ function extractIconHrefs(source: string): string[] {
     if (href) hrefs.push(href);
   };
 
-  for (const tagMatch of source.matchAll(LINK_TAG_RE)) {
-    const body = tagMatch[0].slice(5, -1);
-    let rel: string | null = null;
-    let href: string | null = null;
-    for (const attr of body.matchAll(HTML_ATTR_RE)) {
-      const name = attr[1].toLowerCase();
-      const value = attr[2] ?? attr[3] ?? "";
-      if (name === "rel" && rel === null) rel = value;
-      else if (name === "href" && href === null) href = value;
-      if (rel !== null && href !== null) break;
-    }
-    collect(rel, href);
-  }
-
-  for (const blockMatch of source.matchAll(OBJ_BLOCK_RE)) {
-    const body = blockMatch[0].slice(1, -1);
-    let rel: string | null = null;
-    let href: string | null = null;
-    for (const prop of body.matchAll(OBJ_PROP_RE)) {
-      const rawName = prop[1] ?? prop[2] ?? prop[3];
-      if (!rawName) continue;
-      const name = rawName.toLowerCase();
-      const value = prop[4] ?? prop[5] ?? "";
-      if (name === "rel" && rel === null) rel = value;
-      else if (name === "href" && href === null) href = value;
-      if (rel !== null && href !== null) break;
-    }
-    collect(rel, href);
-  }
+  extractHtmlLinkIconHrefs(source, collect);
+  extractObjectIconHrefs(source, collect);
 
   return hrefs;
 }

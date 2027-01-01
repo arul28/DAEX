@@ -501,9 +501,13 @@ describe("projectIconResolver", () => {
     writeFile(pastCapRoot, "public/brand/logo.svg", "<svg>brand</svg>");
     expect(resolveProjectIconPath(pastCapRoot)).toBeNull();
 
-    // Unclosed <link and { spam must not backtrack quadratically.
+    // Unclosed <link, unclosed quotes inside <link>, and { spam must not backtrack quadratically.
     const malformedRoot = makeProjectRoot();
-    writeFile(malformedRoot, "index.html", `${"<link ".repeat(15_000)}${"{".repeat(30_000)}`);
+    writeFile(
+      malformedRoot,
+      "index.html",
+      `${"<link ".repeat(15_000)}<link ${"a='".repeat(15_000)}b=">${"{".repeat(30_000)}`,
+    );
     const malformedStart = performance.now();
     expect(resolveProjectIconPath(malformedRoot)).toBeNull();
     expect(performance.now() - malformedStart).toBeLessThan(2_000);
@@ -526,5 +530,28 @@ describe("projectIconResolver", () => {
     writeFile(dataAttrRoot, "index.html", '<link data-rel="icon" data-href="/brand/fake.svg" href="?v=1">');
     writeFile(dataAttrRoot, "public/brand/fake.svg", "<svg>fake</svg>");
     expect(resolveProjectIconPath(dataAttrRoot)).toBeNull();
+
+    // Link objects with nested template expressions or commented-out properties still resolve cleanly,
+    // while top-level commented/string objects, ternaries, and escaped-quote spam stay safe and linear.
+    const nestedExprRoot = makeProjectRoot();
+    writeFile(
+      nestedExprRoot,
+      "app/routes/__root.tsx",
+      [
+        "// { rel: 'icon', href: '/brand/old.svg' }",
+        'const ignored = "{ rel: \'icon\', href: \'/brand/old.svg\' }";',
+        "export const ternary = { a: cond ? obj.rel : 'icon', href: '/brand/old.svg' };",
+        "export const Route = { head: () => ({ links: [{ sizes: `${size}x${size}`, rel: 'icon', /* href: '/brand/old.svg', */ href: '/brand/new.svg' }] }) };",
+      ].join("\n"),
+    );
+    writeFile(nestedExprRoot, "public/brand/old.svg", "<svg>old</svg>");
+    const nestedIconPath = writeFile(nestedExprRoot, "public/brand/new.svg", "<svg>new</svg>");
+    expect(resolveProjectIconPath(nestedExprRoot)).toBe(nestedIconPath);
+
+    const escapedQuoteRoot = makeProjectRoot();
+    writeFile(escapedQuoteRoot, "app/routes/__root.tsx", `{${'\\"'.repeat(40_000)}`);
+    const escapedStart = performance.now();
+    expect(resolveProjectIconPath(escapedQuoteRoot)).toBeNull();
+    expect(performance.now() - escapedStart).toBeLessThan(2_000);
   });
 });
