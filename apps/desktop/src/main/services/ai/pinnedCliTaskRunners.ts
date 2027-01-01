@@ -36,6 +36,7 @@ import { requirePinnedProviderCli } from "../pty/pinnedProviderCli";
 import { inspectAntigravityCredentials } from "./antigravityAuth";
 import { withGrokFallbackKey } from "./grokKeyFallback";
 import { grokSupervisionEnv, withoutGrokCloudKeys } from "../../../shared/grokSupervision";
+import { readEnvCaseInsensitive } from "../shared/providerConfigHomes";
 import { runAcpOneShotPrompt } from "../chat/acpHost/acpOneShotPrompt";
 import { resolvePiInstallation } from "./piInstallation";
 import { buildPiWorkerEnvironment } from "../chat/piSdkEnvironment";
@@ -187,9 +188,15 @@ export async function runGrokTask(args: ProviderTaskRunnerArgs): Promise<Provide
     ...grokSessionConfigEnv(
       args.descriptor.providerModelId,
       effort,
-      baseEnv[GROK_CONFIG_OVERLAY_ENV],
+      readEnvCaseInsensitive(baseEnv, GROK_CONFIG_OVERLAY_ENV),
     ),
   };
+  if (process.platform === "win32") {
+    const managedKeys = new Set(Object.keys(extraEnv).map((key) => key.toUpperCase()));
+    for (const existing of Object.keys(baseEnv)) {
+      if (managedKeys.has(existing.toUpperCase()) && !(existing in extraEnv)) delete baseEnv[existing];
+    }
+  }
   return await runAcpOneShotTask(args, { provider: "grok", resolved, argv: cliArgs, providerLabel: "Grok", baseEnv, extraEnv });
 }
 

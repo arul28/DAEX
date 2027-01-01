@@ -5,6 +5,7 @@ import { noteToolUse, readToolUsage, toolUsageRootFor } from "../../../../../ade
 import { ENV_KEY_MAP } from "../ai/authDetector";
 import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import { resolveMuseConfigDir } from "../ai/museAuth";
+import { GROK_SIGN_IN_ENV } from "../../../shared/grokSupervision";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import {
   claudeConfigHome,
@@ -18,6 +19,7 @@ import {
   kimiCodeConfigHome,
   openCodeDataDirs,
   qwenConfigHome,
+  readEnvCaseInsensitive,
 } from "../shared/providerConfigHomes";
 
 /**
@@ -130,7 +132,9 @@ function providerSignals(tool: string, env: NodeJS.ProcessEnv, home: string, pla
       // Factory home of any kind is the sign.
       return onPath("droid", env) || hasEnv(env, ["FACTORY_API_KEY"]) || exists(factoryConfigHome(homeArgs));
     case "grok":
-      return onPath("grok", env) || hasEnv(env, ["XAI_API_KEY"]) || exists(path.join(grokConfigHome(homeArgs), "auth.json"));
+      return onPath("grok", env)
+        || GROK_SIGN_IN_ENV.some((name) => Boolean(readEnvCaseInsensitive(env, name, platform)?.trim()))
+        || exists(path.join(grokConfigHome({ ...homeArgs, platform }), "auth.json"));
     case "qwen": {
       const qwenHome = qwenConfigHome(homeArgs);
       return onPath("qwen", env)

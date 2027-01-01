@@ -876,6 +876,10 @@ describe("accounts from local config", () => {
     expect(readGrokAccount({ env: { GROK_HOME: empty, XAI_API_KEY: "xai-secret" } })).toEqual({ provider: "grok", kind: "api_key" });
     expect(readGrokAccount({ env: { GROK_HOME: empty, GROK_CODE_XAI_API_KEY: "xai-secret" } })).toEqual({ provider: "grok", kind: "api_key" });
     expect(readGrokAccount({ env: { GROK_HOME: empty } })).toEqual({ provider: "grok", kind: "unknown" });
+    expect(readGrokAccount({ env: { grok_home: loggedIn }, platform: "win32" })).toEqual({ provider: "grok", kind: "subscription" });
+    expect(readGrokAccount({ env: { grok_home: empty, xai_api_key: "xai-secret" }, platform: "win32" })).toEqual({ provider: "grok", kind: "api_key" });
+    expect(readGrokAccount({ env: { grok_home: empty, grok_code_xai_api_key: "xai-secret" }, platform: "win32" })).toEqual({ provider: "grok", kind: "api_key" });
+    expect(readGrokAccount({ env: { GROK_HOME: empty, xai_api_key: "xai-secret" }, platform: "linux" })).toEqual({ provider: "grok", kind: "unknown" });
   });
 
   it("kimi: the login credentials file means the Kimi Code plan", () => {

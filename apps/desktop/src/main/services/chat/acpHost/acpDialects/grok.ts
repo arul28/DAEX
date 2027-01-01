@@ -117,6 +117,7 @@ import {
 } from "./shared";
 import { cloudPreviewModel } from "../../../../../shared/modelRegistry";
 import { GROK_CONFIG_OVERLAY_ENV, grokConfigOverlay, grokReasoningEffortFlags, resolveGrokReasoningEffort } from "../../../../../shared/cliLaunch";
+import { readEnvCaseInsensitive } from "../../../shared/providerConfigHomes";
 import { providerMakesImages } from "../../../ai/providerMachineSettings";
 import { readGrokAccount } from "./acpAccounts";
 import { normalizeGrokSessionUpdate } from "./grokSessionUpdates";
@@ -448,6 +449,23 @@ export const grokRewind: AcpRewind = {
 /** Config option ids Grok 1.0.40 advertises at `session/new` and `session/resume`. */
 export const GROK_CONFIG_OPTION_IDS = ["model", "reasoning_effort"] as const;
 
+function withManagedGrokEnv(
+  base: NodeJS.ProcessEnv,
+  entries: Record<string, string | null | undefined>,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const env = withOptionalEnv(base, entries);
+  if (platform !== "win32") return env;
+  for (const [key, value] of Object.entries(entries)) {
+    if (typeof value !== "string" || !value.length) continue;
+    const upper = key.toUpperCase();
+    for (const existing of Object.keys(env)) {
+      if (existing !== key && existing.toUpperCase() === upper) delete env[existing];
+    }
+  }
+  return env;
+}
+
 function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
   const args = [
     GROK_NO_AUTO_UPDATE_ARG,
@@ -480,11 +498,11 @@ function buildSpawnPlan(context: AcpSpawnContext): AcpSpawnPlan {
     // explicit override and the default ~/.grok path consistent with the
     // diagnostics/auth-probe surfaces. The supervision marker must travel
     // alongside --permission-mode or neither half works.
-    env: withOptionalEnv(withoutGrokCloudKeys(context.baseEnv), {
+    env: withManagedGrokEnv(withoutGrokCloudKeys(context.baseEnv), {
       GROK_HOME: context.configHome,
       ...(context.permissionMode === "auto-edit" ? { [GROK_ACCEPT_EDITS_POOL_ENV]: "1" } : {}),
       ...grokSupervisionEnv(),
-      ...(providerMakesImages("grok") ? {} : grokConfigOverlay(context.baseEnv[GROK_CONFIG_OVERLAY_ENV], "features", { image_gen: false })),
+      ...(providerMakesImages("grok") ? {} : grokConfigOverlay(readEnvCaseInsensitive(context.baseEnv, GROK_CONFIG_OVERLAY_ENV), "features", { image_gen: false })),
       ...pinnedToolSelfUpdateEnv("grok"),
     }),
   };

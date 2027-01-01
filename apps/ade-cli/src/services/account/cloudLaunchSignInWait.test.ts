@@ -355,6 +355,32 @@ describe("Cloud boot sign-in wait contracts", () => {
     expect(useStoredKey).not.toHaveBeenCalled();
     expect(await signedInCloud("grok", { cli: false, useStoredKey })).toBe("ready");
     expect(useStoredKey).toHaveBeenCalledWith("default");
+
+    // Windows case-insensitive env handling: lowercase xai_api_key is stripped on Cloud,
+    // recognized locally on win32, and ignored on POSIX (linux).
+    const originalPlatform = process.platform;
+    try {
+      Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+      const winCloud = createProviderReady(
+        async () => [{ type: "cli-subscription", cli: "grok", path: "C:\\grok.exe", authenticated: false, verified: false }],
+        { HOME: dir, DAEX_CLOUD_INSTANCE_ID: "cloudbox01", xai_api_key: "ambient-lower" },
+      );
+      expect(await winCloud("grok", { cli: true })).toBe("missing");
+      const winLocal = createProviderReady(
+        async () => [{ type: "cli-subscription", cli: "grok", path: "C:\\grok.exe", authenticated: false, verified: false }],
+        { HOME: dir, xai_api_key: "local-lower" },
+      );
+      expect(await winLocal("grok", { cli: true })).toBe("ready");
+
+      Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+      const linuxLocal = createProviderReady(
+        async () => [{ type: "cli-subscription", cli: "grok", path: "/bin/grok", authenticated: false, verified: false }],
+        { HOME: dir, xai_api_key: "local-lower" },
+      );
+      expect(await linuxLocal("grok", { cli: true })).toBe("missing");
+    } finally {
+      Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+    }
   });
 
   it("lets the chat attempt authentication when the initial Google keyring read is unknown", async () => {

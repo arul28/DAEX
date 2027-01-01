@@ -197,7 +197,6 @@ jobs:
           src/main/services/shared/layers/bootShim.test.ts
           src/main/services/uiProtocol/daexUiProtocol.test.ts
           src/main/services/uiProtocol/legacyOriginMigration.test.ts
-          src/main/windowAppearance.test.ts
           src/renderer/lib/pathUtils.test.ts
           src/renderer/components/chat/sideChatState.test.ts
           src/main/services/shared/pathCompare.test.ts

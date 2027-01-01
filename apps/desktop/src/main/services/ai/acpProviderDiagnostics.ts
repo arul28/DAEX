@@ -17,6 +17,7 @@ import { ACP_CHAT_PROVIDERS, isAcpChatProvider, type AcpChatProvider } from "../
 import type { AcpProviderDiagnostics } from "../../../shared/types/config";
 import { dropWordAtLimit, scrubSupportText } from "../../../shared/supportText";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
+import { withoutGrokCloudKeys } from "../../../shared/grokSupervision";
 import { spawnAsync } from "../shared/utils";
 import { grokConfigHome } from "../shared/providerConfigHomes";
 import { acpProbeConfigHome, getCachedAcpAuthProbe } from "./acpAuthProbe";
@@ -133,7 +134,17 @@ export async function collectAcpProviderDiagnostics(
 
   // Qwen's entry is its bundled Node, so its script leads every argv.
   const leadingArgs = executable.args ?? [];
-  const spawnEnv = { ...env, ...providerSelfUpdateEnv(args.provider) };
+  const spawnEnv: NodeJS.ProcessEnv = args.provider === "grok"
+    ? { ...withoutGrokCloudKeys(env), ...providerSelfUpdateEnv(args.provider) }
+    : { ...env, ...providerSelfUpdateEnv(args.provider) };
+  if (args.provider === "grok" && base.configHome) {
+    if (process.platform === "win32") {
+      for (const existing of Object.keys(spawnEnv)) {
+        if (existing !== "GROK_HOME" && existing.toUpperCase() === "GROK_HOME") delete spawnEnv[existing];
+      }
+    }
+    spawnEnv.GROK_HOME = base.configHome;
+  }
   const version = await run(binaryPath, [...leadingArgs, "--version"], {
     timeout: VERSION_TIMEOUT_MS,
     cwd: args.cwd,

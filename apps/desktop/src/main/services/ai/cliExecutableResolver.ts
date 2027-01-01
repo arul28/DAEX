@@ -802,7 +802,7 @@ export function augmentPathWithKnownCliDirs(
 ): string {
   return mergePathEntries(
     pathValue,
-    ...["claude", "codex", "agent", "droid", "opencode"].map((command) =>
+    ...["claude", "codex", "droid", "opencode"].map((command) =>
       getKnownBinDirs(command, env).join(pathListDelimiter())),
   );
 }

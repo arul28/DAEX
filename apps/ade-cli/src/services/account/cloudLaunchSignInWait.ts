@@ -7,6 +7,7 @@
 
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { stripUnboundCloudKeys } from "../../../../desktop/src/main/services/adeCloud/cloudSignInBoot";
+import { readEnvCaseInsensitive } from "../../../../desktop/src/main/services/shared/providerConfigHomes";
 import { GROK_SIGN_IN_ENV } from "../../../../desktop/src/shared/grokSupervision";
 import { nativeKeyProvider, cloudProviderKeyEligible, providerKeyEligible, providerKeyErrorName } from "../../../../desktop/src/shared/types/apiCredentials";
 import { randomUUID } from "node:crypto";
@@ -483,7 +484,7 @@ export function createProviderReady(
       }
       const loginEnv = { ...env };
       if (isAdeCloudComputer(env)) stripUnboundCloudKeys("grok", loginEnv);
-      if (GROK_SIGN_IN_ENV.some((name) => loginEnv[name]?.trim())) return "ready";
+      if (GROK_SIGN_IN_ENV.some((name) => Boolean(readEnvCaseInsensitive(loginEnv, name)?.trim()))) return "ready";
       if (readCliSignIns) {
         const status = (await readCliSignIns({ force: options?.fresh === true })).find((entry) => entry.cli === "grok");
         if (status) return !status.authenticated ? "missing" : status.verified ? "ready" : "unknown";

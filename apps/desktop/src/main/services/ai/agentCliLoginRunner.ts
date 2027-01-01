@@ -35,6 +35,8 @@ import {
 } from "../../../shared/types/agentCliLogin";
 import { isProviderLoginLive } from "../../../shared/types/providerInstances";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { readEnvCaseInsensitive } from "../shared/providerConfigHomes";
+import { getPathEnvValue, setPathEnvValue } from "./cliExecutableResolver";
 import { captureError } from "../../../shared/sentry/capture";
 import {
   LOGIN_FINISHED_RETENTION_MS,
@@ -157,11 +159,19 @@ type ProviderLoginSpec = {
 };
 
 /** Browser login only when the person is at this computer. Device-auth on Cloud, SSH, headless Linux, and any remote start. */
-export function grokLoginNeedsDeviceAuth(env: NodeJS.ProcessEnv = process.env, deviceAuth = false): boolean {
+export function grokLoginNeedsDeviceAuth(
+  env: NodeJS.ProcessEnv = process.env,
+  deviceAuth = false,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   if (deviceAuth) return true;
   if (isAdeCloudComputer(env)) return true;
-  if (env.SSH_CONNECTION?.trim() || env.SSH_TTY?.trim() || env.SSH_CLIENT?.trim()) return true;
-  if (process.platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) return true;
+  if (
+    readEnvCaseInsensitive(env, "SSH_CONNECTION", platform)?.trim()
+    || readEnvCaseInsensitive(env, "SSH_TTY", platform)?.trim()
+    || readEnvCaseInsensitive(env, "SSH_CLIENT", platform)?.trim()
+  ) return true;
+  if (platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) return true;
   return false;
 }
 
@@ -270,10 +280,10 @@ function parseKimiRegion(value: unknown): KimiLoginRegion {
 }
 
 /** Puts `folder` first on PATH. Windows spells the key `Path`, so the existing key is kept. */
-function prependPathEntry(env: NodeJS.ProcessEnv, folder: string): void {
-  const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
-  const current = env[key] ?? "";
-  env[key] = current ? `${folder}${path.delimiter}${current}` : folder;
+function prependPathEntry(env: NodeJS.ProcessEnv, folder: string, platform: NodeJS.Platform = process.platform): void {
+  const current = getPathEnvValue(env, platform) ?? "";
+  const delimiter = platform === "win32" ? ";" : path.delimiter;
+  setPathEnvValue(env, current ? `${folder}${delimiter}${current}` : folder, platform);
 }
 
 /** The longest a start may ask for (`AgentCliLoginStartArgs.timeoutMs`): a cloud start's whole sign-in wait. */
@@ -443,15 +453,16 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
     }
     const tail = lastTextLines(text, PROMPT_TAIL_LINES);
     if (record.status.provider === "grok") {
+      const platform = deps.platform ?? process.platform;
       const ssoRefusal = text.match(/Device-code login isn['’]t available for your SSO provider[^\n]*/i)?.[0]?.trim();
-      if (ssoRefusal && grokLoginNeedsDeviceAuth(record.env, record.deviceAuth)) {
+      if (ssoRefusal && grokLoginNeedsDeviceAuth(record.env, record.deviceAuth, platform)) {
         finish(record, { state: "failed", message: ssoRefusal });
         return;
       }
       // 2.0.31 asks which account to use, not browser vs. device code.
       // Down selects the separate Grok login. Keep the highlighted Build row.
-      if (!record.keypressSent && /choose a sign-in method/i.test(text)
-        && /sign in with grok build/i.test(text) && /continue enter/i.test(text)) {
+      if (!record.keypressSent && /choose\s+a\s+sign-in\s+method/i.test(text)
+        && /sign\s+in\s+with\s+grok\s+build/i.test(text) && /continue\s+enter/i.test(text)) {
         record.keypressSent = true;
         const pty = record.pty;
         later(record, KEYPRESS_DELAY_MS, () => {
@@ -527,12 +538,13 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
   function spawnLogin(record: LoginRecord, cli: AgentCliLoginCli): void {
     const provider = record.status.provider;
     const spec = SPECS[provider];
+    const platform = deps.platform ?? process.platform;
     const grokArgs = provider === "grok"
-      ? (grokLoginNeedsDeviceAuth(record.env, record.deviceAuth) ? ["login", "--device-auth"] : ["login", "--oauth"])
+      ? (grokLoginNeedsDeviceAuth(record.env, record.deviceAuth, platform) ? ["login", "--device-auth"] : ["login", "--oauth"])
       : spec.args({ kimiRegion: record.kimiRegion });
     const args = [...cli.leadingArgs, ...grokArgs];
     const env: NodeJS.ProcessEnv = { ...record.env, ...cli.env, TERM: "xterm-256color" };
-    if (spec.cliFolderOnPath) prependPathEntry(env, path.dirname(cli.command));
+    if (spec.cliFolderOnPath) prependPathEntry(env, path.dirname(cli.command), platform);
     let pty: AgentCliLoginPty;
     try {
       pty = deps.spawnPty(cli.command, args, env);
@@ -601,7 +613,9 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
         state: "running",
         url: null,
         awaitingCode: false,
-        opensBrowser: provider === "grok" ? !grokLoginNeedsDeviceAuth(env, args.deviceAuth === true) : spec.opensBrowser,
+        opensBrowser: provider === "grok"
+          ? !grokLoginNeedsDeviceAuth(env, args.deviceAuth === true, deps.platform ?? process.platform)
+          : spec.opensBrowser,
         downloading: null,
         output: "",
         startedAt: now().toISOString(),
