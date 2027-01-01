@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import type { Readable, Writable } from "node:stream";
+import { redactBuiltInBrowserConsoleMessage } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserCapabilities";
+import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { CdpClient } from "../../../../desktop/src/main/services/shared/cdpClient";
 import { withDeadline } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { resolveHeadlessChromiumBinary } from "../../../../desktop/src/main/services/scenes/headlessScenePreviewRenderer";
@@ -10,37 +12,59 @@ import { resolveHeadlessChromiumBinary } from "../../../../desktop/src/main/serv
 // its parent. Become a Linux child subreaper before spawn: Chromium helpers
 // can start new process groups and a container's PID 1 may not reap orphans.
 // Only signal our own unreaped children, never a PID from a profile or argv.
-const SUPERVISE = String.raw`
-import ctypes, os, select, signal, subprocess, sys, tempfile
+export const SUPERVISE = String.raw`
+import ctypes, os, select, signal, subprocess, sys, tempfile, time
 if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0: # PR_SET_CHILD_SUBREAPER
     sys.exit("Cannot supervise Chromium children")
 with tempfile.TemporaryDirectory(prefix="daex-chromium-") as profile:
-    os.environ.update(HOME=profile, XDG_CONFIG_HOME=profile, XDG_CACHE_HOME=profile)
+    # Chromium also places singleton sockets and scratch files in TMPDIR.
+    env = dict(os.environ, HOME=profile, XDG_CONFIG_HOME=profile, XDG_CACHE_HOME=profile, TMPDIR=profile)
     fds = (3, 4) if "--remote-debugging-pipe" in sys.argv else ()
     browser = subprocess.Popen([*sys.argv[1:], "--user-data-dir="+profile, "about:blank"],
-        stdin=subprocess.DEVNULL, pass_fds=fds, start_new_session=True)
+        env=env, stdin=subprocess.DEVNULL, pass_fds=fds, start_new_session=True)
     for fd in fds: os.close(fd)
     children = "/proc/self/task/%d/children" % os.getpid()
+    def reap_helpers(stopping=False):
+        try:
+            with open(children) as tasks: pids = tasks.read().split()
+        except FileNotFoundError:
+            return False
+        for task in pids:
+            pid = int(task)
+            if pid == browser.pid: continue  # Only Popen reaps the group leader.
+            try:
+                # gVisor also lists threads and stale tasks. A zero result
+                # proves this PID is our still-live, unreaped child.
+                done, _ = os.waitpid(pid, os.WNOHANG)
+                if stopping and not done: os.kill(pid, signal.SIGKILL)
+            except (ChildProcessError, ProcessLookupError, FileNotFoundError):
+                continue
+        return bool(pids)
+
+    def signal_group(sig):
+        # start_new_session made the unreaped leader the owner of this PGID.
+        try: os.killpg(browser.pid, sig)
+        except ProcessLookupError: pass
+
     try:
-        while browser.poll() is None and not select.select([0], [], [], 1)[0]:
-            # Reap helpers that exited before the main browser.
-            for pid in open(children).read().split():
-                if int(pid) != browser.pid: os.waitpid(int(pid), os.WNOHANG)
+        while browser.poll() is None:
+            if select.select([0], [], [], 1)[0]: break
+            reap_helpers()
+        else:
+            sys.exit("Chromium exited unexpectedly (status %d)" % browser.returncode)
     finally:
-        if browser.poll() is None:
-            browser.terminate()
+        if browser.returncode is None:
+            signal_group(signal.SIGTERM)
             try: browser.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                browser.kill()
-                browser.wait()
-        # Each orphaned generation is reparented to us as its parent exits.
-        while True:
-            pids = open(children).read().split()
-            if not pids: break
-            for pid in pids:
-                try: os.kill(int(pid), signal.SIGKILL)
-                except ProcessLookupError: pass
-            for pid in pids: os.waitpid(int(pid), 0)
+                signal_group(signal.SIGKILL)
+        # Successive generations (including helpers in new sessions) are
+        # adopted as their parents exit. Never block on a single task.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            browser.poll()
+            if not reap_helpers(stopping=True) and browser.returncode is not None: break
+            time.sleep(0.02)
 `;
 
 export type LinuxChromium = {
@@ -51,6 +75,7 @@ export type LinuxChromium = {
 export async function launchLinuxChromium(args: {
   cloud: boolean;
   signal: AbortSignal;
+  logger?: Pick<Logger, "warn">;
   binary?: string | null;
   startupMs?: number;
 }): Promise<LinuxChromium> {
@@ -79,7 +104,33 @@ export async function launchLinuxChromium(args: {
     env: { PATH: "/usr/local/bin:/usr/bin:/bin", LANG: process.env.LANG, TMPDIR: process.env.TMPDIR },
     stdio: args.cloud ? ["pipe", "ignore", "pipe"] : ["pipe", "ignore", "pipe", "pipe", "pipe"],
   });
-  const ended = new Promise<void>((resolve) => supervisor.once("close", () => resolve()));
+  let stderr = "";
+  let started = false;
+  let unexpectedDisconnect = false;
+  // Never log page console output or the DevTools endpoint. Redact per
+  // line so a noisy startup cannot push the final traceback past the cap.
+  const redact = (line: string) => redactBuiltInBrowserConsoleMessage(line.replace(/(?:wss?|https?):\/\/\S+/gi, "[url]"));
+  const diagnostic = () => stderr.split(/[\r\n]+/)
+    .filter((line) => !/:CONSOLE\b|DevTools listening on/i.test(line))
+    .filter((line) => !started || /^(?:\w+(?:Error|Exception):|Chromium exited unexpectedly)|:FATAL:/.test(line))
+    .map(redact)
+    .join(" ").replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(-1200);
+  // A surviving helper may still hold inherited stderr or CDP pipes open.
+  // Once the supervisor exits, allow buffered diagnostics to drain, then
+  // close our ends so the child's "close" event cannot wait on that helper.
+  let drain: NodeJS.Timeout | undefined;
+  supervisor.once("exit", () => {
+    drain = setTimeout(() => {
+      for (const stream of supervisor.stdio) stream?.destroy();
+    }, 250);
+  });
+  const ended = new Promise<void>((resolve) => supervisor.once("close", (code, signal) => {
+    clearTimeout(drain);
+    resolve();
+    if (started && (unexpectedDisconnect || code !== 0)) {
+      args.logger?.warn("built_in_browser.linux_chromium_exit", { code, signal, detail: diagnostic() });
+    }
+  }));
   const abort = new AbortController();
   const stop = () => {
     abort.abort();
@@ -92,7 +143,6 @@ export async function launchLinuxChromium(args: {
     await ended;
   };
   try {
-    let stderr = "";
     const exited = new Promise<never>((_, reject) => {
       supervisor.once("error", reject);
       void ended.then(() => reject(new Error(/sandbox|namespace/i.test(stderr)
@@ -102,10 +152,10 @@ export async function launchLinuxChromium(args: {
     const ready = new Promise<CdpClient>((resolve) => {
       let connected = false;
       supervisor.stderr!.on("data", (chunk: Buffer) => {
-        if (connected) return;
         stderr = (stderr + chunk.toString()).slice(-8192);
+        if (connected || !args.cloud) return;
         const address = /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[a-zA-Z0-9-]+)\r?\n/.exec(stderr);
-        if (args.cloud && address) {
+        if (address) {
           connected = true;
           resolve(CdpClient.connect(address[1]!, { signal: abort.signal }));
         }
@@ -129,11 +179,20 @@ export async function launchLinuxChromium(args: {
     });
     const client = await withDeadline(Promise.race([attached, exited]), args.startupMs ?? 15_000,
       () => new Error("Timed out starting Chromium's CDP connection."));
-    client.onClose(stop);
+    client.onClose(() => {
+      unexpectedDisconnect = !abort.signal.aborted;
+      stop();
+    });
     args.signal.throwIfAborted();
+    started = true;
     return { client, close };
   } catch (error) {
     await close();
-    throw error;
+    args.signal.throwIfAborted();
+    // Pipe EOF can win the race before stderr drains. Handshake errors
+    // themselves can include the private endpoint, even with empty stderr.
+    const detail = diagnostic();
+    const message = redact(error instanceof Error ? error.message : String(error));
+    throw new Error(detail ? `${message} ${detail}` : message);
   }
 }

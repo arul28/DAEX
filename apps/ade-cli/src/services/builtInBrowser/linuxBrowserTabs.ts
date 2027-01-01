@@ -212,7 +212,7 @@ export function createLinuxBrowserTabs(deps: {
   const create = async (owner: Owner): Promise<Tab> => {
     if (owner.tabs.size >= BUILT_IN_BROWSER_TAB_LIMIT_DEFAULT) throw new Error("Close an unused browser tab before opening another.");
     const { signal } = owner.abort;
-    const browser = await (deps.launch ?? launchLinuxChromium)({ cloud: deps.cloud, signal });
+    const browser = await (deps.launch ?? launchLinuxChromium)({ cloud: deps.cloud, signal, logger: deps.logger });
     const service = createUserBrowserAttachService({ projectRoot: deps.projectRoot, logger: deps.logger, machineName: () => "this machine" });
     let tab: Tab | undefined;
     try {

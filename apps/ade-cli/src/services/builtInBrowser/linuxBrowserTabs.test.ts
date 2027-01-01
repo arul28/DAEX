@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -9,7 +9,7 @@ import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { DesktopBridgeUnavailableError } from "./desktopBridgeClient";
 import { createLinuxBrowserTabs, supportsHeadlessBrowser } from "./linuxBrowserTabs";
-import { launchLinuxChromium } from "./linuxChromium";
+import { launchLinuxChromium, SUPERVISE } from "./linuxChromium";
 import { createRemoteBrowserForwarder } from "./remoteBrowserForwarder";
 
 const logger = { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as Logger;
@@ -92,23 +92,100 @@ describe("Linux browser routing and lifecycle", () => {
     }
   });
 
+  it.skipIf(!linux)("survives non-waitable gVisor tasks on a live tick and bounds teardown with a stale task", () => {
+    const root = fixture();
+    const binary = path.join(root, "browser");
+    fs.writeFileSync(binary, "#!/usr/bin/python3\nimport signal\nsignal.pause()\n", { mode: 0o700 });
+    // Keep the real process group, subreaper and waitpid. Append a permanently
+    // non-waitable task to procfs and deliver stdin EOF after one live tick.
+    const probe = `
+import builtins, io, os, select
+real_open, real_kill = builtins.open, os.kill
+stale = 2147483647
+reads = ticks = 0
+def proc_open(file, *args, **kwargs):
+    global reads
+    stream = real_open(file, *args, **kwargs)
+    if str(file).endswith("/children"):
+        reads += 1
+        with stream: return io.StringIO(stream.read() + " " + str(stale))
+    return stream
+def checked_kill(pid, sig):
+    assert pid != stale, "signalled a non-child"
+    real_kill(pid, sig)
+def tick(*args):
+    global ticks
+    ticks += 1
+    return ([0] if ticks > 1 else [], [], [])
+builtins.open, os.kill, select.select = proc_open, checked_kill, tick
+`;
+    const result = spawnSync("/usr/bin/python3", ["-I", "-c", probe + SUPERVISE + `
+assert ticks == 2 and 2 <= reads < 500
+assert browser.returncode is not None
+`, binary], { encoding: "utf8", timeout: 6000 });
+    expect(result.status, result.stderr || result.error?.message).toBe(0);
+    expect(fs.readdirSync(root)).toEqual(["browser"]);
+  });
+
+  it.skipIf(!linux).each([false, true])("reports a redacted Chromium startup failure (cloud=%s)", async (cloud) => {
+    const root = fixture();
+    const binary = path.join(root, "fails");
+    fs.writeFileSync(binary, `#!/bin/sh
+printf '%04096d\\n' 0 >&2
+echo "ChildProcessError: [Errno 10] No child processes password=private-test-value" >&2
+exit 1
+`, { mode: 0o700 });
+    const result = launchLinuxChromium({ binary, cloud, signal: new AbortController().signal });
+    await expect(result).rejects.toThrow(/ChildProcessError.*No child processes/);
+    await expect(result).rejects.not.toThrow(/private-test-value/);
+    expect(fs.readdirSync(root)).toEqual(["fails"]);
+  });
+
+  it.skipIf(!linux)("keeps the private endpoint out of a cancelled CDP handshake", async () => {
+    const root = fixture();
+    const abort = new AbortController();
+    const server = http.createServer();
+    server.once("upgrade", (_req, socket) => {
+      abort.abort();
+      socket.destroy();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const { port } = server.address() as { port: number };
+      const binary = path.join(root, "browser");
+      fs.writeFileSync(binary, `#!/usr/bin/python3
+import signal, sys
+print("DevTools listening on ws://127.0.0.1:${port}/devtools/browser/private-endpoint", file=sys.stderr)
+signal.pause()
+`, { mode: 0o700 });
+      const result = launchLinuxChromium({ binary, cloud: true, signal: abort.signal });
+      await expect(result).rejects.toThrow(/abort|cancel/i);
+      await expect(result).rejects.not.toThrow(/private-endpoint|ws:\/\//);
+      expect(fs.readdirSync(root)).toEqual(["browser"]);
+    } finally {
+      server.close();
+    }
+  });
+
   it.skipIf(!linux)("fails fast without Chromium and reaps a hung launch including an escaped helper", async () => {
     const root = fixture();
     const options = { signal: new AbortController().signal, cloud: true };
     await expect(launchLinuxChromium({ ...options, binary: null })).rejects.toThrow(/install chromium/i);
     const binary = path.join(root, "hung");
     fs.writeFileSync(binary, `#!/usr/bin/python3
-import os, signal, subprocess
+import os, signal, subprocess, sys
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 child = subprocess.Popen(["/bin/sleep", "120"], start_new_session=True)
-with open(os.environ["TMPDIR"]+"/pids", "w") as f: print(os.getpid(), child.pid, file=f)
+os.mkdir(os.path.join(os.environ["TMPDIR"], "browser-scratch"))
+with open(os.path.join(os.path.dirname(sys.argv[0]), "pids"), "w") as f: print(os.getpid(), child.pid, file=f)
 signal.pause()
 `, { mode: 0o700 });
     await expect(launchLinuxChromium({ ...options, binary, startupMs: 1000 })).rejects.toThrow(/timed out/i);
     for (const pid of fs.readFileSync(path.join(root, "pids"), "utf8").trim().split(" ")) {
       expect(fs.existsSync(`/proc/${pid}`)).toBe(false);
     }
-    expect(fs.readdirSync(root).filter((file) => file.startsWith("daex-chromium-"))).toEqual([]);
+    expect(fs.readdirSync(root).sort()).toEqual(["hung", "pids"]);
   });
 
   it.skipIf(!realBrowser)("opens and closes an isolated local CLI tab and confines its screenshot writes", async () => {
@@ -174,7 +251,7 @@ signal.pause()
       await vi.waitFor(() => {
         for (const pid of pids) expect(fs.existsSync(`/proc/${pid}`)).toBe(false);
         expect(fs.readdirSync(root).filter((file) => file.startsWith("daex-chromium-"))).toHaveLength(0);
-      });
+      }, { timeout: 5000 });
     } finally {
       if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");
     }
@@ -283,10 +360,10 @@ signal.pause()
       await run("closeTab", { tabId });
       await expect(run("readText", { sessionId })).rejects.toThrow();
       forwarder.chatBrowserLifecycle("chat", "ended");
-      await vi.waitFor(() => expect(profiles()).toHaveLength(1));
+      await vi.waitFor(() => expect(profiles()).toHaveLength(1), { timeout: 5000 });
       expect(await run("readText", { chatSessionId: "other" })).toMatchObject({ text: "fresh" });
       forwarder.dispose();
-      await vi.waitFor(() => expect(profiles()).toHaveLength(0));
+      await vi.waitFor(() => expect(profiles()).toHaveLength(0), { timeout: 5000 });
     } finally {
       forwarder.dispose();
       server.close();
