@@ -2546,6 +2546,8 @@ async function wakeOwnedComputer(
     explicitHumanWake?: boolean;
     /** Sanitized `surface:reason:action` attribution persisted to `cloud_power_log.wake_detail`. */
     wakeDetail?: string | null;
+    /** Only this fixed category may accompany a blocked wake report. */
+    wakeRequestClass?: "machine_call" | "user_command" | "agent_work" | "unattributed_start" | "bot_launch" | "other";
   },
 ): Promise<{ status: string } | Response> {
   if (options.checkAccountAndSignIn) {
@@ -2585,7 +2587,9 @@ async function wakeOwnedComputer(
       });
       logCloud("cloud.wake_blocked_thrash", { instanceId: computer.instance_id, streak, wakeDetail, retryAfterSec });
       if (streak === 3 || streak === 6) {
-        reportCloudFailure("cloud.wake_blocked_thrash", { instanceId: computer.instance_id, streak, wakeDetail: wakeDetail ?? "none", retryAfterSec });
+        reportCloudFailure("cloud.wake_blocked_thrash", {
+          instanceId: computer.instance_id, streak, wakeDetail: wakeDetail ?? "none", retryAfterSec,
+        }, "cloud", { wakeRequestClass: options.wakeRequestClass ?? "other" });
       }
       const refused = fail(
         "cloud_wake_thrash_guard",
@@ -2641,14 +2645,19 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const adProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
   const wakeReason = typeof body.wakeReason === "string" ? body.wakeReason.trim() : null;
-  const wakeDetail = sanitizeWakeDetail({ surface: body.clientSurface, reason: wakeReason, action: body.wakeAction });
   const machineCall = body.cause === "machine_call";
+  // Classify before sanitizing. Removing punctuation could turn an unknown reason into a known one.
+  const wakeRequestClass = machineCall ? "machine_call"
+    : !wakeReason ? "unattributed_start"
+    : wakeReason === "user_command" || wakeReason === "agent_work" ? wakeReason : "other";
+  const wakeDetail = sanitizeWakeDetail({ surface: body.clientSurface, reason: wakeReason, action: body.wakeAction });
   const explicitHumanWake = adProof != null
     || (!machineCall && (wakeReason === "user_message" || wakeReason === "manual_wake" || wakeReason === "user_button"));
   // `cause: "machine_call"`: DAEX started it for a `--machine` call (an agent's or a CLI command's), not a person's Start;
   // the power log says so. It changes nothing else about the start.
   const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
-    reason: body.cause === "machine_call" ? "machine_call" : "user",
+    reason: machineCall ? "machine_call" : "user",
+    wakeRequestClass,
     adProof,
     caller: body.origin === "mcp" ? "mcp" : "person",
     explicitHumanWake,
@@ -3856,6 +3865,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
       ? async (computer, options) => {
         const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
           reason: "bot_launch",
+          wakeRequestClass: "bot_launch",
           adProof: options?.adProof,
           caller: options?.origin === "bot" ? "bot" : "person",
           checkAccountAndSignIn: true,

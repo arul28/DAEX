@@ -632,3 +632,48 @@ it("isolates operational and provider warnings across hourly repeats without mut
     tags: { origin: "ambient-tag" }, extra: { outcome: "ambient-extra" },
   });
 });
+
+it("reports only the blocked wake class and shares the hourly limit across classes", async () => {
+  const token = await mintToken({ sub: OWNER });
+  const start = Date.now() + 2 * HOUR;
+  const cases: [Record<string, string>, string][] = [
+    [{ cause: "machine_call", wakeReason: "user_message" }, "machine_call"],
+    [{}, "unattributed_start"],
+    [{ wakeReason: "agent_work!" }, "other"],
+    [{ wakeReason: " agent_work " }, "agent_work"],
+    [{ wakeReason: "user_command" }, "user_command"],
+  ];
+  // A fresh SDK client per hour keeps message deduplication from hiding a broken throttle.
+  for (const [hour, [body, wakeRequestClass]] of cases.entries()) {
+    const { items } = await request(async h => {
+      seedAccount(h, OWNER);
+      seedComputer(h, { status: "sleeping", awake_since: null });
+      provide(h, INSTANCE, "sleeping");
+      const now = start + hour * HOUR;
+      h.insert("cloud_wake_guards", {
+        instance_id: INSTANCE, zero_work_wake_streak: 3, wake_guard_until: now + 60_000, updated_at: now,
+      });
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const capture = vi.spyOn(Sentry.getClient()!, "captureMessage");
+      try {
+        for (const attempt of [body, { wakeReason: "private-reason" }]) {
+          const response = await h.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {
+            clientSurface: "private-surface", wakeAction: "private-action", ...attempt,
+          });
+          expect(response.status).toBe(429);
+          expect(await response.json()).toMatchObject({ error: { code: "cloud_wake_thrash_guard" } });
+          expect(capture).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        capture.mockRestore();
+        clock.mockRestore();
+      }
+    }, () => Response.json({}), { token });
+    const events = items.filter(item => item.type === "event").map(item => item.body);
+    expect(events).toMatchObject([{
+      level: "warning", fingerprint: ["cloud.wake_blocked_thrash"], tags: { area: "cloud" },
+    }]);
+    expect(events[0].extra).toEqual({ wakeRequestClass });
+    expect(JSON.stringify(events)).not.toMatch(/private-|user_owner|abcde12345|agent_work!/);
+  }
+});
