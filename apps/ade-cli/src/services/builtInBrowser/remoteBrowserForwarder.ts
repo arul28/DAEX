@@ -1,3 +1,4 @@
+import type { LinuxBrowserTabs } from "./linuxBrowserTabs";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 
@@ -225,6 +226,8 @@ export function createRemoteBrowserForwarder(args: {
   machineName?: (() => string | null) | null;
   /** Chat titles and lane names for the owners `ade browser status` lists. */
   describeOwners?: DescribeOwners | null;
+  /** Local CDP tabs only on a headless Linux host, after desktop routing. */
+  headless?: LinuxBrowserTabs | null;
   /** What to do here when no desktop takes an open (the machine's own screen). */
   noDesktopNextStep?: ((url: string) => string | null) | null;
   /**
@@ -424,6 +427,9 @@ export function createRemoteBrowserForwarder(args: {
         });
       }
     });
+    if (args.headless && ack && !ack.accepted) {
+      throw new Error(ack.reason || "The desktop declined this browser request.");
+    }
     if (skipped) {
       args.logger.info("built_in_browser.remote_request_skipped", { reason: "no_desktop_connected" });
     } else {
@@ -602,7 +608,9 @@ export function createRemoteBrowserForwarder(args: {
     input: unknown = ctx.localBase,
   ): Promise<unknown> {
     try {
-      return finish(ctx, HERE, await call(input));
+      const result = await call(input);
+      if (ctx.record.tabId || ctx.record.sessionId) args.headless?.deselect(ctx.record);
+      return finish(ctx, HERE, result);
     } catch (error) {
       throw onMachine(error, HERE, ctx);
     }
@@ -762,6 +770,14 @@ export function createRemoteBrowserForwarder(args: {
     return stringOrNull(own.at(-1)?.id);
   }
 
+  // Keep the cancellation identity while the local bridge and remote
+  // desktops are answering, before a Chromium process has been allocated.
+  const pendingOpens = new Set<RouteContext>();
+  const openHeadless = async (ctx: RouteContext, method: string) => {
+    if (!pendingOpens.has(ctx)) throw new Error("This browser open was cancelled.");
+    return finish(ctx, HERE, await args.headless!.dispatch(method, ctx.record));
+  };
+
   /** "Put this URL on a screen": `navigate`, `createTab`, `showPanel`. */
   async function routeOpen(
     ctx: RouteContext & { isolated: boolean; userKnown: boolean },
@@ -817,7 +833,10 @@ export function createRemoteBrowserForwarder(args: {
       if ((!showToUser || isolated) && isBuiltInBrowserRemoteCallMethod(method)) {
         const outcome = await callDesktop(method, record, remoteTargetId);
         const host: BrowserHost = { kind: "desktop", clientId: remoteTargetId, label: outcome.taken ? outcome.desktopLabel : UNNAMED_USER_DESKTOP };
-        if (outcome.taken && outcome.ok) return finish(ctx, host, outcome.result);
+        if (outcome.taken && outcome.ok) {
+          args.headless?.deselect(record);
+          return finish(ctx, host, outcome.result);
+        }
         if (outcome.taken && !outcome.needsPane) throw onMachine(new Error(outcome.error), host, ctx);
         if (outcome.taken && method === "navigate" && wantsNewTab && !isolated && record.reuseOwnedTab === true && record.newTab !== true) {
           const tabId = await untouchedTabOn(record, remoteTargetId);
@@ -835,6 +854,7 @@ export function createRemoteBrowserForwarder(args: {
           ? await forwardToUser(requestInput, remoteTargetId)
           : await forward(targetInput, remoteTargetId, isolated);
         if (forwarded.acknowledged) {
+          args.headless?.deselect(record);
           rememberHost(ctx.chatSessionId, "user-desktop");
           return forwarded;
         }
@@ -850,6 +870,15 @@ export function createRemoteBrowserForwarder(args: {
       result = await call(localInput);
     } catch (error) {
       if (!(error instanceof DesktopBridgeUnavailableError)) throw onMachine(error, HERE, ctx);
+      // Only a missing bridge is safe to retry. Keep remote acknowledgement,
+      // user attachments, named profiles and local file previews on their own paths.
+      const headless = args.headless && (method === "navigate" || method === "createTab")
+        && !record.localFile && !stringOrNull(record.profile) && !record.agentCaller
+        && !stringOrNull(record.tabId) && !stringOrNull(record.sessionId)
+        ? args.headless : null;
+      if (headless && (here || isolated)) {
+        return openHeadless(ctx, method);
+      }
       if (isolated) {
         const next = here ? args.noDesktopNextStep?.(stringOrNull(record.url) ?? "") : null;
         const laneScreenHint = next
@@ -871,7 +900,11 @@ export function createRemoteBrowserForwarder(args: {
       if (forwarded && record.background === true && !showToUser && !noDesktopConnected()) {
         notTaken = await forward(requestInput, null);
       }
-      if (notTaken.acknowledged) return notTaken;
+      if (notTaken.acknowledged) {
+        args.headless?.deselect(record);
+        return notTaken;
+      }
+      if (headless) return openHeadless(ctx, method);
       // Asked to stay out of sight: a window on the lane's screen is not that,
       // and a tab opened there is not one the next `daex browser` can drive.
       if (record.background === true) {
@@ -882,6 +915,7 @@ export function createRemoteBrowserForwarder(args: {
       }
       return await openOnOwnScreenInstead(notTaken, record);
     }
+    args.headless?.deselect(record);
     if (showToUser && !forwarded && !isolated && !here && (remoteTargetId || !ctx.userKnown)) {
       // Also put it on the other screen: the one the user is talking from,
       // or every connected one when nobody can tell.
@@ -1001,6 +1035,8 @@ export function createRemoteBrowserForwarder(args: {
     if (!wantsAll || stringOrNull(ctx.record.tabId) || stringOrNull(ctx.record.sessionId)) {
       return await routeTabCommand(ctx, "getStatus", call);
     }
+    const managed = args.headless && !ctx.record.agentCaller && args.headless.hasTabs(ctx.record)
+      ? await args.headless.dispatch("getStatus", ctx.record) : null;
     let primary: unknown = null;
     let primaryHost: BrowserHost = HERE;
     if (ctx.toUserDesktop && ctx.remoteTargetId) {
@@ -1022,7 +1058,7 @@ export function createRemoteBrowserForwarder(args: {
           : call(ctx.localBase).then(
             (res): { status: unknown; availability: BuiltInBrowserAvailability } => ({ status: res, availability: "ready" }),
             (error): { status: unknown; availability: BuiltInBrowserAvailability } => {
-              if (error instanceof DesktopBridgeUnavailableError && !ctx.here) {
+              if (error instanceof DesktopBridgeUnavailableError && (!ctx.here || managed)) {
                 return { status: null, availability: "unavailable" };
               }
               if (error instanceof DesktopBridgeTimeoutError && !ctx.here) {
@@ -1033,6 +1069,24 @@ export function createRemoteBrowserForwarder(args: {
           ),
       listEverywhere(ctx, primaryHost),
     ]);
+    if (isRecord(managed) && Array.isArray(managed.tabs)) {
+      if (primaryHost.kind === "here") {
+        const local = isRecord(ownOutcome.status) ? ownOutcome.status : {};
+        const tabs = [...(Array.isArray(local.tabs) ? local.tabs : []), ...managed.tabs];
+        ownOutcome.status = { ...local, tabs, tabCount: tabs.length, activeTabId: managed.activeTabId ?? local.activeTabId };
+        ownOutcome.availability = "ready";
+      } else {
+        const machine = machineOf(HERE, ctx);
+        const local = others.find((entry) => entry.machine.here);
+        const tabs = annotateTabs(managed.tabs, machine) as BuiltInBrowserOtherMachineTabs["tabs"];
+        if (local) {
+          local.tabs.push(...tabs);
+          local.tabCount += tabs.length;
+        } else {
+          others.push({ machine, tabs, tabCount: tabs.length, tabLimit: 0 });
+        }
+      }
+    }
     const ownStatus = ownOutcome.status;
     const availability: BuiltInBrowserAvailability = ownOutcome.availability;
     const machine = machineOf(primaryHost, ctx);
@@ -1089,11 +1143,24 @@ export function createRemoteBrowserForwarder(args: {
       const browsingChat = stringOrNull((input as { chatSessionId?: unknown } | null)?.chatSessionId);
       if (browsingChat) rememberBrowsingChat(browsingChat);
       if (!isBuiltInBrowserDesktopBridgeMethod(method)) return await call(ctx.localBase);
+      if (args.headless && !ctx.record.agentCaller && args.headless.has(ctx.record)
+        && ctx.targetHost?.kind !== "desktop"
+        && (ctx.record.tabId || ctx.record.sessionId || BUILT_IN_BROWSER_METHOD_ROUTES[method] !== "open")
+        && method !== "getDevServers" && method !== "requestOriginAccess"
+        && !(method === "getStatus" && ctx.record.allMachines && !ctx.record.tabId && !ctx.record.sessionId)) {
+        return finish(ctx, HERE, await args.headless.dispatch(method, ctx.record));
+      }
       if (method === "getStatus") return await routeStatus(ctx, call);
       const route = BUILT_IN_BROWSER_METHOD_ROUTES[method];
       switch (route) {
         case "open":
-          return await routeOpen(ctx, method, input, call);
+          if (!args.headless) return await routeOpen(ctx, method, input, call);
+          pendingOpens.add(ctx);
+          try {
+            return await routeOpen(ctx, method, input, call);
+          } finally {
+            pendingOpens.delete(ctx);
+          }
         case "user-desktop":
           return await routeTabCommand(ctx, method as BuiltInBrowserRemoteCallMethod, call);
         case "local-file":
@@ -1181,6 +1248,8 @@ export function createRemoteBrowserForwarder(args: {
     releaseLaneTabs: async (laneId) => {
       const id = laneId.trim();
       if (!id) return;
+      for (const ctx of pendingOpens) if (ctx.record.laneId === id) pendingOpens.delete(ctx);
+      args.headless?.releaseLane(id);
       const local = localBridge
         ? localBridge.releaseLaneTabs({ laneId: id }).catch((error: unknown) => {
           // No desktop here, or one too old to know the method: nothing to free.
@@ -1200,6 +1269,10 @@ export function createRemoteBrowserForwarder(args: {
       const id = chatSessionId.trim();
       // Only chats that used the browser through this brain have tabs to look
       // after; every other chat's turns cost no message at all.
+      if (state === "ended") {
+        for (const ctx of pendingOpens) if (ctx.chatSessionId === id) pendingOpens.delete(ctx);
+        args.headless?.releaseChat(id);
+      }
       if (!id || !browsingChats.has(id)) return;
       if (state === "ended") browsingChats.delete(id);
       void localBridge?.chatBrowserLifecycle?.({ chatSessionId: id, state }).catch((error: unknown) => {
@@ -1216,6 +1289,8 @@ export function createRemoteBrowserForwarder(args: {
       }).catch(() => {});
     },
     dispose: () => {
+      pendingOpens.clear();
+      args.headless?.dispose();
       for (const requestId of [...pending.keys()]) settle(requestId, null);
       for (const requestId of [...pendingCalls.keys()]) settleCall(requestId, { taken: false });
       broadcaster.dispose();

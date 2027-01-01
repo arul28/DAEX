@@ -607,14 +607,23 @@ every machine. Main sees the start in `remoteRuntimeCallAction`.
 
 ## The DAEX browser for a remote chat
 
-The built-in browser belongs to a desktop; a brain only proxies to it. A pin
+The brain normally proxies browser commands to Desktop. A pin
 changes where `localhost` points and which desktop answers.
 
 - **Loopback tunnels.** For a remote pin, `localizeRemoteLoopbackUrl` rewrites
   `localhost`, `127.0.0.0/8`, `[::1]` and `0.0.0.0` onto a per-(machine, port)
   forward. The first use of a new pair needs a person's yes ("Always for this
   lane" is remembered).
-- **A brain with no browser.** `daex browser open` on a headless brain returns
+- **Headless Linux.** When Desktop is unavailable on DAEX Cloud Linux or a
+  Linux brain without a display, `remoteBrowserForwarder.ts` can open an
+  HTTP(S) page in sandboxed Chromium. `--here` keeps the page on that machine.
+  Each new tab gets a temporary profile. `--isolated` always creates a fresh
+  one. The runtime uses the existing CDP attachment and observation engine
+  over an ephemeral loopback port on Cloud or private pipes on a shared host.
+  The Python 3 supervisor reaps Chromium and removes the profile on close
+  or runtime exit. Explicit desktop refusals still apply. Named profiles,
+  visible panels and local file previews require Desktop.
+- **Other fallbacks.** `daex browser open` on a headless brain returns
   `forwarded_to_desktop` when a desktop holding a pin for that lane runs it and
   acknowledges. `remoteRequestClaims.ts` lets only the first panel answer. When
   no desktop takes a chat's open, the brain opens the URL on that chat's
