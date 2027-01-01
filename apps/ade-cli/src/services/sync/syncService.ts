@@ -293,7 +293,7 @@ type SyncServiceArgs = {
    * Approve on a request push reaches the project the phone has open; a
    * request for another project's lane is answered there.
    */
-  otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
+  otherLaneShareServices?: (until: AbortSignal) => Promise<LaneShareHostService[]>;
   rosterProvider?: SyncRosterProvider;
   foreignChatProvider?: SyncForeignChatTranscriptResolver;
   remoteCommandExecutor?: SyncHostRemoteCommandExecutor;
@@ -1937,6 +1937,7 @@ export function createSyncService(args: SyncServiceArgs) {
    */
   const getLightweightTransferReadiness = async (
     awaitReadiness: boolean,
+    holdUntil?: (work: Promise<unknown>) => void,
   ): Promise<SyncTransferReadiness> => {
     if (transferReadinessCache) return transferReadinessCache.value;
     if (!awaitReadiness) {
@@ -1956,10 +1957,10 @@ export function createSyncService(args: SyncServiceArgs) {
       );
     });
     try {
-      return await Promise.race([
-        getTransferReadiness().catch(() => buildSkippedTransferReadiness()),
-        bound,
-      ]);
+      const readiness = getTransferReadiness().catch(() => buildSkippedTransferReadiness());
+      // Chat enumeration can outlive the reply and still query the project database.
+      holdUntil?.(readiness);
+      return await Promise.race([readiness, bound]);
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
     }
@@ -1979,7 +1980,7 @@ export function createSyncService(args: SyncServiceArgs) {
       return initializingPromise;
     },
 
-    async getStatus(options?: SyncGetStatusArgs): Promise<SyncRoleSnapshot> {
+    async getStatus(options?: SyncGetStatusArgs, holdUntil?: (work: Promise<unknown>) => void): Promise<SyncRoleSnapshot> {
       let localDevice = deviceRegistryService.ensureLocalDevice();
       const activeHostPort = hostService?.getPort() ?? null;
       if (activeHostPort != null && localDevice.lastPort !== activeHostPort) {
@@ -2164,7 +2165,7 @@ export function createSyncService(args: SyncServiceArgs) {
         routeHealth,
         client,
         transferReadiness: options?.includeTransferReadiness === false
-          ? await getLightweightTransferReadiness(options?.awaitTransferReadiness === true)
+          ? await getLightweightTransferReadiness(options?.awaitTransferReadiness === true, holdUntil)
           : await getTransferReadiness({ force: options?.forceTransferReadiness === true }),
         crdtSyncAvailable,
         survivableStateText:

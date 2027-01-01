@@ -242,13 +242,30 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   forgetNotBlocked(userId);
   const { githubUserId, cards, emailHash, ipPrefixHash, unknown } = await identityOf(env, userId, gone, options.blockIp);
   const listedAs = unknown ? gone : await deletedKeyOf(env, userId) ?? userId;
+  // An explicit owner `blockIp: true` must enforce a hard 7-day network block even when the
+  // account already had a soft-only `blocked_email_domain%` row from signup/update.
+  const ownerReason = reason.startsWith("blocked_email_domain") ? `owner_block:${reason}` : reason;
   await env.DB.batch([
     ...(!alreadyBlocked ? [
-      blockRowStatement(env, { userId: listedAs, githubUserId, card: cards[0] ?? null, reason, now }),
-      ...cards.slice(1).map((card) => blockRowStatement(env, { userId: listedAs, githubUserId: null, card, reason, now })),
+      blockRowStatement(env, { userId: listedAs, githubUserId, card: cards[0] ?? null, reason: ownerReason, now }),
+      ...cards.slice(1).map((card) => blockRowStatement(env, { userId: listedAs, githubUserId: null, card, reason: ownerReason, now })),
     ] : []),
-    env.DB.prepare("update cloud_blocks set user_id = ?, email_hash = coalesce(?,email_hash), ip_prefix_hash = coalesce(?,ip_prefix_hash) where user_id in (?, ?)")
-      .bind(listedAs, emailHash, ipPrefixHash, userId, gone),
+    env.DB.prepare(`
+      update cloud_blocks
+      set user_id = ?,
+          email_hash = coalesce(?, email_hash),
+          ip_prefix_hash = case when ? = 1 and ? is not null then ? else coalesce(?, ip_prefix_hash) end,
+          reason = case when ? = 1 and ? is not null and reason like 'blocked_email_domain%' then ? else reason end,
+          created_at = case when ? = 1 and ? is not null and reason like 'blocked_email_domain%' then ? else created_at end
+      where user_id in (?, ?)
+    `).bind(
+      listedAs,
+      emailHash,
+      options.blockIp ? 1 : 0, ipPrefixHash, ipPrefixHash, ipPrefixHash,
+      options.blockIp ? 1 : 0, ipPrefixHash, ownerReason,
+      options.blockIp ? 1 : 0, ipPrefixHash, now,
+      userId, gone,
+    ),
     env.DB.prepare("update daex_git_tokens set revoked_at = ? where user_id = ? and revoked_at is null").bind(now, userId),
     ...(options.hardLock ? [env.DB.prepare("update daex_hosted_repos set hard_locked_at = ?, hard_lock_reason = ? where user_id = ?")
       .bind(now, reason, userId)] : []),

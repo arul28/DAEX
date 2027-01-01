@@ -85,6 +85,7 @@ import { ensurePrivateDirectory } from "../../lib/trustedWindowsTools";
 import type { MachineCallScope } from "../account/agentMachineBridge";
 import { remoteActionResult } from "../account/agentRemoteRpc";
 import { MachineNotFoundError, errorMessage, isRecord } from "../account/machineBridge";
+import { withScopeSnapshot } from "../projects/scopeSnapshot";
 import { parentSessionLookup } from "../account/remoteWorkCopyDelete";
 import { isCloudLaunchAlreadyStartedError } from "./cloudLaunchCancel";
 import {
@@ -127,7 +128,8 @@ export type CrossScopeChatsDeps = {
   projectRegistry: { list(): ProjectRecordLike[] };
   scopeRegistry: {
     get(projectId: string): Promise<ScopeLike>;
-    getIfBooted(projectId: string): Promise<ScopeLike> | null;
+    getIfBooted(projectId: string, until?: AbortSignal): Promise<ScopeLike> | null;
+    retainIfCurrent?(projectId: string, scope: ScopeLike): boolean;
     /** A project refused as too slow to open: its folder is not read here. */
     isOpenBlocked(projectId: string): boolean;
   };
@@ -1785,15 +1787,18 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     return [...runtimes];
   };
 
+  type LocateOptions = { boot: boolean; hint?: ExternalChatScope | null };
+
   /**
    * The runtime holding `sessionId` on this machine. Booted scopes are always
    * searched; with `boot`, the hinted scope may be started to look. Nothing
    * else is ever booted: a full project boot opens its database and builds
    * every service.
    */
-  const locateChat = async (
+  const lookupChat = async (
     sessionId: string,
-    options: { boot: boolean; hint?: ExternalChatScope | null },
+    options: LocateOptions,
+    retainRuntime: boolean,
   ): Promise<{ scope: ExternalChatScope; runtime: AdeRuntime } | null> => {
     const tryPersonal = async (boot: boolean) => {
       const pending = boot
@@ -1813,13 +1818,15 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         ? { scope: { kind: "bots" } as const, runtime }
         : null;
     };
-    const tryProject = async (projectId: string, boot: boolean) => {
-      const pending = boot ? deps.scopeRegistry.get(projectId) : deps.scopeRegistry.getIfBooted(projectId);
+    const tryProject = (projectId: string, boot: boolean) => withScopeSnapshot(async (until) => {
+      const pending = boot ? deps.scopeRegistry.get(projectId) : deps.scopeRegistry.getIfBooted(projectId, until);
       const scope = pending ? await pending.catch(() => null) : null;
-      return scope && hasChat(scope.runtime, sessionId)
-        ? { scope: { kind: "project", projectId } as const, runtime: scope.runtime }
-        : null;
-    };
+      if (!scope || !hasChat(scope.runtime, sessionId)) return null;
+      // Only a caller taking the runtime needs it beyond this lookup. An
+      // explicit get already joined it, including through a moved project ID.
+      if (!boot && retainRuntime && deps.scopeRegistry.retainIfCurrent?.(projectId, scope) === false) return null;
+      return { scope: { kind: "project", projectId } as const, runtime: scope.runtime };
+    });
     const hint = options.hint ?? null;
     if (hint?.kind === "personal") {
       const found = await tryPersonal(options.boot);
@@ -1841,6 +1848,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     }
     return null;
   };
+
+  const locateChat = (sessionId: string, options: LocateOptions) => lookupChat(sessionId, options, true);
 
   /** Non-blocked scopes that have a readable transcript file for `sessionId` on disk. Never boots. */
   const findChatsOnDisk = (sessionId: string): ExternalChatScope[] => {
@@ -1872,7 +1881,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     options?: { skipBootedLookup?: true },
   ): Promise<ExternalChatScope | null> => {
     if (!options?.skipBootedLookup) {
-      const located = await locateChat(sessionId, { boot: false });
+      const located = await lookupChat(sessionId, { boot: false }, false);
       if (located) return located.scope;
     }
     return findChatsOnDisk(sessionId)[0] ?? null;

@@ -523,6 +523,7 @@ import {
 import { revokeAppleSpendGrant } from "../../../../desktop/src/main/services/apple/appleSpendRevocation";
 import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
 import { deriveProjectId } from "../projects/projectRegistry";
+import { withScopeSnapshot } from "../projects/scopeSnapshot";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { createPrService } from "../../../../desktop/src/main/services/prs/prService";
 import { createAuthTerminal } from "../../../../desktop/src/main/services/ipc/ptyIpc";
@@ -827,7 +828,7 @@ type SyncRemoteCommandServiceArgs = {
   /** Moving a shared chat onto or off of this machine (`laneShareMoveService.ts`), for paired phone-driven moves. */
   laneShareMoveService?: LaneShareMoveService | null;
   /** The lane sharing of the brain's other open projects (`SyncServiceArgs.otherLaneShareServices`). */
-  otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
+  otherLaneShareServices?: (until: AbortSignal) => Promise<LaneShareHostService[]>;
   cloudAgentsService?: CloudAgentsService | null;
   personalChatScope?: Pick<PersonalChatScopeContract, "call" | "streamEvents" | "answerCloudTierRequest">;
   ctoStateService?: ReturnType<typeof createCtoStateService> | null;
@@ -10939,19 +10940,21 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
         // The push's Approve reaches the project the phone has open; a
         // request for a lane of another open project is answered there.
         if (!(error instanceof LaneShareError) || error.code !== "not_found") throw error;
-        const others = await args.otherLaneShareServices?.().catch((lookupError: unknown) => {
-          args.logger.warn("lane_share.other_projects_failed", { error: lookupError instanceof Error ? lookupError.message : String(lookupError) });
-          return [];
-        });
-        for (const other of others ?? []) {
-          if (other === service) continue;
-          try {
-            return await approve(other);
-          } catch (otherError) {
-            if (!(otherError instanceof LaneShareError) || otherError.code !== "not_found") throw otherError;
+        return await withScopeSnapshot(async (until) => {
+          const others = await args.otherLaneShareServices?.(until).catch((lookupError: unknown) => {
+            args.logger.warn("lane_share.other_projects_failed", { error: lookupError instanceof Error ? lookupError.message : String(lookupError) });
+            return [];
+          });
+          for (const other of others ?? []) {
+            if (other === service) continue;
+            try {
+              return await approve(other);
+            } catch (otherError) {
+              if (!(otherError instanceof LaneShareError) || otherError.code !== "not_found") throw otherError;
+            }
           }
-        }
-        throw error;
+          throw error;
+        });
       }
     });
   });

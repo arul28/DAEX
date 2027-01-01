@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createCrossScopeChats } from "../chat/crossScopeChats";
+import { createMultiProjectRpcRequestHandler } from "../../multiProjectRpcServer";
 import { markActiveHostProjectOpen } from "./projectCatalog";
 import { normalizeProjectRootPath } from "./projectRoots";
 import { ProjectRegistry } from "./projectRegistry";
@@ -85,6 +87,17 @@ function createDaemonScopes(registry: ProjectRegistry) {
 }
 
 describe("ProjectScopeRegistry", () => {
+  const makeSyncService = () => ({
+    initialize: vi.fn(async () => undefined),
+    setHostDiscoveryEnabled: vi.fn(),
+    setHostStartupEnabled: vi.fn(async () => undefined),
+  });
+
+  const scopesWithServices = (registry: ProjectRegistry, ...services: object[]) => {
+    for (const syncService of services) createAdeRuntimeMock.mockResolvedValueOnce({ dispose: vi.fn(), syncService });
+    return createDaemonScopes(registry);
+  };
+
   beforeEach(() => {
     createAdeRuntimeMock.mockReset();
     createAdeRuntimeMock.mockImplementation(async () => ({
@@ -96,11 +109,7 @@ describe("ProjectScopeRegistry", () => {
     const { registry, first, second } = createRegistry();
     const scopeRegistry = new ProjectScopeRegistry(registry, {
       syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: true,
-        hostDiscoveryEnabled: true,
-        forceHostRole: false,
-        runtimeKind: "daemon",
+        ...daemonSyncRuntime(),
         appVersion: "test",
         localDeviceIdPath: "/tmp/ade-sync-device",
         phonePairingStateDir: "/tmp/ade-phone-pairing",
@@ -111,26 +120,18 @@ describe("ProjectScopeRegistry", () => {
     await scopeRegistry.get(second.projectId);
 
     expect(createAdeRuntimeMock).toHaveBeenCalledTimes(2);
-    expect(createAdeRuntimeMock.mock.calls[0]?.[0]).toMatchObject({
-      projectRoot: first.rootPath,
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: false,
-        hostDiscoveryEnabled: false,
-        initializeInBackground: true,
-        runtimeKind: "daemon",
-      },
-    });
-    expect(createAdeRuntimeMock.mock.calls[1]?.[0]).toMatchObject({
-      projectRoot: second.rootPath,
-      syncRuntime: {
-        enabled: true,
-        hostStartupEnabled: false,
-        hostDiscoveryEnabled: false,
-        initializeInBackground: true,
-        runtimeKind: "daemon",
-      },
-    });
+    for (const [index, project] of [first, second].entries()) {
+      expect(createAdeRuntimeMock.mock.calls[index]?.[0]).toMatchObject({
+        projectRoot: project.rootPath,
+        syncRuntime: {
+          enabled: true,
+          hostStartupEnabled: false,
+          hostDiscoveryEnabled: false,
+          initializeInBackground: true,
+          runtimeKind: "daemon",
+        },
+      });
+    }
 
     await scopeRegistry.disposeAll();
   });
@@ -325,13 +326,7 @@ describe("ProjectScopeRegistry", () => {
     fs.writeFileSync(registry.path, JSON.stringify(file, null, 2));
     // The newest project's folder went with a restart (a scratch project in /tmp).
     fs.renameSync(firstProjectRoot, `${firstProjectRoot}-moved`);
-    const syncRuntime = {
-      enabled: true,
-      hostStartupEnabled: true,
-      hostDiscoveryEnabled: true,
-      forceHostRole: false,
-      runtimeKind: "daemon" as const,
-    };
+    const syncRuntime = daemonSyncRuntime();
 
     const scopeRegistry = new ProjectScopeRegistry(registry, { syncRuntime });
     const skipped: string[] = [];
@@ -377,16 +372,8 @@ describe("ProjectScopeRegistry", () => {
     const firstDispose = vi.fn();
     const secondDispose = vi.fn();
     const onDisposeProject = vi.fn();
-    const firstSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
-    };
-    const secondSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
-    };
+    const firstSyncService = makeSyncService();
+    const secondSyncService = makeSyncService();
     createAdeRuntimeMock
       .mockResolvedValueOnce({ dispose: firstDispose, syncService: firstSyncService })
       .mockResolvedValueOnce({ dispose: secondDispose, syncService: secondSyncService });
@@ -429,28 +416,10 @@ describe("ProjectScopeRegistry", () => {
     try {
       const { registry, first, second } = createRegistry();
       const targetRuntime = deferred<any>();
-      const firstSyncService = {
-        initialize: vi.fn(async () => undefined),
-        setHostDiscoveryEnabled: vi.fn(),
-        setHostStartupEnabled: vi.fn(async () => undefined),
-      };
-      const secondSyncService = {
-        initialize: vi.fn(async () => undefined),
-        setHostDiscoveryEnabled: vi.fn(),
-        setHostStartupEnabled: vi.fn(async () => undefined),
-      };
-      createAdeRuntimeMock
-        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-        .mockImplementationOnce(() => targetRuntime.promise);
-      const scopeRegistry = new ProjectScopeRegistry(registry, {
-        syncRuntime: {
-          enabled: true,
-          hostStartupEnabled: true,
-          hostDiscoveryEnabled: true,
-          forceHostRole: false,
-          runtimeKind: "daemon",
-        },
-      });
+      const firstSyncService = makeSyncService();
+      const secondSyncService = makeSyncService();
+      const scopeRegistry = scopesWithServices(registry, firstSyncService);
+      createAdeRuntimeMock.mockReturnValueOnce(targetRuntime.promise);
       await scopeRegistry.switchSyncHost(first.projectId);
       firstSyncService.setHostDiscoveryEnabled.mockClear();
       firstSyncService.setHostStartupEnabled.mockClear();
@@ -475,22 +444,14 @@ describe("ProjectScopeRegistry", () => {
 
   it("restores the previous host when target activation fails", async () => {
     const { registry, first, second } = createRegistry();
-    const firstSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
-    };
+    const firstSyncService = makeSyncService();
     const secondSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
+      ...makeSyncService(),
       setHostStartupEnabled: vi.fn(async (enabled: boolean) => {
         if (enabled) throw new Error("target activation failed");
       }),
     };
-    createAdeRuntimeMock
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = createDaemonScopes(registry);
+    const scopeRegistry = scopesWithServices(registry, firstSyncService, secondSyncService);
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
     firstSyncService.setHostStartupEnabled.mockClear();
@@ -509,18 +470,11 @@ describe("ProjectScopeRegistry", () => {
     fs.mkdirSync(thirdRoot, { recursive: true });
     const third = registry.add(thirdRoot);
     const thirdRuntime = deferred<any>();
-    const makeSyncService = () => ({
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
-    });
     const firstSyncService = makeSyncService();
     const secondSyncService = makeSyncService();
     const thirdSyncService = makeSyncService();
-    createAdeRuntimeMock
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-      .mockImplementationOnce(() => thirdRuntime.promise);
-    const scopeRegistry = createDaemonScopes(registry);
+    const scopeRegistry = scopesWithServices(registry, firstSyncService);
+    createAdeRuntimeMock.mockReturnValueOnce(thirdRuntime.promise);
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostStartupEnabled.mockClear();
 
@@ -552,26 +506,11 @@ describe("ProjectScopeRegistry", () => {
       fs.mkdirSync(thirdRoot, { recursive: true });
       const third = registry.add(thirdRoot);
       const stuckSecondRuntime = deferred<any>();
-      const makeSyncService = () => ({
-        initialize: vi.fn(async () => undefined),
-        setHostDiscoveryEnabled: vi.fn(),
-        setHostStartupEnabled: vi.fn(async () => undefined),
-      });
       const firstSyncService = makeSyncService();
       const thirdSyncService = makeSyncService();
-      createAdeRuntimeMock
-        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-        .mockImplementationOnce(() => stuckSecondRuntime.promise)
-        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: thirdSyncService });
-      const scopeRegistry = new ProjectScopeRegistry(registry, {
-        syncRuntime: {
-          enabled: true,
-          hostStartupEnabled: true,
-          hostDiscoveryEnabled: true,
-          forceHostRole: false,
-          runtimeKind: "daemon",
-        },
-      });
+      const scopeRegistry = scopesWithServices(registry, firstSyncService);
+      createAdeRuntimeMock.mockReturnValueOnce(stuckSecondRuntime.promise);
+      createAdeRuntimeMock.mockResolvedValueOnce({ dispose: vi.fn(), syncService: thirdSyncService });
       await scopeRegistry.switchSyncHost(first.projectId);
       firstSyncService.setHostStartupEnabled.mockClear();
 
@@ -595,104 +534,245 @@ describe("ProjectScopeRegistry", () => {
     }
   });
 
-  it("disposes a late cold-boot completion without deleting a successful retry", async () => {
+  it.each(["retry", "remove before", "remove after", "remove without close"])("rejects cold waiters at timeout (%s)", async (action) => {
     vi.useFakeTimers();
     try {
       const { registry, first, second } = createRegistry();
       const staleRuntime = deferred<any>();
-      const staleDispose = vi.fn();
-      const makeSyncService = () => ({
-        initialize: vi.fn(async () => undefined),
-        setHostDiscoveryEnabled: vi.fn(),
-        setHostStartupEnabled: vi.fn(async () => undefined),
-      });
-      const firstSyncService = makeSyncService();
-      const staleSyncService = makeSyncService();
+      const drain = deferred<void>();
+      const staleDispose = vi.fn(() => drain.promise);
       const retrySyncService = makeSyncService();
-      createAdeRuntimeMock
-        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-        .mockImplementationOnce(() => staleRuntime.promise)
+      const scopeRegistry = scopesWithServices(registry, makeSyncService());
+      createAdeRuntimeMock.mockReturnValueOnce(staleRuntime.promise)
         .mockResolvedValueOnce({ dispose: vi.fn(), syncService: retrySyncService });
-      const scopeRegistry = new ProjectScopeRegistry(registry, {
-        syncRuntime: {
-          enabled: true,
-          hostStartupEnabled: true,
-          hostDiscoveryEnabled: true,
-          forceHostRole: false,
-          runtimeKind: "daemon",
-        },
-      });
       await scopeRegistry.switchSyncHost(first.projectId);
-
-      const firstAttempt = scopeRegistry.switchSyncHost(second.projectId);
-      const rejection = expect(firstAttempt).rejects.toThrow(
-        `Sync host cold boot for ${second.projectId} timed out`,
-      );
-      await vi.advanceTimersByTimeAsync(60_001);
+      const rejection = expect(scopeRegistry.switchSyncHost(second.projectId)).rejects.toThrow(/cold boot/);
+      await vi.advanceTimersByTimeAsync(0);
+      const client = expect(scopeRegistry.get(second.projectId)).rejects.toThrow(/cold boot/);
+      const peer = expect(scopeRegistry.getIfBooted(second.projectId)).rejects.toThrow(/cold boot/);
+      await vi.advanceTimersByTimeAsync(1_000);
+      vi.spyOn(registry, "resolveMovedProjectId").mockReturnValueOnce(second.projectId);
+      const takeover = expect(scopeRegistry.switchSyncHost("old-project")).rejects.toThrow(/cold boot/);
+      await vi.advanceTimersByTimeAsync(59_001);
       await rejection;
-
-      const retryScope = await scopeRegistry.switchSyncHost(second.projectId);
+      expect(scopeRegistry.getIfBooted(second.projectId, "peek")).not.toBeNull();
+      const finished = vi.fn();
+      const remove = () => scopeRegistry.dispose(second.projectId, "unregister").then(finished);
+      const closing = action === "remove before" || action === "remove after";
+      const close = closing ? scopeRegistry.dispose(second.projectId).then(finished) : null;
+      let removal = action === "remove before" ? remove() : null;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all([takeover, client, peer]);
+      if (action !== "retry") removal ??= remove();
+      const retry = scopeRegistry.switchSyncHost(second.projectId);
+      if (!removal) await retry;
+      staleRuntime.resolve({ dispose: staleDispose, syncService: makeSyncService() });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(staleDispose.mock.calls).toEqual([[removal ? "unregister" : "close"]]);
+      expect(finished).not.toHaveBeenCalled();
+      expect(createAdeRuntimeMock).toHaveBeenCalledTimes(removal ? 2 : 3);
+      drain.resolve();
+      await Promise.all([close, removal]);
+      const retryScope = await retry;
       expect(retryScope?.runtime.syncService).toBe(retrySyncService);
       expect(scopeRegistry.getActiveSyncHostProjectId()).toBe(second.projectId);
-
-      staleRuntime.resolve({ dispose: staleDispose, syncService: staleSyncService });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(staleDispose).toHaveBeenCalledTimes(1);
       await expect(scopeRegistry.getIfBooted(second.projectId)).resolves.toBe(retryScope);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("bounds a never-resolving target initialization without disabling the old host", async () => {
+  it("does not abandon a client-started boot when a sync switch times out", async () => {
     vi.useFakeTimers();
     try {
-      const { registry, first, second } = createRegistry();
-      const stuckInitialization = deferred<void>();
-      const firstSyncService = {
-        initialize: vi.fn(async () => undefined),
-        setHostDiscoveryEnabled: vi.fn(),
-        setHostStartupEnabled: vi.fn(async () => undefined),
-      };
-      const secondSyncService = {
-        initialize: vi.fn(() => stuckInitialization.promise),
-        setHostDiscoveryEnabled: vi.fn(),
-        setHostStartupEnabled: vi.fn(async () => undefined),
-      };
-      createAdeRuntimeMock
-        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-      const scopeRegistry = new ProjectScopeRegistry(registry, {
-        syncRuntime: {
-          enabled: true,
-          hostStartupEnabled: true,
-          hostDiscoveryEnabled: true,
-          forceHostRole: false,
-          runtimeKind: "daemon",
-        },
-      });
-      await scopeRegistry.switchSyncHost(first.projectId);
-      firstSyncService.setHostDiscoveryEnabled.mockClear();
-      firstSyncService.setHostStartupEnabled.mockClear();
-
-      const switching = scopeRegistry.switchSyncHost(second.projectId);
-      const rejection = expect(switching).rejects.toThrow(
-        `Sync host initialization for ${second.projectId} timed out`,
-      );
-      await vi.advanceTimersByTimeAsync(30_001);
-      await rejection;
-
-      expect(scopeRegistry.getActiveSyncHostProjectId()).toBe(first.projectId);
-      expect(firstSyncService.setHostDiscoveryEnabled).not.toHaveBeenCalledWith(false);
-      expect(firstSyncService.setHostStartupEnabled).not.toHaveBeenCalledWith(false);
-      expect(secondSyncService.setHostStartupEnabled).not.toHaveBeenCalledWith(true);
-      expect(scopeRegistry.getIfBooted(second.projectId)).toBeNull();
-      // The abandoned scope booted, but it is being torn down: never ready.
-      expect(scopeRegistry.getIfReady(second.projectId)).toBeNull();
+      const { registry, first } = createRegistry();
+      const scopes = createDaemonScopes(registry);
+      const runtime = deferred<{ dispose: () => void }>();
+      createAdeRuntimeMock.mockReturnValueOnce(runtime.promise);
+      const client = scopes.get(first.projectId);
+      const timeout = expect(scopes.switchSyncHost(first.projectId)).rejects.toThrow(/cold boot/);
+      await vi.advanceTimersByTimeAsync(60_001);
+      await timeout;
+      runtime.resolve({ dispose: vi.fn() });
+      expect(await client).toBe(scopes.getIfReady(first.projectId));
+      await scopes.disposeAll();
     } finally {
       vi.useRealTimers();
     }
   });
+
+  it.each(["switch", "client"])("bounds a %s waiting on teardown and recovers without backoff", async (origin) => {
+    vi.useFakeTimers();
+    try {
+      const { registry, first: { projectId } } = createRegistry();
+      const scopes = createDaemonScopes(registry);
+      const drain = deferred<void>();
+      const evicted = vi.fn();
+      const replacement = vi.fn();
+      scopes.onDispose(evicted);
+      createAdeRuntimeMock.mockResolvedValueOnce({
+        dispose: () => drain.promise,
+        syncService: { ...makeSyncService(), initialize: () => deferred<void>().promise },
+      });
+      const timeout = expect(scopes.switchSyncHost(projectId)).rejects.toThrow(/initialization/);
+      await vi.advanceTimersByTimeAsync(30_001);
+      await timeout;
+      expect(evicted).toHaveBeenCalledTimes(1);
+      scopes.onDispose(replacement);
+      const queued = origin === "client" ? scopes.get(projectId) : scopes.switchSyncHost(projectId);
+      const failure = expect(queued).rejects.toThrow(/still closing/);
+      await vi.advanceTimersByTimeAsync(60_001);
+      await failure;
+      await expect(scopes.get(projectId)).rejects.toThrow(/still closing/);
+      drain.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await scopes.get(projectId)).toBe(scopes.getIfReady(projectId));
+      expect(createAdeRuntimeMock).toHaveBeenCalledTimes(2);
+      expect(replacement).not.toHaveBeenCalled();
+      await scopes.disposeAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores an old initialization timeout after a fresh host has replaced it", async () => {
+    vi.useFakeTimers();
+    try {
+      const { registry, first: { projectId } } = createRegistry();
+      const scopes = createDaemonScopes(registry);
+      const initialize = vi.fn(() => deferred<void>().promise);
+      createAdeRuntimeMock.mockResolvedValueOnce({ dispose: vi.fn(), syncService: { ...makeSyncService(), initialize } })
+        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: makeSyncService() });
+      const first = scopes.switchSyncHost(projectId);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const second = scopes.switchSyncHost(projectId);
+      await vi.advanceTimersByTimeAsync(20_001);
+      await expect(first).resolves.toBeNull();
+      await expect(scopes.switchSyncHost(projectId)).rejects.toThrow(/initialization/);
+      expect(initialize).toHaveBeenCalledTimes(2);
+      const retry = await scopes.switchSyncHost(projectId);
+      expect(createAdeRuntimeMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(second).resolves.toBeNull();
+      expect(scopes.getMostRecentFailingSyncHostProjectId()).toBeNull();
+      await expect(scopes.switchSyncHost(projectId)).resolves.toBe(retry);
+      await scopes.disposeAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["unshared", "superseded", "overlap", "moved client", "peer", "ready", "list", "snapshot", "located", "fallback"])(
+    "preserves the host and protects clients on initialization timeout (%s)", async (usage) => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      try {
+        const { registry, first, second } = createRegistry();
+        const stuckInitialization = deferred<void>();
+        const firstSyncService = makeSyncService();
+        const readiness = deferred<void>();
+        const secondSyncService = {
+          ...makeSyncService(),
+          initialize: vi.fn(() => stuckInitialization.promise),
+          getStatus: async (_options: unknown, holdUntil: (work: Promise<void>) => void) => {
+            holdUntil(readiness.promise);
+            return {};
+          },
+        };
+        const dispose = vi.fn();
+        const scopeRegistry = createDaemonScopes(registry);
+        if (usage !== "fallback") {
+          createAdeRuntimeMock.mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService });
+          await scopeRegistry.switchSyncHost(first.projectId);
+        }
+        const agentChatService = {
+          permissionLevelOf: (id: string) => id === "live" ? "full-auto" : null,
+          findDeletedChat: async () => null,
+          getSessionSummary: async () => ({ archivedAt: 1 }),
+        };
+        createAdeRuntimeMock.mockResolvedValueOnce({ dispose, syncService: secondSyncService, agentChatService });
+        firstSyncService.setHostDiscoveryEnabled.mockClear();
+        firstSyncService.setHostStartupEnabled.mockClear();
+
+        const switching = scopeRegistry.switchSyncHost(second.projectId);
+        await Promise.resolve();
+        expect(scopeRegistry.getIfReady(second.projectId)).toBeNull();
+        await vi.advanceTimersByTimeAsync(1);
+        const winner = usage === "overlap" ? scopeRegistry.switchSyncHost(second.projectId) : switching;
+        if (usage === "superseded") {
+          const repeat = scopeRegistry.switchSyncHost(second.projectId);
+          await Promise.resolve(); // Joined the ready scope, but has not initialized it.
+          await scopeRegistry.switchSyncHost(first.projectId);
+          await expect(repeat).resolves.toBeNull();
+          expect(secondSyncService.initialize).toHaveBeenCalledTimes(1);
+        }
+        const result = usage === "superseded" ? expect(switching).resolves.toBeNull()
+          : expect(winner).rejects.toThrow(`Sync host initialization for ${second.projectId} timed out`);
+        if (usage === "moved client") vi.spyOn(registry, "resolveMovedProjectId").mockReturnValueOnce(second.projectId);
+        if (usage === "snapshot" || usage === "located") {
+          const stateDir = path.dirname(registry.path);
+          vi.stubEnv("ADE_HOME", stateDir);
+          vi.stubEnv("ADE_DISABLE_GH_AUTH_FALLBACK", "1");
+          const crossScopeChats = createCrossScopeChats({ projectRegistry: registry, scopeRegistry, personalChatScope: null, stateDir });
+          const handler = createMultiProjectRpcRequestHandler({ serverVersion: "test", projectRegistry: registry, scopeRegistry, crossScopeChats });
+          try {
+            await handler({ jsonrpc: "2.0", id: 1, method: "ade/initialize", params: { identity: { chatSessionId: "live" } } });
+            if (usage === "located") {
+              expect((await crossScopeChats.locateChat("live", { boot: false }))?.runtime.agentChatService).toBe(agentChatService);
+            } else {
+              await expect(handler({ jsonrpc: "2.0", id: 4, method: "machines.workspaceSync", params: {} })).resolves.toEqual({ version: 1 });
+              const locate = (sessionId: string) => handler({ jsonrpc: "2.0", id: 2, method: "chats.locate", params: { sessionId } });
+              await expect(locate("absent")).resolves.toEqual({ found: false });
+              await expect(locate("live")).resolves.toMatchObject({ found: true, archived: true, scope: { projectId: second.projectId } });
+              const params = { projectId: second.projectId, includeTransferReadiness: false, awaitTransferReadiness: true };
+              await handler({ jsonrpc: "2.0", id: 3, method: "sync.getStatus", params });
+            }
+          } finally {
+            handler.dispose();
+            crossScopeChats.stop();
+          }
+        }
+        const joined = usage === "moved client" ? await scopeRegistry.get("old-project")
+          : usage === "peer" ? await scopeRegistry.getIfBooted(second.projectId)
+          : usage === "fallback" ? scopeRegistry.resolveReadySyncScope()
+          : usage === "ready" ? scopeRegistry.getIfReady(second.projectId)
+          : usage === "list" ? scopeRegistry.listReady().find(scope => scope.registryProjectId === second.projectId)
+          : scopeRegistry.getIfReady(second.projectId, "peek");
+        expect(scopeRegistry.listReady("peek")).toHaveLength(usage === "fallback" ? 1 : 2);
+        await vi.advanceTimersByTimeAsync(30_001);
+        await result;
+        if (usage === "overlap") await expect(switching).resolves.toBeNull();
+
+        expect(scopeRegistry.getActiveSyncHostProjectId()).toBe(usage === "fallback" ? null : first.projectId);
+        expect(firstSyncService.setHostDiscoveryEnabled).not.toHaveBeenCalledWith(false);
+        expect(firstSyncService.setHostStartupEnabled).not.toHaveBeenCalledWith(false);
+        expect(secondSyncService.setHostStartupEnabled).not.toHaveBeenCalledWith(true);
+        if (usage === "snapshot") {
+          expect(dispose).not.toHaveBeenCalled();
+          expect(scopeRegistry.getIfReady(second.projectId, "peek")).toBe(joined);
+          readiness.reject(new Error("chat read failed"));
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        if (["unshared", "superseded", "overlap", "snapshot"].includes(usage)) {
+          expect(scopeRegistry.getIfBooted(second.projectId)).toBeNull();
+          expect(scopeRegistry.getIfReady(second.projectId)).toBeNull();
+        } else {
+          expect(joined).toBeTruthy();
+          expect(dispose).not.toHaveBeenCalled();
+          expect(scopeRegistry.getIfReady(second.projectId)).toBe(joined);
+          stuckInitialization.resolve();
+          await expect(scopeRegistry.switchSyncHost(second.projectId)).rejects.toThrow(/initialization/);
+          expect(secondSyncService.initialize).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(FAILED_SCOPE_BACKOFF_MAX_MS);
+          await expect(scopeRegistry.switchSyncHost(second.projectId)).resolves.toBe(joined);
+          await scopeRegistry.disposeAll();
+        }
+        expect(dispose).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("times out a stuck activation, rolls back, and releases the mutation tail", async () => {
     vi.useFakeTimers();
@@ -702,36 +782,13 @@ describe("ProjectScopeRegistry", () => {
       fs.mkdirSync(thirdRoot, { recursive: true });
       const third = registry.add(thirdRoot);
       const stuckActivation = deferred<void>();
-      const firstSyncService = {
-        initialize: vi.fn(async () => undefined),
-        setHostDiscoveryEnabled: vi.fn(),
-        setHostStartupEnabled: vi.fn(async () => undefined),
-      };
+      const firstSyncService = makeSyncService();
       const secondSyncService = {
-        initialize: vi.fn(async () => undefined),
-        setHostDiscoveryEnabled: vi.fn(),
-        setHostStartupEnabled: vi.fn((enabled: boolean) => (
-          enabled ? stuckActivation.promise : Promise.resolve()
-        )),
+        ...makeSyncService(),
+        setHostStartupEnabled: vi.fn((enabled: boolean) => enabled ? stuckActivation.promise : Promise.resolve()),
       };
-      const thirdSyncService = {
-        initialize: vi.fn(async () => undefined),
-        setHostDiscoveryEnabled: vi.fn(),
-        setHostStartupEnabled: vi.fn(async () => undefined),
-      };
-      createAdeRuntimeMock
-        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService })
-        .mockResolvedValueOnce({ dispose: vi.fn(), syncService: thirdSyncService });
-      const scopeRegistry = new ProjectScopeRegistry(registry, {
-        syncRuntime: {
-          enabled: true,
-          hostStartupEnabled: true,
-          hostDiscoveryEnabled: true,
-          forceHostRole: false,
-          runtimeKind: "daemon",
-        },
-      });
+      const thirdSyncService = makeSyncService();
+      const scopeRegistry = scopesWithServices(registry, firstSyncService, secondSyncService, thirdSyncService);
       await scopeRegistry.switchSyncHost(first.projectId);
       firstSyncService.setHostStartupEnabled.mockClear();
 
@@ -760,20 +817,9 @@ describe("ProjectScopeRegistry", () => {
 
   it("can prepare a new phone sync host before retiring the previous host", async () => {
     const { registry, first, second } = createRegistry();
-    const firstSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
-    };
-    const secondSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
-    };
-    createAdeRuntimeMock
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = createDaemonScopes(registry);
+    const firstSyncService = makeSyncService();
+    const secondSyncService = makeSyncService();
+    const scopeRegistry = scopesWithServices(registry, firstSyncService, secondSyncService);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     await scopeRegistry.switchSyncHost(second.projectId, {
@@ -802,21 +848,14 @@ describe("ProjectScopeRegistry", () => {
       port: 8787,
     };
     const firstSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
+      ...makeSyncService(),
       getHostBlocker: vi.fn(() => null),
     };
     const secondSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
+      ...makeSyncService(),
       getHostBlocker: vi.fn(() => blocker),
     };
-    createAdeRuntimeMock
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = createDaemonScopes(registry);
+    const scopeRegistry = scopesWithServices(registry, firstSyncService, secondSyncService);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
@@ -848,21 +887,14 @@ describe("ProjectScopeRegistry", () => {
   it("activates a switch to a project that does not follow another machine", async () => {
     const { registry, first, second } = createRegistry();
     const firstSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
+      ...makeSyncService(),
       getHostBlocker: vi.fn(() => null),
     };
     const secondSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
+      ...makeSyncService(),
       getHostBlocker: vi.fn(() => null),
     };
-    createAdeRuntimeMock
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = createDaemonScopes(registry);
+    const scopeRegistry = scopesWithServices(registry, firstSyncService, secondSyncService);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
@@ -884,21 +916,14 @@ describe("ProjectScopeRegistry", () => {
   it("reports the blocker for a switch to a following project, without paying the activation drain", async () => {
     const { registry, first, second } = createRegistry();
     const firstSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
+      ...makeSyncService(),
       getHostBlocker: vi.fn(() => null),
     };
     const secondSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
+      ...makeSyncService(),
       getHostBlocker: vi.fn(() => ({ reason: "saved_connection" as const, host: "remote.invalid", port: 1 })),
     };
-    createAdeRuntimeMock
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = createDaemonScopes(registry);
+    const scopeRegistry = scopesWithServices(registry, firstSyncService, secondSyncService);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
@@ -926,9 +951,7 @@ describe("ProjectScopeRegistry", () => {
     const { registry, second } = createRegistry();
     const viewerStatus = { role: "viewer", viewerReason: "saved_connection" };
     const secondSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
+      ...makeSyncService(),
       getHostBlocker: vi.fn(() => ({
         reason: "saved_connection" as const,
         host: "192.168.1.240",
@@ -968,21 +991,14 @@ describe("ProjectScopeRegistry", () => {
   it("keeps the current host hosting when a reader is served a project that follows another machine", async () => {
     const { registry, first, second } = createRegistry();
     const firstSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
+      ...makeSyncService(),
       getHostBlocker: vi.fn(() => null),
     };
     const secondSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
+      ...makeSyncService(),
       getHostBlocker: vi.fn(() => ({ reason: "saved_connection" as const, host: "remote.invalid", port: 1 })),
     };
-    createAdeRuntimeMock
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = createDaemonScopes(registry);
+    const scopeRegistry = scopesWithServices(registry, firstSyncService, secondSyncService);
 
     await scopeRegistry.switchSyncHost(first.projectId);
     firstSyncService.setHostDiscoveryEnabled.mockClear();
@@ -1004,20 +1020,9 @@ describe("ProjectScopeRegistry", () => {
 
   it("promotes an existing warm project when selecting the default sync host", async () => {
     const { registry, first, second } = createRegistry();
-    const firstSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
-    };
-    const secondSyncService = {
-      initialize: vi.fn(async () => undefined),
-      setHostDiscoveryEnabled: vi.fn(),
-      setHostStartupEnabled: vi.fn(async () => undefined),
-    };
-    createAdeRuntimeMock
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: firstSyncService })
-      .mockResolvedValueOnce({ dispose: vi.fn(), syncService: secondSyncService });
-    const scopeRegistry = createDaemonScopes(registry);
+    const firstSyncService = makeSyncService();
+    const secondSyncService = makeSyncService();
+    const scopeRegistry = scopesWithServices(registry, firstSyncService, secondSyncService);
 
     await scopeRegistry.ensureSyncHost(first.projectId);
     await scopeRegistry.get(second.projectId);
@@ -1809,6 +1814,7 @@ describe("ProjectScopeRegistry refuses a project whose open keeps freezing the b
 
   it.each([
     ["boots after it settles", "settle" as const],
+    ["can be closed while queued", "close" as const],
     ["goes ahead once the wait passes the freeze threshold", "never settles" as const],
   ])("a cold open behind a project with a strike, opening alone, %s", async (_name, firstOpen) => {
     vi.useRealTimers();
@@ -1826,34 +1832,34 @@ describe("ProjectScopeRegistry refuses a project whose open keeps freezing the b
       freezeThresholdMs: 30_000,
     });
     const booted: string[] = [];
-    let releaseFirst!: () => void;
-    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
-    let firstBooting!: () => void;
-    const firstStarted = new Promise<void>((resolve) => { firstBooting = resolve; });
+    const firstHeld = deferred<void>();
+    const firstStarted = deferred<void>();
     createAdeRuntimeMock.mockImplementation(async (args: { projectRoot: string }) => {
       booted.push(path.basename(args.projectRoot));
       if (args.projectRoot === first.rootPath) {
-        firstBooting();
-        await firstHeld;
+        firstStarted.resolve();
+        await firstHeld.promise;
       }
       return { dispose: vi.fn() };
     });
 
     const firstOpening = brain.get(first.projectId);
-    await firstStarted;
+    await firstStarted.promise;
     const secondOpening = brain.get(second.projectId);
+    const closing = firstOpen === "close" ? brain.dispose(second.projectId) : null;
     // At the threshold, before the margin: still waiting.
     await vi.advanceTimersByTimeAsync(30_000);
     expect(booted).toEqual(["first"]);
-    if (firstOpen === "settle") {
-      releaseFirst();
+    if (firstOpen !== "never settles") {
+      firstHeld.resolve();
     } else {
       // Past the threshold plus the margin.
       await vi.advanceTimersByTimeAsync(20_000);
     }
     await secondOpening;
+    await closing;
     expect(booted).toEqual(["first", "second"]);
-    releaseFirst();
+    firstHeld.resolve();
     await firstOpening;
     await brain.disposeAll();
   });

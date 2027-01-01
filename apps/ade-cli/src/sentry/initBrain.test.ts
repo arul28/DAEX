@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import * as Sentry from "@sentry/node";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
 import { connectSentry, type SentryApi } from "../../../desktop/src/shared/sentry/capture";
 import { ReleaseAssetDownloadError } from "../lib/releaseAssets";
 import { createBrainQuietAutoUpdater } from "../services/runtime/brainQuietAutoUpdater";
+import { reportBrainFailure, startBrainFailureReporting } from "./brainFailures";
 import { buildBrainSentryInitOptions } from "./initBrain";
 
 type CapturedEnvelope = [Record<string, unknown>, Array<[Record<string, unknown>, Record<string, unknown>]>];
@@ -195,6 +196,51 @@ describe("brain Sentry privacy contract", () => {
       fingerprint: ["auto_update", "brain_quiet_auto_update_threw", cause],
     }]);
     expect(JSON.stringify(events)).not.toContain(tokenCanary);
+  });
+
+  it("isolates fatal module diagnostics and keeps one budget across targets and startup steps", async () => {
+    const cases = [
+      ["MODULE_NOT_FOUND", "Cannot find module 'zod/private-subpath'\nRequire stack:\n- /private-dir/ws", "zod"],
+      ["ERR_MODULE_NOT_FOUND", 'Cannot find package "ws" imported from /private-dir/zod', "ws"],
+      ["MODULE_NOT_FOUND", "Cannot find module 'ws-private-addon'\nRequire stack:\n- /private-dir/ws", "other_package"],
+      ["MODULE_NOT_FOUND", "Cannot find module 'C:\\private-dir\\node_modules\\ws'", "absolute_file"],
+      ["ERR_MODULE_NOT_FOUND", "Cannot find module './private-chunk' imported from /private-dir/ws", "relative_file"],
+      ["MODULE_NOT_FOUND", "Cannot find module '..'", "relative_file"],
+      ["MODULE_NOT_FOUND", "Cannot find module 'private-addon.node'", "other_package"],
+      ["MODULE_NOT_FOUND", "Cannot find module './private-addon.node'", "native"],
+      ["ERR_DLOPEN_FAILED", "private-dir/addon.node", "native"],
+      ["MODULE_NOT_FOUND", "private-error\nCannot find module 'ws'", "unknown"],
+    ];
+    const now = Date.now;
+    let offset = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + offset);
+    connectSentry(Sentry);
+    try {
+      startBrainFailureReporting();
+      for (const [code, message, target] of cases) {
+        capturedEnvelopes.length = 0;
+        await Sentry.withScope(async (scope) => {
+          scope.setUser({ id: "private-user" });
+          scope.addAttachment({ filename: "private-attachment", data: "private-body" });
+          const error = new Error(message, { cause: new Error("Cannot find module 'koffi'") });
+          reportBrainFailure("serve", Object.assign(error, { code }), undefined, "runtime_imports");
+          reportBrainFailure("serve", Object.assign(new Error("Cannot find module 'node-pty'"), { code }), undefined, "rpc");
+          await Sentry.flush(2000);
+        });
+        expect(capturedEvents()).toMatchObject([{
+          level: "fatal", fingerprint: ["brain", "serve", "module"],
+          tags: { startup_step: "runtime_imports", module_target: target, detail_code: code },
+        }]);
+        expect(JSON.stringify(capturedEnvelopes)).not.toMatch(/private-|Cannot find|koffi/);
+        // SDK deduplication compares consecutive stacks and fingerprints even across hours.
+        Sentry.captureMessage("startup fixture boundary");
+        await Sentry.flush(2000);
+        offset += 3_600_001;
+      }
+    } finally {
+      clock.mockRestore();
+      connectSentry(null as unknown as SentryApi);
+    }
   });
 
   it("keeps rejected transcripts pending and isolates each distinct issue from ordinary event context", async () => {

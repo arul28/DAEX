@@ -522,8 +522,8 @@ export function clientUa(request: Request, device: CloudSponsoredDevice): string
   return /Mozilla\//.test(header) ? header.slice(0, 512) : device.ua ?? (header ? header.slice(0, 512) : null);
 }
 
-/** Obvious CLI / HTTP-library UAs that no legitimate DAEX Desktop, Web, or iOS UI client ever sends. */
-const SCRIPTED_WIRE_UA = /(?:^got(?:\s|\/|\(|$)|\b(?:curl|wget|python-requests|python-httpx|python-urllib|aiohttp|go-http-client|scrapy|postmanruntime|insomnia|httpie|libwww-perl)\b|\b(?:axios|bun)\/)/i;
+/** Obvious CLI / HTTP-library / headless-automation UAs that no legitimate DAEX Desktop, Web, or iOS UI client ever sends. */
+const SCRIPTED_WIRE_UA = /(?:^got(?:\s|\/|\(|$)|\b(?:curl|wget|python-requests|python-httpx|python-urllib|aiohttp|go-http-client|scrapy|postmanruntime|insomnia|httpie|libwww-perl|headlesschrome|playwright|puppeteer|phantomjs|selenium|webdriver)\b|\b(?:axios|bun)\/)/i;
 /** Node's built-in undici fetch UA — sent by DAEX Desktop Electron main, which ALWAYS pairs it with an Electron/browser `device.ua`. */
 const NODE_WIRE_UA = /^(?:node|undici)(?:\/|\s|$)/i;
 /** Legitimate DAEX app / browser / iOS `device.ua` markers. */

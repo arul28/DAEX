@@ -265,6 +265,20 @@ at one event per hour. These limits apply before the shared process budget.
 | `update_failure`, `desktop_failure` | Update download, verification, install, handoff, recovery and ownership (`last_step`, `retry`), login and background service failures (`install_step` for service installation). | 8/hour shared |
 | `renderer_failure` | Web diff/file saves, settings writes, project creation/publishing, checkout and machine removal, transcript and scene caches and saved chat sync. | 16/hour |
 
+For machine calls to `account_vault.get`, `cause` can distinguish the
+projectless vault restriction (`vault_scope_refused`), a policy denial
+(`policy_denied`) and a redacted internal error (`runtime_fault`). Other
+unclassified replies remain `brain_reply`. The isolated report omits the
+request arguments, error text, reference and wire details.
+
+For fatal Brain `serve` module failures, `startup_step` names the active block
+(preflight, runtime imports, services, RPC, binding, sync or finalization).
+`module_target` classifies the requested module as `ws`, `zod`, `node-pty`,
+`koffi`, `chokidar`, `other_package`, `relative_file`, `absolute_file`,
+`native` or `unknown`. A dependency may request another module. These tags
+cannot establish which concurrent import failed or whether an installation
+is damaged. Raw specifiers, importer paths and require stacks stay local.
+
 The brain service helper skips Electron unless running as Node. Sync stalls
 require 3 completed attempts with the same fault over at least 5 minutes.
 
