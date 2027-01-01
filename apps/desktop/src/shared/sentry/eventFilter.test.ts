@@ -1,6 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as Renderer from "@sentry/electron/renderer";
 import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
-import { captureProblem, connectSentry, wasReportedToSentry, type SentryApi } from "./capture";
+import { initRendererSentry } from "../../renderer/sentry/initRenderer";
+import { captureError, captureProblem, connectSentry, wasReportedToSentry, type SentryApi } from "./capture";
 import { ISOLATED_FAILURES } from "./isolatedFailures";
 import {
   enableSentryDiagnostics, recordLogTailLine, registerSentryDiagnosticAttachment,
@@ -353,6 +355,56 @@ describe("createSentryEventHooks", () => {
     const unreported = runtimeActionReplyError({ message: "plain error" }, "fallback");
     expect(wasReportedToSentry(reported)).toBe(true);
     expect(wasReportedToSentry(unreported)).toBe(false);
+  });
+
+  it("keeps renderer error details on the event and out of main's persistent scope", async () => {
+    const scopes: TestEvent[] = [];
+    const events: unknown[] = [];
+    const bridge = {
+      sendRendererStart() {},
+      sendScope(json: string) { scopes.push(JSON.parse(json)); },
+    };
+    // Isolate the SDK's scope listeners and use the preload bridge in memory.
+    vi.stubGlobal("__SENTRY__", {});
+    vi.stubGlobal("window", { __SENTRY_IPC__: { "sentry-ipc": bridge } });
+    try {
+      const hooks = createSentryEventHooks();
+      Renderer.init({
+        defaultIntegrations: [Renderer.breadcrumbsIntegration({ dom: false, xhr: false, fetch: false, history: false })],
+        beforeSend: hooks.beforeSend,
+        beforeBreadcrumb: hooks.beforeBreadcrumb,
+        transport: () => ({
+          send: async (envelope) => { events.push(envelope[1][0]![1]); return { statusCode: 200 }; },
+          flush: async () => true,
+        }),
+      });
+      // Electron reuses the client initialized by the preload.
+      initRendererSentry();
+      Renderer.setTag("ambient", "desktop");
+      const id = captureError(new Error("worker stalled"), {
+        tags: { area: "logo_reveal" }, extra: { attempts: 2 }, level: "warning", fingerprint: ["logo_reveal", "stuck"],
+      });
+      await Renderer.getClient()!.flush();
+      expect(id).toBeTruthy();
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        event_id: id, tags: { ambient: "desktop", area: "logo_reveal" }, extra: { attempts: 2 },
+        level: "warning", fingerprint: ["logo_reveal", "stuck"],
+        exception: { values: [{ mechanism: { type: "ade", handled: true } }] },
+      });
+      expect(scopes).toContainEqual(expect.objectContaining({
+        tags: { ambient: "desktop" },
+        breadcrumbs: expect.arrayContaining([expect.objectContaining({ category: "sentry.event", event_id: id })]),
+      }));
+      for (const scope of scopes) {
+        expect(scope.tags).not.toHaveProperty("area");
+        expect(scope.extra).not.toHaveProperty("attempts");
+      }
+    } finally {
+      connectSentry(null as unknown as SentryApi);
+      await Renderer.getClient()?.close();
+      vi.unstubAllGlobals();
+    }
   });
 
   // Keep diagnostics tests last: they turn diagnostics on for the rest of this process.
