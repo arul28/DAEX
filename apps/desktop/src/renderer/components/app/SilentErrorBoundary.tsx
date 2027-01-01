@@ -9,9 +9,10 @@ import { isWebClientMode } from "../../lib/webClientMode";
  * (suggestions, surveys, status slide-outs, post-boot idle onboarding hosts).
  * Renders `null` on failure so a stale chunk after a web deploy or a helper
  * bug never bubbles to `RendererErrorBoundary` and resets an active workspace.
+ * What the person must still see gets a plain `fallback`.
  */
 export class SilentErrorBoundary extends React.Component<
-  { name: string; children: React.ReactNode },
+  { name: string; children: React.ReactNode; fallback?: React.ReactNode },
   { hasError: boolean }
 > {
   state = { hasError: false };
@@ -41,6 +42,6 @@ export class SilentErrorBoundary extends React.Component<
   }
 
   render() {
-    return this.state.hasError ? null : this.props.children;
+    return this.state.hasError ? this.props.fallback ?? null : this.props.children;
   }
 }

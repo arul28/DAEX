@@ -6,7 +6,8 @@ import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "..
 import { primarySessionLabel } from "../../lib/sessions";
 import { rootAppStoreApi, useAppStoreApi, type AppStoreApi } from "../../state/appStore";
 import { cancelCrossMachineOptimisticChatSession } from "../../state/crossMachineLanes";
-import { dismissToast, showToast } from "../app/toast/toastStore";
+import { showDeleteRow, type DeletePart } from "../app/toast/deleteRow";
+import type { ToastCardAction } from "../app/toast/toastStore";
 import { borrowedRunnersWarningForLead, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
 import { useLaneDeleteRun } from "../lanes/laneDelete/LaneDeleteDialog";
 import {
@@ -15,6 +16,7 @@ import {
   LaneDeleteFooterStatus,
   LaneDeleteForm,
 } from "../lanes/laneDelete/LaneDeleteForm";
+import { leadDeleteReport, type LaneDeleteOutcome } from "../lanes/laneDelete/laneDeleteRun";
 import { useLaneDelete, type LaneDeletePick, type LaneDeleteTarget } from "../lanes/laneDelete/laneDeletePlan";
 import { Dialog } from "../ui/dialog";
 import { LeadAvatar } from "./LeadAvatar";
@@ -33,14 +35,16 @@ type DeleteLeadDialogProps = {
   /** Live reader for the active tab's lanes and sessions so background deletion stays fresh after the dialog unmounts. */
   getLocalState?: () => { lanes: readonly LaneSummary[]; sessions: readonly TerminalSessionSummary[] };
   onClose: () => void;
-  /** Deletes the Lead chat itself, with no question of its own. Throws when it could not. */
+  /** Deletes the Lead chat itself, with no question and no notice of its own. Resolves with its Undo; throws when it could not. */
   onDeleteLeadChat: (
     session: TerminalSessionSummary,
     binding: OpenProjectBinding | null,
     options: { keepSubagents: boolean; allowAtRest?: boolean; beforeRetry?: () => Promise<void | "proceed" | "already_deleted"> },
-  ) => Promise<void>;
-  /** Finalizes local UI state when a Lead delete with a lost reply is confirmed in Recently Deleted. */
-  onLeadReconciledDeleted?: (session: TerminalSessionSummary, binding: OpenProjectBinding | null) => Promise<void> | void;
+  ) => Promise<ToastCardAction | null>;
+  /** Finalizes local UI state when a Lead delete with a lost reply is confirmed in Recently Deleted. Resolves with its Undo. */
+  onLeadReconciledDeleted?: (session: TerminalSessionSummary, binding: OpenProjectBinding | null) => Promise<ToastCardAction | null>;
+  /** Opens this window again, for a delete that left something. */
+  onReview: (session: TerminalSessionSummary, binding: OpenProjectBinding | null) => void;
 };
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -91,6 +95,31 @@ export function evaluateSleepingLeadAtRest(input: {
   return { leadDeletesAtRest: true, extraProtectedComputers };
 }
 
+/** What the delete takes, in the order it goes: each lane's chats, then the lane, and the Lead's own lane and the Lead last. */
+function leadDeleteParts(
+  rows: readonly LeadLaneRow[],
+  picks: readonly LaneDeletePick[],
+  selected: ReadonlySet<string>,
+  lead: TerminalSessionSummary,
+): Omit<DeletePart, "state">[] {
+  const picked = new Map(picks.map((pick) => [pick.target.key, pick]));
+  return [...rows].sort((a, b) => Number(a.own) - Number(b.own)).flatMap((row) => {
+    const pick = picked.get(row.key);
+    const within = pick ? { within: row.key } : {};
+    return [
+      ...row.chats.flatMap((chat): Omit<DeletePart, "state">[] => {
+        const key = chatKey(row, chat.session.id);
+        if (chat.role === "lead" || !selected.has(key)) return [];
+        return [{ key, name: primarySessionLabel(chat.session), kind: isTerminal(chat) ? "terminal" : "chat", ...within }];
+      }),
+      ...(pick && pick.target.place.kind !== "chats" ? [{ key: row.key, name: row.laneName, kind: "lane" as const }] : []),
+      ...(row.own
+        ? [{ key: chatKey(row, lead.id), name: "The Lead", kind: "chat" as const, ...(pick && pick.target.place.kind !== "chats" ? within : {}) }]
+        : []),
+    ];
+  });
+}
+
 /**
  * Runs a confirmed Lead delete after the dialog has closed, completely detached
  * from the dialog's React lifecycle so unmounting never freezes live source
@@ -112,16 +141,16 @@ async function runDeleteLeadInBackground(input: {
   leadDeletesAtRest: boolean;
   onDeleteLeadChat: DeleteLeadDialogProps["onDeleteLeadChat"];
   onLeadReconciledDeleted?: DeleteLeadDialogProps["onLeadReconciledDeleted"];
+  onReview: DeleteLeadDialogProps["onReview"];
   deleteLanes: ReturnType<typeof useLaneDeleteRun>;
 }): Promise<void> {
   const {
     session, title, pin, store, getLocalState, sources, rows, picks, selected, locked,
-    protectedComputers, leadGone, leadDeletesAtRest, onDeleteLeadChat, onLeadReconciledDeleted, deleteLanes,
+    protectedComputers, leadGone, leadDeletesAtRest, onDeleteLeadChat, onLeadReconciledDeleted, onReview, deleteLanes,
   } = input;
   const flightKey = leadDeleteKey(pin.key, session.id);
   if (inFlightLeadDeletes.has(flightKey)) return;
   inFlightLeadDeletes.add(flightKey);
-  const toastId = `lead-delete:${session.id}`;
   const progress = leadProgress();
   const current = () => {
     const tab = store.getState().projectBinding;
@@ -129,15 +158,26 @@ async function runDeleteLeadInBackground(input: {
     return leadSources(tab, local.lanes, local.sessions, rootAppStoreApi.getState().crossMachineLanesByMachineId);
   };
 
-  showToast({
-    id: toastId,
-    tone: "info",
-    busy: true,
+  const row = showDeleteRow({
+    id: `lead-delete:${session.id}`,
     title: `Deleting ${title}`,
-    durationMs: 0,
-    dismissible: false,
-    replayMask: { title: true },
+    row: { kind: "lead", name: title, lead: session.lead ?? null },
+    parts: leadDeleteParts(rows, picks, selected, session),
+    step: "Checking for unsaved work",
   });
+  const leadKeys = new Set(rows.filter((entry) => entry.own).map((entry) => chatKey(entry, session.id)));
+  const review: ToastCardAction = { label: "Review", onClick: () => onReview(session, pin) };
+  const failed = (why: string) => row.finish({
+    tone: "error",
+    title: `${title} stays`,
+    message: why,
+    durationMs: 0,
+    actions: [review],
+    report: leadDeleteReport(why),
+    replayMask: { title: true, message: true },
+  }, "stays");
+  let undo: ToastCardAction | null = null;
+  let ownLane: LaneDeleteOutcome[] = [];
 
   try {
     const attempt = leadAttempt({
@@ -152,14 +192,20 @@ async function runDeleteLeadInBackground(input: {
       progress,
       protectedComputers,
       leadDeletesAtRest,
-      deleteLead: (beforeRetry) => onDeleteLeadChat(session, pin, {
-        keepSubagents: !leadGone,
-        allowAtRest: leadDeletesAtRest,
-        beforeRetry,
-      }),
-      onLeadReconciledDeleted: onLeadReconciledDeleted ? () => onLeadReconciledDeleted(session, pin) : undefined,
+      onProgress: () => row.sync((part) => progress.chats.has(part.key) || (progress.leadDeleted === true && leadKeys.has(part.key))),
+      deleteLead: async (beforeRetry) => {
+        undo = await onDeleteLeadChat(session, pin, {
+          keepSubagents: !leadGone,
+          allowAtRest: leadDeletesAtRest,
+          beforeRetry,
+        });
+      },
+      onLeadReconciledDeleted: onLeadReconciledDeleted
+        ? async () => { undo = await onLeadReconciledDeleted(session, pin); }
+        : undefined,
       deleteOwnLane: async (ownPick) => {
-        const res = await deleteLanes([ownPick], undefined, { preflight: false, inlineFailures: true });
+        const res = await deleteLanes([ownPick], undefined, { preflight: false, row, step: true });
+        ownLane = res.outcomes;
         if (!res.done) {
           const firstStays = res.outcomes[0]?.stays.join(" ");
           throw new Error(firstStays || `Couldn't delete ${ownPick.target.laneName}.`);
@@ -170,61 +216,55 @@ async function runDeleteLeadInBackground(input: {
     // 1. Preflight ALL selected lanes and affected computers BEFORE deleting anything.
     const pre = await attempt.preflight();
     if (!pre.ok) {
-      const why = [...new Set([
-        ...(pre.leadError ? [pre.leadError] : []),
-        ...Object.values(pre.issues),
-        ...(attempt.added.size ? ["New chats arrived. Open Delete Lead again to review them."] : []),
-      ].filter(Boolean))].join(" ");
-      showToast({
-        id: toastId,
-        tone: "error",
-        title: `Couldn't delete ${title}`,
-        message: why || "Check it again and try once more.",
-        durationMs: 0,
-        replayMask: { title: true, message: true },
-      });
+      // New chats are why everything else reads as changed too.
+      const why = attempt.added.size
+        ? "New chats arrived. Check them first."
+        : [...new Set([pre.leadError, ...Object.values(pre.issues)].filter(Boolean))].join(" ");
+      failed(why || "Check it again and try once more.");
       return;
     }
 
     // 2. Preflight passed — run deletions (with execution-time checks still active for races).
-    const result = await deleteLanes(
+    await deleteLanes(
       attempt.picks,
-      { name: title, remove: attempt.removeLead },
-      { preflight: false, toastId },
-    );
-    if (!result.done) {
-      await attempt.reconcileConfirmedDeleted();
-      for (const row of rows) {
-        if (row.source.state !== "live") continue;
-        for (const chat of row.chats) {
-          if (attempt.confirmedDeleted.has(chatKey(row, chat.session.id))) {
-            cancelCrossMachineOptimisticChatSession(row.source.pin, chat.session.id);
+      {
+        name: title,
+        remove: async () => {
+          await attempt.removeLead();
+          return ownLane;
+        },
+        gone: () => ({
+          summary: row.summary(),
+          undo,
+          // A sleeping or deleted computer has no list of its own to open.
+          listOn: sources.some((source) => source.pin.key === pin.key && source.state === "live") ? pin : null,
+        }),
+        retry: review,
+        reconcile: async () => {
+          await attempt.reconcileConfirmedDeleted();
+          for (const entry of rows) {
+            if (entry.source.state !== "live") continue;
+            for (const chat of entry.chats) {
+              if (attempt.confirmedDeleted.has(chatKey(entry, chat.session.id))) {
+                cancelCrossMachineOptimisticChatSession(entry.source.pin, chat.session.id);
+              }
+            }
           }
-        }
-      }
-      if (progress.leadDeleted) {
-        cancelCrossMachineOptimisticChatSession(pin, session.id);
-      }
-    }
+          if (progress.leadDeleted) cancelCrossMachineOptimisticChatSession(pin, session.id);
+        },
+      },
+      { preflight: false, row },
+    );
   } catch (error) {
     captureError(error, { fingerprint: ["leads", "delete-lead-background"] });
-    const why = message(error);
-    dismissToast(toastId);
-    showToast({
-      id: toastId,
-      tone: "error",
-      title: `Couldn't delete ${title}`,
-      message: why,
-      durationMs: 0,
-      replayMask: { title: true, message: true },
-    });
+    failed(message(error));
   } finally {
     inFlightLeadDeletes.delete(flightKey);
   }
 }
 
 export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
-  const { binding, onClose, onDeleteLeadChat, onLeadReconciledDeleted } = props;
+  const { binding, onClose, onDeleteLeadChat, onLeadReconciledDeleted, onReview } = props;
   const [session] = useState(props.session);
   const title = primarySessionLabel(session);
   const store = useAppStoreApi();
@@ -452,7 +492,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
     submitted.current = true;
     // Capture a live getter bound to the parent (when provided) before unmounting.
     const liveLocalState = props.getLocalState ?? (() => ({ lanes: props.localLanes, sessions: props.localSessions }));
-    // Close before any async work: the toast follows the delete and the person can walk away.
+    // Close before any async work: the corner's delete card follows the delete and the person can walk away.
     onClose();
     void runDeleteLeadInBackground({
       session,
@@ -470,6 +510,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       leadDeletesAtRest,
       onDeleteLeadChat,
       onLeadReconciledDeleted,
+      onReview,
       deleteLanes,
     });
   };
