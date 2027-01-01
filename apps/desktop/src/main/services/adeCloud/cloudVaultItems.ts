@@ -10,7 +10,7 @@
  *
  * ADE Cloud items use scope `all` and kind `integration`.
  */
-import { MCP_SECRET_VAULT_KIND, isValidMcpFieldName, isValidMcpRegistryName } from "../../../shared/mcpRegistry";
+import { MCP_SECRET_VAULT_KIND, isValidMcpFieldName, isValidMcpRegistrationSlot } from "../../../shared/mcpRegistry";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { CLOUD_KEY_API_STORE_KIND, CLOUD_SIGN_INS, cloudSignInVaultKey } from "../../../shared/cloudSignIns";
 import { isRecord } from "../../../shared/guards";
@@ -40,7 +40,7 @@ function allows(action: string, [scope, kind, key]: unknown[]): boolean {
 function isMcpRegistryItem(scope: unknown, kind: unknown, key: unknown): boolean {
   if (scope !== ACCOUNT_SCOPE_ALL || kind !== MCP_SECRET_VAULT_KIND || typeof key !== "string") return false;
   const [prefix, server, field, name, extra] = key.split("/");
-  return prefix === "mcp" && extra === undefined && isValidMcpRegistryName(server ?? "")
+  return prefix === "mcp" && extra === undefined && isValidMcpRegistrationSlot(server ?? "")
     && ((field === "oauth" && (name === "token" || name === "required"))
       || ((field === "env" || field === "header") && isValidMcpFieldName(name ?? "")));
 }
