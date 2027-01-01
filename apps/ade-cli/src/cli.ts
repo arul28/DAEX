@@ -37824,10 +37824,10 @@ async function runServe(
         // then it keeps the computer awake (below).
         const opening = Date.now() - cloudBrainStartedAt < cloudProjectsOpeningBusyMs
           && projectRegistry.list({ skipOrigins: true }).some((record) =>
-            scopeRegistry.getIfBooted(record.projectId) != null && !scopeRegistry.getIfReady(record.projectId));
+            scopeRegistry.getIfBooted(record.projectId, "peek") != null && !scopeRegistry.getIfReady(record.projectId, "peek"));
         const readyScopes: Pick<InstanceType<typeof ProjectScopeRegistry>, "getIfBooted"> = {
-          getIfBooted: (projectId) => {
-            const scope = scopeRegistry.getIfReady(projectId);
+          getIfBooted: (projectId, read) => {
+            const scope = scopeRegistry.getIfReady(projectId, read);
             return scope ? Promise.resolve(scope) : null;
           },
         };
@@ -38013,7 +38013,7 @@ async function runServe(
         }
       };
       for (const project of projectRegistry.list({ skipOrigins: true })) {
-        const scope = scopeRegistry.getIfReady(project.projectId);
+        const scope = scopeRegistry.getIfReady(project.projectId, "peek");
         collect(scope?.runtime.agentChatService, { projectRoot: project.rootPath });
       }
       const [personal, bots] = await Promise.all([
@@ -39515,7 +39515,7 @@ async function runServe(
       projects: [...read].map((projectId) => async () => (await scopeRegistry.get(projectId)).runtime),
       logger: headlessProjectLogger,
     });
-    const here = [...projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId), ...scopeRegistry.listReady().map((scope) => scope.registryProjectId)];
+    const here = [...projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId), ...scopeRegistry.listReady("peek").map((scope) => scope.registryProjectId)];
     const unread = new Set(here.filter((projectId) => !read.has(projectId))).size;
     if (unread) headlessProjectLogger.warn("cloud.push_work_projects_unread", { unread });
     return { ...tally, failed: tally.failed + unread };
@@ -39536,10 +39536,10 @@ async function runServe(
       if (cloudWaits) {
         runtime.automationService?.eventWaits.setAdmissionCheck(() => {
           // The rest save registers no wakes at all while a project's rules and waits can't be read.
-          if (projectRegistry.list({ skipOrigins: true }).some((record) => !scopeRegistry.getIfReady(record.projectId))) {
+          if (projectRegistry.list({ skipOrigins: true }).some((record) => !scopeRegistry.getIfReady(record.projectId, "peek"))) {
             throw new Error("This Cloud computer cannot register an event wake while one of its projects is not open. Open or remove that project, then try again.");
           }
-          const runtimes = scopeRegistry.listReady().map(scope => scope.runtime);
+          const runtimes = scopeRegistry.listReady("peek").map(scope => scope.runtime);
           const registration = cloudWaits.eventWakeSubscriptions(runtimes, brainAccountAuthService.getStatus().userId ?? null, undefined, scouts?.router.textsHookId());
           if (registration.rulesReadFailed || registration.waitsUncovered) {
             throw new Error("This Cloud computer cannot register another event wake. Check integrations or cancel unused waits first.");
@@ -39718,7 +39718,7 @@ async function runServe(
   };
   const watchAllBootedCloudScopes = (): void => {
     if (!cloudKeepAwake) return;
-    for (const scope of scopeRegistry.listReady()) watchRuntimeForCloudBusy(scope.runtime, scope.registryProjectId);
+    for (const scope of scopeRegistry.listReady("peek")) watchRuntimeForCloudBusy(scope.runtime, scope.registryProjectId);
     void personalChatScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime)).catch(() => undefined);
     if (scouts) {
       void scouts.botsScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime, scouts.projectId)).catch((error: unknown) => {
@@ -40294,11 +40294,7 @@ async function runServe(
     let cloudLaunchParents: ReturnType<typeof createCloudLaunchParents> | null = null;
     crossScopeChats = createCrossScopeChats({
       projectRegistry,
-      scopeRegistry: {
-        get: (projectId) => scopeRegistry.get(projectId),
-        getIfBooted: (projectId) => scopeRegistry.getIfBooted(projectId),
-        isOpenBlocked: (projectId) => scopeRegistry.isOpenBlocked(projectId),
-      },
+      scopeRegistry,
       personalChatScope: personalChatScope
         ? {
             stateRoot: resolvePersonalChatsStateRoot(layout),
@@ -43070,7 +43066,7 @@ async function runServe(
           });
           if (opened > 0) {
             const { noteProjectsOpenedWithoutClient } = await import("./services/runtime/brainIdleMemory");
-            noteProjectsOpenedWithoutClient({ listRuntimes: () => scopeRegistry.listReady().map((scope) => scope.runtime) });
+            noteProjectsOpenedWithoutClient({ listRuntimes: () => scopeRegistry.listReady("peek").map((scope) => scope.runtime) });
           }
         })();
       }
@@ -43470,8 +43466,9 @@ async function runServe(
       bootedRuntimes: async () => {
         const personal = typeof personalChatScope.bootedRuntime === "function" ? await personalChatScope.bootedRuntime() : null;
         const bots = botsScopeForTimers ? await botsScopeForTimers.bootedRuntime().catch(() => null) : null;
-        return [...scopeRegistry.listReady().map((scope) => scope.runtime), ...(personal ? [personal] : []), ...(bots ? [bots] : [])];
+        return [...(personal ? [personal] : []), ...(bots ? [bots] : [])];
       },
+      readyProjectRuntimes: () => scopeRegistry.listReady("peek").map((scope) => scope.runtime),
       readActivity: () => readMachineRuntimeActivitySummary({
         projectRegistry,
         scopeRegistry,

@@ -138,6 +138,7 @@ import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatSto
 import { assertStorageAnswering, whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
 import { addProjectFolder } from "./services/projects/renamedFolder";
+import { withScopeSnapshot } from "./services/projects/scopeSnapshot";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
 import type { AdeRuntime } from "./bootstrap";
 import type { SessionToolUseDesktopKind, SessionToolUseTool } from "../../desktop/src/shared/sessionToolUse";
@@ -754,11 +755,15 @@ type BootedRuntimeSources = {
 async function mapBootedProjectRuntimes<T>(
   sources: BootedRuntimeSources,
   read: (runtime: AdeRuntime, record: ProjectRecord) => T | Promise<T>,
+  access: "snapshot" | "retain" | AbortSignal,
 ): Promise<T[]> {
   const answers = await Promise.all(
     sources.projectRegistry.list({ skipOrigins: true }).map(async (record) => {
-      const scope = await sources.scopeRegistry.getIfBooted(record.projectId)?.catch(() => null);
-      return scope ? [await read(scope.runtime, record)] : [];
+      const collect = async (until?: AbortSignal) => {
+        const scope = await sources.scopeRegistry.getIfBooted(record.projectId, until)?.catch(() => null);
+        return scope ? [await read(scope.runtime, record)] : [];
+      };
+      return access === "snapshot" ? withScopeSnapshot(collect) : collect(access === "retain" ? undefined : access);
     }),
   );
   return answers.flat();
@@ -792,7 +797,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   // (it can queue behind a Git read), or the project reads below wait with it.
   const botsRuntime = args.botsScope ? await withTimeout(args.botsScope.bootedRuntime(), SCOUTS_ACTIVITY_READ_MS) : null;
   const parts: RuntimeActivityCounts[] = [
-    ...await mapBootedProjectRuntimes(args, (runtime) => summarizeRuntimeActivity(runtime)),
+    ...await mapBootedProjectRuntimes(args, (runtime) => summarizeRuntimeActivity(runtime), "snapshot"),
     typeof args.personalChatScope.activitySummary === "function"
       ? await args.personalChatScope.activitySummary()
       : { activeAgentTurns: 0, activeWorkSessions: 0 },
@@ -904,7 +909,7 @@ export async function readMachineBusyFacts(args: BootedRuntimeSources & {
   logger?: { warn(event: string, data?: Record<string, unknown>): void } | null;
 }): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> {
   const parts: Array<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> = [
-    ...await mapBootedProjectRuntimes(args, (runtime) => readRuntimeBusyFacts(runtime)),
+    ...await mapBootedProjectRuntimes(args, (runtime) => readRuntimeBusyFacts(runtime), "snapshot"),
     typeof args.personalChatScope.busyFacts === "function"
       ? await args.personalChatScope.busyFacts()
       : { chats: [], terminals: [] },
@@ -994,7 +999,7 @@ export async function readMachineNextScheduledWakeAt(args: BootedRuntimeSources 
     : null;
   const bots = args.botsScope ? await args.botsScope.bootedRuntime().catch(() => null) : null;
   const all = [
-    ...(await mapBootedProjectRuntimes(args, (runtime) => scheduledWakeTimesOf(runtime, args.minAt, args.strict))).flat(),
+    ...(await mapBootedProjectRuntimes(args, (runtime) => scheduledWakeTimesOf(runtime, args.minAt, args.strict), "snapshot")).flat(),
     ...(personal ? await scheduledWakeTimesOf(personal, args.minAt, args.strict) : []),
     ...(bots ? await scheduledWakeTimesOf(bots, args.minAt, args.strict) : []),
   ];
@@ -1011,7 +1016,7 @@ export async function readMachineActivePrWatches(args: BootedRuntimeSources): Pr
   /** A project's watches could not be read: the list is then unknown, not complete. */
   failed: boolean;
 }> {
-  const parts = await mapBootedProjectRuntimes(args, (runtime) => readRuntimePrWatchSnapshots(runtime));
+  const parts = await mapBootedProjectRuntimes(args, (runtime) => readRuntimePrWatchSnapshots(runtime), "snapshot");
   return { watches: parts.flatMap((part) => part.watches), failed: parts.some((part) => part.failed) };
 }
 
@@ -1065,7 +1070,7 @@ export async function rearmMachineTimersAfterWake(args: BootedRuntimeSources & {
     ? args.botsScope.bootedRuntime().catch(() => null).then((runtime) => (runtime ? rearm(runtime) : undefined))
     : undefined;
   await Promise.all([
-    mapBootedProjectRuntimes(args, rearm).catch(() => []),
+    mapBootedProjectRuntimes(args, rearm, "retain").catch(() => []),
     personal,
     bots,
   ]);
@@ -1080,7 +1085,7 @@ export async function readMachineUpdateImpact(args: BootedRuntimeSources & {
   readContinueAfterRestart?: () => boolean;
 }): Promise<RuntimeUpdateImpact> {
   const parts: RuntimeUpdateImpact[] = [
-    ...await mapBootedProjectRuntimes(args, (runtime, record) => summarizeRuntimeUpdateImpact(runtime, record)),
+    ...await mapBootedProjectRuntimes(args, (runtime, record) => summarizeRuntimeUpdateImpact(runtime, record), "snapshot"),
     typeof args.personalChatScope.updateImpact === "function"
       ? await args.personalChatScope.updateImpact()
       : { chats: [], cliSessions: 0, terminals: 0 },
@@ -3040,16 +3045,16 @@ export function createMultiProjectRpcRequestHandler(
   ): Promise<ProjectId | null> => {
     for (const record of orderedProjectRecords(preferredProjectId)) {
       try {
-        const booted = record.projectId === preferredProjectId
-          ? scopeRegistry.get(record.projectId)
-          : scopeRegistry.getIfBooted(record.projectId);
-        if (booted) {
+        const liveMatch = await withScopeSnapshot(async (until) => {
+          const booted = record.projectId === preferredProjectId
+            ? scopeRegistry.get(record.projectId)
+            : scopeRegistry.getIfBooted(record.projectId, until);
+          if (!booted) return null;
           const scope = await booted;
-          if (isProjectBackedChatToolType(scope.runtime.sessionService.get(sessionId)?.toolType)) {
-            return record.projectId;
-          }
-          continue;
-        }
+          return isProjectBackedChatToolType(scope.runtime.sessionService.get(sessionId)?.toolType);
+        });
+        if (liveMatch) return record.projectId;
+        if (liveMatch === false) continue;
         // A refused project's database is not read here, on the brain's thread.
         if (scopeRegistry.isOpenBlocked(record.projectId)) continue;
         if (isProjectBackedChatToolType(readSessionToolTypeFromDisk(record.rootPath, sessionId))) {
@@ -3223,8 +3228,8 @@ export function createMultiProjectRpcRequestHandler(
         }
         if (globalSearch && kinds.every((kind) => kind === "project")) return null;
         // Even the preferred project may be cold when searching from Home.
-        const cold = globalSearch ? !scopeRegistry.getIfReady(record.projectId)
-          : !isPreferred && !scopeRegistry.getIfBooted(record.projectId);
+        const cold = globalSearch ? !scopeRegistry.getIfReady(record.projectId, "peek")
+          : !isPreferred && !scopeRegistry.getIfBooted(record.projectId, "peek");
         if (cold) {
           if (source === "live") return null;
           await yieldToEventLoop();
@@ -3651,8 +3656,7 @@ export function createMultiProjectRpcRequestHandler(
    * whenever a second brain held the port. With no ready scope, the caller
    * answers with the machine's state.
    */
-  const resolveReadySyncServiceForRead = () =>
-    scopeRegistry.resolveReadySyncScope?.()?.runtime.syncService ?? null;
+  const readySyncScope = (until: AbortSignal) => scopeRegistry.resolveReadySyncScope?.(until);
 
   // Status is a recovery control: if a project scope is already alive, use it
   // without re-entering host activation (which may be timed out or backed off).
@@ -3666,21 +3670,21 @@ export function createMultiProjectRpcRequestHandler(
   const machineWideSyncService = <T extends { getHostService?: () => unknown } | null>(service: T): T | null =>
     service && options.holdsProjectlessSyncHostLease?.() && !service.getHostService?.() ? null : service;
 
-  const resolveRecoverySyncService = async (params: Record<string, unknown>) => {
+  const resolveRecoverySyncService = async (params: Record<string, unknown>, until: AbortSignal) => {
     const requestedProjectId = requestedSyncProjectId(params);
     const targetProjectId = requestedProjectId
       ?? scopeRegistry.getActiveSyncHostProjectId?.()
       ?? scopeRegistry.getMostRecentFailingSyncHostProjectId?.();
     // A known target answers only from its own ready scope. A missing target
     // scope must never redirect a destructive action.
-    const targetService = targetProjectId
-      ? scopeRegistry.getIfReady?.(targetProjectId)?.runtime.syncService ?? null
-      : resolveReadySyncServiceForRead();
+    const targetScope = targetProjectId
+      ? scopeRegistry.getIfReady?.(targetProjectId, until)
+      : readySyncScope(until);
     // Status describes the machine, so it follows the same rule as the PIN and
     // devices below, whether or not the caller named a project (the desktop
     // always does): otherwise one panel mixes a viewer's role with this
     // machine's pairing code.
-    const syncService = machineWideSyncService(targetService);
+    const syncService = machineWideSyncService(targetScope?.runtime.syncService ?? null);
     if (syncService) await applyPendingLanePresence();
     return syncService;
   };
@@ -3817,14 +3821,14 @@ export function createMultiProjectRpcRequestHandler(
     machineFallback: (controls: ProjectlessSyncControls) => TFallback | Promise<TFallback>,
     /** A per-project setting (the runtime name): read from the scope even when it is a viewer. */
     projectScoped = false,
-  ): Promise<TFallback | TService> => {
+  ): Promise<TFallback | TService> => withScopeSnapshot(async (until) => {
     const hostProjectId = scopeRegistry.getActiveSyncHostProjectId?.()
       ?? scopeRegistry.getMostRecentFailingSyncHostProjectId?.()
       ?? scopeRegistry.getRequestedSyncHostProjectId?.();
     const readySyncService = hostProjectId
-      ? scopeRegistry.getIfReady?.(hostProjectId)?.runtime.syncService ?? null
+      ? scopeRegistry.getIfReady?.(hostProjectId, until)?.runtime.syncService ?? null
       : null;
-    const scopeSyncService = readySyncService ?? resolveReadySyncServiceForRead();
+    const scopeSyncService = readySyncService ?? readySyncScope(until)?.runtime.syncService ?? null;
     const runningSyncService = projectScoped ? scopeSyncService : machineWideSyncService(scopeSyncService);
     if (runningSyncService) {
       await applyPendingLanePresence();
@@ -3833,7 +3837,7 @@ export function createMultiProjectRpcRequestHandler(
     const controls = options.projectlessSyncControls;
     if (controls) return await machineFallback(controls);
     throw syncServiceUnavailable();
-  };
+  });
 
   const getAccountDirectoryHealth = (): SyncAccountDirectoryHealth => {
     try {
@@ -5725,17 +5729,21 @@ export function createMultiProjectRpcRequestHandler(
     if (method === "machines.workspaceSync") {
       const actor = callerChatSessionId();
       if (!actor || options.peerDeviceId) return { version: 0 };
-      const location = await options.crossScopeChats?.locateChat(actor, { boot: false });
-      const scope = location?.scope ?? await options.crossScopeChats?.findChat?.(actor);
+      const chats = options.crossScopeChats;
+      const scope = chats?.findChat ? await chats.findChat(actor) : (await chats?.locateChat(actor, { boot: false }))?.scope;
       return { version: scope?.kind === "project" ? 1 : 0 };
     }
     if (method === "machines.call" || method === "machines.list") {
       /** The open project runtime with this session's row (a chat or a tracked CLI session). Never boots one. */
       const locateSessionRuntime = async (sessionId: string): Promise<AdeRuntime | null> => {
         for (const record of projectRegistry.list({ skipOrigins: true })) {
-          const booted = scopeRegistry.getIfBooted(record.projectId);
-          const scope = booted ? await booted.catch(() => null) : null;
-          if (scope?.runtime.sessionService.get(sessionId)) return scope.runtime;
+          const runtime = await withScopeSnapshot(async (until) => {
+            const scope = await scopeRegistry.getIfBooted(record.projectId, until)?.catch(() => null);
+            if (!scope?.runtime.sessionService.get(sessionId)) return null;
+            if (scopeRegistry.retainIfCurrent?.(record.projectId, scope) === false) return null;
+            return scope.runtime;
+          });
+          if (runtime) return runtime;
         }
         return null;
       };
@@ -5745,7 +5753,7 @@ export function createMultiProjectRpcRequestHandler(
        * Looks in every scope open here (projects, personal chats, scouts) and
        * never boots one.
        */
-      const deletableCopyOwner = async (laneId: string | null, requester: string | null): Promise<string> => {
+      const deletableCopyOwner = async (laneId: string | null, requester: string | null, until: AbortSignal): Promise<string> => {
         if (!laneId) {
           throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Name the code to delete by its id: remote-work-<id>.");
         }
@@ -5754,7 +5762,7 @@ export function createMultiProjectRpcRequestHandler(
           options.botsScopeRuntime?.bootedRuntime().catch(() => null) ?? null,
         ]);
         const runtimes = [
-          ...await mapBootedProjectRuntimes({ projectRegistry, scopeRegistry }, (runtime) => runtime),
+          ...await mapBootedProjectRuntimes({ projectRegistry, scopeRegistry }, (runtime) => runtime, until),
           ...others.filter((runtime): runtime is AdeRuntime => runtime != null),
         ];
         for (const runtime of runtimes) {
@@ -5854,7 +5862,15 @@ export function createMultiProjectRpcRequestHandler(
       // that machine needs no say in who is above whom here, and its record
       // of the copy is the one cleared after.
       const copyDelete = remoteWorkCopyDeleteRequest(forwardMethod, forwardParams);
-      const callerChat = copyDelete ? await deletableCopyOwner(copyDelete.laneId, requester) : requester;
+      // Keep the ownership scan alive until the authorized chat takes
+      // its own claim. No other project needs to outlive the scan.
+      const { callerChat, initialLocation } = await withScopeSnapshot(async (until) => {
+        const callerChat = copyDelete ? await deletableCopyOwner(copyDelete.laneId, requester, until) : requester;
+        const initialLocation = callerChat
+          ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
+          : null;
+        return { callerChat, initialLocation };
+      });
       if (copyDelete) {
         forwardParams = {
           name: "release_remote_work_copy",
@@ -5863,9 +5879,7 @@ export function createMultiProjectRpcRequestHandler(
       }
       // Device work waits for the person's pick, kept with the chat: its project is opened to read it.
       const work = callerChat ? forwardedDeviceWork(forwardMethod, forwardParams) : null;
-      let located = callerChat
-        ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
-        : null;
+      let located = initialLocation;
       const actionNeedsScope = forwardMethod === "ade/actions/call" && (
         forwardParams.name === "work_copy_file" || forwardParams.name === "find_remote_work_copy"
         || forwardParams.name === "release_remote_work_copy" || (isRecord(forwardParams.arguments)
@@ -7169,14 +7183,15 @@ export function createMultiProjectRpcRequestHandler(
       for (const record of projectRegistry.list({ skipOrigins: true })) {
         // One project at a time, yielding between them, so a long registry never holds the brain's loop.
         await new Promise<void>((resolve) => setImmediate(resolve));
-        const running = await scopeRegistry.getIfBooted(record.projectId)?.catch(() => null);
-        // A refused project's database is not read here, on the brain's thread.
-        if (!running && scopeRegistry.isOpenBlocked(record.projectId)) continue;
-        const deleted = running
-          ? await running.runtime?.agentChatService?.findDeletedChat?.(sessionId).catch(() => null)
-          : readDeletedChatOnDisk(record.rootPath, sessionId, (error) => {
+        const deleted = await withScopeSnapshot(async (until) => {
+          const running = await scopeRegistry.getIfBooted(record.projectId, until)?.catch(() => null);
+          if (running) return await running.runtime?.agentChatService?.findDeletedChat?.(sessionId).catch(() => null);
+          // A refused project's database is not read here, on the brain's thread.
+          if (scopeRegistry.isOpenBlocked(record.projectId)) return null;
+          return readDeletedChatOnDisk(record.rootPath, sessionId, (error) => {
             machineProjectLogger.warn("chats.locate_deleted_read_failed", { projectId: record.projectId, error: error instanceof Error ? error.message : String(error) });
           });
+        });
         if (deleted) return { ...deleted, projectId: record.projectId, projectName: record.displayName };
       }
       deletedChatMisses.set(sessionId, Date.now());
@@ -7210,8 +7225,10 @@ export function createMultiProjectRpcRequestHandler(
         machineProjectLogger.warn("chats.locate_archived_read_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
         return null;
       };
-      const booted = await scopeRegistry.getIfBooted(scope.projectId)?.catch(archivedReadFailed);
-      const summary = await booted?.runtime?.agentChatService?.getSessionSummary?.(sessionId).catch(archivedReadFailed);
+      const summary = await withScopeSnapshot(async (until) => {
+        const booted = await scopeRegistry.getIfBooted(scope.projectId, until)?.catch(archivedReadFailed);
+        return await booted?.runtime?.agentChatService?.getSessionSummary?.(sessionId).catch(archivedReadFailed);
+      });
       return {
         found: true,
         ...(summary?.archivedAt ? { archived: true } : {}),
@@ -7722,12 +7739,14 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     if (method === "sync.getStatus") {
-      const syncService = await resolveRecoverySyncService(params);
-      if (!syncService) return getMachineOnlySyncStatus();
-      return await syncService.getStatus({
-        includeTransferReadiness: params.includeTransferReadiness === true,
-        forceTransferReadiness: params.forceTransferReadiness === true,
-        awaitTransferReadiness: params.awaitTransferReadiness === true,
+      return await withScopeSnapshot(async (until, holdUntil) => {
+        const syncService = await resolveRecoverySyncService(params, until);
+        if (!syncService) return getMachineOnlySyncStatus();
+        return await syncService.getStatus({
+          includeTransferReadiness: params.includeTransferReadiness === true,
+          forceTransferReadiness: params.forceTransferReadiness === true,
+          awaitTransferReadiness: params.awaitTransferReadiness === true,
+        }, holdUntil);
       });
     }
 
@@ -7749,11 +7768,13 @@ export function createMultiProjectRpcRequestHandler(
       const hostScope = await scopeRegistry.resolveActiveSyncHost();
       // A viewer beside the projectless lease does not speak for the machine.
       const hostSyncService = machineWideSyncService(hostScope?.runtime.syncService ?? null);
-      const syncService = hostSyncService ?? await resolveRecoverySyncService(params);
       return await checkHostReachability({
-        getStatus: async () => syncService
-          ? await syncService.getStatus({ includeTransferReadiness: false })
-          : getMachineOnlySyncStatus(),
+        getStatus: () => withScopeSnapshot(async (until) => {
+          const syncService = hostSyncService ?? await resolveRecoverySyncService(params, until);
+          return syncService
+            ? await syncService.getStatus({ includeTransferReadiness: false })
+            : getMachineOnlySyncStatus();
+        }),
         runSelfProbe: hostSyncService ? () => hostSyncService.runSelfProbe() : null,
         accountSignedIn: accountAuthService.getStatus().signedIn === true,
         // Only the machine's own host publishes Tailscale; a recovery service does not.
@@ -7946,7 +7967,7 @@ export function createMultiProjectRpcRequestHandler(
       if (!countedAsDesktop) return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
       const sharedScopes = options.scopeRegistry && options.disposeScopesOnDispose !== true ? options.scopeRegistry : null;
       const sources: IdleMemorySources | null = sharedScopes
-        ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady() : []).map((scope) => scope.runtime) }
+        ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady("peek") : []).map((scope) => scope.runtime) }
         : null;
       return noteDesktopQuitting(sources);
     }
@@ -8246,7 +8267,7 @@ export function createMultiProjectRpcRequestHandler(
       // Only a brain whose scopes outlive this connection has memory to give back.
       const sharedScopes = options.scopeRegistry && options.disposeScopesOnDispose !== true ? options.scopeRegistry : null;
       const sources: IdleMemorySources | null = sharedScopes
-        ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady() : []).map((scope) => scope.runtime) }
+        ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady("peek") : []).map((scope) => scope.runtime) }
         : null;
       if (countedAsDesktop) {
         countedAsDesktop = false;

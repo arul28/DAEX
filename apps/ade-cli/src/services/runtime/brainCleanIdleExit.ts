@@ -310,8 +310,10 @@ export type BrainCleanIdleExitFactSources = {
   cloudComputer: () => boolean;
   presence: () => Pick<BrainCleanIdleExitFacts, "desktopClients" | "remoteClients" | "desktopQuitNotedAtMs" | "wakeHoldLeftMs">;
   openConnections: () => boolean;
-  /** Every booted runtime (projects, personal chats, scouts); never starts one. */
+  /** Wait for already booting personal chats and scouts before reading activity. */
   bootedRuntimes: () => Promise<AdeRuntime[]>;
+  /** Sample projects synchronously with their blockers after the activity read. */
+  readyProjectRuntimes: () => AdeRuntime[];
   /** `readMachineRuntimeActivitySummary` with the schedules read. */
   readActivity: () => Promise<RuntimeActivitySummary>;
   activeRemoteRuns: () => number;
@@ -356,7 +358,7 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
     return total;
   };
   const presence = sources.presence();
-  const runtimes = await sources.bootedRuntimes().catch((error: unknown): AdeRuntime[] | null => {
+  const otherRuntimes = await sources.bootedRuntimes().catch((error: unknown): AdeRuntime[] | null => {
     sources.onReadFailed?.("runtimes", error);
     return null;
   });
@@ -364,6 +366,7 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
     sources.onReadFailed?.("activity", error);
     return null;
   });
+  const runtimes = otherRuntimes && readOrNull("runtimes", () => [...sources.readyProjectRuntimes(), ...otherRuntimes]);
   const peers = perRuntime("sync_peers", (runtime) => runtime.syncService?.getHostService()?.getPeerStates().length ?? 0);
   const linear = perRuntime("linear_ingress", (runtime) => (runtime.linearIngressService?.wantsEvents() ? 1 : 0));
   const facts: BrainCleanIdleExitFacts = {

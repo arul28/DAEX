@@ -137,6 +137,7 @@ jobs:
           src/services/projects/projectIconResolver.test.ts
           src/services/projects/projectMove/moveGitLinks.test.ts
           src/services/projects/projectRegistry.test.ts
+          src/services/projects/projectScope.test.ts
           src/services/runtime/adeCliShim.test.ts
           src/services/runtime/brainCleanIdleExit.test.ts
           src/services/runtime/brainQuietAutoUpdater.test.ts

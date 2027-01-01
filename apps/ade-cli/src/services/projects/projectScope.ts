@@ -230,7 +230,24 @@ type InFlightDisposal = {
   devicesCleaned: boolean;
 };
 
+// Only a switch that started a boot (or took it over) may abandon it.
+// Clients share the cancellable promise. The real boot can still finish late.
+type SyncHostBoot = {
+  projectId: ProjectId;
+  owner: number;
+  joined: boolean;
+  cancelled?: SyncHostPhaseTimeoutError;
+  readers: number;
+  onIdle?: () => void;
+  creation: Promise<ProjectScope>;
+  pending: Promise<ProjectScope>;
+  reject: (error: Error) => void;
+};
+
+type SyncHostOpen = { id: number; boot?: SyncHostBoot; timeout?: SyncHostPhaseTimeoutError };
+
 export class ProjectScopeRegistry {
+  private readonly syncBoots = new WeakMap<Promise<ProjectScope>, SyncHostBoot>();
   private readonly scopes = new Map<ProjectId, Promise<ProjectScope>>();
   private readonly readyScopes = new Map<ProjectId, ProjectScope>();
   private readonly failedScopes = new Map<ProjectId, FailedAttempt>();
@@ -436,16 +453,20 @@ export class ProjectScopeRegistry {
     projectId: ProjectId,
     timeoutMs: number,
     operation: () => T | Promise<T>,
+    scope?: ProjectScope,
   ): Promise<T> {
     const phaseKey = syncHostPhaseKey(projectId, phase);
     const backedOff = BACKOFF_SYNC_HOST_PHASES.has(phase);
+    // Overlapping switches can share a scope, but a late result from an
+    // evicted scope must never set or clear the replacement's backoff.
+    const ownsBackoff = () => backedOff && scope !== undefined && this.readyScopes.get(projectId) === scope;
     if (backedOff) {
       const held = this.heldSyncHostPhase(projectId, phase);
       if (held) throw held.error;
     }
     try {
       const value = await runSyncHostPhaseWithTimeout(phase, projectId, timeoutMs, operation);
-      if (backedOff) {
+      if (ownsBackoff()) {
         this.failedSyncHostPhases.delete(phaseKey);
         // An activated scope is hosting again, so every failure recorded for
         // this project describes a host that no longer exists.
@@ -453,7 +474,7 @@ export class ProjectScopeRegistry {
       }
       return value;
     } catch (error) {
-      if (backedOff) this.recordFailure(this.failedSyncHostPhases, phaseKey, error);
+      if (ownsBackoff()) this.recordFailure(this.failedSyncHostPhases, phaseKey, error);
       throw error;
     }
   }
@@ -531,8 +552,24 @@ export class ProjectScopeRegistry {
    * so the all-projects roster can overlay live fidelity onto the projects that
    * happen to be running without spinning up a runtime for every project.
    */
-  getIfBooted(projectId: ProjectId): Promise<ProjectScope> | null {
-    return this.scopes.get(projectId) ?? null;
+  getIfBooted(projectId: ProjectId, read?: "peek" | AbortSignal): Promise<ProjectScope> | null {
+    const pending = this.scopes.get(projectId);
+    if (!pending) return null;
+    // By default a caller can retain the runtime (e.g. a terminal stream).
+    // A synchronous peek never owns it. Async snapshots protect it only
+    // until they finish, so periodic polling cannot pin a stuck sync host.
+    const boot = this.syncBoots.get(pending);
+    if (boot && !boot.joined && read !== "peek") {
+      if (!read) {
+        boot.joined = true;
+      } else if (!read.aborted) {
+        boot.readers++;
+        read.addEventListener("abort", () => {
+          if (--boot.readers === 0) boot.onIdle?.();
+        }, { once: true });
+      }
+    }
+    return pending;
   }
 
   /** What a brain report says about this brain's projects (`brain_state` context). */
@@ -547,21 +584,51 @@ export class ProjectScopeRegistry {
   }
 
   /** Every scope whose boot has completed, without opening any. */
-  listReady(): ProjectScope[] {
+  listReady(read?: "peek" | AbortSignal): ProjectScope[] {
+    if (read !== "peek") {
+      for (const id of this.readyScopes.keys()) this.getIfBooted(id, read);
+    }
     return [...this.readyScopes.values()];
   }
 
   /** Return only a scope whose boot has already completed. */
-  getIfReady(projectId: ProjectId): ProjectScope | null {
-    return this.readyScopes.get(projectId) ?? null;
+  getIfReady(projectId: ProjectId, read?: "peek" | AbortSignal): ProjectScope | null {
+    const ready = this.readyScopes.get(projectId);
+    if (ready && read !== "peek") this.getIfBooted(projectId, read);
+    return ready ?? null;
   }
 
-  async get(
+  /** A scan found a runtime its caller will keep. Never retain a replacement. */
+  retainIfCurrent(projectId: ProjectId, scope: Pick<ProjectScope, "runtime">): boolean {
+    if (this.readyScopes.get(projectId) !== scope) return false;
+    return this.getIfBooted(projectId) !== null;
+  }
+
+  get(
     projectId: ProjectId,
     options: { touch?: boolean; requestedBy?: string } = {},
   ): Promise<ProjectScope> {
-    const cached = this.scopes.get(projectId);
-    if (cached) return await cached;
+    return this.openScope(projectId, options);
+  }
+
+  private async openScope(
+    projectId: ProjectId,
+    options: { touch?: boolean; requestedBy?: string },
+    host?: SyncHostOpen,
+  ): Promise<ProjectScope> {
+    // Following a renamed folder can resume after the switch has timed out.
+    if (host?.timeout) throw host.timeout;
+    const cached = host ? this.scopes.get(projectId) : this.getIfBooted(projectId);
+    if (cached) {
+      const boot = host && this.syncBoots.get(cached);
+      // A pending boot needs a new deadline now. A ready scope still
+      // belongs to the switch initializing it until we can take its place.
+      if (host && boot && host.id > boot.owner && !this.readyScopes.has(projectId)) {
+        boot.owner = host.id;
+        host.boot = boot;
+      }
+      return await cached;
+    }
 
     // A refused project never reaches `createAdeRuntime`. One in-memory
     // lookup on the healthy path.
@@ -582,11 +649,11 @@ export class ProjectScopeRegistry {
       // A window, phone or link that still holds the old id is sent on to the
       // project it now names instead of being told the project is unknown.
       const movedTo = this.projectRegistry.resolveMovedProjectId(projectId);
-      if (movedTo && movedTo !== projectId) return await this.get(movedTo, options);
+      if (movedTo && movedTo !== projectId) return await this.openScope(movedTo, options, host);
       // A window that knows the project only from the account names its
       // repository; this machine's one checkout of it is that project.
       const checkouts = this.projectRegistry.repositoryCheckouts(projectId);
-      if (checkouts?.length === 1) return await this.get(checkouts[0]!.projectId, options);
+      if (checkouts?.length === 1) return await this.openScope(checkouts[0]!.projectId, options, host);
       if (checkouts) {
         // No checkout of that repository here, or two this machine will not
         // guess between: an answer for the window, not a lost registration.
@@ -624,7 +691,7 @@ export class ProjectScopeRegistry {
       openTracker.done();
       // The person may have renamed its folder: the project is then under its new one.
       await followRenamedProject(record.rootPath).catch(() => null);
-      if (!this.projectRegistry.get(projectId)) return await this.get(projectId, options);
+      if (!this.projectRegistry.get(projectId)) return await this.openScope(projectId, options, host);
       // A check that was itself slow (a drive that barely answers) is a slow open too.
       logSlowProjectOpen({
         logger: this.options.logger,
@@ -643,7 +710,12 @@ export class ProjectScopeRegistry {
     } else if (this.soloOpen) {
       waitFor = [this.soloOpen];
     }
-    const pending = (async () => {
+    // A close while queued waits for this boot. Never wait back on it.
+    const prior = this.disposals.get(projectId);
+    const checkCancelled = () => {
+      if (host?.boot?.cancelled) throw host.boot.cancelled;
+    };
+    const creation = (async () => {
       if (waitFor.length > 0) {
         openClock.enter(QUEUED_OPEN_PHASE);
         await waitForOpenTurn(
@@ -657,9 +729,10 @@ export class ProjectScopeRegistry {
       // the new runtime opens the project only after the old one let go.
       // A removal's device clean-up runs after the teardown; wait for it too,
       // or the new runtime adopts emulators the clean-up is stopping.
-      const prior = this.disposals.get(projectId);
+      checkCancelled();
       const priorDisposal = prior ? (prior.upgrade ?? prior.done) : undefined;
       if (priorDisposal) await priorDisposal.catch(() => undefined);
+      checkCancelled();
       if (options.touch ?? true) {
         this.projectRegistry.touch(projectId, { recordDatabase: "background" });
       }
@@ -668,6 +741,7 @@ export class ProjectScopeRegistry {
         this.syncHostProjectId === projectId,
       );
       const { createAdeRuntime } = await import("../../bootstrap");
+      checkCancelled();
       const runtime = await createAdeRuntime({
         projectRoot: record.rootPath,
         workspaceRoot: record.rootPath,
@@ -706,12 +780,22 @@ export class ProjectScopeRegistry {
         runtime,
       });
     })();
+    let pending = creation;
+    if (host) {
+      let reject!: (error: Error) => void;
+      pending = new Promise<ProjectScope>((resolve, fail) => {
+        reject = fail;
+        void creation.then(resolve, fail);
+      });
+      host.boot = { projectId, owner: host.id, joined: false, readers: 0, creation, pending, reject };
+      this.syncBoots.set(pending, host.boot);
+    }
     this.scopes.set(projectId, pending);
-    this.openingNow.add(pending);
-    if (solo) this.soloOpen = pending;
+    this.openingNow.add(creation);
+    if (solo) this.soloOpen = creation;
     const settle = (outcome: "opened" | "failed"): void => {
-      this.openingNow.delete(pending);
-      if (this.soloOpen === pending) this.soloOpen = null;
+      this.openingNow.delete(creation);
+      if (this.soloOpen === creation) this.soloOpen = null;
       openTracker.done();
       // Logged here, on the brain's own disk, so failed and killed opens are covered.
       logSlowProjectOpen({
@@ -721,7 +805,7 @@ export class ProjectScopeRegistry {
         fields: { projectId, outcome },
       });
     };
-    void pending.then(() => settle("opened"), () => settle("failed"));
+    void creation.then(() => settle("opened"), () => settle("failed"));
 
     try {
       const scope = await pending;
@@ -778,7 +862,16 @@ export class ProjectScopeRegistry {
     reason: RuntimeDisposeReason = "close",
     options: { rootPath?: string | null } = {},
   ): Promise<void> {
-    const rootPath = options.rootPath ?? this.projectRegistry.get(projectId)?.rootPath ?? null;
+    return this.dropScope(projectId, reason, options.rootPath, false);
+  }
+
+  private async dropScope(
+    projectId: ProjectId,
+    reason: RuntimeDisposeReason,
+    projectRoot: string | null | undefined,
+    notifyAtEviction: boolean,
+  ): Promise<void> {
+    const rootPath = projectRoot ?? this.projectRegistry.get(projectId)?.rootPath ?? null;
     // Disposing is how a repair asks for a clean slate, so it also drops the
     // failed-boot backoff: the next `get` must boot rather than replay the
     // failure the repair was meant to fix. The sync-host phases go with it, for
@@ -818,12 +911,15 @@ export class ProjectScopeRegistry {
       rootPath,
       devicesCleaned: false,
     };
-    const disposal = this.disposeCached(projectId, cached, entry).finally(() => {
+    const disposal = this.disposeCached(projectId, cached, entry, notifyAtEviction).finally(() => {
       // A removal that joined keeps the entry until its clean-up is done too.
       if (this.disposals.get(projectId) === entry && !entry.upgrade) this.disposals.delete(projectId);
     });
     entry.done = disposal;
     this.disposals.set(projectId, entry);
+    // A timeout owns an unclaimed, ready scope. Invalidate it now, before
+    // a retry can cache a new handler waiting on this very drain.
+    if (notifyAtEviction) this.notifyTimeoutEviction(projectId);
     await disposal;
   }
 
@@ -871,6 +967,7 @@ export class ProjectScopeRegistry {
     projectId: ProjectId,
     cached: Promise<ProjectScope>,
     entry: InFlightDisposal,
+    notifiedAtEviction: boolean,
   ): Promise<void> {
     const scope = await cached.catch(() => null);
     entry.scope = scope;
@@ -892,8 +989,20 @@ export class ProjectScopeRegistry {
       });
     }
     this.options.onDisposeProject?.(projectId);
-    for (const listener of this.disposeListeners) {
-      listener(projectId);
+    if (!notifiedAtEviction) {
+      for (const listener of this.disposeListeners) listener(projectId);
+    }
+  }
+
+  private notifyTimeoutEviction(projectId: ProjectId): void {
+    for (const listener of [...this.disposeListeners]) {
+      try {
+        listener(projectId);
+      } catch (error) {
+        this.options.logger?.warn("project_scope.dispose_listener_failed", {
+          error: error instanceof Error ? error.name : "unknown",
+        });
+      }
     }
   }
 
@@ -1035,7 +1144,7 @@ export class ProjectScopeRegistry {
    * ready scope wins; then the most recently opened ready scope; then any
    * other ready scope. Null when none is ready.
    */
-  resolveReadySyncScope(): ProjectScope | null {
+  resolveReadySyncScope(until?: AbortSignal): ProjectScope | null {
     if (!this.options.syncRuntime?.enabled) return null;
     const preferredIds = [
       this.syncHostProjectId,
@@ -1050,7 +1159,7 @@ export class ProjectScopeRegistry {
     ];
     for (const projectId of new Set(preferredIds)) {
       if (!projectId) continue;
-      const ready = this.getIfReady(projectId);
+      const ready = this.getIfReady(projectId, until);
       if (ready) return ready;
     }
     return null;
@@ -1082,76 +1191,85 @@ export class ProjectScopeRegistry {
     await Promise.resolve();
     if (transitionId !== this.latestSyncHostTransitionId) return null;
 
-    const scopePromiseBeforeBoot = this.scopes.get(projectId) ?? null;
-    const scopeOperation = this.get(projectId);
-    const scopePromise = this.scopes.get(projectId) ?? scopePromiseBeforeBoot;
+    const host: SyncHostOpen = { id: transitionId };
     let scope: ProjectScope;
+    let blocker: SyncHostBlocker | null;
+    let initializing = false;
     try {
+      const scopeOperation = this.openScope(projectId, {}, host);
       scope = await this.runSyncHostPhase(
         "cold boot",
         projectId,
         SYNC_HOST_COLD_BOOT_TIMEOUT_MS,
         () => scopeOperation,
       );
-    } catch (error) {
-      if (
-        error instanceof SyncHostPhaseTimeoutError
-        && !scopePromiseBeforeBoot
-        && this.canAbandonTransitionScope(projectId, transitionId)
-      ) {
-        this.abandonTransitionScope(projectId, scopePromise);
+      if (transitionId !== this.latestSyncHostTransitionId) {
+        // A ready listener may have requested this very scope. Leave its
+        // boot available to the next switch until initialization starts.
+        host.boot = undefined;
+        return null;
       }
-      throw error;
-    }
-    if (transitionId !== this.latestSyncHostTransitionId) return null;
+      const pending = this.scopes.get(scope.registryProjectId);
+      if (!pending || this.readyScopes.get(scope.registryProjectId) !== scope) return null;
 
-    // Read once, here: the scope is in hand and nothing has dialed yet, because
-    // host initialization and activation below await the same role-refresh
-    // drain. For a project that follows another machine that drain DIALS the
-    // other machine. That dial is bounded to 5s (`VIEWER_CONNECT_TIMEOUT_MS` in
-    // syncPeerService.ts), but it was not always: an unanswered connect ran to
-    // the macOS SYN timeout (75s), which is why a brain retried one project 670
-    // times over 18 hours and every attempt was reported as "Sync host
-    // activation ... timed out after 10000ms": the drain's budget, never the
-    // reason. `getHostBlocker()` mirrors the decision the drain would make
-    // without dialing anything, so the answer costs nothing and arrives before
-    // the wait.
-    //
-    // Checked before the previous host is touched: deactivating it releases the
-    // machine-wide sync lease, so refusing here leaves the current host, its
-    // lease, and every connected client as they were.
-    const blocker = getSyncHostBlocker(scope);
-    if (blocker && options.purpose !== "serve") {
-      throw new SyncHostRoleBlockedError(blocker);
-    }
+      // Read once, here: the scope is in hand and nothing has dialed yet, because
+      // host initialization and activation below await the same role-refresh
+      // drain. For a project that follows another machine that drain DIALS the
+      // other machine. That dial is bounded to 5s (`VIEWER_CONNECT_TIMEOUT_MS` in
+      // syncPeerService.ts), but it was not always: an unanswered connect ran to
+      // the macOS SYN timeout (75s), which is why a brain retried one project 670
+      // times over 18 hours and every attempt was reported as "Sync host
+      // activation ... timed out after 10000ms": the drain's budget, never the
+      // reason. `getHostBlocker()` mirrors the decision the drain would make
+      // without dialing anything, so the answer costs nothing and arrives before
+      // the wait.
+      //
+      // Checked before the previous host is touched: deactivating it releases the
+      // machine-wide sync lease, so refusing here leaves the current host, its
+      // lease, and every connected client as they were.
+      blocker = getSyncHostBlocker(scope);
+      if (blocker && options.purpose !== "serve") {
+        throw new SyncHostRoleBlockedError(blocker);
+      }
 
-    try {
+      // A superseded or refused switch must not cancel an earlier
+      // initialization's cleanup. Claim before replaying any held timeout.
+      const boot = this.syncBoots.get(pending);
+      if (boot && transitionId > boot.owner) {
+        boot.onIdle?.();
+        boot.onIdle = undefined;
+        boot.owner = transitionId;
+        host.boot = boot;
+      }
+
       // Cold runtime creation starts sync initialization in the background.
       // Avoid invoking the same unbounded peer dial again in this explicit
       // phase; the background initialization may still be in flight.
       if (!(blocker && options.purpose === "serve")) {
+        initializing = true;
         await this.runSyncHostPhase(
           "initialization",
-          projectId,
+          scope.registryProjectId,
           SYNC_HOST_INITIALIZE_TIMEOUT_MS,
           async () => await scope.runtime.syncService?.initialize(),
+          scope,
         );
       }
     } catch (error) {
-      if (
-        error instanceof SyncHostPhaseTimeoutError
-        && !scopePromiseBeforeBoot
-        && this.canAbandonTransitionScope(projectId, transitionId)
-      ) {
-        this.abandonTransitionScope(projectId, scopePromise);
+      if (error instanceof SyncHostPhaseTimeoutError) {
+        host.timeout = error;
+        void this.abandonTransitionScope(host, error).catch((failure) => {
+          this.options.logger?.warn("project_scope.abandoned_scope_disposal_failed", {
+            error: failure instanceof Error ? failure.name : "unknown",
+          });
+        });
       }
-      // A superseded transition reports "superseded" (null), never a failure:
-      // that is what tells the caller to adopt the winner instead of retrying.
-      // A real initialization run lasts long enough for the check after the
-      // phase to see the newer transition, but a backed-off one is refused
-      // instantly, so it has to ask the same question before it reports.
-      if (transitionId !== this.latestSyncHostTransitionId) return null;
+      // A superseded initialization (including a backed-off one) asks the
+      // caller to adopt the winner. Cold boot errors still reach the caller.
+      if (initializing && transitionId !== this.latestSyncHostTransitionId) return null;
       throw error;
+    } finally {
+      if (host.boot?.owner === transitionId && !host.boot.onIdle) this.syncBoots.delete(host.boot.pending);
     }
     if (transitionId !== this.latestSyncHostTransitionId) return null;
 
@@ -1286,30 +1404,39 @@ export class ProjectScopeRegistry {
     }
   }
 
-  private canAbandonTransitionScope(projectId: ProjectId, transitionId: number): boolean {
-    return transitionId === this.latestSyncHostTransitionId
-      || this.latestSyncHostTransitionProjectId !== projectId;
-  }
+  private async abandonTransitionScope(host: SyncHostOpen, error: SyncHostPhaseTimeoutError): Promise<void> {
+    const boot = host.boot;
+    if (!boot || boot.owner !== host.id || this.scopes.get(boot.projectId) !== boot.pending) return;
 
-  private abandonTransitionScope(
-    projectId: ProjectId,
-    pending: Promise<ProjectScope> | null,
-  ): void {
-    if (!pending || this.scopes.get(projectId) !== pending) return;
-    this.scopes.delete(projectId);
-    // A scope that finished its boot is in `readyScopes` too (only the attempt
-    // that owns the cache entry is ever put there, so this entry is this
-    // scope's). Left there, `resolveReadySyncScope` would hand out a runtime
-    // that is being torn down.
-    this.readyScopes.delete(projectId);
-    // The scope this project failed to boot is gone, so the phases recorded
-    // against it describe a host that no longer exists. Same reason `dispose`
-    // clears them.
-    this.clearSyncHostPhaseBackoff(projectId);
-    void pending.then(
-      (scope) => scope.dispose("close"),
-      () => undefined,
-    );
+    const ready = this.readyScopes.get(boot.projectId);
+    if (ready) {
+      // A client may already be using the database. Only sync failed, so
+      // keep the runtime and the initialization backoff for the next attempt.
+      if (boot.joined) return;
+      while (boot.readers > 0) {
+        // A newer host switch takes ownership and cancels this cleanup.
+        await new Promise<void>((resolve) => {
+          boot.onIdle = resolve;
+        });
+        if (boot.owner !== host.id || this.scopes.get(boot.projectId) !== boot.pending) return;
+        if (boot.joined) {
+          this.syncBoots.delete(boot.pending);
+          return;
+        }
+      }
+      this.syncBoots.delete(boot.pending);
+      await this.dropScope(boot.projectId, "close", ready.record.rootPath, true);
+      return;
+    }
+
+    // Reject all waiters before a retry can join this stalled boot. A late
+    // completion owns no cache entries or listeners belonging to the retry.
+    this.scopes.delete(boot.projectId);
+    this.clearSyncHostPhaseBackoff(boot.projectId);
+    boot.cancelled = error;
+    boot.reject(error);
+    const late = await boot.creation.catch(() => null);
+    await late?.dispose("close");
   }
 
   private async getCachedScopeWithinTimeout(projectId: ProjectId): Promise<ProjectScope | null> {
@@ -1372,6 +1499,7 @@ export class ProjectScopeRegistry {
         onAttempt?.();
         return this.configureSyncHost(scope, enabled, { initialize: false });
       },
+      scope,
     );
   }
 
