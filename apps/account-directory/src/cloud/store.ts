@@ -2,7 +2,7 @@ import { runnerNotFencedSql } from "./runnerMoveFence";
 import * as Sentry from "@sentry/cloudflare";
 import { buildCreditMilliAtSql, phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
-import { cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
+import { cloudflareTransientKind, cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
 import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_REPO_SNAPSHOT_METADATA, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, snapshotInfoFor, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
@@ -1080,42 +1080,90 @@ export async function withBotLinks<
       .flatMap((row) => [row.lane_id, row.request_id])
       .filter((id): id is string => typeof id === "string" && id.length > 0),
   )];
-  const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
-    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))")
-      .bind(idsJson).all<{ instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null }>(),
-    env.DB.prepare(`
-      select r.instance_id, r.chat_id, r.lane_id, r.generation, r.project_origin,
-        not ${runnerNotFencedSql("c")} as busy
-      from cloud_chat_runners r join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
-      where r.instance_id in (select value from json_each(?))
-    `)
-      .bind(idsJson).all<{ instance_id: string; chat_id: string; lane_id: string | null; generation: number | null; busy: number; project_origin: string | null }>()
-      .catch((error: unknown) => {
+  const waitingMacs = rows.filter((row) => row.mac_state === "queued" || row.mac_state === "starting");
+  const botStmt = env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))").bind(idsJson);
+  const runnerStmt = env.DB.prepare(`
+    select r.instance_id, r.chat_id, r.lane_id, r.generation, r.project_origin,
+      not ${runnerNotFencedSql("c")} as busy
+    from cloud_chat_runners r join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
+    where r.instance_id in (select value from json_each(?))
+  `).bind(idsJson);
+  const signedOutStmt = env.DB.prepare(`select c.instance_id, ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c where c.instance_id in (select value from json_each(?))`).bind(idsJson);
+  const upstreamStmt = upstreamCandidateIds.length > 0
+    ? env.DB.prepare("select user_id, launch_id from cloud_upstream_tasks where launch_id in (select value from json_each(?))").bind(JSON.stringify(upstreamCandidateIds))
+    : null;
+  const macWaitStmt = waitingMacs.length > 0
+    ? env.DB.prepare(`
+        select computer_id, wait_since, queue_reason, drive_saving_until, queue_expires_at from cloud_macs
+        where queue_reason is not null and computer_id in (select value from json_each(?))
+      `).bind(JSON.stringify(waitingMacs.map((row) => row.instance_id)))
+    : null;
+
+  type BotLinkRow = { instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null };
+  type RunnerLinkRow = { instance_id: string; chat_id: string; lane_id: string | null; generation: number | null; busy: number; project_origin: string | null };
+  type SignedOutRow = { instance_id: string; signed_out_at: number | null };
+  type UpstreamRow = { user_id: string; launch_id: string };
+  type MacWaitQueryRow = { computer_id: string; wait_since: number; queue_reason: string; drive_saving_until: number | null; queue_expires_at: number | null };
+
+  let botRows: BotLinkRow[];
+  let runnerRows: RunnerLinkRow[];
+  let signedOutById: Map<string, number | null>;
+  let upstreamRows: UpstreamRow[];
+  try {
+    // Batch all side-table hydration queries into 1 single D1 RTT (instead of 4-5 separate RPCs).
+    const stmts: D1PreparedStatement[] = [botStmt, runnerStmt, signedOutStmt];
+    if (upstreamStmt) stmts.push(upstreamStmt);
+    if (macWaitStmt) stmts.push(macWaitStmt);
+    const batch = await env.DB.batch(stmts);
+    let idx = 0;
+    botRows = (batch[idx++]?.results ?? []) as BotLinkRow[];
+    runnerRows = (batch[idx++]?.results ?? []) as RunnerLinkRow[];
+    const signedRows = (batch[idx++]?.results ?? []) as SignedOutRow[];
+    signedOutById = new Map(signedRows.map((row) => [row.instance_id, row.signed_out_at]));
+    upstreamRows = upstreamStmt ? ((batch[idx++]?.results ?? []) as UpstreamRow[]) : [];
+    if (macWaitStmt) {
+      const waitRows = (batch[idx++]?.results ?? []) as MacWaitQueryRow[];
+      const waitById = new Map(waitRows.map((wait) => [wait.computer_id, wait]));
+      for (const row of waitingMacs) {
+        const wait = waitById.get(row.instance_id);
+        row.mac_wait = wait ? { since: wait.wait_since, reason: wait.queue_reason, savingUntil: wait.drive_saving_until, expiresAt: wait.queue_expires_at } : null;
+      }
+    }
+  } catch (batchError) {
+    // Never fan out 4-5× into an overloaded/resetting D1 database; fail fast on transient Cloudflare errors.
+    // For deterministic secondary-table or schema errors (e.g. partial-migration tests or `readSignedOutAt`),
+    // fall back to isolated per-table reads.
+    if (cloudflareTransientKind(batchError)) {
+      throw batchError;
+    }
+    // Partial-migration test harness fallback: tolerate missing optional tables individually.
+    const [botRes, runnerRes, signedOutMap, upstreamRes] = await Promise.all([
+      botStmt.all<BotLinkRow>(),
+      runnerStmt.all<RunnerLinkRow>().catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        if (/no such table:\s*cloud_chat_runners/i.test(message)) {
-          return { results: [] as Array<{ instance_id: string; chat_id: string; lane_id: string | null; generation: number | null; busy: number; project_origin: string | null }> };
-        }
+        if (/no such table:\s*cloud_chat_runners/i.test(message)) return { results: [] as RunnerLinkRow[] };
         reportCloudFailure("cloud.runner_links_read_failed", { message });
         throw error;
       }),
-    readSignedOutAt(env, idsJson),
-    upstreamCandidateIds.length > 0
-      ? env.DB.prepare("select user_id, launch_id from cloud_upstream_tasks where launch_id in (select value from json_each(?))")
-          .bind(JSON.stringify(upstreamCandidateIds)).all<{ user_id: string; launch_id: string }>()
-          .catch((error: unknown) => {
+      readSignedOutAt(env, idsJson),
+      upstreamStmt
+        ? upstreamStmt.all<UpstreamRow>().catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error);
-            if (/no such table:\s*cloud_upstream_tasks/i.test(message)) {
-              return { results: [] as Array<{ user_id: string; launch_id: string }> };
-            }
+            if (/no such table:\s*cloud_upstream_tasks/i.test(message)) return { results: [] as UpstreamRow[] };
             reportCloudFailure("cloud.upstream_links_read_failed", { message });
             throw error;
           })
-      : Promise.resolve({ results: [] as Array<{ user_id: string; launch_id: string }> }),
-    withMacWaits(env, rows),
-  ]);
-  const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
-  const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
-  const upstreamByKey = new Set((upstreamRes.results ?? []).map((task) => `${task.user_id}:${task.launch_id}`));
+        : Promise.resolve({ results: [] as UpstreamRow[] }),
+      withMacWaits(env, rows),
+    ]);
+    botRows = botRes.results ?? [];
+    runnerRows = runnerRes.results ?? [];
+    signedOutById = signedOutMap;
+    upstreamRows = upstreamRes.results ?? [];
+  }
+  const botById = new Map(botRows.map((link) => [link.instance_id, link]));
+  const runnerById = new Map(runnerRows.map((link) => [link.instance_id, link]));
+  const upstreamByKey = new Set(upstreamRows.map((task) => `${task.user_id}:${task.launch_id}`));
   for (const row of rows) {
     const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;

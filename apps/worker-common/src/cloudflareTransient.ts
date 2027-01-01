@@ -55,11 +55,15 @@ export function cloudflareTransientKind(error: unknown): string | null {
 }
 
 /** Failures that ask callers to back off: retrying at once adds to the load. */
-const BACK_OFF_KINDS: ReadonlySet<string> = new Set(["durable-object-overloaded", "d1-account-overloaded"]);
+const BACK_OFF_KINDS: ReadonlySet<string> = new Set([
+  "durable-object-overloaded",
+  "d1-overloaded",
+  "d1-account-overloaded",
+]);
 
 /**
  * Whether running the same operation again can succeed. An overloaded Durable
- * Object, or an account over its D1 load, asks callers to back off, so it is
+ * Object or overloaded D1 database/account asks callers to back off, so it is
  * never retried here; the caller's own Retry-After backoff covers it.
  */
 export function isRetryableCloudflareError(error: unknown): boolean {

@@ -39,10 +39,15 @@ export type FreeConsentRow = {
   terms_version: number;
 };
 
+/** Statement for the stored consent row (`readFreeConsent` and batched callers). */
+export function freeConsentStatement(env: CloudDb, userId: string): D1PreparedStatement {
+  return env.DB.prepare("select consent, email_hash, decided_at, country, region, gpc, terms_version from cloud_free_model_consent where user_id = ?")
+    .bind(userId);
+}
+
 /** The stored answer, whatever terms it was given for. */
 export async function readFreeConsent(env: CloudDb, userId: string): Promise<FreeConsentRow | null> {
-  return env.DB.prepare("select consent, email_hash, decided_at, country, region, gpc, terms_version from cloud_free_model_consent where user_id = ?")
-    .bind(userId).first<FreeConsentRow>();
+  return freeConsentStatement(env, userId).first<FreeConsentRow>();
 }
 
 /**

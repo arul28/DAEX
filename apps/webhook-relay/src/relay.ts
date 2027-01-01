@@ -49,7 +49,14 @@ import {
 } from "./linearEvents";
 import { handleCursorRegister, handleCursorWebhook, handleListCursorEvents } from "./cursorEvents";
 import { githubEventFacts, githubRepoTopic, wakeCloudComputersForTopics } from "./cloudEventWakes";
-import { insertGitHubEvent, pruneEventsAfterDelivery, readGitHubPageWithHistory } from "./eventRetention";
+import {
+  gitHubHistoryBoundsStatement,
+  insertGitHubEvent,
+  parseGitHubHistoryBounds,
+  pruneEventsAfterDelivery,
+  readGitHubPageWithHistory,
+  type GitHubHistoryBoundsRow,
+} from "./eventRetention";
 
 export type { RelayEnv } from "./shared";
 export { verifyAccountToken } from "./auth";
@@ -371,14 +378,20 @@ type InstalledGitHubAccountMappingRow = AccountMappingRow & {
   account_verified_at: string | null;
 };
 
+function installedGitHubRepositoryAccountStatement(
+  env: RelayEnv,
+  repo: { owner: string; name: string },
+): D1PreparedStatement {
+  return env.DB
+    .prepare("select account_id, account_verified_at from github_app_repositories where repository_key = ? and installed = 1 limit 1")
+    .bind(`${repo.owner}/${repo.name}`.toLowerCase());
+}
+
 async function readInstalledGitHubRepositoryAccount(
   env: RelayEnv,
   repo: { owner: string; name: string },
 ): Promise<InstalledGitHubAccountMappingRow | null> {
-  return await env.DB
-    .prepare("select account_id, account_verified_at from github_app_repositories where repository_key = ? and installed = 1 limit 1")
-    .bind(`${repo.owner}/${repo.name}`.toLowerCase())
-    .first<InstalledGitHubAccountMappingRow>();
+  return await installedGitHubRepositoryAccountStatement(env, repo).first<InstalledGitHubAccountMappingRow>();
 }
 
 async function githubRepositoryAccountMatches(
@@ -1747,26 +1760,40 @@ type RepoEventReadAuthorization =
   | { authorized: true; accountId: string | null }
   | { authorized: false; response: Response };
 
+function isFreshAccountRepoMapping(
+  mapping: InstalledGitHubAccountMappingRow | null | undefined,
+  accountId: string,
+  nowMs = Date.now(),
+): boolean {
+  if (mapping?.account_id !== accountId) return false;
+  // Never fall back to `last_seen_at` (which incoming GitHub webhooks keep
+  // refreshing): only an explicit provider re-attestation timestamp holds.
+  const verifiedAtMs = typeof mapping.account_verified_at === "string"
+    ? Date.parse(mapping.account_verified_at)
+    : NaN;
+  return Number.isFinite(verifiedAtMs) && nowMs - verifiedAtMs <= ACCOUNT_MAPPING_VERIFY_TTL_MS;
+}
+
 async function authorizeRepoEventRead(
   request: Request,
   env: RelayEnv,
   repo: { owner: string; name: string },
+  preloaded?: { accountId?: string | null; mapping?: InstalledGitHubAccountMappingRow | null },
 ): Promise<RepoEventReadAuthorization> {
   // Signed-in ADE clients already have a relay account identity whose repo
   // binding was established during GitHub App setup. Check that first so every
   // event poll and WebSocket reconnect does not spend a GitHub REST request on
   // re-proving repository access. The GitHub-token path remains for legacy
   // clients that do not send an ADE account token.
-  const accountId = await authenticateAccount(request, env);
+  const accountId = preloaded && "accountId" in preloaded
+    ? (preloaded.accountId ?? null)
+    : await authenticateAccount(request, env);
   if (accountId) {
-    const mapping = await readInstalledGitHubRepositoryAccount(env, repo);
+    const mapping = preloaded && "mapping" in preloaded
+      ? (preloaded.mapping ?? null)
+      : await readInstalledGitHubRepositoryAccount(env, repo);
     if (mapping?.account_id === accountId) {
-      // Never fall back to `last_seen_at` (which incoming GitHub webhooks keep
-      // refreshing): only an explicit provider re-attestation timestamp holds.
-      const verifiedAtMs = typeof mapping.account_verified_at === "string"
-        ? Date.parse(mapping.account_verified_at)
-        : NaN;
-      if (Number.isFinite(verifiedAtMs) && Date.now() - verifiedAtMs <= ACCOUNT_MAPPING_VERIFY_TTL_MS) {
+      if (isFreshAccountRepoMapping(mapping, accountId)) {
         return { authorized: true, accountId };
       }
       // Bounded post-offboarding TTL expired (or unverified row): re-attest live GitHub access.
@@ -1809,9 +1836,6 @@ async function authorizeRepoEventRead(
 
 async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { owner: string; name: string }): Promise<Response> {
   if (request.method !== "GET") return text("method not allowed", 405);
-  const authorization = await authorizeRepoEventRead(request, env, repo);
-  if (!authorization.authorized) return authorization.response;
-  const accountId = authorization.accountId;
 
   const url = new URL(request.url);
   const limit = parseLimit(url);
@@ -1820,6 +1844,77 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
   const queryLimit = ascending ? limit + 1 : limit;
   let after = url.searchParams.get("after")?.trim() || "";
   const repoFullName = `${repo.owner}/${repo.name}`.toLowerCase();
+  const parsedSeqCursor = after ? parseSequenceCursor(after) : null;
+
+  // Steady-state account-authenticated polling path: batch the repo-account mapping check
+  // together with the event page (and history/start bounds) into 1 single D1 RTT.
+  const preAuthAccountId = await authenticateAccount(request, env);
+  if (preAuthAccountId && (!after || parsedSeqCursor != null)) {
+    const afterSeq = parsedSeqCursor;
+    const cursorPredicate = afterSeq === null ? "" : ` and rowid > ${pageStartSql("github_events")}`;
+    const pageStmt = env.DB
+      .prepare(`
+        select rowid as event_seq, event_id, github_event, github_delivery, repository_full_name,
+               summary, payload_json, received_at
+          from github_events
+         where repository_full_name = ? collate nocase and account_id = ?${cursorPredicate}
+         order by rowid ${order}
+         limit ?
+      `)
+      .bind(
+        repoFullName,
+        preAuthAccountId,
+        ...(afterSeq === null ? [] : [afterSeq, afterSeq]),
+        queryLimit,
+      );
+    const batchStmts: D1PreparedStatement[] = [installedGitHubRepositoryAccountStatement(env, repo), pageStmt];
+    if (ascending) {
+      batchStmts.push(gitHubHistoryBoundsStatement(env, afterSeq));
+    } else if (afterSeq !== null) {
+      batchStmts.push(env.DB.prepare(`select ${pageStartSql("github_events")} as seq`).bind(afterSeq, afterSeq));
+    }
+    const batch = await env.DB.batch(batchStmts);
+    const mapping = (batch[0]?.results?.[0] as InstalledGitHubAccountMappingRow | undefined) ?? null;
+    if (isFreshAccountRepoMapping(mapping, preAuthAccountId)) {
+      let rows = (batch[1]?.results ?? []) as GitHubEventRow[];
+      let retention: { retentionMs: number; retentionDays: number } | undefined;
+      if (ascending) {
+        const parsed = parseGitHubHistoryBounds(env, batch[2] as D1Result<GitHubHistoryBoundsRow>);
+        after = parsed.after ?? after;
+        retention = parsed.retention;
+      } else if (afterSeq !== null) {
+        const startRow = (batch[2]?.results?.[0] as { seq?: number } | undefined);
+        if (startRow?.seq != null) after = `seq:${startRow.seq}`;
+      }
+      const hasMore = ascending && rows.length > limit;
+      if (hasMore) rows = rows.slice(0, limit);
+      return json({
+        events: rows.map(rowToEvent),
+        nextCursor: nextCursorForRows(rows, after),
+        cursorExpired: false,
+        ...(ascending ? { hasMore, ...retention } : {}),
+      });
+    }
+    // Mapping missing, stale, or mismatched: discard speculative page rows and run full authorization.
+    const authorization = await authorizeRepoEventRead(request, env, repo, { accountId: preAuthAccountId, mapping });
+    if (!authorization.authorized) return authorization.response;
+    // Authorized after re-attestation or association: re-run page query cleanly below.
+    return await readAuthorizedRepoEventsResponse(env, repoFullName, authorization.accountId, { limit, ascending, order, queryLimit, after });
+  }
+
+  const authorization = await authorizeRepoEventRead(request, env, repo, { accountId: preAuthAccountId });
+  if (!authorization.authorized) return authorization.response;
+  return await readAuthorizedRepoEventsResponse(env, repoFullName, authorization.accountId, { limit, ascending, order, queryLimit, after });
+}
+
+async function readAuthorizedRepoEventsResponse(
+  env: RelayEnv,
+  repoFullName: string,
+  accountId: string | null,
+  params: { limit: number; ascending: boolean; order: "asc" | "desc"; queryLimit: number; after: string },
+): Promise<Response> {
+  const { limit, ascending, order, queryLimit } = params;
+  let { after } = params;
   const accountPredicate = accountId ? " and account_id = ?" : "";
   const accountBinding = accountId ? [accountId] : [];
   let afterSequence: number | null = null;
