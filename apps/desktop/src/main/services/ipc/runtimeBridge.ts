@@ -1248,10 +1248,14 @@ export function registerRuntimeBridge({
           remoteConnectionService.disconnect(id, { manual: false });
         }
         // Resolves only once connected; a failure throws.
+        // Background connects must never wake a sleeping cloud computer unless `wake: true` is passed explicitly.
+        const explicitWake = options?.wake === true;
+        const isBackground = options?.background === true && !explicitWake;
+        const wake = options?.wake !== undefined ? options.wake : isBackground ? false : undefined;
         const connected = await remoteConnectionService.connect(id, {
           explicit: true,
-          background: options?.background === true,
-          ...(options?.wake !== undefined ? { wake: options.wake } : {}),
+          background: isBackground,
+          ...(wake !== undefined ? { wake } : {}),
           ...(options?.wakeReason !== undefined ? { wakeReason: options.wakeReason } : {}),
         });
         return { chatLaunchKinds: connected.capabilities?.chatLaunchKinds ?? [] };
@@ -1347,7 +1351,7 @@ export function registerRuntimeBridge({
 
     const connection = await remoteConnectionService.connect(target.id, {
       explicit: true,
-      ...(options?.wake === false ? { wake: false } : {}),
+      wake: options?.wake === true,
     });
     // Two id spaces reach this lookup. A project opened from the runtime's own
     // catalog carries the machine-registry id; an Activity item carries the

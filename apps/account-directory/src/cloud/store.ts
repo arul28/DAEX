@@ -1531,9 +1531,31 @@ function powerAction(previous: string, next: string): "wake" | "sleep" | "stop" 
   return null;
 }
 
-export function powerLogStatement(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "user_id">, action: string, reason: string, now: number): D1PreparedStatement {
-  return env.DB.prepare("insert into cloud_power_log (instance_id, user_id, action, reason, created_at) values (?, ?, ?, ?, ?)")
-    .bind(computer.instance_id, computer.user_id, action, reason, now);
+/** Sanitize optional wake attribution fields (`surface:reason:action`) for `cloud_power_log.wake_detail`. */
+export function sanitizeWakeDetail(input: { surface?: unknown; reason?: unknown; action?: unknown }): string | null {
+  const clean = (value: unknown, max: number): string =>
+    typeof value === "string" ? value.trim().replace(/[^a-zA-Z0-9._-]/g, "").slice(0, max) : "";
+  const surface = clean(input.surface, 20);
+  const reason = clean(input.reason, 32);
+  const action = clean(input.action, 64);
+  if (!surface && !reason && !action) return null;
+  return [surface || "unknown", reason || "unspecified", ...(action ? [action] : [])].join(":").slice(0, 120);
+}
+
+/** Backoff schedule for repeated zero-work wake→idle cycles (15m, 30m, 60m). */
+const ZERO_WORK_WAKE_GUARD_THRESHOLD = 3;
+const ZERO_WORK_WAKE_GUARD_BASE_MS = 15 * 60_000;
+
+export function powerLogStatement(
+  env: CloudEnv,
+  computer: Pick<ComputerRow, "instance_id" | "user_id">,
+  action: string,
+  reason: string,
+  now: number,
+  wakeDetail: string | null = null,
+): D1PreparedStatement {
+  return env.DB.prepare("insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail) values (?, ?, ?, ?, ?, ?)")
+    .bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail);
 }
 
 /**
@@ -1592,7 +1614,15 @@ export function nameMachineAfterComputerStatement(env: CloudEnv, computer: Pick<
  * The writes of a status change, read from `computer` as it was read. `onlyIf`: a condition every write also
  * needs, checked in the same batch (a Mac's webhook start counts only where its own guarded move landed).
  */
-export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, status: string, now: number, reason: string, onlyIf?: StatusGuard): D1PreparedStatement[] {
+export function statusChangeStatements(
+  env: CloudEnv,
+  computer: ComputerRow,
+  status: string,
+  now: number,
+  reason: string,
+  onlyIf?: StatusGuard,
+  wakeDetail: string | null = null,
+): D1PreparedStatement[] {
   if (computer.status === status) return [];
   const statements: D1PreparedStatement[] = [];
   const previous = computer.status;
@@ -1617,6 +1647,30 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
     computer.free_wake_started_at = null;
     computer.free_wake_until = null;
     if (!freeWakeNotUse) computer.last_awake_at = now;
+    // Track repeated zero-work wake→idle/hung/unseen cycles (both Linux and Mac) in `cloud_wake_guards` against
+    // `guard_active_at` (genuine server-observed activity, never `POST /disk-usage` from older brains).
+    if (!freeWakeNotUse && (reason === "idle_request" || reason === "hung_backstop" || reason === "no_check_in")) {
+      const didWorkExpr = "g.guard_active_at is not null and (g.zero_work_wake_active_at is null or g.guard_active_at > g.zero_work_wake_active_at)";
+      statements.push(env.DB.prepare(`
+        insert into cloud_wake_guards (instance_id, zero_work_wake_streak, zero_work_wake_active_at, wake_guard_until, updated_at)
+        select c.instance_id,
+          case when ${didWorkExpr} then 0 else coalesce(g.zero_work_wake_streak, 0) + 1 end,
+          g.zero_work_wake_active_at,
+          case when ${didWorkExpr} then null
+            when coalesce(g.zero_work_wake_streak, 0) + 1 >= ${ZERO_WORK_WAKE_GUARD_THRESHOLD} then ? + (${ZERO_WORK_WAKE_GUARD_BASE_MS} * case
+              when coalesce(g.zero_work_wake_streak, 0) + 1 = ${ZERO_WORK_WAKE_GUARD_THRESHOLD} then 1
+              when coalesce(g.zero_work_wake_streak, 0) + 1 = ${ZERO_WORK_WAKE_GUARD_THRESHOLD + 1} then 2
+              else 4 end)
+            else g.wake_guard_until end,
+          ?
+        from cloud_computers c left join cloud_wake_guards g on g.instance_id = c.instance_id
+        where c.instance_id = ? and ${guard.sql}
+        on conflict (instance_id) do update set
+          zero_work_wake_streak = excluded.zero_work_wake_streak,
+          wake_guard_until = excluded.wake_guard_until,
+          updated_at = excluded.updated_at
+      `).bind(now, now, computer.instance_id, ...guard.binds));
+    }
   } else if (!wasMetered && nextMetered) {
     computer.awake_since = now;
     computer.last_awake_at = now;
@@ -1632,8 +1686,30 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
   computer.cold_storage = 0;
   const action = powerAction(previous, status);
   if (action) {
-    statements.push(env.DB.prepare(`insert into cloud_power_log (instance_id, user_id, action, reason, created_at) select ?, ?, ?, ?, ? where ${guard.sql}`)
-      .bind(computer.instance_id, computer.user_id, action, reason, now, ...guard.binds));
+    const isWakeAction = action === "wake" || action === "start" || action === "starting";
+    if (isWakeAction) {
+      statements.push(env.DB.prepare(`
+        insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail)
+        select ?, ?, ?, ?, ?, coalesce(?, (select pending_wake_detail from cloud_wake_guards where instance_id = ?))
+        where ${guard.sql}
+      `).bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail, computer.instance_id, ...guard.binds));
+    } else {
+      statements.push(env.DB.prepare(`insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail) select ?, ?, ?, ?, ?, ? where ${guard.sql}`)
+        .bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail, ...guard.binds));
+    }
+  }
+  if (!wasMetered && nextMetered) {
+    // Snapshot `guard_active_at` at wake time and clear consumed `pending_wake_detail` after logging `cloud_power_log`.
+    statements.push(env.DB.prepare(`
+      insert into cloud_wake_guards (instance_id, zero_work_wake_active_at, pending_wake_detail, updated_at)
+      select c.instance_id, g.guard_active_at, null, ?
+      from cloud_computers c left join cloud_wake_guards g on g.instance_id = c.instance_id
+      where c.instance_id = ? and ${guard.sql}
+      on conflict (instance_id) do update set
+        zero_work_wake_active_at = excluded.zero_work_wake_active_at,
+        pending_wake_detail = null,
+        updated_at = excluded.updated_at
+    `).bind(now, computer.instance_id, ...guard.binds));
   }
   // Last: the writes above read this row through the guard.
   statements.push(env.DB.prepare(`
@@ -1908,6 +1984,7 @@ export function closedComputerStatements(
     env.DB.prepare("delete from cloud_computer_activity where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_update_meta where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_sign_ins where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_wake_guards where instance_id = ?").bind(computer.instance_id),
     usedStatement(env, computer.instance_id),
   ];
 }

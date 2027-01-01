@@ -234,6 +234,7 @@ import {
   powerLogStatement,
   readSetting,
   restartStretchStatements,
+  sanitizeWakeDetail,
   settleStatements,
   statusChangeStatements,
   statusGuard,
@@ -876,10 +877,17 @@ const WAKING_ACTIONS: ReadonlySet<string> = new Set(["POST start", "POST sign-in
  * the price `/cloud/account` answers now (Pricing v3) in the same batch, not
  * at the rate it slept at until the next tick.
  */
-async function recordStatus(env: CloudEnv, computer: ComputerRow, status: string, now: number, reason: string): Promise<void> {
+async function recordStatus(
+  env: CloudEnv,
+  computer: ComputerRow,
+  status: string,
+  now: number,
+  reason: string,
+  wakeDetail: string | null = null,
+): Promise<void> {
   if (computer.status === status) return;
   const wakePrice = computer.awake_since == null && isMeteredStatus(status) ? await readWakePrice(env as GravityEnv, computer) : null;
-  const statements = statusChangeStatements(env, computer, status, now, reason);
+  const statements = statusChangeStatements(env, computer, status, now, reason, undefined, wakeDetail);
   if (wakePrice && computer.awake_since != null) statements.push(...wakePrice(computer, now));
   if (statements.length) await env.DB.batch(statements);
 }
@@ -1476,9 +1484,19 @@ async function wakeOrUpdateComputer(
   now: number,
   wakeReason: string,
   waitUntil?: CloudWaitUntil,
+  wakeDetail: string | null = null,
 ): Promise<{ status: string; updated: boolean }> {
   // Written here, not only with the status: a wake that updates first is recorded as the update's.
   if (wakeReason !== "timed_wake") await noteUsed(env, computer.instance_id);
+  // Persist pending wake attribution before waking so async Linux `seen`/`seen_by_tick`, Mac `startMac` -> `mac.ready`,
+  // and wake-update transitions all carry `wake_detail` onto `cloud_power_log`.
+  if (wakeDetail) {
+    await env.DB.prepare(`
+      insert into cloud_wake_guards (instance_id, pending_wake_detail, updated_at)
+      values (?, ?, ?)
+      on conflict (instance_id) do update set pending_wake_detail = excluded.pending_wake_detail, updated_at = excluded.updated_at
+    `).bind(computer.instance_id, wakeDetail, now).run().catch(() => undefined);
+  }
   // Already mid-update or mid-rollback: if coming up/running, don't issue a competing start;
   // if left asleep after the provider swapped the image, finish booting it.
   if (isUpdateOrRollbackInFlight(computer)) {
@@ -1549,7 +1567,7 @@ async function wakeOrUpdateComputer(
     }
   }
   const status = await startInstanceResilient(provider, computer.instance_id, wakeReason);
-  await recordStatus(env, computer, status, now, wakeReason);
+  await recordStatus(env, computer, status, now, wakeReason, wakeDetail);
   return { status, updated: false };
 }
 
@@ -2475,7 +2493,7 @@ async function rewakeForQueuedMessage(env: CloudEnv, computer: ComputerRow, prov
     }
   }
   const sleptAt = Date.now();
-  const woken = await wakeOrUpdateComputer(env, provider, current, now, IDLE_REWOKEN_ACTION);
+  const woken = await wakeOrUpdateComputer(env, provider, current, now, IDLE_REWOKEN_ACTION, undefined, "server:user_message:idle_rewoken");
   // The brain drains at the wake too; this covers an image whose brain doesn't.
   // When an image update started on wake, the freshly booted brain drains on start.
   if (mac || woken.updated) return;
@@ -2522,12 +2540,50 @@ async function wakeOwnedComputer(
     caller?: "person" | "mcp" | "bot";
     /** Check account block and signed-out status here (used when the route has not checked them already). */
     checkAccountAndSignIn?: boolean;
+    /** Explicit user-initiated message or manual Start click: bypasses and resets the zero-work wake-thrash guard. */
+    explicitHumanWake?: boolean;
+    /** Sanitized `surface:reason:action` attribution persisted to `cloud_power_log.wake_detail`. */
+    wakeDetail?: string | null;
   },
 ): Promise<{ status: string } | Response> {
   if (options.checkAccountAndSignIn) {
     const accountBlock = await blockedNow(env, computer.user_id);
     if (accountBlock) return accountBlock;
     if (await wakesForNothing(env, computer)) return fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409);
+  }
+  // Zero-work auto-wake thrash guard (Linux + Mac): explicit human messages/manual starts always pass and reset
+  // streaks; repeated automated/background wakes with 0 work across 3+ idle cycles are held back cleanly.
+  if (options.explicitHumanWake) {
+    await env.DB.prepare(`
+      insert into cloud_wake_guards (instance_id, guard_active_at, zero_work_wake_streak, wake_guard_until, timed_wake_streak, timed_wake_streak_active_at, updated_at)
+      values (?, ?, 0, null, 0, null, ?)
+      on conflict (instance_id) do update set
+        guard_active_at = max(coalesce(cloud_wake_guards.guard_active_at, 0), excluded.guard_active_at),
+        zero_work_wake_streak = 0, wake_guard_until = null,
+        timed_wake_streak = 0, timed_wake_streak_active_at = null, updated_at = excluded.updated_at
+    `).bind(computer.instance_id, now, now).run().catch(() => undefined);
+  } else if (isRestingStatus(computer.status)) {
+    const guard = await env.DB.prepare("select zero_work_wake_streak, wake_guard_until from cloud_wake_guards where instance_id = ?")
+      .bind(computer.instance_id).first<{ zero_work_wake_streak: number | null; wake_guard_until: number | null }>().catch(() => null);
+    if (guard?.wake_guard_until != null && now < guard.wake_guard_until) {
+      const retryAfterSec = Math.max(1, Math.ceil((guard.wake_guard_until - now) / 1000));
+      const streak = guard.zero_work_wake_streak ?? 0;
+      const wakeDetail = options.wakeDetail ?? null;
+      await powerLogStatement(env, computer, "wake_blocked_thrash", options.reason, now, wakeDetail).run().catch(() => undefined);
+      logCloud("cloud.wake_blocked_thrash", { instanceId: computer.instance_id, streak, wakeDetail, retryAfterSec });
+      if (streak === 3 || streak === 6) {
+        reportCloudFailure("cloud.wake_blocked_thrash", { instanceId: computer.instance_id, streak, wakeDetail: wakeDetail ?? "none", retryAfterSec });
+      }
+      const refused = fail(
+        "cloud_wake_thrash_guard",
+        "This computer slept repeatedly without active work. Send a message or click Start to wake it.",
+        429,
+        { retryAfterSec },
+      );
+      const headers = new Headers(refused.headers);
+      headers.set("retry-after", String(retryAfterSec));
+      return new Response(refused.body, { status: refused.status, headers });
+    }
   }
   const caller = options.caller ?? "person";
   let { account, blocked } = await wakeBlocker(env, computer, now);
@@ -2559,7 +2615,7 @@ async function wakeOwnedComputer(
   const refused = await idleUseRefusal(env, computer, now);
   if (refused) return refused;
   try {
-    const { status } = await wakeOrUpdateComputer(env, provider, computer, now, options.reason, waitUntil);
+    const { status } = await wakeOrUpdateComputer(env, provider, computer, now, options.reason, waitUntil, options.wakeDetail ?? null);
     return { status };
   } catch (error) {
     // The provider holds a computer whose plan payment failed: the server's sentence (CONTRACTS 5), not the provider's.
@@ -2572,12 +2628,17 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const adProof = body.adProof && typeof body.adProof === "object" ? body.adProof as Record<string, unknown> : null;
+  const wakeReason = typeof body.wakeReason === "string" ? body.wakeReason.trim() : null;
+  const wakeDetail = sanitizeWakeDetail({ surface: body.clientSurface, reason: wakeReason, action: body.wakeAction });
+  const explicitHumanWake = wakeReason === "user_message" || wakeReason === "manual_wake" || wakeReason === "user_button" || adProof != null;
   // `cause: "machine_call"`: DAEX started it for a `--machine` call (an agent's or a CLI command's), not a person's Start;
   // the power log says so. It changes nothing else about the start.
   const result = await wakeOwnedComputer(request, env, computer, provider, ctx, {
     reason: body.cause === "machine_call" ? "machine_call" : "user",
     adProof,
     caller: body.origin === "mcp" ? "mcp" : "person",
+    explicitHumanWake,
+    wakeDetail,
   });
   return result instanceof Response ? result : json(result);
 }
@@ -3797,15 +3858,54 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
  */
 async function handleComputerUse(request: Request, env: CloudEnv, computer: ComputerRow, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const busy = (await readJson(request))?.busy === true;
-  await env.DB.prepare("update cloud_computers set last_active_at = max(coalesce(last_active_at, 0), ?) where instance_id = ? and deleted_at is null")
-    .bind(now, computer.instance_id).run();
-  // A Mac's busy brain: a command keeps NoMac's idle clock from stopping it (`touchMac`). Never holds the answer.
+  // Only genuine user/agent work (`!busy`) advances `last_active_at` and resets wake-guard/timed-wake streaks.
+  // Keep-awake pings (`busy: true`, sent every 5 min on Macs) must never mask an idle or hung computer as active.
+  if (!busy) {
+    await env.DB.batch([
+      env.DB.prepare("update cloud_computers set last_active_at = max(coalesce(last_active_at, 0), ?) where instance_id = ? and deleted_at is null")
+        .bind(now, computer.instance_id),
+      env.DB.prepare(`
+        insert into cloud_wake_guards (instance_id, guard_active_at, zero_work_wake_streak, wake_guard_until, timed_wake_streak, timed_wake_streak_active_at, updated_at)
+        values (?, ?, 0, null, 0, null, ?)
+        on conflict (instance_id) do update set
+          guard_active_at = max(coalesce(cloud_wake_guards.guard_active_at, 0), excluded.guard_active_at),
+          zero_work_wake_streak = 0, wake_guard_until = null,
+          timed_wake_streak = 0, timed_wake_streak_active_at = null, updated_at = excluded.updated_at
+      `).bind(computer.instance_id, now, now),
+    ]);
+    computer.last_active_at = Math.max(computer.last_active_at ?? 0, now);
+  }
+  // A Mac's busy brain: keep NoMac's idle clock from stopping it only while real work is present (fresh running
+  // agents, recent `last_active_at` < 90m to cover older brains' 60m `/use` throttle & quiet builds, or the first
+  // 30m after wake for initial launch clone/sign-in). Never holds the answer.
   if (isMacRow(computer)) {
-    const touch = touchMac(env, computer, now).catch((error: unknown) => {
-      reportCloudFailure("cloud.mac_touch_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
-    });
-    if (waitUntil) waitUntil(touch);
-    else await touch;
+    let allowTouch = !busy;
+    if (!allowTouch) {
+      const recentlyWoken = now - (computer.last_awake_at ?? computer.created_at) < 30 * 60_000;
+      const recentlyActive = computer.last_active_at != null && now - computer.last_active_at < 90 * 60_000;
+      if (recentlyWoken || recentlyActive) {
+        allowTouch = true;
+      } else {
+        const [activity, machine] = await Promise.all([
+          env.DB.prepare("select running_agents, reported_at from cloud_computer_activity where instance_id = ?")
+            .bind(computer.instance_id).first<{ running_agents: number; reported_at: number }>().catch(() => null),
+          computer.machine_key
+            ? env.DB.prepare("select last_seen_at from machines where user_id = ? and machine_key = ?")
+              .bind(computer.user_id, computer.machine_key).first<{ last_seen_at: number | null }>().catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        const brainAlive = (activity?.reported_at != null && now - activity.reported_at < 15 * 60_000)
+          || (machine?.last_seen_at != null && now - machine.last_seen_at < 15 * 60_000);
+        allowTouch = (activity?.running_agents ?? 0) > 0 && brainAlive;
+      }
+    }
+    if (allowTouch) {
+      const touch = touchMac(env, computer, now).catch((error: unknown) => {
+        reportCloudFailure("cloud.mac_touch_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
+      });
+      if (waitUntil) waitUntil(touch);
+      else await touch;
+    }
   }
   // A busy report says only that something runs there, a timer's work too: it isn't a person's use (`timerIdle.ts`).
   if (!busy) {
@@ -3930,7 +4030,15 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       let updated = false;
       if (!wasAwake) {
         at("wake");
-        ({ updated } = await wakeOrUpdateComputer(env, provider, computer, now, "chat_message"));
+        await env.DB.prepare(`
+          insert into cloud_wake_guards (instance_id, guard_active_at, zero_work_wake_streak, wake_guard_until, timed_wake_streak, timed_wake_streak_active_at, updated_at)
+          values (?, ?, 0, null, 0, null, ?)
+          on conflict (instance_id) do update set
+            guard_active_at = max(coalesce(cloud_wake_guards.guard_active_at, 0), excluded.guard_active_at),
+            zero_work_wake_streak = 0, wake_guard_until = null,
+            timed_wake_streak = 0, timed_wake_streak_active_at = null, updated_at = excluded.updated_at
+        `).bind(computer.instance_id, now, now).run().catch(() => undefined);
+        ({ updated } = await wakeOrUpdateComputer(env, provider, computer, now, "chat_message", undefined, "server:user_message:chat_message"));
       }
       // A Mac that just started (`starting`/`waking`) or a Linux computer that just
       // started an image update on wake drains the queue when its brain boots; calling

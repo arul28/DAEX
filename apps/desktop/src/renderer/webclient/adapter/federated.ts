@@ -1678,7 +1678,7 @@ export function createFederatedWebAdapter({
               const api = webAccountCloudApi(accountClient);
               const computer = serverComputer ?? await serverComputerOf(machineKey);
               if (!api || !computer) return false;
-              await api.wake(computer.id);
+              await api.wake(computer.id, { wakeReason: "manual_wake", clientSurface: "web" });
               return true;
             },
           });

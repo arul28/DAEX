@@ -2829,6 +2829,8 @@ export const CLOUD_REFUSAL_CODES = {
   mac_unsupported: 409,
   /** No DAEX Cloud Mac can start right now (the provider's line is full, or it refused). Try again later. */
   mac_busy: 503,
+  /** Repeated automatic wakes with zero active work between idle sleeps; explicit user Start or message bypasses. */
+  cloud_wake_thrash_guard: 429,
   /**
    * The computer exists but DAEX can't wake or use it now (a kind of computer
    * the account can no longer use). Its lane, work and chats are kept; nothing

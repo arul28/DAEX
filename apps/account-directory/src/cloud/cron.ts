@@ -28,7 +28,7 @@ import { AWAKE_COMPUTER_CAP, cloudSizeFor, usesHours, computeCostMicrosFor, isMe
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { createComputerProvider } from "./computerProvider";
 import { runMacDriveUpkeep } from "./macDrives";
-import { isMacRow, runMacTick } from "./macProvider";
+import { isMacRow, runMacTick, stopMac } from "./macProvider";
 import { runPlanLimitChecks } from "./planCleanup";
 import { idleSleepBusy } from "./idleSleep";
 import { enforceBlocksInTick } from "./safety";
@@ -302,7 +302,9 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
   } catch (error) {
     reportCloudFailure("cloud.auto_updates_failed", { message: error instanceof Error ? error.message : "unknown" });
   }
-  await Promise.all([sleepUnseen(env, provider, live, now), askSilentSignIns(env, provider, live, now)]);
+  // Run `sleepUnseen` before `sleepHungComputers` so both never race on the same silent computer row.
+  await sleepUnseen(env, provider, live, now);
+  await Promise.all([sleepHungComputers(env, provider, live, now), askSilentSignIns(env, provider, live, now)]);
   await runOwnerChecks(env, provider, instances, live, now);
   await runDaily(env, provider, live, now, waitUntil);
 }
@@ -641,6 +643,82 @@ async function sleepUnseen(env: CloudEnv, provider: CloudProvider, computers: Ti
       logCloud("cloud.slept_no_check_in", { instanceId: computer.instance_id });
     } catch (error) {
       reportCloudFailure("cloud.backstop_sleep_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    }
+  });
+}
+
+/** Dead/unreachable brain backstop (neither `/activity` nor `machines.last_seen_at` fresh for 30m). */
+const HUNG_DEAD_BRAIN_MS = 30 * 60_000;
+/** Alive-but-stuck-idle backstop (0 running agents and no `/use` for 90m — safely above older brains' 60m `/use` throttle and 60m quiet builds). */
+const HUNG_IDLE_NO_AGENTS_MS = 90 * 60_000;
+
+/**
+ * Server-side hung/stuck-idle safety net for BOTH Linux and Mac computers:
+ * - Unreachable/hung brain: running >= 30m with neither `/activity` (`reported_at`) nor `machines.last_seen_at`
+ *   updated in the last 30m (checking `last_seen_at` protects older brains on long single agent runs).
+ * - Stuck idle (e.g. forgotten open terminal or old brain stuck `busy=1`): running >= 90m with `running_agents = 0`,
+ *   no real work (`last_active_at`) for >= 90m, and `agents_quiet_since` >= 90m ago.
+ * Never interrupts computers with `running_agents > 0`, recent `last_active_at < 90m`, active builds, joining launches, server jobs, or active sign-in.
+ */
+async function sleepHungComputers(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
+  const candidates = computers.filter((computer) =>
+    computer.status === "running"
+    && computer.awake_since != null
+    && computer.idle_claimed_at == null
+    && (computer.free_wake_until == null || computer.free_wake_until <= now)
+    && now - Math.max(computer.status_changed_at ?? computer.awake_since, computer.update_started_at ?? 0) >= HUNG_DEAD_BRAIN_MS
+    && now - (computer.last_awake_at ?? computer.awake_since) >= HUNG_DEAD_BRAIN_MS,
+  );
+  if (candidates.length === 0) return;
+  const eligible = await withoutJoiningOrInJob(env, candidates, now, "none");
+  if (eligible.length === 0) return;
+  const activityRows = (await env.DB.prepare(`
+    select instance_id, running_agents, reported_at, agents_quiet_since
+    from cloud_computer_activity
+    where instance_id in (select value from json_each(?))
+  `).bind(JSON.stringify(eligible.map((computer) => computer.instance_id))).all<{
+    instance_id: string;
+    running_agents: number;
+    reported_at: number;
+    agents_quiet_since: number | null;
+  }>()).results ?? [];
+  const activityById = new Map(activityRows.map((row) => [row.instance_id, row]));
+  const hung = eligible.filter((computer) => {
+    const activity = activityById.get(computer.instance_id);
+    const activityStale = !activity || now - activity.reported_at >= HUNG_DEAD_BRAIN_MS;
+    const seenStale = computer.last_seen_at == null || now - computer.last_seen_at >= HUNG_DEAD_BRAIN_MS;
+    if (activityStale && seenStale && (computer.last_active_at == null || now - computer.last_active_at >= HUNG_DEAD_BRAIN_MS)) {
+      return true;
+    }
+    const awakeMs = Math.min(
+      now - Math.max(computer.status_changed_at ?? computer.awake_since!, computer.update_started_at ?? 0),
+      now - (computer.last_awake_at ?? computer.awake_since!),
+    );
+    if (
+      awakeMs >= HUNG_IDLE_NO_AGENTS_MS
+      && (computer.last_active_at == null || now - computer.last_active_at >= HUNG_IDLE_NO_AGENTS_MS)
+      && activity != null
+      && activity.running_agents === 0
+      && now - (activity.agents_quiet_since ?? activity.reported_at) >= HUNG_IDLE_NO_AGENTS_MS
+    ) {
+      return true;
+    }
+    return false;
+  });
+  if (hung.length === 0) return;
+  const signingIn = new Set(await computersSigningIn(env, now));
+  await runWithConcurrency(hung.filter((computer) => !signingIn.has(computer.instance_id)), 4, async (computer) => {
+    try {
+      if (isMacRow(computer)) {
+        await stopMac(env, computer, now, "hung_backstop");
+      } else {
+        const status = await provider.sleepInstance(computer.instance_id, "hung_backstop");
+        const statements = statusChangeStatements(env, computer, status, now, "hung_backstop");
+        if (statements.length) await env.DB.batch(statements);
+      }
+      logCloud("cloud.slept_hung_backstop", { instanceId: computer.instance_id, mac: isMacRow(computer) });
+    } catch (error) {
+      reportCloudFailure("cloud.hung_backstop_sleep_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     }
   });
 }

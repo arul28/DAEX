@@ -1665,11 +1665,12 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       // Work ends between checks. The first idle check still counts it, so a
       // machine sleeps at least three minutes after its last work, never less.
       if (state.busy || wasBusy) lastBusyAt = at;
-      // Real work (a turn, a command, setup, a timer, a person's action) is
-      // work: it moves the server's idle clock and restarts the typing guard.
-      // "in_use" alone may be only typing, which is neither; a Mac waiting on
-      // the person's answer is no work either.
-      const realWork = workedSinceLastTick || state.reasons.some((reason) => reason !== "in_use" && reason !== "waiting_on_person");
+      // Real work (a turn, a command, setup, a person's action) moves the server's
+      // idle clock and restarts the typing guard. Passive reasons (`in_use` typing,
+      // `waiting_on_person`, `schedule` pre-wake, empty `chat_messages` drain,
+      // boot `unknown`, `save_for_rest`, `disk_grow_command`) are not real work.
+      const NON_WORK_REASONS = new Set(["in_use", "waiting_on_person", "schedule", "chat_messages", "unknown", "save_for_rest", "disk_grow_command"]);
+      const realWork = workedSinceLastTick || state.reasons.some((reason) => !NON_WORK_REASONS.has(reason));
       if (state.busy && realWork) lastWorkAt = at;
       if (realWork) lastNonTypingActivityAt = at;
       wasBusy = state.busy;

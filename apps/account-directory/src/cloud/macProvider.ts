@@ -1282,6 +1282,30 @@ async function syncAndExtendMac(env: CloudEnv, row: ComputerRow, now: number, re
  */
 async function extendMac(env: CloudEnv, row: ComputerRow, sessionId: string, deadline: number, now: number): Promise<void> {
   if (await isCloudBlocked(env, row.user_id)) return;
+  // Verify the Mac brain is alive and actively working before extending its 4-hour hard deadline.
+  // A hung or forgotten Mac stops cleanly via `hung_backstop` instead of auto-extending until credits drain.
+  const [activity, machine] = await Promise.all([
+    env.DB.prepare("select running_agents, reported_at from cloud_computer_activity where instance_id = ?")
+      .bind(row.instance_id).first<{ running_agents: number; reported_at: number }>().catch(() => null),
+    row.machine_key
+      ? env.DB.prepare("select last_seen_at from machines where user_id = ? and machine_key = ?")
+        .bind(row.user_id, row.machine_key).first<{ last_seen_at: number | null }>().catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  const brainAlive = (activity?.reported_at != null && now - activity.reported_at < 15 * 60_000)
+    || (machine?.last_seen_at != null && now - machine.last_seen_at < 15 * 60_000);
+  const activeWork = (activity?.running_agents ?? 0) > 0
+    || (row.last_active_at != null && now - row.last_active_at < 90 * 60_000);
+  if (!brainAlive || !activeWork) {
+    logCloud("cloud.mac_hung_backstop_stopped", {
+      instanceId: row.instance_id,
+      brainAlive,
+      runningAgents: activity?.running_agents ?? null,
+      reportedAgeMs: activity?.reported_at != null ? now - activity.reported_at : null,
+    });
+    await stopMac(env, row, now, "hung_backstop");
+    return;
+  }
   const remaining = Math.ceil((deadline - now) / 60_000);
   const minutes = Math.min(MAC_RUN_MINUTES, await macCreditMinutesLeft(env, row.user_id, now, Boolean(row.upstream)) - remaining);
   if (!Number.isSafeInteger(minutes) || minutes < 1) return;

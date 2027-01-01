@@ -281,6 +281,20 @@ export async function recordActivity(
   `).bind(instanceId, report.busy ? 1 : 0, report.idleSince, report.sleepsAt, report.runningAgents, report.reportedAt, openTerminals, resourcesJson,
     report.runningAgents > 0 ? null : report.reportedAt).run();
   const kept = (saved.meta?.changes ?? 0) > 0;
+  if (kept && report.runningAgents > 0) {
+    // Active agents count as genuine work for wake-thrash and timed-wake guards (never reset by `POST /disk-usage`).
+    await env.DB.prepare(`
+      insert into cloud_wake_guards (instance_id, guard_active_at, zero_work_wake_streak, wake_guard_until, timed_wake_streak, timed_wake_streak_active_at, updated_at)
+      values (?, ?, 0, null, 0, null, ?)
+      on conflict (instance_id) do update set
+        guard_active_at = max(coalesce(cloud_wake_guards.guard_active_at, 0), excluded.guard_active_at),
+        zero_work_wake_streak = 0,
+        wake_guard_until = null,
+        timed_wake_streak = 0,
+        timed_wake_streak_active_at = null,
+        updated_at = excluded.updated_at
+    `).bind(instanceId, now, now).run().catch(() => undefined);
+  }
   if (kept && report.drive && isMacRow(computer)) await recordMacLiveDrive(env, instanceId, report.drive, now);
   forgetStatus(env, instanceId, waitUntil);
   return kept;

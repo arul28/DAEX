@@ -264,6 +264,7 @@ type RemoteConnectionServiceOptions = {
    */
   wakeForUse?: (target: RemoteRuntimeTarget, use: {
     reason: CloudWakeReason;
+    action?: string;
     adProof?: { chatId: string; messageId: string } | null;
     cause?: "machine_call";
     onStarting?: (start: { mac: boolean }) => void;
@@ -3943,7 +3944,13 @@ export class RemoteConnectionService {
     const startCause: "user" | "machine_call" = cause.via === "connect" || adProof != null || cause.wakeCause === "user" ? "user" : "machine_call";
     const why = adProof ? { adProof } : startCause === "machine_call" ? { cause: "machine_call" as const } : undefined;
     // Not for a call that failed: the computer may have answered it, so only one that rests is waited for.
-    const use = { reason: cause.reason, ...why, ...(onStarting ? { onStarting } : {}), ...(cause.via !== "action_retry" && !this.pool.hasEntry(target.id) ? { notConnected: true } : {}) };
+    const use = {
+      reason: cause.reason,
+      ...(cause.action ? { action: cause.action } : {}),
+      ...why,
+      ...(onStarting ? { onStarting } : {}),
+      ...(cause.via !== "action_retry" && !this.pool.hasEntry(target.id) ? { notConnected: true } : {}),
+    };
     const woke = await this.options.wakeForUse(target, use);
     if (woke) this.options.logger?.info("remote.cloud_woken_for_use", { targetId: target.id, via: cause.via, reason: cause.reason, action: cause.action ?? null, cause: startCause, mac: woke !== true });
     return woke;

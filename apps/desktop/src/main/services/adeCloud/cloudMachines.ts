@@ -520,7 +520,10 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
           return client.sleepInstance(id, options?.lateRunnerCleanup);
         },
         wake: (id, origin) => sendWake(client, id, {
-          origin, beforeSend: () => { checkWake?.(); options?.beforeWake?.(); },
+          origin,
+          wakeReason: origin || args.who === "agent" ? "agent_work" : "manual_wake",
+          clientSurface: args.who === "agent" ? "cli" : "desktop",
+          beforeSend: () => { checkWake?.(); options?.beforeWake?.(); },
         }, deps.accountId?.()?.trim() || run),
         resize: (id, resources, computerIdle, origin) => client.resizeInstance(id, resources, computerIdle || origin ? { ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) } : undefined),
         backup: (id) => client.createBackup(id),
@@ -636,7 +639,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       const client = await deps.client();
       if (!client) return { tally: null, error: (await deps.whyNoClient?.()) ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.` };
       try {
-        const wakeStatus = await wakeThroughTransition(client, instanceId, now);
+        const wakeStatus = await wakeThroughTransition(client, instanceId, now, { wakeReason: "manual_wake", clientSurface: "desktop" });
         await waitForStartedComputer(instanceId, wakeStatus, () => client.getInstance(instanceId), { now, sleep });
         const ran = await client.exec(instanceId, options.check ? PUSH_WORK_CHECK_COMMAND : PUSH_ALL_WORK_COMMAND, { timeoutMs: PUSH_ALL_WORK_TIMEOUT_MS });
         const tally = ran.exitCode === 0 ? readPushAllTally(ran.stdout) : null;
@@ -657,7 +660,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       const client = await deps.client();
       if (!client) return { ok: false, blocker: null, message: (await deps.whyNoClient?.()) ?? `${BRAND.CLOUD_NAME} isn't available on this account yet.` };
       try {
-        const wakeStatus = await wakeThroughTransition(client, instanceId, now);
+        const wakeStatus = await wakeThroughTransition(client, instanceId, now, { wakeReason: "manual_wake", clientSurface: "desktop" });
         await waitForStartedComputer(instanceId, wakeStatus, () => client.getInstance(instanceId), { now, sleep });
         const ran = await client.exec(instanceId, PUSH_ALL_WORK_COMMAND, { timeoutMs: PUSH_ALL_WORK_TIMEOUT_MS });
         const tally = readPushAllTally(ran.stdout);
