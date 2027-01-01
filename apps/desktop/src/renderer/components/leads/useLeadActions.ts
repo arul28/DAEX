@@ -97,6 +97,8 @@ export function useLeadActions({
     closeCustomize: () => setCustomizeTarget(null),
     deleteTarget,
     closeDelete: () => setDeleteTarget(null),
+    /** Delete Lead again, for a delete that left something: with nothing left to manage, there is still the window's own check. */
+    reviewDelete: (session: TerminalSessionSummary, binding: OpenProjectBinding | null) => setDeleteTarget({ session, binding }),
     adoptAsScout,
     closeAdoptAsScout: () => setAdoptAsScout(null),
   };

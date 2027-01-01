@@ -47,7 +47,7 @@ import {
 } from "./SessionContextMenu";
 import { moveSessionOnBoard } from "./sessionBoardMoveUi";
 import { SessionBulkContextMenu, type BulkLaneIntent } from "./SessionBulkContextMenu";
-import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
+import { READABLE_TOAST_DURATION_MS, showToast, type ToastCardAction } from "../app/toast/toastStore";
 import type { ContextMenuState } from "../ui/ContextMenu";
 import { SessionInfoPopover, type InfoPopoverState } from "./SessionInfoPopover";
 import type {
@@ -943,12 +943,20 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   // `takeBack`: its sleeping computer has not deleted it yet, so Undo takes the
   // delete back at the account and Recently deleted does not list it.
   const showDeletedChatToast = useLatestCallback(
-    (session: TerminalSessionSummary, label: string, pin: OpenProjectBinding | null, recoverable: boolean, takeBack?: AtRestDelete["takeBack"]) => {
+    (
+      session: TerminalSessionSummary,
+      label: string,
+      pin: OpenProjectBinding | null,
+      recoverable: boolean,
+      takeBack?: AtRestDelete["takeBack"],
+      /** Delete Lead says it in its own row: only its Undo is wanted. */
+      quiet?: boolean,
+    ): ToastCardAction | null => {
       const toastId = `chat-deleted:${session.id}`;
       const noun = isTrackedAgentCliSession(session) ? "CLI session" : "Chat";
       if (!recoverable) {
-        showToast({ id: toastId, tone: "info", title: `${noun} deleted`, message: label });
-        return;
+        if (!quiet) showToast({ id: toastId, tone: "info", title: `${noun} deleted`, message: label });
+        return null;
       }
       const failed = (error: unknown) => {
         showToast({
@@ -987,6 +995,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         entryId: "storage.recentlyDeleted",
         ...(pin ? { machineId: machineIdForBinding(pin) } : {}),
       });
+      const undoAction: ToastCardAction = { label: "Undo", onClick: takeBack ? () => undoAtRest(takeBack) : undo };
+      if (quiet) return undoAction;
       showToast({
         id: toastId,
         tone: "info",
@@ -995,10 +1005,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         // Long enough to notice the mistake and press Undo.
         durationMs: READABLE_TOAST_DURATION_MS,
         actions: [
-          { label: "Undo", onClick: takeBack ? () => undoAtRest(takeBack) : undo },
+          undoAction,
           ...(takeBack ? [] : [{ label: "Recently deleted", onClick: openRecentlyDeleted }]),
         ],
       });
+      return undoAction;
     },
   );
 
@@ -1008,7 +1019,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       pin: OpenProjectBinding | null,
       recoverable: boolean,
       takeBack?: () => Promise<boolean>,
-    ) => {
+      quiet?: boolean,
+    ): Promise<ToastCardAction | null> => {
       const label = (session.goal ?? session.title).trim() || "this chat";
       invalidateSessionListCache();
       if (pin) {
@@ -1020,19 +1032,19 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       work.closeTab(session.id);
       setContextMenu((current) => (current?.session.id === session.id ? null : current));
       setInfoPopover((current) => (current?.session.id === session.id ? null : current));
-      showDeletedChatToast(session, label, pin ?? null, recoverable, takeBack);
+      const undo = showDeletedChatToast(session, label, pin ?? null, recoverable, takeBack, quiet);
       if (recoverable) noteTipMoment("deleted-chat");
       await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
         console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
       });
+      return undo;
     },
     [showDeletedChatToast, work],
   );
 
   const finalizeReconciledLeadDelete = useCallback(
-    async (session: TerminalSessionSummary, runtimePin: OpenProjectBinding | null) => {
-      await finalizeDeletedChatUi(session, runtimePin ?? resolveSessionRuntimePin(session), true);
-    },
+    (session: TerminalSessionSummary, runtimePin: OpenProjectBinding | null) =>
+      finalizeDeletedChatUi(session, runtimePin ?? resolveSessionRuntimePin(session), true, undefined, true),
     [finalizeDeletedChatUi, resolveSessionRuntimePin],
   );
 
@@ -1041,8 +1053,14 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     async (
       session: TerminalSessionSummary,
       runtimePin?: OpenProjectBinding | null,
-      options: { keepSubagents?: boolean; allowAtRest?: boolean; beforeRetry?: () => Promise<void | "proceed" | "already_deleted"> } = {},
-    ) => {
+      options: {
+        keepSubagents?: boolean;
+        allowAtRest?: boolean;
+        beforeRetry?: () => Promise<void | "proceed" | "already_deleted">;
+        /** No notice of its own: the caller shows the Undo it resolves with. */
+        quiet?: boolean;
+      } = {},
+    ): Promise<ToastCardAction | null> => {
       const label = (session.goal ?? session.title).trim() || "this chat";
       // A caller supplies a binding only when the row was rendered under a
       // foreign machine group. Ownership is not a property of where the row was
@@ -1063,8 +1081,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           await cancelChatLaunch(session.id, { restorePrompt: false });
           work.closeTab(session.id);
           closeMenus();
-          showDeletedChatToast(session, label, null, false);
-          return;
+          return showDeletedChatToast(session, label, null, false, undefined, options.quiet);
         }
         const result = await deleteChatOrThrow(session.id, pin, {
           permanent: cloudComputerGone(pin),
@@ -1074,7 +1091,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         });
         // An older machine returns nothing: keep its Undo.
         const recoverable = result?.recoverable !== false;
-        await finalizeDeletedChatUi(session, pin ?? null, recoverable, result?.takeBack);
+        return await finalizeDeletedChatUi(session, pin ?? null, recoverable, result?.takeBack, options.quiet);
       } catch (err: unknown) {
         console.error("[TerminalsPage] delete chat failed", { sessionId: session.id, err });
         throw err;
@@ -1132,6 +1149,18 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     projectBinding: projectBinding ?? null,
     resolvePin: resolveSessionRuntimePin,
     onDeletePlainChat: (session, pin) => void handleDeleteChat(session, pin),
+  });
+
+  // The window opens on this page, which another project may have parked by now: bring it back first.
+  const reviewLeadDelete = useLatestCallback((session: TerminalSessionSummary, pin: OpenProjectBinding | null) => {
+    leadActions.reviewDelete(session, pin);
+    const front = rootAppStoreApi.getState();
+    const back = !projectBinding || front.projectBinding?.key === projectBinding.key ? null
+      : projectBinding.kind === "remote" ? front.switchRemoteProject(projectBinding.targetId, projectBinding.projectId)
+        : front.switchProjectToPath(projectBinding.rootPath);
+    void Promise.resolve(back)
+      .then(() => navigateToAppTarget({ kind: "route", route: "/work" }))
+      .catch((error: unknown) => console.warn("[TerminalsPage] bringing the Lead's project back failed", error));
   });
 
   const handleDeleteSession = useCallback(
@@ -2613,8 +2642,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
           localLanes={sortedLanes}
           getLocalState={() => liveLeadLocalStateRef.current}
           onClose={leadActions.closeDelete}
-          onDeleteLeadChat={executeDeleteChatConfirmed}
+          onDeleteLeadChat={(session, pin, options) => executeDeleteChatConfirmed(session, pin, { ...options, quiet: true })}
           onLeadReconciledDeleted={finalizeReconciledLeadDelete}
+          onReview={reviewLeadDelete}
         />
       ) : null}
 

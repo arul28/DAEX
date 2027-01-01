@@ -3,6 +3,7 @@ import { forwardLogToSentry } from "../../../../shared/sentry/logBridge";
 import { recordStarPillRecentError } from "../../../lib/starPill";
 import type { NoticeTone } from "../../ui/notice/noticeTones";
 import type { ToastCardAction, ToastCardModel, ToastChip } from "../../ui/notice/ToastCard";
+import type { DeleteRow } from "./deleteRow";
 
 /**
  * ADE's one toast store. Every bottom-right notice — lane events, PR
@@ -47,6 +48,8 @@ export type ToastInput = Omit<ToastCardModel, "tone" | "title"> & {
    * the card is visible.
    */
   onRendered?: () => void | (() => void);
+  /** A delete: drawn as a row of the corner's one delete card (`DeleteCard`). */
+  deletion?: DeleteRow;
 };
 
 export type Toast = Omit<ToastInput, "id" | "tone" | "durationMs"> & {
@@ -165,9 +168,15 @@ function isSticky(toast: Toast): boolean {
  */
 function oldestEvictableIndex(stack: readonly Toast[], arrivingId: string): number {
   // The toast being shown right now always survives: the user just caused it.
-  const timed = stack.findIndex((t) => t.id !== arrivingId && !isSticky(t));
+  const timed = stack.findIndex((t) => t.id !== arrivingId && !t.deletion && !isSticky(t));
   if (timed >= 0) return timed;
-  return stack.findIndex((t) => t.id !== arrivingId);
+  return stack.findIndex((t) => t.id !== arrivingId && !t.deletion);
+}
+
+/** The cards the stack draws: deletes share one, so ten of them never push each other out. */
+function cardCount(stack: readonly Toast[]): number {
+  const deletes = stack.filter((toast) => toast.deletion).length;
+  return stack.length - Math.max(0, deletes - 1);
 }
 
 const TOAST_TEXT_LIMIT = 300;
@@ -226,7 +235,7 @@ export function showToast(input: ToastInput): string {
     toasts = next;
   } else {
     const next = [...toasts, toast];
-    while (next.length > MAX_TOASTS) {
+    while (cardCount(next) > MAX_TOASTS) {
       const [dropped] = next.splice(oldestEvictableIndex(next, id), 1);
       clearTimer(dropped.id);
       timers.delete(dropped.id);

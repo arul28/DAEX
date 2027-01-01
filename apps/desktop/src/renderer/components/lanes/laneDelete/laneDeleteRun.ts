@@ -18,7 +18,9 @@ import {
 import { foreignLaneKey } from "../../../state/laneMachineRouting";
 import { noteLaneDeleteHere } from "../../app/toast/laneDeletesHere";
 import { openDeletedLanesAction, restoreSavedLaneAction } from "../../app/toast/savedLaneActions";
-import { dismissToast, showToast, type ToastInput } from "../../app/toast/toastStore";
+import type { NoticeReport } from "../../ui/notice/NoticeReport";
+import { showDeleteRow, type DeleteRowHandle } from "../../app/toast/deleteRow";
+import { dismissToast, READABLE_TOAST_DURATION_MS, type ToastCardAction, type ToastInput } from "../../app/toast/toastStore";
 import { removeCloudLane } from "../../cloudLane/cloudLaneRemoval";
 import { withChatPin } from "../../chat/chatMachinePin";
 import { runLaneDeleteBatchWithConcurrency } from "../lanePageModel";
@@ -226,7 +228,12 @@ function whatStayed(result: DeleteLaneResult, branch: string, hostLabel: string 
   });
 }
 
-async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: OpenProjectBinding | null): Promise<LaneDeleteOutcome> {
+async function deleteLocalLane(
+  store: AppStoreApi,
+  pick: LaneDeletePick,
+  pin: OpenProjectBinding | null,
+  onProgress: (progress: LaneDeleteProgress) => void,
+): Promise<LaneDeleteOutcome> {
   const { target, choices } = pick;
   if (!pin) return { pick, deleted: false, stays: ["Its computer isn't connected."] };
   const canBind = pick.work.canBindBranch === true;
@@ -274,6 +281,9 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
   }
   const row = markRow(store, pin, target.laneId);
   const ended = noteLaneDeleteHere(target.laneId);
+  const unfollow = window.ade.lanes.onDeleteEvent?.((event) => {
+    if (event.progress.laneId === target.laneId) onProgress(event.progress);
+  }, pin);
   const { beforeDelete } = target;
   // A failed membership read can itself be a lost reply. Only a delete's
   // lost reply can be reconciled by looking for the lane on the other machine.
@@ -323,6 +333,7 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
       ? { pick, deleted: true, stays: [], copied: pick.takeWork }
       : { pick, deleted: false, stays: [refusal ?? errorText(error, { leadProtected })] };
   } finally {
+    unfollow?.();
     ended();
   }
 }
@@ -406,11 +417,27 @@ async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep:
 }
 
 /** What is deleted after the lanes, once all of them went: a Lead's own chat. */
-export type LaneDeleteSubject = { name: string; remove: () => Promise<void> };
+export type LaneDeleteSubject = {
+  name: string;
+  /** Resolves with what a lane that went with it did (the Lead's own lane), for the one result. */
+  remove: () => Promise<readonly LaneDeleteOutcome[]>;
+  /** What the result says and offers once all of it went. */
+  gone: () => { summary: string | null; actions: ToastCardAction[] };
+  /** What the result offers when something stayed. */
+  retry?: ToastCardAction;
+};
 
 const RESULT_STAYS = 0;
 
-function resultToast(outcomes: readonly LaneDeleteOutcome[], subject: { name: string; error: string | null } | null): Omit<ToastInput, "id"> | null {
+/** What a Lead that stays sends with "Report…": its title starts with its name, which must not group the reports. */
+export function leadDeleteReport(why: string): NoticeReport {
+  return { surface: "lead_delete", headline: "Couldn't delete a Lead", technicalDetail: why };
+}
+
+function resultToast(
+  outcomes: readonly LaneDeleteOutcome[],
+  subject: (Pick<LaneDeleteSubject, "name" | "gone" | "retry"> & { error: string | null }) | null,
+): Omit<ToastInput, "id"> | null {
   const lanes = outcomes.filter((outcome) => outcome.pick.target.place.kind !== "chats");
   const deleted = lanes.filter((outcome) => outcome.deleted);
   const only = !subject && outcomes.length === 1 ? outcomes[0]! : null;
@@ -438,24 +465,32 @@ function resultToast(outcomes: readonly LaneDeleteOutcome[], subject: { name: st
     notes.push(`${BRAND.NAME} keeps a copy of ${whose} for ${DELETED_LANE_KEEP_DAYS} days.`);
   }
   if (only?.keptChats) notes.push(only.keptChats);
+  // What stayed names the reason itself; the subject's own is for when nothing else did.
+  if (subject?.error && outcomes.every((outcome) => outcome.deleted)) notes.unshift(subject.error);
   const incomplete = subject?.error != null || outcomes.some((outcome) => !outcome.deleted || outcome.stays.length > 0);
+  const allGone = subject && !subject.error ? subject.gone() : null;
+  if (allGone?.summary) notes.unshift(allGone.summary);
   const names = [
     ...(subject && !subject.error ? [subject.name] : []),
-    ...(deleted.length === 0 ? [] : [
+    // A whole Lead's summary counts its lanes.
+    ...(deleted.length === 0 || allGone?.summary ? [] : [
       deleted.length < lanes.length ? `${deleted.length} of ${count(lanes.length, "lane")}`
         : deleted.length === 1 ? deleted[0]!.pick.target.laneName : count(deleted.length, "lane"),
     ]),
   ];
-  if (subject?.error) notes.unshift(`${subject.name} stays: ${subject.error}`);
+  const actions: ToastCardAction[] = [...(allGone?.actions ?? []), ...(subject?.error && subject.retry ? [subject.retry] : [])];
   const saved = only?.saved ?? null;
   const savedOn = only?.pick.target.place.kind === "local" ? only.pick.target.place.pin : null;
   return {
     tone: !incomplete ? "success" : names.length ? "warning" : "error",
-    title: names.length ? `Deleted ${names.join(" and ")}` : `Couldn't delete ${subject?.name ?? count(lanes.length, "lane")}`,
+    title: subject?.error ? `${subject.name} stays`
+      : names.length ? `Deleted ${names.join(" and ")}` : `Couldn't delete ${count(lanes.length, "lane")}`,
+    ...(subject?.error ? { report: leadDeleteReport(notes.join("\n")) } : {}),
     ...(notes.length ? { message: notes.join("\n") } : {}),
-    ...(incomplete ? { durationMs: RESULT_STAYS } : {}),
+    // Long enough to press Undo.
+    ...(incomplete ? { durationMs: RESULT_STAYS } : actions.length ? { durationMs: READABLE_TOAST_DURATION_MS } : {}),
     replayMask,
-    ...(copies.length ? {
+    ...(actions.length ? { actions } : copies.length ? {
       actions: [
         ...(saved && savedOn ? [restoreSavedLaneAction(saved, savedOn, laneDeleteToastId(outcomes.map((outcome) => outcome.pick)))] : []),
         openDeletedLanesAction(savedOn),
@@ -480,10 +515,10 @@ export function laneDeleteStoreInFront(): AppStoreApi {
 export type RunLaneDeletesOptions = {
   /** Preflight before deleting: omitted preflights local lanes only; `true` preflights both local and cloud lanes; `false` skips preflight when the caller already ran it. */
   preflight?: boolean;
-  /** Suppress failure toast when a caller renders inline failures instead of a toast. */
-  inlineFailures?: boolean;
-  /** Reuse a toast id already opened by the caller (e.g. Delete Lead preflight) so the progress toast never flickers. */
-  toastId?: string;
+  /** The row of the corner's delete card that this delete moves along, when the caller already shows it (Delete Lead). */
+  row?: DeleteRowHandle;
+  /** With `row`: only a step of it. The caller says how the whole delete ended. */
+  step?: boolean;
 };
 
 export type RunLaneDeletesResult = {
@@ -496,8 +531,8 @@ export type RunLaneDeletesResult = {
 
 /**
  * Deletes the lanes the person confirmed in the background and says how it
- * went: one toast that follows it and turns into the result (what went, what
- * stayed and why), and a "deleting" mark on each lane's row. Callers close
+ * went: one row of the corner's delete card that follows it and turns into the
+ * result (what went, what stayed and why), and a "deleting" mark on each lane's row. Callers close
  * their dialog before starting it so the person can walk away immediately.
  */
 export async function runLaneDeletes(
@@ -506,19 +541,19 @@ export async function runLaneDeletes(
   subject?: LaneDeleteSubject,
   options?: RunLaneDeletesOptions,
 ): Promise<RunLaneDeletesResult> {
-  const id = options?.toastId ?? laneDeleteToastId(picks);
   const outcomes = new Map<LaneDeletePick, LaneDeleteOutcome>();
   const what = subject?.name ?? (picks.length === 1 ? picks[0]!.target.laneName : count(picks.length, "lane"));
-  const follow = (step?: string) => showToast({
-    id,
-    tone: "info",
-    busy: true,
+  const row = options?.row ?? showDeleteRow({
+    id: laneDeleteToastId(picks),
     title: `Deleting ${what}`,
-    ...(picks.length > 1 ? { message: `${outcomes.size} of ${picks.length} done${step ? ` · ${step}` : ""}` } : step ? { message: step } : {}),
-    durationMs: 0,
-    dismissible: false,
-    replayMask: { title: true },
+    row: { kind: subject ? "lead" : "lane", name: what, size: subject ? 1 : picks.length },
+    parts: picks.map(({ target }) => ({ key: target.key, name: target.laneName, kind: "lane" })),
   });
+  const finish = (result: Omit<ToastInput, "id"> | null, done: boolean) => {
+    if (options?.step) return;
+    if (result) row.finish(result, done ? "done" : "stays");
+    else dismissToast(row.id);
+  };
   // Run preflight by default for local lanes even in background deletes (after
   // the dialog has closed) so newly switched checkouts, nested repos, or new
   // dirty work abort before deleting anything. Cloud lanes already run their
@@ -532,7 +567,7 @@ export async function runLaneDeletes(
       : picks.filter((pick) => pick.target.place.kind === "local");
   let effectivePicks: readonly LaneDeletePick[] = picks;
   if (preflightPicks.length > 0) {
-    follow();
+    row.step("Checking for unsaved work");
     const check = await preflightLaneDeletePicks(preflightPicks);
     if (!check.ok) {
       const blockedOutcomes: LaneDeleteOutcome[] = picks.map((pick) => ({
@@ -540,13 +575,7 @@ export async function runLaneDeletes(
         deleted: false,
         stays: check.issues[pick.target.key] ? [check.issues[pick.target.key]!] : [],
       }));
-      if (options?.inlineFailures) {
-        dismissToast(id);
-      } else {
-        const result = resultToast(blockedOutcomes, subject ? { name: subject.name, error: null } : null);
-        if (result) showToast({ id, ...result });
-        else dismissToast(id);
-      }
+      finish(resultToast(blockedOutcomes, subject ? { ...subject, error: "Nothing was deleted." } : null), false);
       return { outcomes: blockedOutcomes, done: false, preflightFailed: true, freshWork: check.freshWork };
     }
     effectivePicks = picks.map((pick) => {
@@ -557,41 +586,38 @@ export async function runLaneDeletes(
 
   const settle = (outcome: LaneDeleteOutcome) => {
     outcomes.set(outcome.pick, outcome);
-    follow();
+    row.end(outcome.pick.target.key, outcome.deleted);
   };
-  follow();
+  row.step(null);
   const here = effectivePicks.filter((pick) => pick.target.place.kind === "local");
   const elsewhere = effectivePicks.filter((pick) => pick.target.place.kind !== "local");
   await Promise.all([
     runLaneDeleteBatchWithConcurrency(here, async (pick) => {
-      settle(await deleteLocalLane(store, pick, pick.target.place.kind === "local" ? pick.target.place.pin : null));
+      const { key, place } = pick.target;
+      row.start(key);
+      settle(await deleteLocalLane(store, pick, place.kind === "local" ? place.pin : null, (progress) => row.follow(key, progress)));
     }),
     // One at a time: each may ask about its own work.
     (async () => {
-      for (const pick of elsewhere) settle(await deleteElsewhere(store, pick, follow));
+      for (const pick of elsewhere) {
+        row.start(pick.target.key);
+        settle(await deleteElsewhere(store, pick, row.step));
+      }
     })(),
   ]);
   const all = effectivePicks.map((pick) => outcomes.get(pick) ?? { pick, deleted: false, stays: [`${BRAND.NAME} didn't get to it.`] });
   const rowsDone = all.every((outcome) => outcome.deleted);
   let subjectError: string | null = null;
+  let withSubject: readonly LaneDeleteOutcome[] = [];
   if (subject && rowsDone) {
     try {
-      await subject.remove();
+      withSubject = await subject.remove();
     } catch (error) {
       subjectError = errorText(error);
     }
   }
   const done = rowsDone && subjectError == null;
-  const reason = rowsDone ? subjectError : "Not all of its lanes or chats were deleted. Review the remaining items, then retry.";
-  // When the calling dialog stays open to show inline progress + row errors, dismiss the
-  // transient progress toast instead of overlapping the dialog footer with a clipped error toast.
-  if (!done && options?.inlineFailures) {
-    dismissToast(id);
-  } else {
-    // With no lanes, the chat's own "Deleted" notice with its Undo says it.
-    const result = subject && !picks.length && !subjectError ? null : resultToast(all, subject ? { name: subject.name, error: reason } : null);
-    if (result) showToast({ id, ...result });
-    else dismissToast(id);
-  }
+  const reason = rowsDone ? subjectError : "Not everything was deleted.";
+  finish(resultToast([...all, ...withSubject], subject ? { ...subject, error: reason } : null), done);
   return { outcomes: all, done, ...(subject ? { subjectError } : {}) };
 }
