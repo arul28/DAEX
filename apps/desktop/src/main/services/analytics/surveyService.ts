@@ -100,8 +100,11 @@ function normalizePendingReward(value: unknown, nowMs: number): PendingSurveyRew
   };
 }
 
-function normalizeSurveyState(value: unknown, nowMs: number, firstSeenFallbackMs: () => number): SurveyState {
+function normalizeSurveyState(value: unknown, nowMs: number, firstSeenFallbackMs: () => number | null): SurveyState | null {
   const raw = value && typeof value === "object" ? value as Partial<SurveyState> : {};
+  // A busy analytics writer must not turn an existing install into a new one.
+  const firstSeenAtMs = finiteMs(raw.firstSeenAtMs) ?? firstSeenFallbackMs();
+  if (firstSeenAtMs === null) return null;
   const shown: Record<string, number> = {};
   if (raw.shown && typeof raw.shown === "object") {
     for (const [id, at] of Object.entries(raw.shown)) {
@@ -121,9 +124,7 @@ function normalizeSurveyState(value: unknown, nowMs: number, firstSeenFallbackMs
     version: 1,
     accountHash,
     accountShown,
-    // A new history starts at the analytics install time, so an install that
-    // predates surveys is not mistaken for a brand-new one.
-    firstSeenAtMs: Math.min(nowMs, finiteMs(raw.firstSeenAtMs) ?? firstSeenFallbackMs()),
+    firstSeenAtMs: Math.min(nowMs, firstSeenAtMs),
     launchCount: Math.min(1_000_000, finiteMs(raw.launchCount) ?? 0),
     activeDays: Array.isArray(raw.activeDays)
       ? [...new Set(raw.activeDays.filter((day): day is string => typeof day === "string" && localDayStart(day) != null))]
@@ -188,7 +189,7 @@ export function createSurveyService(args: {
     }
   };
 
-  const read = (): SurveyState => {
+  const read = (): SurveyState | null => {
     let rawText: string | null = null;
     try {
       rawText = fs.readFileSync(args.stateFilePath, "utf8");
@@ -199,7 +200,7 @@ export function createSurveyService(args: {
     return normalizeSurveyState(
       safeJsonParse<unknown>(rawText, {}),
       nowMs,
-      () => args.analytics.getInstalledAtMs() ?? nowMs,
+      () => args.analytics.getInstalledAtMs(),
     );
   };
 
@@ -210,6 +211,7 @@ export function createSurveyService(args: {
   const update = (mutate: (state: SurveyState) => void): SurveyState | null => {
     try {
       const state = read();
+      if (!state) return null;
       mutate(state);
       write(state);
       return state;
@@ -231,31 +233,32 @@ export function createSurveyService(args: {
     lastShownAtMs: state.lastShownAtMs,
   });
 
-  /** Once per launch, at startup. */
-  const noteLaunch = (): void => {
-    if (launchNoted || !analyticsOn()) return;
-    launchNoted = true;
-    update((state) => {
+  const recordLaunch = (): void => {
+    const saved = update((state) => {
       previousActiveAtMs = state.lastActiveAtMs;
       state.launchCount += 1;
       addActiveDay(state, now());
     });
+    if (!saved) return;
+    launchNoted = true;
     lastNotedDay = localDayKey(now());
   };
 
-  /** On window focus: records the day once; any other focus that day does no I/O. */
+  /** Once per launch, at startup. */
+  const noteLaunch = (): void => {
+    if (!launchNoted && analyticsOn()) recordLaunch();
+  };
+
+  /** On focus, retry an incomplete write but check disabled analytics only once a day. */
   const noteActive = (): void => {
     const day = localDayKey(now());
     if (!day || day === lastNotedDay) return;
-    // Latched before the consent check, so with analytics off a focus costs
-    // one status read a day, not one per focus.
-    lastNotedDay = day;
-    if (!launchNoted) {
-      noteLaunch();
+    if (!analyticsOn()) {
+      lastNotedDay = day;
       return;
     }
-    if (!analyticsOn()) return;
-    update((state) => addActiveDay(state, now()));
+    if (!launchNoted) return recordLaunch();
+    if (update((state) => addActiveDay(state, now()))) lastNotedDay = day;
   };
 
   /**
@@ -367,11 +370,14 @@ export function createSurveyService(args: {
 
   // Analytics may identify the account between the offer and the showing.
   // Prefer a fresh locked binding. Only a busy writer can confirm a prior one.
-  const remoteRewardIdentity = () => {
-    if (!args.claimReward) return null;
+  const remoteRewardIdentity = (owner: string | null) => {
+    if (!args.claimReward || !owner) return null;
     let busy = false;
-    const identity = args.analytics.getSurveyRewardIdentity(() => { busy = true; });
-    return busy && shownIdentity?.canQueue() ? shownIdentity : identity;
+    const current = args.analytics.getSurveyRewardIdentity(() => { busy = true; });
+    const identity = busy && shownIdentity?.canQueue(owner) ? shownIdentity : current;
+    // A busy writer may have delayed the previous account's identity reset.
+    if (identity?.distinctId.startsWith("ade_user_") && identity.distinctId !== owner) return null;
+    return identity;
   };
 
   const currentAccountHash = (status = account?.status()) => {
@@ -396,11 +402,13 @@ export function createSurveyService(args: {
   const retryPendingReward = async (): Promise<void> => {
     if (!args.claimReward) return;
     const state = read();
+    if (!state) return;
     const pending = state.pendingReward;
     if (!pending) return;
     if (state.shown[pending.input.surveyId] > pending.createdAtMs) return;
     const identity = args.analytics.getSurveyRewardIdentity();
-    if (!identity || pending.distinctId !== identity.distinctId || pending.createdAtMs < identity.enabledSinceMs
+    const owner = state.accountShown[pending.input.surveyId] == null ? null : state.accountHash;
+    if (!identity || !identity.canRetry(pending.distinctId, owner) || pending.createdAtMs < identity.enabledSinceMs
       || !ownsReward(state, pending.input.surveyId, pending.distinctId)) return;
     try {
       const outcome = await args.claimReward(pending.input);
@@ -425,6 +433,7 @@ export function createSurveyService(args: {
       post: (path, body) => {
         if (path === "/account/surveys/offer") {
           const state = read();
+          if (!state) return Promise.resolve(null);
           const accountHash = currentAccountHash();
           const shownSurveyIds = Object.keys(state.accountShown);
           if (accountHash && state.accountHash === accountHash && shownSurveyIds.length) {
@@ -440,9 +449,14 @@ export function createSurveyService(args: {
     if (analyticsOn()) await retryPendingReward();
     if (offeredThisLaunch || !analyticsOn()) return null;
     if (!launchNoted) noteLaunch();
+    if (!launchNoted) return null;
     let state = read();
+    if (!state) return null;
     if (account?.status().signedIn && synced) {
       if (state.lastShownAtMs != null && now() - state.lastShownAtMs < SURVEY_GLOBAL_COOLDOWN_MS) return null;
+      // Leave the offer available for a later check if we cannot bind its reward.
+      const identity = remoteRewardIdentity(currentAccountHash());
+      if (args.claimReward && !identity) return null;
       const survey = await synced.getEligible().catch(() => {
         args.logger.warn("product_surveys.offer_failed");
         return null;
@@ -450,7 +464,7 @@ export function createSurveyService(args: {
       if (!survey || offeredThisLaunch || !analyticsOn()) return null;
       offeredThisLaunch = true;
       remoteOffer = true;
-      shownIdentity = remoteRewardIdentity();
+      shownIdentity = identity;
       offered = survey;
       return survey;
     }
@@ -460,6 +474,7 @@ export function createSurveyService(args: {
       await refreshCache();
       if (!analyticsOn()) return null;
       state = read();
+      if (!state) return null;
     }
     const survey = pickEligibleSurvey({
       surveys: parseSurveysResponse({ surveys: state.cache?.surveys ?? [] }, now()),
@@ -481,20 +496,21 @@ export function createSurveyService(args: {
     if (!input || typeof input !== "object" || typeof input.surveyId !== "string") return { accepted: false };
     const survey = offered;
     if (!survey || survey.id !== input.surveyId || !analyticsOn()) return { accepted: false };
-    const submissionIdentity = remoteOffer && input.kind === "sent" ? remoteRewardIdentity() : null;
+    const owner = remoteOffer ? currentAccountHash() : null;
+    const submissionIdentity = remoteOffer && input.kind === "sent" ? remoteRewardIdentity(owner) : null;
     if (remoteOffer) {
-      const accountHash = currentAccountHash();
+      if (!owner || (input.kind === "sent" && args.claimReward && !submissionIdentity)) return { accepted: false };
       const receipt = await synced?.record(input).catch(() => {
         args.logger.warn("product_surveys.event_failed");
         return null;
       });
-      if (!receipt?.accepted || !analyticsOn() || !accountHash || accountHash !== currentAccountHash()) return { accepted: false };
+      if (!receipt?.accepted || !analyticsOn() || owner !== currentAccountHash()) return { accepted: false };
       if (input.kind === "shown") {
         const at = now();
-        shownIdentity = remoteRewardIdentity();
+        shownIdentity = remoteRewardIdentity(owner);
         const saved = update((state) => {
-          if (state.accountHash !== accountHash) state.accountShown = {};
-          state.accountHash = accountHash;
+          if (state.accountHash !== owner) state.accountShown = {};
+          state.accountHash = owner;
           state.accountShown[survey.id] = at;
           state.shown[survey.id] = at;
           state.lastShownAtMs = at;
@@ -579,9 +595,8 @@ export function createSurveyService(args: {
       shownForMs: input.shownForMs,
     };
     const identity = remoteOffer ? submissionIdentity : args.analytics.getSurveyRewardIdentity();
-    const owner = remoteOffer ? currentAccountHash() : null;
     const queuePendingReward = (): void => {
-      if (!identity?.canQueue()) return;
+      if (!identity?.canQueue(owner)) return;
       update((current) => {
         if (remoteOffer !== (current.accountShown[survey.id] != null)) return;
         if (remoteOffer && (!owner || current.accountHash !== owner || current.accountShown[survey.id] !== remoteShownAt)) return;

@@ -542,13 +542,14 @@ describe("productAnalyticsService", () => {
     const inspect = vi.spyOn(fs, "lstatSync");
     connectCuaAnalytics(service, "api");
     try {
-      expect(service.getStatus().effective).toBe(true);
+      // The writer has acquired the directory but has not created state yet.
       fs.mkdirSync(lock);
       recordCuaReplay({ surface: "browser", outcome: "hit" });
       // The first lock disappears, then a new writer wins the retry.
       inspect.mockImplementationOnce(() => { throw Object.assign(new Error(), { code: "ENOENT" }); });
       flushCuaAnalytics();
       expect(messages).toHaveLength(0);
+      expect(fs.existsSync(path.join(root, "analytics.json"))).toBe(false);
       fs.rmdirSync(lock);
       flushCuaAnalytics();
       expect(messages).toMatchObject([{ event: "cua_replay", properties: { call_count: 1 } }]);
@@ -572,17 +573,63 @@ describe("productAnalyticsService", () => {
     }
   });
 
-  it.each(["before", "during"])("retries only for the original account when the analytics lock is held %s the claim", async (timing) => {
+  it("defers the first survey launch and reward offer until the installation can be read", async () => {
+    const installed = Date.now() - 20 * 86_400_000;
+    let now = installed;
+    const { root, service } = makeHarness({ now: () => now });
+    const lock = path.join(root, "analytics.json.lock");
+    const stateFilePath = path.join(root, "surveys.json");
+    const request = vi.fn(async () => null);
+    const surveys = createSurveyService({
+      analytics: service, stateFilePath, now: () => now, claimReward: async () => null,
+      logger: { warn: vi.fn(), debug: vi.fn() },
+    });
+    surveys.connectAccount({
+      status: () => ({ signedIn: true, userId: "a" }), projectRequest: request,
+    } as never);
+    try {
+      expect(service.getInstalledAtMs()).toBe(installed);
+      now += 20 * 86_400_000;
+      fs.mkdirSync(lock);
+      surveys.noteLaunch();
+      surveys.noteActive();
+      await surveys.getEligibleSurvey();
+      expect(fs.existsSync(stateFilePath)).toBe(false);
+      fs.rmdirSync(lock);
+      surveys.noteActive();
+      surveys.noteLaunch();
+      expect(JSON.parse(fs.readFileSync(stateFilePath, "utf8"))).toMatchObject({
+        firstSeenAtMs: installed, launchCount: 1,
+      });
+      fs.mkdirSync(lock);
+      await surveys.getEligibleSurvey();
+      expect(request).not.toHaveBeenCalled();
+      fs.rmdirSync(lock);
+      expect(service.identifyAccount("previous").accepted).toBe(true);
+      await surveys.getEligibleSurvey();
+      expect(request).not.toHaveBeenCalled();
+      expect(service.resetAccountIdentity()).toBe(true);
+      await surveys.getEligibleSurvey();
+      expect(request).toHaveBeenCalledTimes(1);
+    } finally {
+      await service.shutdown();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["before", "during", "after", "never", "mismatch"])("retries only for the original account across a claim (identification timing: %s)", async (timing) => {
     const now = Date.now();
     const { root, service } = makeHarness({ now: () => now });
     const lock = path.join(root, "analytics.json.lock");
     const stateFilePath = path.join(root, "surveys.json");
     let userId: string | null = "a";
     let claims = 0;
+    let identified = false;
     const claimReward = async () => {
       if (++claims === 1) {
         if (timing === "before") fs.rmdirSync(lock);
-        else fs.mkdirSync(lock);
+        if (timing === "during") identified = service.identifyAccount("a").accepted;
+        if (timing === "never") fs.mkdirSync(lock);
         return null;
       }
       return { status: "granted" as const, hours: 1 };
@@ -605,14 +652,22 @@ describe("productAnalyticsService", () => {
     try {
       const first = launch();
       await first.getEligibleSurvey();
-      // The offer starts anonymous. Identification can succeed before the showing
-      // or stay rate-limited for the entire claim.
+      // Analytics can identify the signed-in account at any point after the offer.
       if (timing === "before") expect(service.identifyAccount("a").accepted).toBe(true);
       expect(await first.record({ kind: "shown", surveyId: "one" })).toMatchObject({ accepted: true });
       if (timing === "before") fs.mkdirSync(lock);
-      expect(await first.record({ kind: "sent", surveyId: "one", answers: { q: "3" } }))
+      const submission = { kind: "sent" as const, surveyId: "one", answers: { q: "3" } };
+      if (timing === "mismatch") {
+        expect(service.identifyAccount("previous").accepted).toBe(true);
+        expect(await first.record(submission)).toMatchObject({ accepted: false });
+        expect(claims).toBe(0);
+        expect(service.identifyAccount("a").accepted).toBe(true);
+      }
+      expect(await first.record(submission))
         .toMatchObject({ accepted: true, reward: { status: "unavailable" } });
-      if (timing === "during") {
+      if (timing === "during") expect(identified).toBe(true);
+      if (timing === "after") expect(service.identifyAccount("a").accepted).toBe(true);
+      if (timing === "never") {
         expect(service.getDistinctId()).toBeNull();
         await launch().getEligibleSurvey();
         fs.rmdirSync(lock);

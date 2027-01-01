@@ -1339,7 +1339,11 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
   const captureInternal = (input: ProductAnalyticsCapture): ProductAnalyticsCaptureResult =>
     captureImpl(input, true);
 
-  const readStatus = (mode: "preference" | "locked", onBusy?: (saved: ProductAnalyticsState) => void): ProductAnalyticsStatus => {
+  const readStatus = (
+    mode: "preference" | "locked",
+    onBusy?: (saved: ProductAnalyticsState) => void,
+    onFirstWrite?: () => void,
+  ): ProductAnalyticsStatus => {
     if (isLocallyOptedOut()) cancelClientForOptOut();
     if (!token || !host) {
       // Preserve the durable preference across unconfigured builds without
@@ -1374,6 +1378,9 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
         const saved = readExistingState(args.stateFilePath, now());
         if (mode === "preference") observed = saved;
         else if (saved && effective(saved)) onBusy?.(saved);
+        // A writer may still be creating the first file. Only defer the
+        // bounded export window. Missing state cannot confirm an identity.
+        else if (!saved && onFirstWrite && effective()) onFirstWrite();
       }
     } catch (error) {
       args.logger.debug("product_analytics.status_state_failed", {
@@ -1521,7 +1528,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
     setReplaySessionId,
     shutdown,
     getExportConsentSince: (onBusy?: () => void): string | null => {
-      const status = readStatus("locked", onBusy ? () => onBusy() : undefined);
+      const status = readStatus("locked", onBusy ? () => onBusy() : undefined, onBusy);
       if (!status.effective || state.enabledSinceMs == null) return null;
       return new Date(state.enabledSinceMs).toISOString();
     },
@@ -1531,17 +1538,25 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
       const status = readStatus("locked", onBusy ? () => onBusy() : undefined);
       if (!status.effective || state.enabledSinceMs == null) return null;
       const { installationId, anonymousId, identifiedUserHash, machineId, enabledSinceMs } = state;
-      const matches = (saved: ProductAnalyticsState) =>
+      const distinctId = identifiedUserHash ?? anonymousId;
+      const matches = (saved: ProductAnalyticsState, owner: string | null) =>
         saved.installationId === installationId && saved.anonymousId === anonymousId
-        && saved.identifiedUserHash === identifiedUserHash && saved.enabledSinceMs === enabledSinceMs
+        && (saved.identifiedUserHash === identifiedUserHash || (identifiedUserHash === null && saved.identifiedUserHash === owner))
+        && saved.enabledSinceMs === enabledSinceMs
         && saved.machineId === machineId && (currentMachineId() ?? machineId) === machineId;
       return {
-        distinctId: identifiedUserHash ?? anonymousId,
+        distinctId,
         enabledSinceMs,
-        canQueue() {
+        canQueue(owner: string | null) {
           let confirmed = false;
-          const status = readStatus("locked", (saved) => { confirmed = matches(saved); });
-          return confirmed || (status.effective && matches(state));
+          const status = readStatus("locked", (saved) => { confirmed = matches(saved, owner); });
+          return confirmed || (status.effective && matches(state, owner));
+        },
+        // A pending claim keeps its original ID. Identification links it to
+        // the same account only while this installation retains that ID.
+        canRetry(originalId: string, owner: string | null) {
+          return originalId === distinctId
+            || (owner !== null && identifiedUserHash === owner && originalId === anonymousId);
         },
       };
     },
