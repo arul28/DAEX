@@ -159,7 +159,7 @@ export type ClaimSurveyRewardInput = CloudSurveyRewardRequest;
 
 export function createSurveyService(args: {
   stateFilePath: string;
-  analytics: Pick<ProductAnalyticsService, "getStatus" | "captureInternal" | "getInstalledAtMs" | "getDistinctId">;
+  analytics: Pick<ProductAnalyticsService, "getStatus" | "captureInternal" | "getInstalledAtMs" | "getDistinctId" | "getSurveyRewardIdentity">;
   logger: Pick<Logger, "debug" | "warn">;
   now?: () => number;
   fetchImpl?: typeof fetch;
@@ -359,18 +359,55 @@ export function createSurveyService(args: {
     return refresh;
   };
 
+  let account: import("../account/accountBridge").AccountBridge | null = null;
+  let synced: ProductSurveyBridge | null = null;
+  let remoteOffer = false;
+  let shownIdentity: ReturnType<ProductAnalyticsService["getSurveyRewardIdentity"]> = null;
+  let remoteShownAt: number | null = null;
+
+  // Analytics may identify the account between the offer and the showing.
+  // Prefer a fresh locked binding. Only a busy writer can confirm a prior one.
+  const remoteRewardIdentity = () => {
+    if (!args.claimReward) return null;
+    let busy = false;
+    const identity = args.analytics.getSurveyRewardIdentity(() => { busy = true; });
+    return busy && shownIdentity?.canQueue() ? shownIdentity : identity;
+  };
+
+  const currentAccountHash = (status = account?.status()) => {
+    const userId = status?.userId?.trim();
+    return userId ? "ade_user_" + createHash("sha256").update("ade-product-analytics-account-v1:" + userId).digest("hex").slice(0, 32) : null;
+  };
+
+  // A signed-in account can still have an anonymous analytics ID. The
+  // recorded showing identifies the owner independently of that ID.
+  const ownsReward = (state: SurveyState, surveyId: string, distinctId: string): boolean => {
+    const shownAt = state.shown[surveyId];
+    if (typeof shownAt !== "number") return false;
+    const status = account?.status();
+    if (state.accountShown[surveyId] == null) {
+      return status?.signedIn === false && !distinctId.startsWith("ade_user_");
+    }
+    return state.accountShown[surveyId] === shownAt && status?.signedIn === true
+      && state.accountHash !== null && state.accountHash === currentAccountHash(status)
+      && (!distinctId.startsWith("ade_user_") || distinctId === state.accountHash);
+  };
+
   const retryPendingReward = async (): Promise<void> => {
     if (!args.claimReward) return;
     const state = read();
     const pending = state.pendingReward;
     if (!pending) return;
-    const distinctId = args.analytics.getDistinctId();
-    if (!distinctId || pending.distinctId !== distinctId) return;
+    if (state.shown[pending.input.surveyId] > pending.createdAtMs) return;
+    const identity = args.analytics.getSurveyRewardIdentity();
+    if (!identity || pending.distinctId !== identity.distinctId || pending.createdAtMs < identity.enabledSinceMs
+      || !ownsReward(state, pending.input.surveyId, pending.distinctId)) return;
     try {
       const outcome = await args.claimReward(pending.input);
       if (outcome && outcome.status !== "unavailable") {
         update((current) => {
-          if (current.pendingReward?.input.surveyId === pending.input.surveyId) {
+          if (current.pendingReward?.input.surveyId === pending.input.surveyId
+            && current.pendingReward.createdAtMs === pending.createdAtMs && current.pendingReward.distinctId === pending.distinctId) {
             current.pendingReward = null;
           }
         });
@@ -382,13 +419,6 @@ export function createSurveyService(args: {
     }
   };
 
-  let account: import("../account/accountBridge").AccountBridge | null = null;
-  let synced: ProductSurveyBridge | null = null;
-  let remoteOffer = false;
-  const currentAccountHash = () => {
-    const userId = account?.status().userId?.trim();
-    return userId ? "ade_user_" + createHash("sha256").update("ade-product-analytics-account-v1:" + userId).digest("hex").slice(0, 32) : null;
-  };
   const connectAccount = (bridge: import("../account/accountBridge").AccountBridge) => {
     account = bridge;
     synced = accountSurveys({ owner: () => bridge.status().userId ?? null, enabled: analyticsOn,
@@ -420,6 +450,7 @@ export function createSurveyService(args: {
       if (!survey || offeredThisLaunch || !analyticsOn()) return null;
       offeredThisLaunch = true;
       remoteOffer = true;
+      shownIdentity = remoteRewardIdentity();
       offered = survey;
       return survey;
     }
@@ -450,6 +481,7 @@ export function createSurveyService(args: {
     if (!input || typeof input !== "object" || typeof input.surveyId !== "string") return { accepted: false };
     const survey = offered;
     if (!survey || survey.id !== input.surveyId || !analyticsOn()) return { accepted: false };
+    const submissionIdentity = remoteOffer && input.kind === "sent" ? remoteRewardIdentity() : null;
     if (remoteOffer) {
       const accountHash = currentAccountHash();
       const receipt = await synced?.record(input).catch(() => {
@@ -459,13 +491,15 @@ export function createSurveyService(args: {
       if (!receipt?.accepted || !analyticsOn() || !accountHash || accountHash !== currentAccountHash()) return { accepted: false };
       if (input.kind === "shown") {
         const at = now();
-        update((state) => {
+        shownIdentity = remoteRewardIdentity();
+        const saved = update((state) => {
           if (state.accountHash !== accountHash) state.accountShown = {};
           state.accountHash = accountHash;
           state.accountShown[survey.id] = at;
           state.shown[survey.id] = at;
           state.lastShownAtMs = at;
         });
+        remoteShownAt = saved ? at : null;
       }
       if (input.kind !== "sent") return receipt;
     } else if (account?.status().signedIn) return { accepted: false };
@@ -544,11 +578,15 @@ export function createSurveyService(args: {
       openResponses,
       shownForMs: input.shownForMs,
     };
+    const identity = remoteOffer ? submissionIdentity : args.analytics.getSurveyRewardIdentity();
+    const owner = remoteOffer ? currentAccountHash() : null;
     const queuePendingReward = (): void => {
-      const distinctId = args.analytics.getDistinctId();
-      if (!distinctId) return;
+      if (!identity?.canQueue()) return;
       update((current) => {
-        current.pendingReward = { distinctId, createdAtMs: now(), input: rewardInput };
+        if (remoteOffer !== (current.accountShown[survey.id] != null)) return;
+        if (remoteOffer && (!owner || current.accountHash !== owner || current.accountShown[survey.id] !== remoteShownAt)) return;
+        if (!ownsReward(current, survey.id, identity.distinctId)) return;
+        current.pendingReward = { distinctId: identity.distinctId, createdAtMs: now(), input: rewardInput };
       });
     };
     let reward: ProductSurveyRewardOutcome | undefined;

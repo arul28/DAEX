@@ -9,6 +9,7 @@ import { openFreshKvDb } from "../../../test/freshKvDb";
 import { recordUsageInteraction } from "../usage/usageStatsStore";
 import { parseProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
 import { createExceptionAnalyticsMirror } from "./exceptionProductAnalytics";
+import { connectCuaAnalytics, flushCuaAnalytics, recordCuaReplay, resetCuaAnalyticsForTesting } from "./cuaProductAnalytics";
 import { createSentryEventHooks, setSentryEventMirror } from "../../../shared/sentry/eventFilter";
 import {
   createProductAnalyticsService,
@@ -492,6 +493,190 @@ describe("productAnalyticsService", () => {
     expect(harness.service.setEnabled(false).effective).toBe(false);
     expect(harness.shutdownArgs).toEqual([[1_500, { flush: false }]]);
     fs.rmSync(harness.root, { recursive: true, force: true });
+  });
+
+  it("checks saved consent during contention without exporting or adopting a copied identity", async () => {
+    const original = makeHarness({ machineId: () => "aaaaaaaaaaaaaaaa" });
+    const copy = makeHarness({ root: original.root, machineId: () => "bbbbbbbbbbbbbbbb" });
+    const file = path.join(original.root, "analytics.json");
+    const lock = `${file}.lock`;
+    try {
+      fs.mkdirSync(lock);
+      expect(copy.service.getStatus()).toMatchObject({ enabled: false, effective: false });
+      expect(fs.existsSync(file)).toBe(false);
+      fs.rmdirSync(lock);
+      const originalId = original.service.getDistinctId();
+      expect(originalId).toMatch(/^ade_/);
+      const saved = fs.readFileSync(file, "utf8");
+
+      fs.mkdirSync(lock);
+      expect(copy.service.getStatus()).toMatchObject({ enabled: true, effective: true });
+      expect(copy.service.getDistinctId()).toBeNull();
+      expect(copy.service.getInstalledAtMs()).toBeNull();
+      expect(copy.service.getExportConsentSince()).toBeNull();
+      expect(fs.readFileSync(file, "utf8")).toBe(saved);
+      fs.rmdirSync(lock);
+
+      const adoptedId = copy.service.getDistinctId();
+      expect(adoptedId).toMatch(/^ade_/);
+      expect(adoptedId).not.toBe(originalId);
+      expect(copy.service.getExportConsentSince()).not.toBeNull();
+
+      // A saved opt-out also wins without a separate marker, even with a warm cache.
+      const adopted = JSON.parse(fs.readFileSync(file, "utf8"));
+      fs.writeFileSync(file, JSON.stringify({ ...adopted, enabled: false, enabledSinceMs: null }));
+      fs.mkdirSync(lock);
+      expect(copy.service.getStatus()).toMatchObject({ enabled: false, effective: false });
+      expect(copy.service.getDistinctId()).toBeNull();
+    } finally {
+      await copy.service.shutdown();
+      await original.service.shutdown();
+      fs.rmSync(original.root, { recursive: true, force: true });
+    }
+  });
+
+  it("defers computer-use rollups while locked and checks consent again on retry", async () => {
+    let nowMs = Date.now();
+    const { root, service, messages } = makeHarness({ now: () => nowMs });
+    const lock = path.join(root, "analytics.json.lock");
+    const inspect = vi.spyOn(fs, "lstatSync");
+    connectCuaAnalytics(service, "api");
+    try {
+      expect(service.getStatus().effective).toBe(true);
+      fs.mkdirSync(lock);
+      recordCuaReplay({ surface: "browser", outcome: "hit" });
+      // The first lock disappears, then a new writer wins the retry.
+      inspect.mockImplementationOnce(() => { throw Object.assign(new Error(), { code: "ENOENT" }); });
+      flushCuaAnalytics();
+      expect(messages).toHaveLength(0);
+      fs.rmdirSync(lock);
+      flushCuaAnalytics();
+      expect(messages).toMatchObject([{ event: "cua_replay", properties: { call_count: 1 } }]);
+
+      fs.mkdirSync(lock);
+      recordCuaReplay({ surface: "browser", outcome: "miss" });
+      flushCuaAnalytics();
+      expect(messages).toHaveLength(1);
+      fs.rmdirSync(lock);
+      expect(service.setEnabled(false).effective).toBe(false);
+      // A later opt-in cannot authorize the window retained before withdrawal.
+      nowMs = Date.now() + 1_000;
+      expect(service.setEnabled(true).effective).toBe(true);
+      flushCuaAnalytics();
+      expect(messages).toHaveLength(1);
+    } finally {
+      inspect.mockRestore();
+      resetCuaAnalyticsForTesting();
+      await service.shutdown();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["before", "during"])("retries only for the original account when the analytics lock is held %s the claim", async (timing) => {
+    const now = Date.now();
+    const { root, service } = makeHarness({ now: () => now });
+    const lock = path.join(root, "analytics.json.lock");
+    const stateFilePath = path.join(root, "surveys.json");
+    let userId: string | null = "a";
+    let claims = 0;
+    const claimReward = async () => {
+      if (++claims === 1) {
+        if (timing === "before") fs.rmdirSync(lock);
+        else fs.mkdirSync(lock);
+        return null;
+      }
+      return { status: "granted" as const, hours: 1 };
+    };
+    const launch = () => {
+      const surveys = createSurveyService({
+        analytics: service, claimReward, stateFilePath, now: () => now, logger: { warn: vi.fn(), debug: vi.fn() },
+      });
+      surveys.connectAccount({
+        status: () => ({ signedIn: !!userId, userId }),
+        projectRequest: async (route: string, body: { eventId?: string }) => {
+          if (route.endsWith("/event")) return { accepted: true, eventId: body.eventId };
+          return { offerId: "offer", expiresAt: now + 60_000, survey: {
+            id: "one", key: "pmf", questions: [{ id: "q", type: "rating", min: 1, max: 5 }],
+          } };
+        },
+      } as never);
+      return surveys;
+    };
+    try {
+      const first = launch();
+      await first.getEligibleSurvey();
+      // The offer starts anonymous. Identification can succeed before the showing
+      // or stay rate-limited for the entire claim.
+      if (timing === "before") expect(service.identifyAccount("a").accepted).toBe(true);
+      expect(await first.record({ kind: "shown", surveyId: "one" })).toMatchObject({ accepted: true });
+      if (timing === "before") fs.mkdirSync(lock);
+      expect(await first.record({ kind: "sent", surveyId: "one", answers: { q: "3" } }))
+        .toMatchObject({ accepted: true, reward: { status: "unavailable" } });
+      if (timing === "during") {
+        expect(service.getDistinctId()).toBeNull();
+        await launch().getEligibleSurvey();
+        fs.rmdirSync(lock);
+      }
+      userId = "b";
+      await launch().getEligibleSurvey();
+      userId = null;
+      await launch().getEligibleSurvey();
+      expect(claims).toBe(1);
+      userId = "a";
+      await launch().getEligibleSurvey();
+      await launch().getEligibleSurvey();
+      expect(claims).toBe(2);
+    } finally {
+      await service.shutdown();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("bounds lock retries, preserves unexpected contents and resumes after the lock clears", async () => {
+    const { root, service, messages } = makeHarness({ now: () => Date.UTC(2026, 6, 13, 12) });
+    const file = path.join(root, "analytics.json");
+    const lock = `${file}.lock`;
+    const unexpected = path.join(lock, "keep");
+    const capture = () => service.capture({ event: "ade_app_opened", surface: "desktop" });
+    const inspect = vi.spyOn(fs, "lstatSync");
+    try {
+      expect(service.getStatus().effective).toBe(true);
+      const saved = fs.readFileSync(file, "utf8");
+      fs.mkdirSync(lock);
+      inspect.mockImplementationOnce(() => { throw Object.assign(new Error(), { code: "EACCES" }); });
+      expect(service.getStatus()).toMatchObject({ enabled: false, effective: false });
+      // Another writer has already acquired the lock by the time we retry.
+      const disappeared = () => { throw Object.assign(new Error(), { code: "ENOENT" }); };
+      inspect.mockImplementationOnce(disappeared);
+      expect(capture()).toEqual({ accepted: false, reason: "rate_limited" });
+      // Without a confirmed second owner, fail closed instead of trying again.
+      inspect.mockImplementationOnce(disappeared).mockImplementationOnce(disappeared);
+      expect(service.getStatus()).toMatchObject({ enabled: false, effective: false });
+
+      fs.writeFileSync(unexpected, "keep");
+      fs.utimesSync(lock, 1, 1);
+      expect(capture().accepted).toBe(false);
+      expect(fs.readFileSync(unexpected, "utf8")).toBe("keep");
+      expect(fs.readFileSync(file, "utf8")).toBe(saved);
+      expect(messages).toHaveLength(0);
+      fs.unlinkSync(unexpected);
+      fs.utimesSync(lock, 1, 1);
+      expect(service.getStatus().effective).toBe(true);
+      expect(fs.existsSync(lock)).toBe(false);
+
+      fs.mkdirSync(lock);
+      inspect.mockImplementationOnce(() => {
+        fs.rmdirSync(lock);
+        throw Object.assign(new Error(), { code: "ENOENT" });
+      });
+      expect(capture().accepted).toBe(true);
+      expect(messages).toHaveLength(1);
+      expect(service.getStatus().acceptedToday).toBe(1);
+    } finally {
+      inspect.mockRestore();
+      await service.shutdown();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("keeps withdrawal immediate and restart-safe while the state lock is contended", () => {
