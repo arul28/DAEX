@@ -1,4 +1,5 @@
 import { createSyncStallTracker, isLocalServiceDefect, reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
+import type { SnapshotFailure } from "../../../../desktop/src/shared/sentry/isolatedFailures";
 import { isPresetSourceAvailableLocally } from "../../../../desktop/src/main/services/chat/harnessRouteCatalog";
 import { ACCOUNT_PROJECTS_CURSOR_FIELD } from "../../../../account-directory/src/accountProjects/contract";
 import { sign as cryptoSign } from "node:crypto";
@@ -569,6 +570,26 @@ async function readRegisterAnswerBounded(response: Response): Promise<Record<str
     const body: unknown = await bounded.clone().json();
     return body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
   });
+}
+
+function classifySnapshotFailure(error: unknown): SnapshotFailure {
+  try {
+    if (!(error instanceof Error)) return "other";
+    const { errcode, code } = error as Error & { errcode?: unknown; code?: unknown };
+    if (typeof errcode === "number" && Number.isSafeInteger(errcode) && errcode > 0) {
+      // SQLite extended results retain the primary BUSY (5) or LOCKED (6) code in the low byte.
+      return [5, 6].includes(errcode & 0xff) ? "sqlite_busy" : "sqlite_other";
+    }
+    if (typeof code === "string") {
+      if (/^(?:ERR_)?SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(code)) return "sqlite_busy";
+      if (/^(?:ERR_)?SQLITE_/.test(code)) return "sqlite_other";
+      if (code === "EACCES" || code === "EPERM") return "permission";
+      if (code === "EIO") return "io";
+    }
+  } catch {
+    // Thrown values can have throwing getters. Never inspect their messages.
+  }
+  return "other";
 }
 
 function failureLegForState(
@@ -1408,6 +1429,7 @@ export function createAccountMachinePublisherService(options: {
       leg?: AccountMachinePublishLeg;
       cause?: AccountPublishFailureCause;
       readFailure?: AccountSessionReadFailureReason | null;
+      snapshotFailure?: SnapshotFailure;
     },
   ): void => {
     const failureStates = new Set<SyncAccountDirectoryHealth["state"]>([
@@ -1463,6 +1485,7 @@ export function createAccountMachinePublisherService(options: {
         : state === "token_unreadable" && unreadable ? "session_read_stalled"
         : null,
       args.attemptAt,
+      args.snapshotFailure,
     );
     if (health.failingSinceMs == null) {
       publishFailureAnalytics.end();
@@ -1686,10 +1709,11 @@ export function createAccountMachinePublisherService(options: {
     const snapshotStartedAt = now();
     try {
       snapshot = await options.getSnapshot();
-    } catch {
+    } catch (error) {
       if (disposed) return;
       outcome("snapshot_failed", {
         attemptAt,
+        snapshotFailure: classifySnapshotFailure(error),
         skipReason: "The active sync snapshot could not be read.",
         directoryOrigin,
       });

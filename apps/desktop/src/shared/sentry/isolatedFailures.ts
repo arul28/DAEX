@@ -15,6 +15,9 @@ const accountCauses = ["domain_unavailable", "project_registration", "connection
 const machineVaultReadCauses = ["vault_scope_refused", "policy_denied", "runtime_fault"] as const;
 export type AccountFailureCause = (typeof accountCauses)[number] | (typeof machineVaultReadCauses)[number];
 
+const snapshotFailures = ["sqlite_busy", "sqlite_other", "permission", "io", "other"] as const;
+export type SnapshotFailure = (typeof snapshotFailures)[number];
+
 const hostFailures = [
   "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError",
   "sqlite", "resource", "module", "assertion", "migration", "unexpected",
@@ -205,6 +208,9 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
   if (key === "update_failure") {
     keep("last_step", ["available", "downloaded", "prepared", "unknown"]);
     keep("retry", ["initial", "stale_archive_retry"]);
+  }
+  if (key === "brain_failure" && stage === "account_publish" && kind === "snapshot_stalled") {
+    keep("snapshot_failure", snapshotFailures);
   }
   if (key === "brain_failure" && stages[stage] === hostFailures) {
     keep("detail_code", [
