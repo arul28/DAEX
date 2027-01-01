@@ -205,6 +205,33 @@ describe("OpenCode server diagnostics", () => {
     expect(fs.existsSync(path.join(paths.runtimeDir, "servers", "42426.json"))).toBe(false);
   });
 
+  function recordLaunchReports() {
+    const captured: Array<{ error: unknown; tags: Record<string, string>; fingerprint: string[] }> = [];
+    let activeScope: { tags: Record<string, string>; fingerprint: string[] } | null = null;
+    connectSentry({
+      withScope(fn) {
+        activeScope = { tags: {}, fingerprint: [] };
+        try {
+          fn({
+            setTag: (key, value) => { activeScope!.tags[key] = value; },
+            setExtras: () => {},
+            setFingerprint: (fp) => { activeScope!.fingerprint = fp; },
+            setLevel: () => {},
+          });
+        } finally {
+          activeScope = null;
+        }
+      },
+      captureException(error) {
+        captured.push({ error, tags: { ...activeScope?.tags }, fingerprint: [...(activeScope?.fingerprint ?? [])] });
+        return "evt-1";
+      },
+      addBreadcrumb: () => {},
+      logger: { warn: () => {}, error: () => {} },
+    });
+    return captured;
+  }
+
   it("starts a direct Windows .exe without process listing, keeps its registry record until exit, and reports actionable launch errors once to Sentry", async () => {
     const paths = resolveAdeOpenCodeIsolationPaths();
     vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "1");
@@ -240,29 +267,7 @@ describe("OpenCode server diagnostics", () => {
     child.emit("exit", 0, null);
     expect(fs.existsSync(recordPath)).toBe(false);
 
-    const captured: Array<{ error: unknown; tags: Record<string, string>; fingerprint: string[] }> = [];
-    let activeScope: { tags: Record<string, string>; fingerprint: string[] } | null = null;
-    connectSentry({
-      withScope(fn) {
-        activeScope = { tags: {}, fingerprint: [] };
-        try {
-          fn({
-            setTag: (key, value) => { activeScope!.tags[key] = value; },
-            setExtras: () => {},
-            setFingerprint: (fp) => { activeScope!.fingerprint = fp; },
-            setLevel: () => {},
-          });
-        } finally {
-          activeScope = null;
-        }
-      },
-      captureException(error) {
-        captured.push({ error, tags: { ...activeScope?.tags }, fingerprint: [...(activeScope?.fingerprint ?? [])] });
-        return "evt-1";
-      },
-      addBreadcrumb: () => {},
-      logger: { warn: () => {}, error: () => {} },
-    });
+    const captured = recordLaunchReports();
     try {
       vi.mocked(spawn).mockImplementationOnce((() => {
         const broken = Object.assign(new EventEmitter(), {
@@ -290,6 +295,8 @@ describe("OpenCode server diagnostics", () => {
       expect(captured).toHaveLength(1);
       expect(captured[0]!.fingerprint).toEqual(["opencode", "server_launch", "unknown", "win32"]);
       expect(captured[0]!.tags["opencode.diagnostic"]).toBe("unknown");
+      expect(captured[0]!.tags).not.toHaveProperty(["opencode.first_timeout_stage"]);
+      expect(captured[0]!.tags).not.toHaveProperty(["opencode.final_timeout_stage"]);
 
       // Expected missing binary must not create a Sentry issue.
       resolveOpenCodeBinaryPathMock.mockReturnValue(null);
@@ -354,6 +361,53 @@ describe("OpenCode server diagnostics", () => {
       lease.release();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("reports both deadlines once even if the first Windows PID arrives during cleanup", async () => {
+    vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "0");
+    const first = new OffThreadSpawn.OffThreadChild(() => true, 1, () => {});
+    const retry = new OffThreadSpawn.OffThreadChild(() => true, 2, () => {});
+    const launching = Promise.withResolvers<void>();
+    const retrying = Promise.withResolvers<void>();
+    vi.mocked(OffThreadSpawn.spawnOffThread).mockImplementationOnce(() => {
+      launching.resolve();
+      return first;
+    }).mockImplementationOnce(() => {
+      retrying.resolve();
+      return retry;
+    });
+
+    const captured = recordLaunchReports();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const profile = { key: "worker-timeouts", isolated: false, shared: false };
+      const result = acquireOpenCodeServer({ profile, ownerKind: "chat" }).catch((error: unknown) => error);
+      await launching.promise;
+      await vi.advanceTimersByTimeAsync(20_000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(first.killed).toBe(true);
+      expect(captured).toHaveLength(0);
+      first.handle({ type: "spawned", id: 1, pid: 51519 });
+      first.handle({ type: "exit", id: 1, code: null, signal: "SIGKILL" });
+
+      await retrying.promise;
+      retry.handle({ type: "spawned", id: 2, pid: 51520 });
+      await vi.advanceTimersByTimeAsync(45_000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const error = await result;
+      expect(error).toBeInstanceOf(OpenCodeLaunchError);
+      expect(wasReportedToSentry(error)).toBe(true);
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.fingerprint).toEqual(["opencode", "server_launch", "launch-timeout", "win32"]);
+      expect(captured[0]!.tags).toMatchObject({
+        "opencode.first_timeout_stage": "worker_pending",
+        "opencode.final_timeout_stage": "worker_started",
+      });
+    } finally {
+      retry.handle({ type: "exit", id: 2, code: null, signal: "SIGKILL" });
+      vi.useRealTimers();
+      connectSentry(null as unknown as SentryApi);
     }
   });
 
