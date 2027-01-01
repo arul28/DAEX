@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { withDeadline } from "../../../../desktop/src/main/services/shared/withTimeout";
 import type { CrossMachineHandoffTransport } from "../../../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { CrossMachineComputerWorkRead } from "../../../../desktop/src/main/services/chat/crossMachineHandoffSource";
 import type { ChatLaunchServiceDeps } from "../../../../desktop/src/main/services/chat/chatLaunchService";
@@ -136,6 +137,12 @@ const BACKOFF_SYNC_HOST_PHASES = new Set(["initialization", "activation"]);
 
 class SyncHostPhaseTimeoutError extends Error {}
 
+class ProjectClosingError extends Error {
+  constructor() {
+    super("The project is still closing. Try opening it again in a moment.");
+  }
+}
+
 /** One key space for the phase backoff, so the separator has a single home. */
 function syncHostPhaseKey(projectId: ProjectId, phase: string): string {
   return `${projectId}\u0000${phase}`;
@@ -210,8 +217,12 @@ export class ProjectScope {
   }
 }
 
+type DisposalMode = "normal" | "evicted" | "detached";
+
 /** One project's teardown while it runs, so a later caller can join or strengthen it. */
 type InFlightDisposal = {
+  /** An abandoned boot drains independently until an explicit close joins it. */
+  openDeadlineMs: number | null;
   /** The strongest reason asked for so far. */
   reason: RuntimeDisposeReason;
   /** The scope, once its boot settled (null if it failed or has not yet). */
@@ -238,7 +249,7 @@ type SyncHostBoot = {
   joined: boolean;
   cancelled?: SyncHostPhaseTimeoutError;
   /** A close or removal already waiting for this exact cold boot. */
-  disposal?: InFlightDisposal;
+  disposing?: boolean;
   readers: number;
   onIdle?: () => void;
   creation: Promise<ProjectScope>;
@@ -253,8 +264,8 @@ export class ProjectScopeRegistry {
   private readonly scopes = new Map<ProjectId, Promise<ProjectScope>>();
   private readonly readyScopes = new Map<ProjectId, ProjectScope>();
   private readonly failedScopes = new Map<ProjectId, FailedAttempt>();
-  /** Disposals still waiting on a booting scope, so a second caller waits too. */
-  private readonly disposals = new Map<ProjectId, InFlightDisposal>();
+  /** A retry can overlap one or more timed-out boots. Removal must stop them all. */
+  private readonly disposals = new Map<ProjectId, Set<InFlightDisposal>>();
   /**
    * Failed sync-host phases, keyed by {@link syncHostPhaseKey}. Same shape and
    * same windows as {@link failedScopes}: a phase that just failed is very
@@ -574,6 +585,11 @@ export class ProjectScopeRegistry {
     return pending;
   }
 
+  /** A late boot can still hold the folder after it has left the cache. */
+  hasPendingDisposal(projectId: ProjectId): boolean {
+    return this.disposals.has(projectId);
+  }
+
   /** What a brain report says about this brain's projects (`brain_state` context). */
   diagnosticSnapshot(): Record<string, unknown> {
     return {
@@ -631,6 +647,11 @@ export class ProjectScopeRegistry {
       }
       return await cached;
     }
+
+    // Snapshot before queueing: a later close waits on this very boot.
+    // Repeated opens must not reset the deadline or pile up on a stalled drain.
+    const prior = [...(this.disposals.get(projectId) ?? [])].filter((entry) => entry.openDeadlineMs !== null);
+    if (prior.some((entry) => entry.openDeadlineMs! <= this.nowMs())) throw new ProjectClosingError();
 
     // A refused project never reaches `createAdeRuntime`. One in-memory
     // lookup on the healthy path.
@@ -712,8 +733,6 @@ export class ProjectScopeRegistry {
     } else if (this.soloOpen) {
       waitFor = [this.soloOpen];
     }
-    // A close while queued waits for this boot. Never wait back on it.
-    const prior = this.disposals.get(projectId);
     const checkCancelled = () => {
       if (host?.boot?.cancelled) throw host.boot.cancelled;
     };
@@ -731,9 +750,15 @@ export class ProjectScopeRegistry {
       // the new runtime opens the project only after the old one let go.
       // A removal's device clean-up runs after the teardown; wait for it too,
       // or the new runtime adopts emulators the clean-up is stopping.
-      checkCancelled();
-      const priorDisposal = prior ? (prior.upgrade ?? prior.done) : undefined;
-      if (priorDisposal) await priorDisposal.catch(() => undefined);
+      for (const entry of prior) {
+        if (!this.disposals.get(projectId)?.has(entry)) continue;
+        const remaining = entry.openDeadlineMs! - this.nowMs();
+        if (remaining <= 0) throw new ProjectClosingError();
+        // A removal can upgrade a close during the wait. Bound only the
+        // opener, leaving teardown in charge of the folder until it finishes.
+        const drain = entry.done.then(() => entry.upgrade).catch(() => undefined);
+        await withDeadline(drain, remaining, () => new ProjectClosingError());
+      }
       checkCancelled();
       if (options.touch ?? true) {
         this.projectRegistry.touch(projectId, { recordDatabase: "background" });
@@ -842,7 +867,7 @@ export class ProjectScopeRegistry {
         if (this.syncHostProjectId === projectId) {
           this.syncHostProjectId = null;
         }
-        this.recordFailure(this.failedScopes, projectId, error);
+        if (!(error instanceof ProjectClosingError)) this.recordFailure(this.failedScopes, projectId, error);
       }
       throw error;
     }
@@ -882,29 +907,45 @@ export class ProjectScopeRegistry {
     this.failedScopes.delete(projectId);
     this.clearSyncHostPhaseBackoff(projectId);
     const cached = this.scopes.get(projectId);
-    // Another caller already took the scope and waits for its boot: wait for
-    // the same disposal, so "disposed" means its teardown ran.
-    if (!cached) {
-      const inFlight = this.disposals.get(projectId);
-      if (!inFlight) {
-        // Not loaded: an earlier brain exit may have handed its devices off
-        // for a next runtime, which a removed project will never boot.
-        if (reason === "unregister" && rootPath) {
-          await this.options.onUnregisterAfterHandOff?.(rootPath).catch(() => undefined);
+    const waiting: Promise<void>[] = [];
+    // An ordinary retry ignores a timed-out boot. Explicit close and removal
+    // join every generation, even when the current cache is already empty.
+    if (!notifyAtEviction) {
+      for (const entry of this.disposals.get(projectId) ?? []) {
+        if (reason === "exit" && entry.openDeadlineMs === null) continue;
+        entry.openDeadlineMs ??= this.nowMs() + SYNC_HOST_COLD_BOOT_TIMEOUT_MS;
+        if (reason === "unregister" && entry.reason !== "unregister") {
+          entry.rootPath ??= rootPath;
+          entry.upgrade = this.upgradeToUnregister(projectId, entry);
         }
-        return;
+        waiting.push(entry.upgrade ?? entry.done);
       }
-      if (reason === "unregister" && inFlight.reason !== "unregister") {
-        inFlight.rootPath ??= rootPath;
-        inFlight.upgrade = this.upgradeToUnregister(projectId, inFlight);
-      }
-      // A later removal waits for the clean-up too, not only the teardown.
-      return await (inFlight.upgrade ?? inFlight.done);
     }
-    const coldBoot = this.readyScopes.has(projectId) ? undefined : this.syncBoots.get(cached);
-    this.scopes.delete(projectId);
-    this.readyScopes.delete(projectId);
+    if (cached) {
+      const coldBoot = this.readyScopes.has(projectId) ? undefined : this.syncBoots.get(cached);
+      this.scopes.delete(projectId);
+      this.readyScopes.delete(projectId);
+      if (coldBoot) coldBoot.disposing = true;
+      // The public promise can reject before the runtime releases its database.
+      const early = notifyAtEviction || !!coldBoot;
+      waiting.push(this.startDisposal(projectId, coldBoot?.creation ?? cached, reason, rootPath, early ? "evicted" : "normal"));
+      if (early) this.notifyEviction(projectId);
+    } else if (!waiting.length && reason === "unregister" && rootPath) {
+      // An earlier brain exit may have handed devices off for a next runtime.
+      await this.options.onUnregisterAfterHandOff?.(rootPath).catch(() => undefined);
+    }
+    await Promise.all(waiting);
+  }
+
+  private startDisposal(
+    projectId: ProjectId,
+    creation: Promise<ProjectScope>,
+    reason: RuntimeDisposeReason,
+    rootPath: string | null,
+    mode: DisposalMode,
+  ): Promise<void> {
     const entry: InFlightDisposal = {
+      openDeadlineMs: mode === "detached" ? null : this.nowMs() + SYNC_HOST_COLD_BOOT_TIMEOUT_MS,
       reason,
       scope: null,
       runtimeReason: null,
@@ -914,17 +955,18 @@ export class ProjectScopeRegistry {
       rootPath,
       devicesCleaned: false,
     };
-    if (coldBoot) coldBoot.disposal = entry;
-    const disposal = this.disposeCached(projectId, cached, entry, notifyAtEviction).finally(() => {
-      // A removal that joined keeps the entry until its clean-up is done too.
-      if (this.disposals.get(projectId) === entry && !entry.upgrade) this.disposals.delete(projectId);
+    const entries = this.disposals.get(projectId) ?? new Set<InFlightDisposal>();
+    entries.add(entry);
+    this.disposals.set(projectId, entries);
+    entry.done = this.disposeCached(projectId, creation, entry, mode).finally(() => {
+      if (!entry.upgrade) this.forgetDisposal(projectId, entry);
     });
-    entry.done = disposal;
-    this.disposals.set(projectId, entry);
-    // A timeout owns an unclaimed, ready scope. Invalidate it now, before
-    // a retry can cache a new handler waiting on this very drain.
-    if (notifyAtEviction) this.notifyTimeoutEviction(projectId);
-    await disposal;
+    return entry.done;
+  }
+
+  private forgetDisposal(projectId: ProjectId, entry: InFlightDisposal): void {
+    const entries = this.disposals.get(projectId);
+    if (entries?.delete(entry) && !entries.size) this.disposals.delete(projectId);
   }
 
   /**
@@ -940,7 +982,7 @@ export class ProjectScopeRegistry {
     try {
       await this.finishAsUnregister(inFlight);
     } finally {
-      if (this.disposals.get(projectId) === inFlight) this.disposals.delete(projectId);
+      this.forgetDisposal(projectId, inFlight);
     }
   }
 
@@ -971,7 +1013,7 @@ export class ProjectScopeRegistry {
     projectId: ProjectId,
     cached: Promise<ProjectScope>,
     entry: InFlightDisposal,
-    notifiedAtEviction: boolean,
+    mode: DisposalMode,
   ): Promise<void> {
     const scope = await cached.catch(() => null);
     entry.scope = scope;
@@ -985,6 +1027,8 @@ export class ProjectScopeRegistry {
       // exit may still have handed devices off, as for a project not loaded.
       await this.cleanUpHandedOffDevices(entry, entry.rootPath);
     }
+    // This generation left the cache at its timeout. A replacement may be live.
+    if (mode === "detached") return;
     if (this.syncHostProjectId === projectId) {
       this.syncHostProjectId = null;
       this.options.logger?.info("project_scope.sync_host_released", {
@@ -993,12 +1037,12 @@ export class ProjectScopeRegistry {
       });
     }
     this.options.onDisposeProject?.(projectId);
-    if (!notifiedAtEviction) {
+    if (mode === "normal") {
       for (const listener of this.disposeListeners) listener(projectId);
     }
   }
 
-  private notifyTimeoutEviction(projectId: ProjectId): void {
+  private notifyEviction(projectId: ProjectId): void {
     for (const listener of [...this.disposeListeners]) {
       try {
         listener(projectId);
@@ -1412,7 +1456,7 @@ export class ProjectScopeRegistry {
     const boot = host.boot;
     if (!boot || boot.owner !== host.id) return;
     const ownsCache = this.scopes.get(boot.projectId) === boot.pending;
-    if (!ownsCache && !boot.disposal) return;
+    if (!ownsCache && !boot.disposing) return;
 
     const ready = ownsCache && this.readyScopes.get(boot.projectId);
     if (ready) {
@@ -1443,12 +1487,11 @@ export class ProjectScopeRegistry {
     }
     boot.cancelled = error;
     boot.reject(error);
-    // Removal may have evicted the promise and started waiting on it.
-    // If it already resolved, disposeCached owns the runtime. Otherwise
-    // removal can finish now and only this path will see a late runtime.
-    if (boot.disposal && await boot.pending.catch(() => null)) return;
-    const late = await boot.creation.catch(() => null);
-    await late?.dispose(boot.disposal?.reason ?? "close");
+    // Explicit disposal already owns creation. Otherwise track the late
+    // teardown for future removal without holding up an ordinary retry.
+    if (!boot.disposing) {
+      await this.startDisposal(boot.projectId, boot.creation, "close", null, "detached");
+    }
   }
 
   private async getCachedScopeWithinTimeout(projectId: ProjectId): Promise<ProjectScope | null> {

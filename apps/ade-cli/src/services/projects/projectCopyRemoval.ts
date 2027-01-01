@@ -1,4 +1,5 @@
 import os from "node:os";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import type {
   ProjectCopySessions,
   ProjectRemovalOutcome,
@@ -52,26 +53,25 @@ const SESSION_READ_TIMEOUT_MS = 10_000;
 /** Removals running in this brain, across every connection (two windows ask the same brain). */
 const removalsInFlight = new Set<ProjectId>();
 
-/** What runs in the project now; null when the project is starting and could not be read in time. */
-async function readSessions(scopeRegistry: ProjectScopeRegistry, projectId: ProjectId): Promise<ProjectCopySessions | null> {
-  const booted = scopeRegistry.getIfBooted(projectId);
-  if (!booted) return { chats: 0, terminals: 0 };
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const scope = await Promise.race([
-    booted.catch(() => null),
-    new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), SESSION_READ_TIMEOUT_MS);
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-  if (scope === "timeout") return null;
-  const runtime = scope?.runtime;
-  if (!runtime) return { chats: 0, terminals: 0 };
-  return {
-    chats: runtime.agentChatService?.listBusyFacts?.().length ?? 0,
-    terminals: runtime.ptyService.list({ status: "running", limit: 500 }).length,
+/** Unknown activity must never count as an idle project. */
+async function readSessions(scopeRegistry: ProjectScopeRegistry, projectId: ProjectId) {
+  if (scopeRegistry.hasPendingDisposal(projectId)) return null;
+  const booted = scopeRegistry.getIfBooted(projectId, "peek");
+  const scope = booted && await withTimeout(booted, SESSION_READ_TIMEOUT_MS);
+  if (booted && !scope) return null;
+
+  // Git and folder checks can outlive a scope or overlap a new terminal.
+  // Re-read synchronously just before the stop, without retaining the boot.
+  const current = (): ProjectCopySessions | null => {
+    if (scopeRegistry.hasPendingDisposal(projectId) || scopeRegistry.getIfBooted(projectId, "peek") !== booted) return null;
+    if (!scope) return { chats: 0, terminals: 0 };
+    return {
+      chats: scope.runtime.agentChatService?.listBusyFacts?.().length ?? 0,
+      terminals: scope.runtime.ptyService.list({ status: "running", limit: 500 }).length,
+    };
   };
+  const sessions = current();
+  return sessions && { sessions, current };
 }
 
 /** Why this host never deletes the project's folder, or null when it may. */
@@ -137,8 +137,8 @@ export function createProjectCopyRemoval(deps: ProjectCopyRemovalDeps) {
   return {
     async inspect(projectId: ProjectId): Promise<ProjectRemovalReport> {
       const record = requireRecord(projectId);
-      const sessions = await readSessions(deps.scopeRegistry, projectId);
-      const copy = await inspectCopy(record.rootPath, sessions);
+      const snapshot = await readSessions(deps.scopeRegistry, projectId);
+      const copy = await inspectCopy(record.rootPath, snapshot?.sessions ?? null);
       const refusal = copy.state.folder === "present" ? await folderRefusal(deps, record) : null;
       return {
         projectId,
@@ -171,15 +171,14 @@ export function createProjectCopyRemoval(deps: ProjectCopyRemovalDeps) {
           await forget();
           return { status: "removed", folder: "kept", outsideLaneFolders: [] };
         }
-        const sessions = await readSessions(deps.scopeRegistry, projectId);
-        if (!sessions) {
-          return {
-            status: "refused",
-            code: "work_running",
-            reason: `The project is still starting on this machine. ${BRAND.NAME} kept the folder; try again in a moment.`,
-          };
-        }
-        const recheck = await recheckCopy(record.rootPath, sessions, request);
+        const snapshot = await readSessions(deps.scopeRegistry, projectId);
+        const busy = {
+          status: "refused",
+          code: "work_running",
+          reason: `${BRAND.NAME} couldn't confirm the project was idle. The folder was kept. Try again in a moment.`,
+        } as const;
+        if (!snapshot) return busy;
+        const recheck = await recheckCopy(record.rootPath, snapshot.sessions, request);
         if (recheck.kind === "missing") {
           await forget();
           return { status: "removed", folder: "missing", outsideLaneFolders: [] };
@@ -188,6 +187,8 @@ export function createProjectCopyRemoval(deps: ProjectCopyRemovalDeps) {
         const refusal = await folderRefusal(deps, record);
         if ("reason" in refusal) return { status: "refused", code: "unsafe_path", reason: refusal.reason };
         const outside = recheck.outsideLaneFolders;
+        const live = snapshot.current();
+        if (!live || live.chats || live.terminals) return busy;
         // Nothing may hold the folder while it goes: the project stops first.
         await deps.stopProject(projectId);
         if (folderMode === "caller") return { status: "cleared", folderPath: refusal.folderPath, outsideLaneFolders: outside };

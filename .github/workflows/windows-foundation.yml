@@ -204,6 +204,7 @@ jobs:
           src/renderer/lib/pathUtils.test.ts
           src/renderer/components/chat/sideChatState.test.ts
           src/main/services/projects/adeDirMigration.test.ts
+          src/main/services/projects/projectRemovalGuard.test.ts
           src/main/services/shared/pathCompare.test.ts
           src/main/services/lanes/hotSpareFs.test.ts
           src/main/services/chat/codexApprovalContainment.test.ts

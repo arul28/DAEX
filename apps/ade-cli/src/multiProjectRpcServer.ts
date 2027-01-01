@@ -30,7 +30,7 @@ import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { createProjectCopyService } from "./services/projects/projectCopyService";
 import { COPY_ACTIONS, projectSyncOptions } from "../../desktop/src/shared/projectCopyPlan";
-import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
+import { withDeadline, withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
@@ -2662,7 +2662,13 @@ export function createMultiProjectRpcRequestHandler(
   const stopProjectForRemoval = async (projectId: ProjectId): Promise<void> => {
     const rootPath = projectRegistry.get(projectId)?.rootPath ?? null;
     // Nothing will re-adopt a removed project's devices, so they stop.
-    await scopeRegistry.dispose(projectId, "unregister");
+    // Bound only the wait for teardown. A late completion must never resume
+    // folder deletion after the caller has already seen a timeout.
+    await withDeadline(scopeRegistry.dispose(projectId, "unregister"), 60_000, () =>
+      new Error("The project is still closing. Try removing it again in a moment."));
+    if (scopeRegistry.getIfBooted(projectId, "peek") || scopeRegistry.hasPendingDisposal(projectId)) {
+      throw new Error("The project reopened while closing. Close it before trying again.");
+    }
     // The stop just saved its open CLIs to reopen; a removed project keeps none.
     if (rootPath) forgetCliSessionsToReopen(rootPath);
     handlers.delete(projectId);
