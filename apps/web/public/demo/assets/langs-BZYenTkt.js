@@ -1,0 +1,1 @@
+import{t as e}from"./langs-bundle-full-xQVO1Cek-DiC9Tu3I.js";export{e as bundledLanguages};

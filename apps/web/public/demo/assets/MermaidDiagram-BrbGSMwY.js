@@ -1,1 +1,0 @@
-import{KB as e}from"./demo-shared-CWrtveya.js";export{e as MermaidDiagram};
