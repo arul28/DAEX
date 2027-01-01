@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Renderer from "@sentry/electron/renderer";
 import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
+import { notePinnedConnectionFailure } from "../../renderer/webclient/pinnedConnectionOperation";
+import { createWebClientSentryHooks } from "../../renderer/webclient/sentry";
 import { initRendererSentry } from "../../renderer/sentry/initRenderer";
 import { exceptionPayloadFromSentryEvent } from "../../main/services/analytics/exceptionProductAnalytics";
 import { IPC } from "../ipc";
@@ -21,7 +23,7 @@ import {
 import { verifyAgentElementTarget } from "../agentObservation";
 import { runtimeActionFingerprint } from "./grouping";
 import { codedError } from "../codedError";
-import { AdeExpectedError } from "../expectedError";
+import { AdeExpectedError, markExpected } from "../expectedError";
 import { runtimeActionReplyError } from "../runtimeActionReplyError";
 import { isExpectedOutcome } from "./expectedFailure";
 import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString } from "./scrub";
@@ -278,6 +280,40 @@ describe("createSentryEventHooks", () => {
     expect(hooks.beforeSend(handled, { originalException: new Error(message) })).not.toBeNull();
   });
 
+  it("reports only a fixed operation on the matching unhandled web rejection", async () => {
+    const sent: TestEvent[] = [];
+    const client = new BrowserClient({
+      dsn: "https://public@example.invalid/1", integrations: [], stackParser: defaultStackParser,
+      ...createWebClientSentryHooks(),
+      transport: () => ({
+        send: async (envelope) => { sent.push(envelope[1][0]![1] as TestEvent); return { statusCode: 200 }; },
+        flush: async () => true,
+      }),
+    });
+    const message = "The machine is not connected.";
+    const known = markExpected(new Error(message), "network");
+    const unknown = markExpected(new Error(message), "network");
+    notePinnedConnectionFailure(known, ["terminal", "list"]);
+    notePinnedConnectionFailure(unknown, ["terminal", "list", "private-member"]);
+    try {
+      // The browser SDK supplies the rejected object separately from the event.
+      for (const originalException of [unknown, new Error(message), known]) {
+        client.captureEvent({
+          exception: { values: [{ type: "Error", value: message }] },
+          extra: { attempts: 1 }, fingerprint: ["existing"],
+        }, { originalException, mechanism: { handled: false, type: "auto.browser.global_handlers.onunhandledrejection" } });
+      }
+      await client.flush();
+      expect(sent.map((event) => event.extra)).toEqual([
+        { attempts: 1, pinnedOperation: "other" }, { attempts: 1 }, { attempts: 1, pinnedOperation: "terminal_list" },
+      ]);
+      expect(sent.every((event) => event.fingerprint?.[0] === "existing")).toBe(true);
+      expect(JSON.stringify(sent)).not.toContain("private-member");
+    } finally {
+      await client.close();
+    }
+  });
+
   // No server filter on our Sentry plan: a build the update gate blocks drops
   // its own reports. An unread gate, an exempt build or a broken resolver never does.
   const blocked = { required: true } as const;
@@ -409,7 +445,7 @@ describe("createSentryEventHooks", () => {
     }
   });
 
-  it("reports only the usage worker's observed phase without changing grouping or product analytics", async () => {
+  it("isolates usage and sync timeout phases without changing grouping or product analytics", async () => {
     let invoke: (event: unknown, label: string, error: Error) => Promise<unknown>;
     const ipcMain = { handle(_channel: string, handler: typeof invoke) { invoke = handler; } };
     vi.doMock("electron", () => ({ ipcMain, app: { isReady: () => false }, BrowserWindow: {}, powerMonitor: {} }));
@@ -454,6 +490,28 @@ describe("createSentryEventHooks", () => {
       expect((await report(read, action, IPC.usageGetAdeStats)).extra).not.toHaveProperty("usageStatsPhase");
       expect(await report({ ...read, expected: "network" })).toBeUndefined();
       expect(await report({ ...read, reported: true })).toBeUndefined();
+
+      // Overlap two callers of the same channel. Only the IPC deadline gets a
+      // phase, and a nested operation must not overwrite the caller's step.
+      const { markSyncReadPhase } = await import("../../main/sentry/ipcCallScope");
+      const { IpcHandlerTimeoutError } = await import("../../main/sentry/ipcHandlerTimeout");
+      const channel = IPC.syncListDevices;
+      const deadline = new IpcHandlerTimeoutError(channel, 30_000, 1, { timerLateMs: 0, cpuMs: 1 });
+      const failure = new Error("Device read failed");
+      ipcMain.handle(channel, async (_event, _label, error) => {
+        markSyncReadPhase("sync.listDevices", error === deadline ? "register" : "request");
+        await Promise.resolve();
+        markSyncReadPhase("sync.checkReachability", "connect");
+        throw error;
+      });
+      await Promise.all([deadline, failure].map((error) => expect(invoke({}, channel, error)).rejects.toBe(error)));
+      expect(events).toHaveLength(2);
+      const timedOut = events.find((event) => event.extra.limitMs === 30_000)!;
+      expect(timedOut.extra.syncReadPhase).toBe("register");
+      expect(timedOut.tags).not.toHaveProperty("ipc.phase");
+      expect(timedOut.fingerprint).toEqual(["ipc", channel, "Error"]);
+      expect(exceptionPayloadFromSentryEvent(timedOut)).toEqual(exceptionPayloadFromSentryEvent({ ...timedOut, extra: {} }));
+      expect(events.find((event) => event !== timedOut)!.extra).not.toHaveProperty("syncReadPhase");
     } finally {
       connectSentry(null as unknown as SentryApi);
       vi.doUnmock("electron");
