@@ -1,5 +1,6 @@
 import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
+import { accountBlocked, BlockLookupUnavailable, isCloudBlockedForRequest } from "../cloud/blocks";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { readClerkUser, type ClerkUserFacts } from "../cloud/email";
 import { logGithubApp } from "../logging";
@@ -43,7 +44,7 @@ import {
   type GithubSignInApp,
 } from "./grants";
 import { recordGithubAccountCreated } from "../cloud/freePlanGithub";
-import { reportOutage } from "../cloud/store";
+import { reportCloudFailure, reportOutage, type CloudEnv } from "../cloud/store";
 import { captureGithubAppConnect, captureUpstreamTask, type GithubAppConnectEvent } from "../cloud/analytics";
 import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokenResult, type GithubTokens, type GithubUser } from "./oauth";
 import { finishAccountAuthCallback, handleAccountAuthRedeem, handleAccountAuthStart } from "./accountAuthRoutes";
@@ -223,6 +224,20 @@ async function routeRequest(request: Request, env: GithubAppEnv, route: Route | 
   // want a token issued after the account's latest removal.
   const signedOut = await refuseSignedOutMachine(request, caller.userId, env, { tokenIssuedAtMs: caller.tokenIssuedAtMs });
   if (signedOut) return signedOut;
+  // Keep status reads and self-disconnect open; block credential minting and OAuth flows for blocked accounts.
+  if (route.kind !== "status" && route.kind !== "grant") {
+    try {
+      if (await isCloudBlockedForRequest(env as GithubAppEnv & CloudEnv, caller.userId, request)) {
+        return accountBlocked();
+      }
+    } catch (error) {
+      if (error instanceof BlockLookupUnavailable) {
+        reportCloudFailure("github_app.block_lookup_unavailable", { surface: "worker", component: "github-app" });
+        return fail("unavailable", "DAEX can't check your account right now. Try again soon.", 503);
+      }
+      throw error;
+    }
+  }
   const rt = await githubAppRuntime(env);
   if (!rt) return notConfigured();
   const userId = caller.userId;

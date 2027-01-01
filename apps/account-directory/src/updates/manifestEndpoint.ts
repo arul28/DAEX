@@ -153,7 +153,7 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
    * `PUT /updates/install-timing`, `POST /updates/health`) for blocked accounts so
    * blocked accounts cannot write D1 state or feed auto-brake decisions.
    */
-  isAccountBlocked?: (userId: string) => Promise<boolean>;
+  isAccountBlocked?: (userId: string, request?: Request) => Promise<boolean>;
   /**
    * Optional host per-account write rate limiter for Traffic Cop account writes
    * (`settings` for track/install-timing, `health` for health check-ins).
@@ -858,6 +858,24 @@ async function handlePolicyRequest(
   return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
 }
 
+async function checkAccountBlocked(
+  options: UpdatesRequestOptions,
+  userId: string,
+  request: Request,
+  message: string,
+): Promise<Response | null> {
+  if (!options.isAccountBlocked) return null;
+  try {
+    if (await options.isAccountBlocked(userId, request)) {
+      return fail("account_blocked", message, 403);
+    }
+    return null;
+  } catch (error) {
+    options.onFailure?.("updates.block_lookup_unavailable", { code: error instanceof Error ? error.name : "block_error" });
+    return fail("unavailable", "DAEX can't check your account right now. Try again soon.", 503);
+  }
+}
+
 async function handleSetTrackRequest(
   request: Request,
   env: UpdatesEnv,
@@ -869,9 +887,8 @@ async function handleSetTrackRequest(
     const auth = await authenticateRequired(request, env);
     if (!auth.ok) return auth.response;
     const now = options.now ?? Date.now();
-    if (options.isAccountBlocked && await options.isAccountBlocked(auth.userId)) {
-      return fail("account_blocked", "This account cannot change update settings.", 403);
-    }
+    const blocked = await checkAccountBlocked(options, auth.userId, request, "This account cannot change update settings.");
+    if (blocked) return blocked;
     if (options.admitAccountWrite && !await options.admitAccountWrite(auth.userId, "settings", now)) {
       return fail("rate_limited", "Too many update setting requests. Try again soon.", 429);
     }
@@ -896,9 +913,8 @@ async function handleSetInstallTimingRequest(
     const auth = await authenticateRequired(request, env);
     if (!auth.ok) return auth.response;
     const now = options.now ?? Date.now();
-    if (options.isAccountBlocked && await options.isAccountBlocked(auth.userId)) {
-      return fail("account_blocked", "This account cannot change update settings.", 403);
-    }
+    const blocked = await checkAccountBlocked(options, auth.userId, request, "This account cannot change update settings.");
+    if (blocked) return blocked;
     if (options.admitAccountWrite && !await options.admitAccountWrite(auth.userId, "settings", now)) {
       return fail("rate_limited", "Too many update setting requests. Try again soon.", 429);
     }
@@ -927,9 +943,8 @@ async function handleHealthReportRequest(
     const auth = await authenticateRequired(request, env);
     if (!auth.ok) return auth.response;
     const now = options.now ?? Date.now();
-    if (options.isAccountBlocked && await options.isAccountBlocked(auth.userId)) {
-      return fail("account_blocked", "This account cannot report update health.", 403);
-    }
+    const blocked = await checkAccountBlocked(options, auth.userId, request, "This account cannot report update health.");
+    if (blocked) return blocked;
     if (options.admitAccountWrite && !await options.admitAccountWrite(auth.userId, "health", now)) {
       return fail("rate_limited", "Too many health check-ins from this account. Try again later.", 429);
     }

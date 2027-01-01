@@ -1,8 +1,10 @@
 import { parseCopilotWhereChange } from "../../../desktop/src/shared/types/copilotAccounts";
 import { authenticate } from "../callerToken";
 import { MACHINE_KEY_HEADER, refuseSignedOutMachine, requestMachineKey } from "../machineGrants";
+import { accountBlocked, BlockLookupUnavailable, isCloudBlockedForRequest } from "../cloud/blocks";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { readClerkUser } from "../cloud/email";
+import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { logGithubApp } from "../logging";
 import { readBoundedFormData } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, trustedWebClientOrigins } from "../trustedOrigin";
@@ -479,6 +481,23 @@ export async function handleCopilotGithubRequest(
   const signedOut = await refuseSignedOutMachine(request, auth.userId, env, auth.tokenIssuedAtMs !== undefined ? { tokenIssuedAtMs: auth.tokenIssuedAtMs } : undefined);
   if (signedOut) return corsOrigin ? withCors(signedOut, corsOrigin) : signedOut;
   const userId = auth.userId;
+
+  // Keep read-only account listing and self-disconnect open; block token minting, OAuth sign-ins, and mutations.
+  if (route.kind !== "accounts" && route.kind !== "accountDelete") {
+    try {
+      if (await isCloudBlockedForRequest(env as CopilotGithubEnv & CloudEnv, userId, request)) {
+        const res = accountBlocked();
+        return corsOrigin ? withCors(res, corsOrigin) : res;
+      }
+    } catch (error) {
+      if (error instanceof BlockLookupUnavailable) {
+        reportCloudFailure("copilot_github.block_lookup_unavailable", { surface: "worker", component: "copilot-github" });
+        const res = fail("unavailable", "DAEX can't check your account right now. Try again soon.", 503);
+        return corsOrigin ? withCors(res, corsOrigin) : res;
+      }
+      throw error;
+    }
+  }
 
   let response: Response;
   try {
