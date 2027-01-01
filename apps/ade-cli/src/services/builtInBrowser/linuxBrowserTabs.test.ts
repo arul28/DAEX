@@ -216,6 +216,9 @@ signal.pause()
     });
     const cli = (...args: string[]) => runCli(["--socket", "browser", ...args]);
     try {
+      const status = () => forwarder.route({ ...caller, allMachines: true }, unavailable, "getStatus");
+      expect(await status()).toMatchObject({ availability: "ready", tabs: [] });
+      expect(headless.hasTabs(caller)).toBe(false);
       const open = await cli("open", "about:blank", "--here", "--isolated", "--json");
       const { targetTabId } = JSON.parse(open.output);
       expect(targetTabId).toBeTruthy();
@@ -229,6 +232,7 @@ signal.pause()
       await expect(capture("/proc/self/daex-test.png")).rejects.toThrow();
       expect((await cli("close", "--tab", targetTabId)).exitCode).toBe(0);
       expect(headless.hasTabs(caller)).toBe(false);
+      expect(await status()).toMatchObject({ availability: "ready", tabs: [] });
     } finally {
       stop?.();
       forwarder.dispose();
@@ -325,18 +329,22 @@ signal.pause()
       expect(opened.url).toBe(url + "/spa");
       const observation = await run("observe", { tabId, includeScreenshot: false });
       expect(JSON.stringify(observation.diagnostics)).not.toContain("private-test-value");
-      expect(fs.readFileSync(path.join(resolveProjectAdeDir(projectRoot), "cache", "user-browser-observations",
-        String(observation.sessionId), String(observation.id) + ".json"), "utf8")).not.toContain("private-test-value");
+      expect(observation.sessionId).toBeNull();
+      const cache = path.join(resolveProjectAdeDir(projectRoot), "cache", "user-browser-observations");
+      const [attachment] = fs.readdirSync(cache);
+      expect(fs.readFileSync(path.join(cache, attachment, String(observation.id) + ".json"), "utf8")).not.toContain("private-test-value");
       expect(observation).toMatchObject({
         dom: { elements: expect.arrayContaining([expect.objectContaining({ label: "City" }), expect.objectContaining({ tagName: "button", label: "Search" })]) },
       });
       await expect(run("wait", { selector: "#missing", timeoutMs: 20 })).rejects.toThrow();
       await run("navigate", { tabId, url: url + "/spa#details" });
       expect(await run("goBack", { tabId })).toMatchObject({ url: url + "/spa" });
-      await run("fill", { selector: "input", value: "San" });
+      expect(await run("fill", { selector: "input", value: "San" })).toMatchObject({
+        session: null, observation: { sessionId: null },
+      });
       await run("typeText", { text: " Diego" });
       await run("click", { selector: "button:first-of-type", dialogResponse: { accept: true, promptText: "City " } });
-      expect(await run("readText")).toMatchObject({ text: "City San Diego" });
+      expect(await run("readText")).toMatchObject({ text: "City San Diego", url: url + "/spa", title: "Test" });
       expect(await run("getConsoleLog")).toMatchObject({ entries: expect.arrayContaining([
         expect.objectContaining({ message: "startup" }), expect.objectContaining({ message: expect.stringContaining("rejection") }),
       ]) });
@@ -489,7 +497,12 @@ signal.pause()
       const { session } = await run("startSession", { tabId });
       const sessionId = (session as { id: string }).id;
       await run("navigate", { tabId, url });
-      expect(await run("readText", { sessionId })).toMatchObject({ text: "test=one" });
+      const observation = await run("observe", { sessionId, includeScreenshot: false });
+      expect(observation.sessionId).toBe(sessionId);
+      expect(await run("readText", { sessionId: observation.sessionId })).toMatchObject({ text: "test=one" });
+      expect(await run("wait", { sessionId, selector: "body", includeScreenshot: false })).toMatchObject({
+        session: { id: sessionId }, observation: { sessionId }, trace: { sessionId },
+      });
       expect(await run("readText", { tabId: second.targetTabId })).toMatchObject({ text: "fresh" });
       await expect(run("readText", { sessionId, tabId: second.targetTabId })).rejects.toThrow();
       await expect(run("closeTab", { tabId: other.targetTabId })).rejects.toThrow();

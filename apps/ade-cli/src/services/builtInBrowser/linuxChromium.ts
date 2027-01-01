@@ -84,17 +84,7 @@ export type LinuxChromium = {
   close: () => Promise<void>;
 };
 
-export async function launchLinuxChromium(args: {
-  cloud: boolean;
-  signal: AbortSignal;
-  logger?: Pick<Logger, "warn">;
-  binary?: string | null;
-  startupMs?: number;
-}): Promise<LinuxChromium> {
-  args.signal.throwIfAborted();
-  const binary = args.binary === undefined
-    ? resolveHeadlessChromiumBinary(process.env.ADE_HEADLESS_CHROMIUM)
-    : args.binary;
+function requireChromium(binary: string | null = resolveHeadlessChromiumBinary(process.env.ADE_HEADLESS_CHROMIUM)) {
   if (!binary || !binary.startsWith("/") || !fs.statSync(binary, { throwIfNoEntry: false })?.isFile()) {
     throw new Error("Install Chromium or Google Chrome on this Linux machine, or set DAEX_CHROMIUM_PATH to its executable.");
   }
@@ -104,6 +94,29 @@ export async function launchLinuxChromium(args: {
   } catch {
     throw new Error("Headless browsing needs an executable Chromium or Google Chrome and Python 3 on this Linux machine.");
   }
+  return binary;
+}
+
+/** Check prerequisites without allocating a profile or starting a browser. */
+export function linuxChromiumAvailable(): boolean {
+  if (process.platform !== "linux" || process.getuid?.() === 0) return false;
+  try {
+    requireChromium();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function launchLinuxChromium(args: {
+  cloud: boolean;
+  signal: AbortSignal;
+  logger?: Pick<Logger, "warn">;
+  binary?: string | null;
+  startupMs?: number;
+}): Promise<LinuxChromium> {
+  args.signal.throwIfAborted();
+  const binary = requireChromium(args.binary);
 
   const supervisor = spawn("/usr/bin/python3", [
     "-I", "-c", SUPERVISE, binary, "--headless=new", "--disable-dev-shm-usage",

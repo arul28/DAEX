@@ -1050,8 +1050,8 @@ export function createRemoteBrowserForwarder(args: {
     if (!wantsAll || stringOrNull(ctx.record.tabId) || stringOrNull(ctx.record.sessionId)) {
       return await routeTabCommand(ctx, "getStatus", call);
     }
-    const managed = args.headless && !ctx.record.agentCaller && args.headless.hasTabs(ctx.record)
-      ? await args.headless.dispatch("getStatus", ctx.record) : null;
+    const headless = ctx.record.agentCaller ? null : args.headless;
+    let managed = headless?.hasTabs(ctx.record) ? await headless.dispatch("getStatus", ctx.record) : null;
     let primary: unknown = null;
     let primaryHost: BrowserHost = HERE;
     if (ctx.toUserDesktop && ctx.remoteTargetId) {
@@ -1073,7 +1073,7 @@ export function createRemoteBrowserForwarder(args: {
           : call(ctx.localBase).then(
             (res): { status: unknown; availability: BuiltInBrowserAvailability } => ({ status: res, availability: "ready" }),
             (error): { status: unknown; availability: BuiltInBrowserAvailability } => {
-              if (error instanceof DesktopBridgeUnavailableError && (!ctx.here || managed)) {
+              if (error instanceof DesktopBridgeUnavailableError && (!ctx.here || managed || headless?.available())) {
                 return { status: null, availability: "unavailable" };
               }
               if (error instanceof DesktopBridgeTimeoutError && !ctx.here) {
@@ -1084,6 +1084,11 @@ export function createRemoteBrowserForwarder(args: {
           ),
       listEverywhere(ctx, primaryHost),
     ]);
+    // An empty headless browser is still available for the first open. Only
+    // probe when Desktop is absent, preserving its refusals and timeouts.
+    if (!managed && ownOutcome.availability === "unavailable" && headless?.available()) {
+      managed = await headless.dispatch("getStatus", ctx.record);
+    }
     if (isRecord(managed) && Array.isArray(managed.tabs)) {
       if (primaryHost.kind === "here") {
         const local = isRecord(ownOutcome.status) ? ownOutcome.status : {};

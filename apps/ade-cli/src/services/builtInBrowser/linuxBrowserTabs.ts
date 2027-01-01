@@ -18,7 +18,7 @@ import { isAllowedNavigationUrl, normalizeBrowserUrl } from "../../../../desktop
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { withDeadline, withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { createUserBrowserAttachService, type UserBrowserAttachService } from "../../../../desktop/src/main/services/userBrowser/userBrowserAttachService";
-import { launchLinuxChromium, type LinuxChromium } from "./linuxChromium";
+import { launchLinuxChromium, linuxChromiumAvailable, type LinuxChromium } from "./linuxChromium";
 
 type Input = Record<string, unknown>;
 type Connection = Awaited<ReturnType<UserBrowserAttachService["attachOwned"]>>;
@@ -111,8 +111,9 @@ async function preparePage(browser: LinuxChromium, connection: Connection) {
     async readText(input: Input) {
       const { frameTree } = await page.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree");
       const { executionContextId } = await page.send<{ executionContextId: number }>("Page.createIsolatedWorld", { frameId: frameTree.frame.id });
-      const reply = await page.send<{ result: { value?: { text: string; source: string; error?: string } } }>("Runtime.evaluate", {
-        expression: readTextSource(stringOrNull(input.selector)), contextId: executionContextId, returnByValue: true,
+      const source = readTextSource(stringOrNull(input.selector));
+      const reply = await page.send<{ result: { value?: { text: string; source: string; url: string; title: string; error?: string } } }>("Runtime.evaluate", {
+        expression: `({ ...${source}, url: location.href, title: document.title })`, contextId: executionContextId, returnByValue: true,
       });
       const value = reply.result.value;
       if (!value || value.error) throw new Error(value?.error ?? "Chromium could not read the page.");
@@ -120,7 +121,8 @@ async function preparePage(browser: LinuxChromium, connection: Connection) {
       const offset = Math.min(totalChars, Math.max(0, Math.floor(optionalFiniteNumber(input.offset) ?? 0)));
       const size = Math.min(100_000, Math.max(1, Math.floor(optionalFiniteNumber(input.maxChars) ?? 20_000)));
       const text = value.text.slice(offset, offset + size);
-      return { tabId, source: value.source, text, offset, totalChars, nextOffset: offset + text.length < totalChars ? offset + text.length : null };
+      return { tabId, url: stringOrNull(value.url), title: stringOrNull(value.title), source: value.source,
+        text, offset, totalChars, nextOffset: offset + text.length < totalChars ? offset + text.length : null };
     },
   };
 }
@@ -301,8 +303,19 @@ export function createLinuxBrowserTabs(deps: {
       if (claim()) owner.active = target.id;
       if (isRecord(result)) {
         target.url = stringOrNull(result.url) ?? target.url;
-        target.title = stringOrNull(result.title) ?? target.title;
+        target.title = stringOrNull(result.title) ?? (method === "readText" ? "" : target.title);
         if (method === "captureScreenshot") return { ...result, headlessLinux: true };
+        // The attachment session identifies the on-disk handle cache. Only a
+        // session opened by this caller can be used with --browser-session.
+        if (method === "observe") return { ...result, sessionId: session };
+        if ("observation" in result) {
+          return {
+            ...result,
+            session: session ? sessionInfo(target, session) : null,
+            observation: isRecord(result.observation) ? { ...result.observation, sessionId: session } : result.observation,
+            trace: isRecord(result.trace) ? { ...result.trace, sessionId: session } : result.trace,
+          };
+        }
       }
       return opening ? { ...status(owner), targetTabId: target.id, targetTabCreated: created, url: target.url, title: target.title } : result;
     } catch (error) {
@@ -338,6 +351,7 @@ export function createLinuxBrowserTabs(deps: {
       if (owner) owner.active = null;
     },
     hasTabs(input: Input) { return Boolean(owners.get(keyFor(input))?.tabs.size); },
+    available: linuxChromiumAvailable,
     has(input: Input) {
       const owner = owners.get(keyFor(input));
       if (!owner) return false;
