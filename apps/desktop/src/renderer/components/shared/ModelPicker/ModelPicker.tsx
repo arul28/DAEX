@@ -827,6 +827,19 @@ export const ModelPicker = memo(function ModelPicker({
   const legacyFastSupported = legacyFastChip
     && (fastModeSupported ?? modelSupportsFastMode(selectedModel));
 
+  const grokTriggerKeyLabel = !activeRoute?.keyLabel
+    && selectedModel?.family === "xai"
+    && grokBilling
+    && grokBilling.appliesImmediately !== false
+    ? (grokBilling.active === "key"
+      ? (grokBilling.keyStatus === "rejected" ? "xAI API key · Rejected" : "xAI API key")
+      : grokBilling.keyStatus === "rejected"
+        ? "Grok Build · Key rejected"
+        : grokBilling.keyStatus === "available"
+          ? "Grok Build"
+          : null)
+    : null;
+
   return (
     <div className={cn("inline-flex items-center gap-1.5", className)}>
       <Popover.Root
@@ -852,7 +865,7 @@ export const ModelPicker = memo(function ModelPicker({
               value={value}
               emptyLabel={emptyLabel}
               {...(activePreset ? { activePreset } : {})}
-              keyLabel={activeRoute?.keyLabel ?? null}
+              keyLabel={activeRoute?.keyLabel ?? grokTriggerKeyLabel}
               compact={compact}
               disabled={disabled}
               open={open}

@@ -21,6 +21,7 @@ import {
 import { DAEX_CLOUD_WHERE_KEY } from "../../shared/whereScope";
 import {
   EMPTY_PAYER,
+  applyHomeGrokModelPick,
   assertWorkChatPayer,
   clearIncompatibleDraftPayer,
   homeLaunchPayer,
@@ -29,6 +30,7 @@ import {
   pickedPayer,
   preserveGrokDraftPayer,
   resolveCloudGrokDraftPayer,
+  resolveHomeGrokBilling,
   resolveStagedGrokModelPick,
   workPayerFields,
   workPayerProblem,
@@ -435,6 +437,225 @@ it("confirms explicit Grok Build account:grok and key:xai:default switches and r
   });
   expect(stagedKeyRejected.kind).toBe("refuse");
   if (stagedKeyRejected.kind === "refuse") expect(stagedKeyRejected.reason).toMatch(/rejected/i);
+
+  // Home Grok billing: visible effective billing for manual/auto/rejected, explicit choice + revision preservation through Home -> Work/Cloud, no transfer on destination/project/provider change, and stale-key refusal without silent rerouting.
+  const cloudScopeA = JSON.stringify(["new", "cloud", true, DAEX_CLOUD_WHERE_KEY]);
+  const cloudScopeB = JSON.stringify(["proj-2", "cloud", true, DAEX_CLOUD_WHERE_KEY]);
+  const localScope = JSON.stringify(["proj-1", "local", false, "local-machine"]);
+  const baseHomeArgs = {
+    enabled: true,
+    personal: false,
+    isCloudTarget: true,
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    scopeKey: cloudScopeA,
+    provider: "grok",
+    modelId: "xai/grok-4-7",
+    hasExplicitOtherRoute: false,
+    choice: null,
+    reading: false,
+  };
+  // Manual Cloud key: switcher shown, effective billing is Grok Build sign-in until user picks xAI API key.
+  expect(resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    grokKey: { status: "available", version: keyV1, tail: null },
+    cloudKeyStatus: "manual",
+  })).toEqual({ activeChoice: null, effectiveMode: "account", problem: null, showControl: true });
+  // Auto Cloud key ("saved"): switcher shown, effective billing is xAI API key.
+  expect(resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    grokKey: { status: "available", version: keyV1, tail: null },
+    cloudKeyStatus: "saved",
+  })).toEqual({ activeChoice: null, effectiveMode: "key", problem: null, showControl: true });
+  // Rejected Cloud key: switcher shown (so user sees Rejected disabled and Grok Build active).
+  expect(resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    grokKey: { status: "rejected", version: null, tail: null },
+    cloudKeyStatus: "rejected",
+  })).toEqual({ activeChoice: null, effectiveMode: "account", problem: null, showControl: true });
+  // Absent Cloud key: no switcher clutter, effective billing is Grok Build sign-in.
+  expect(resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    grokKey: { status: "unavailable", version: null, tail: null },
+    cloudKeyStatus: "absent",
+  })).toEqual({ activeChoice: null, effectiveMode: "account", problem: null, showControl: false });
+
+  // Explicit Cloud xAI API key choice preserves reviewed revision and refuses rotated/rejected/unavailable keys without silent rerouting.
+  const explicitHomeCloudKey = {
+    scopeKey: cloudScopeA,
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    projectId: "new",
+    isCloud: true,
+    mode: "key" as const,
+    keyVersion: keyV1,
+  };
+  expect(resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    choice: explicitHomeCloudKey,
+    grokKey: { status: "available", version: keyV1, tail: null },
+    cloudKeyStatus: "manual",
+  })).toEqual({ activeChoice: explicitHomeCloudKey, effectiveMode: "key", problem: null, showControl: true });
+  const rotatedHomeKey = resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    choice: explicitHomeCloudKey,
+    grokKey: { status: "available", version: keyV2, tail: null },
+    cloudKeyStatus: "manual",
+  });
+  expect(rotatedHomeKey.effectiveMode).toBe("key");
+  expect(rotatedHomeKey.problem).toMatch(/changed/i);
+  const rejectedHomeKey = resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    choice: explicitHomeCloudKey,
+    grokKey: { status: "rejected", version: null, tail: null },
+    cloudKeyStatus: "rejected",
+  });
+  expect(rejectedHomeKey.effectiveMode).toBe("key");
+  expect(rejectedHomeKey.problem).toMatch(/rejected/i);
+  const removedHomeKey = resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    choice: explicitHomeCloudKey,
+    grokKey: { status: "unavailable", version: null, tail: null },
+    cloudKeyStatus: "absent",
+  });
+  expect(removedHomeKey.effectiveMode).toBe("key");
+  expect(removedHomeKey.problem).toMatch(/no longer available/i);
+
+  // Explicit Home Grok choice never transfers across project, destination, or provider changes.
+  expect(resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    scopeKey: cloudScopeB,
+    choice: explicitHomeCloudKey,
+    grokKey: { status: "available", version: keyV1, tail: null },
+    cloudKeyStatus: "manual",
+  })).toMatchObject({ activeChoice: null, effectiveMode: "account", problem: null });
+  expect(resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    isCloudTarget: false,
+    machineKey: "local-machine",
+    scopeKey: localScope,
+    choice: explicitHomeCloudKey,
+    grokKey: { status: "available", version: keyV1, tail: "7k9Q" },
+    cloudKeyStatus: undefined,
+  })).toMatchObject({ activeChoice: null, effectiveMode: "account", problem: null });
+  expect(resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    provider: "claude",
+    modelId: "anthropic/claude-sonnet-4-6",
+    choice: explicitHomeCloudKey,
+    grokKey: { status: "available", version: keyV1, tail: null },
+    cloudKeyStatus: "manual",
+  })).toMatchObject({ activeChoice: null, effectiveMode: "account", problem: null });
+
+  // Explicit Grok Build sign-in choice overrides an automatic ("saved") Cloud xAI key.
+  const explicitHomeCloudAccount = {
+    scopeKey: cloudScopeA,
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    projectId: "new",
+    isCloud: true,
+    mode: "account" as const,
+  };
+  expect(resolveHomeGrokBilling({
+    ...baseHomeArgs,
+    choice: explicitHomeCloudAccount,
+    grokKey: { status: "available", version: keyV1, tail: null },
+    cloudKeyStatus: "saved",
+  })).toEqual({ activeChoice: explicitHomeCloudAccount, effectiveMode: "account", problem: null, showControl: true });
+
+  // Cross-provider staged Home pick validates reviewed keyVersion and refuses stale/rejected keys.
+  expect(applyHomeGrokModelPick({
+    connection: nativeKeyConnection("grok", keyV1),
+    nextProvider: "grok",
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    selectedId: "new",
+    personal: false,
+    isCloudTarget: true,
+    scopeKey: cloudScopeA,
+    grokKey: { status: "available", version: keyV1, tail: null },
+  })).toEqual({ ok: true, choice: explicitHomeCloudKey });
+  const staleHomeStage = applyHomeGrokModelPick({
+    connection: nativeKeyConnection("grok", keyV1),
+    nextProvider: "grok",
+    machineKey: DAEX_CLOUD_WHERE_KEY,
+    selectedId: "new",
+    personal: false,
+    isCloudTarget: true,
+    scopeKey: cloudScopeA,
+    grokKey: { status: "available", version: keyV2, tail: null },
+  });
+  expect(staleHomeStage.ok).toBe(false);
+  if (!staleHomeStage.ok) expect(staleHomeStage.reason).toMatch(/changed/i);
+
+  // Home -> Work/Cloud handoff preserves explicit reviewed grokKeyVersion (Cloud & personal) and explicit grokAccount (Cloud & personal), and rejects destination/field mismatches.
+  const homeCloudExplicitKey = homeLaunchPayer(
+    { connectionMachineKey: DAEX_CLOUD_WHERE_KEY, credentialId: "default", grokKeyVersion: keyV1 },
+    "xai/grok-4-7",
+    cloudPicker,
+    false,
+  );
+  expect(homeCloudExplicitKey.problem).toBeNull();
+  expect(homeCloudExplicitKey.payer).toEqual(explicitCloudKeyDraft);
+  expect(workPayerFields(homeCloudExplicitKey.payer, "grok", "xai/grok-4-7", "chat")).toEqual({
+    credentialId: "default",
+    cloudKeyVersion: keyV1,
+  });
+  expect(() => assertWorkChatPayer(homeCloudExplicitKey.payer, "xai/grok-4-7", {
+    provider: "grok",
+    credentialId: "default",
+    connectionKeyVersion: keyV1,
+  }, "grok")).not.toThrow();
+  expect(() => assertWorkChatPayer(homeCloudExplicitKey.payer, "xai/grok-4-7", {
+    provider: "grok",
+    credentialId: "default",
+    connectionKeyVersion: keyV2,
+  }, "grok")).toThrow();
+
+  const homeLocalExplicitKey = homeLaunchPayer(
+    { connectionMachineKey: "local-machine", credentialId: "default", grokKeyVersion: keyV1 },
+    "xai/grok-4-7",
+    localPicker,
+    false,
+  );
+  expect(homeLocalExplicitKey.problem).toBeNull();
+  expect(homeLocalExplicitKey.payer).toEqual(localKeyDraft);
+  expect(workPayerFields(homeLocalExplicitKey.payer, "grok", "xai/grok-4-7", "chat")).toEqual({
+    credentialId: "default",
+    connectionKeyVersion: keyV1,
+  });
+
+  const homeLocalExplicitAccount = homeLaunchPayer(
+    { connectionMachineKey: "local-machine", grokAccount: true },
+    "xai/grok-4-7",
+    localPicker,
+    false,
+  );
+  expect(homeLocalExplicitAccount.problem).toBeNull();
+  expect(homeLocalExplicitAccount.payer).toEqual({
+    brain: {},
+    grokAccount: true,
+    grokMachineKey: "local-machine",
+  });
+  expect(workPayerFields(homeLocalExplicitAccount.payer, "grok", "xai/grok-4-7", "chat")).toEqual({
+    disableAutomaticApiKey: true,
+  });
+
+  // Handoff refuses cross-destination key transfer, unversioned default key, and mixed flags.
+  expect(homeLaunchPayer(
+    { connectionMachineKey: DAEX_CLOUD_WHERE_KEY, credentialId: "default", grokKeyVersion: keyV1 },
+    "xai/grok-4-7",
+    localPicker,
+    false,
+  ).problem).toMatch(/destination changed/i);
+  expect(homeLaunchPayer(
+    { connectionMachineKey: DAEX_CLOUD_WHERE_KEY, grokKeyVersion: keyV1 },
+    "xai/grok-4-7",
+    cloudPicker,
+    false,
+  ).payer.invalid).toBe(true);
+  expect(homeLaunchPayer(
+    { connectionMachineKey: DAEX_CLOUD_WHERE_KEY, credentialId: "default", grokKeyVersion: keyV1, grokAccount: true },
+    "xai/grok-4-7",
+    cloudPicker,
+    false,
+  ).payer.invalid).toBe(true);
 
   // Alternate Cloud/batch launch paths keep non-Grok Linear launches intact, emit Cloud Grok disableAutomaticApiKey, and block target drift.
   const baseIssue = buildLinearLaunchIssue({

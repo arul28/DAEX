@@ -29756,12 +29756,12 @@ function AgentChatPaneContent({
       // A Home submit is one chat, even when this tab was configuring parallel lanes.
       if (parallelChatMode) setParallelChatMode(false);
       const fromHome = launch.connection || launch.connectionDefaultModelId !== undefined
-        || launch.grokAutomaticCloudKeyVersion || launch.grokAccount
+        || launch.grokAutomaticCloudKeyVersion || launch.grokKeyVersion !== undefined || launch.grokAccount
         ? homeLaunchPayer(launch, next, connectionPicker, readingConnections) : null;
       // A failed preferences read blocks Send, but the exact choice stays in
       // the box so retrying the read cannot turn it into a different payer.
       if ((fromHome?.problem && fromHome.problem !== connectionPicker?.error) || (!launch.connection && (isConnectionRoute(launch.presetId)
-        || (homeHandoffWork && launch.credentialId === "default")))) {
+        || (homeHandoffWork && launch.credentialId === "default" && !launch.grokKeyVersion)))) {
         setDraftPayer({ brain: {}, invalid: true });
         return rejectHomeLaunch(fromHome?.problem ?? "Choose the account or key and model again here.");
       }
@@ -29824,8 +29824,13 @@ function AgentChatPaneContent({
         return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
       }
       if (launch.grokAccount === true
-        && (launch.connectionMachineKey !== DAEX_CLOUD_WHERE_KEY || connectionMachineKey !== DAEX_CLOUD_WHERE_KEY
-          || draftPayer.grokMachineKey !== DAEX_CLOUD_WHERE_KEY)) {
+        && (!launch.connectionMachineKey || launch.connectionMachineKey !== connectionMachineKey
+          || draftPayer.grokMachineKey !== connectionMachineKey)) {
+        return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
+      }
+      if (launch.grokKeyVersion !== undefined
+        && (!launch.connectionMachineKey || launch.connectionMachineKey !== connectionMachineKey
+          || draftPayer.grokMachineKey !== connectionMachineKey)) {
         return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
       }
       if (!requested && !launch.connection && !draftPayer.chosen) return true;
@@ -29840,6 +29845,11 @@ function AgentChatPaneContent({
         || (launch.grokAccount === true
           && (sessionProvider !== "grok" || draftPayer.grokAccount !== true
             || Boolean(draftPayer.cloudKey) || Boolean(draftPayer.automaticCloudKey) || Boolean(draftPayer.brain.credentialId)))
+        || (launch.grokKeyVersion !== undefined
+          && (sessionProvider !== "grok" || draftPayer.grokAccount === true || Boolean(draftPayer.automaticCloudKey)
+            || (connectionMachineKey === DAEX_CLOUD_WHERE_KEY
+              ? draftPayer.cloudKey?.provider !== "grok" || draftPayer.cloudKey.version !== launch.grokKeyVersion
+              : draftPayer.brain.credentialId !== "default" || draftPayer.brain.connectionKeyVersion !== launch.grokKeyVersion || Boolean(draftPayer.cloudKey))))
         || (launch.credentialId ?? null) !== (draftPayer.cloudKey ? "default" : draftCredentialId)) {
         return rejectHomeLaunch("The model, account or key no longer matches Home. Review the selection before sending.");
       }
@@ -31440,7 +31450,10 @@ function AgentChatPaneContent({
     const cloudProvider = cloudConnectionTarget && isNativeKeyPick
       ? options?.connection?.harness ?? snapshot.nextProvider : null;
     const grokKeyPick = isNativeKeyPick && (options?.connection?.harness ?? snapshot.nextProvider) === "grok";
-    const grokSwitchVersion = cloudConnectionTarget ? pickerKeys.versions?.grok : grokKeyVersion ?? undefined;
+    const grokSwitchVersion = (options && "grokKeyVersion" in options && typeof options.grokKeyVersion === "string"
+      ? options.grokKeyVersion
+      : undefined)
+      ?? (cloudConnectionTarget ? pickerKeys.versions?.grok : grokKeyVersion ?? undefined);
     const preservedGrokSwitch = !options?.presetId && !options?.connection && !options?.credentialId
       && snapshot.nextProvider === "grok" && selectedSessionId
       && sessionRoutePickRef.current?.sessionId === selectedSessionId

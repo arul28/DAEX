@@ -5,7 +5,14 @@ import { useNavigate } from "react-router-dom";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import { isConnectionRoute } from "../../../shared/connectionRoute";
 import { isConnectionHarness } from "../../../shared/connectionPreferences";
-import { EMPTY_PAYER, workDraftDefault, workPayerProblem } from "../chat/workDraftConnections";
+import {
+  EMPTY_PAYER,
+  applyHomeGrokModelPick,
+  resolveHomeGrokBilling,
+  workDraftDefault,
+  workPayerProblem,
+  type HomeGrokChoice,
+} from "../chat/workDraftConnections";
 import { useLaunchConnections } from "../../hooks/useLaunchConnections";
 import { pickerConnectionRetryKeptSeparate } from "../shared/ModelPicker/pickerConnections";
 import { useCloudLaunchKeys } from "../../hooks/useCloudLaunchKeys";
@@ -80,7 +87,7 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
 import { resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
-import type { ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import type { GrokBillingControl, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
 import { fetchSharedRuntimeCatalog } from "../shared/ModelPicker/sharedCatalogFetch";
 import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
@@ -506,6 +513,7 @@ export default function HomeComposer({
     options: ModelPickerSelection;
     fastTier?: FastTier | null;
   } | null>(null);
+  const [grokChoice, setGrokChoice] = useState<HomeGrokChoice | null>(null);
   const [effortChoice, setEffortChoice] = useState<{ modelId: string; effort: string | null } | null>(null);
   const [launchDefaults, setLaunchDefaults] = useState<AgentChatLaunchDefaults | null>(null);
   const [controls, setControls] = useState<NativeControlState>(defaultNativeControls);
@@ -794,6 +802,10 @@ export default function HomeComposer({
       retryConnection = cloudModelRead.retry;
     }
   }
+  const homeGrokScopeKey = JSON.stringify([selected?.id ?? null, destinationScopeKey, isCloudTarget, machineKey || null]);
+  useEffect(() => {
+    setGrokChoice(null);
+  }, [homeGrokScopeKey]);
   const askedModelId = requestedConnection || (isCloudTarget && requestedModelId && cloudModels.includes(requestedModelId)) ? requestedModelId : null;
   const pickedKey = payer?.connection ? readConnectionId(payer.connection.id) : null;
   const baseOptions: ModelPickerSelection = payer?.connection ? {
@@ -809,8 +821,18 @@ export default function HomeComposer({
   // authorize a key, and an explicit choice always stays on its own route.
   const baseDescriptor = resolveScopedModelDescriptor(baseModelId, destinationScopeKey, isCloudTarget);
   const baseProvider = baseDescriptor && resolveProviderGroupForModel(baseDescriptor);
+  const hasScopedGrokChoice = Boolean(
+    grokChoice
+    && grokChoice.scopeKey === homeGrokScopeKey
+    && grokChoice.machineKey === (machineKey || null)
+    && baseProvider === "grok"
+    && !requestedConnection && !requestedPayer
+    && !baseOptions.presetId && !baseOptions.credentialId && !baseOptions.connection
+    && !isFreeModelId(baseModelId),
+  );
   const useSettings = !requestedConnection && !requestedPayer && !baseOptions.presetId && !baseOptions.credentialId
-    && !baseOptions.connection && !isFreeModelId(baseModelId) && (isConnectionHarness(baseProvider) || baseProvider === "grok");
+    && !baseOptions.connection && !hasScopedGrokChoice && !isFreeModelId(baseModelId)
+    && (isConnectionHarness(baseProvider) || baseProvider === "grok");
   const settings = useSettings && baseProvider
     ? workDraftDefault(launch.picker, baseProvider, baseModelId, EMPTY_PAYER) : null;
   const automatic = useSettings && !settings && isCloudTarget && selected && !personal && baseProvider
@@ -821,8 +843,37 @@ export default function HomeComposer({
   const chosenOptions: ModelPickerSelection = defaultChoice?.connection && start
     ? { ...baseOptions, ...start.payer.brain, connection: defaultChoice.connection }
     : baseOptions;
+  const descriptor = effectiveModelId === baseModelId ? baseDescriptor
+    : resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey, isCloudTarget);
+  const preset = useMemo(
+    () => resolveHarnessLaunchTarget(chosenOptions.presetId, harnessPresets, destinationScopeKey),
+    [chosenOptions.presetId, harnessPresets, destinationScopeKey],
+  );
+  const provider = chosenOptions.connection?.harness ?? preset?.harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : "opencode");
+  const homeGrokBilling = resolveHomeGrokBilling({
+    enabled: Boolean(account && selected && !personal),
+    personal,
+    isCloudTarget,
+    machineKey: machineKey || null,
+    scopeKey: homeGrokScopeKey,
+    provider,
+    modelId: effectiveModelId,
+    hasExplicitOtherRoute: Boolean(chosenOptions.connection || chosenOptions.presetId || chosenOptions.credentialId),
+    choice: grokChoice,
+    grokKey: launch.grokKey,
+    cloudKeyStatus: isCloudTarget ? cloudKeys.grok : undefined,
+    reading: launch.reading,
+  });
+  const activeGrokChoice = homeGrokBilling.activeChoice;
   if (isCloudTarget && !baseOptions.connection && baseOptions.credentialId === "default" && !connectionBlock) {
     connectionBlock = "Choose the API key again in the model picker to verify its version.";
+  }
+  if (homeGrokBilling.problem && !connectionBlock) {
+    connectionBlock = homeGrokBilling.problem;
+    retryConnection = () => {
+      launch.refresh();
+      if (isCloudTarget) cloudKeys.refresh();
+    };
   }
   if (useSettings && (launch.picker || automatic) && !connectionBlock) {
     if (launch.picker?.loading || launch.reading) connectionBlock = "Checking accounts and keys…";
@@ -836,13 +887,6 @@ export default function HomeComposer({
       if (isCloudTarget) cloudKeys.refresh();
     };
   }
-  const descriptor = effectiveModelId === baseModelId ? baseDescriptor
-    : resolveScopedModelDescriptor(effectiveModelId, destinationScopeKey, isCloudTarget);
-  const preset = useMemo(
-    () => resolveHarnessLaunchTarget(chosenOptions.presetId, harnessPresets, destinationScopeKey),
-    [chosenOptions.presetId, harnessPresets, destinationScopeKey],
-  );
-  const provider = chosenOptions.connection?.harness ?? preset?.harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : "opencode");
   // The level the effort control shows, resolved as Work resolves it, so the
   // launch Work checks before sending is the same one Home sent.
   const reasoningDescriptor = resolveScopedModelDescriptor(
@@ -981,6 +1025,7 @@ export default function HomeComposer({
       // picks its own default in Work: nothing unread is sent as a choice.
       const submittedModelId = (defaultChoice ? effectiveModelId : requestedPayer ? requestedModelId : modelChoice?.id)
         ?? (requestedConnection ? requestedModelId : null)
+        ?? (activeGrokChoice && effectiveModelId ? effectiveModelId : null)
         ?? (aiStatus != null || cloudModels.includes(effectiveModelId) ? (effectiveModelId || null) : null);
       const accountUserId = accountProjectListUserId();
       const prompt = text.trim();
@@ -1029,7 +1074,18 @@ export default function HomeComposer({
         launch: {
           ...chosenOptions,
           ...(defaultChoice?.machineKey ? { connectionMachineKey: defaultChoice.machineKey, connectionDefaultModelId: baseModelId } : {}),
-          ...(automatic?.start ? {
+          ...(activeGrokChoice && submittedModelId != null && submittedModelId === effectiveModelId
+            && !chosenOptions.presetId && !chosenOptions.connection && !isFreeModelId(effectiveModelId) ? (
+            activeGrokChoice.mode === "key" && activeGrokChoice.keyVersion ? {
+              connectionMachineKey: activeGrokChoice.machineKey,
+              credentialId: "default",
+              grokKeyVersion: activeGrokChoice.keyVersion,
+            } : {
+              connectionMachineKey: activeGrokChoice.machineKey,
+              grokAccount: true as const,
+            }
+          ) : {}),
+          ...(!activeGrokChoice && automatic?.start ? {
             connectionAutomaticKey: true as const,
             ...(automatic.start.payer.automaticCloudKey ? {
               connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
@@ -1037,7 +1093,7 @@ export default function HomeComposer({
               grokAutomaticCloudKeyVersion: automatic.start.payer.automaticCloudKey.version,
             } : {}),
           } : {}),
-          ...(isCloudTarget && !personal && provider === "grok" && submittedModelId != null && submittedModelId === effectiveModelId
+          ...(!activeGrokChoice && isCloudTarget && !personal && provider === "grok" && submittedModelId != null && submittedModelId === effectiveModelId
             && !chosenOptions.presetId && !chosenOptions.credentialId
             && !chosenOptions.connection && !automatic?.start && !isFreeModelId(effectiveModelId) ? {
             connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
@@ -1299,6 +1355,37 @@ export default function HomeComposer({
     });
   }, [attachments.length, blockedReasonKind, draftHasText, promptCheckoutMode, promptDestination, promptModelFamily]);
 
+  const grokBillingControl: GrokBillingControl | null = homeGrokBilling.showControl ? {
+    active: homeGrokBilling.effectiveMode,
+    keyStatus: launch.grokKey.status,
+    keyVersion: launch.grokKey.version,
+    keyTail: launch.grokKey.tail,
+    appliesImmediately: provider === "grok",
+    onSelectMode: (mode) => {
+      if (provider !== "grok" || !machineKey || !selected || personal) return;
+      if (mode === "key") {
+        if (launch.grokKey.status !== "available" || !launch.grokKey.version) return;
+        setGrokChoice({
+          scopeKey: homeGrokScopeKey,
+          machineKey,
+          projectId: selected.id,
+          isCloud: isCloudTarget,
+          mode: "key",
+          keyVersion: launch.grokKey.version,
+        });
+      } else {
+        setGrokChoice({
+          scopeKey: homeGrokScopeKey,
+          machineKey,
+          projectId: selected.id,
+          isCloud: isCloudTarget,
+          mode: "account",
+        });
+      }
+      setSendHint(null);
+    },
+  } : null;
+
   const sharedComposerProps = {
     focusRequest,
     shouldAutofocus: autoFocus,
@@ -1315,6 +1402,7 @@ export default function HomeComposer({
     catalogScopeKey: destinationScopeKey,
     ...(launch.picker ? { connections: defaultChoice?.connection
       ? { ...launch.picker, active: defaultChoice.connection } : launch.picker } : {}),
+    grokBilling: grokBillingControl,
     activeHarnessPresetId: preset?.presetId ?? null,
     onOpenHarnessSettings: () => navigate(settingsRouteFor("agents.harnesses")),
     onOpenAiSettings: (family: Parameters<NonNullable<ComponentProps<typeof AgentChatComposer>["onOpenAiSettings"]>>[0]) => {
@@ -1379,17 +1467,46 @@ export default function HomeComposer({
     messagePlaceholder: placeholder,
     onModelChange: (id: string, options?: ModelPickerSelection) => {
       const store = useHomeComposerDraftStore.getState();
+      const nextDescriptor = resolveScopedModelDescriptor(id, destinationScopeKey, isCloudTarget);
+      const nextProvider = nextDescriptor ? resolveProviderGroupForModel(nextDescriptor) : null;
+      if (options?.grokConnection) {
+        const applied = applyHomeGrokModelPick({
+          connection: options.grokConnection,
+          nextProvider,
+          machineKey: machineKey || null,
+          selectedId: selected?.id ?? null,
+          personal,
+          isCloudTarget,
+          scopeKey: homeGrokScopeKey,
+          grokKey: launch.grokKey,
+        });
+        if (!applied.ok) {
+          setSendHint(applied.reason);
+          return false;
+        }
+        store.requestModel(null);
+        recordRecent(id);
+        setGrokChoice(applied.choice);
+        setSendHint(null);
+        const { grokConnection: _staged, ...cleanOptions } = options;
+        setModelChoice({ id, options: { ...cleanOptions, fastMode: cleanOptions.fastMode ?? false }, fastTier: modelChoice?.fastTier ?? null });
+        return true;
+      }
       if (options?.connection) {
         if (!machineKey || !launch.picker) return false;
         const problem = connectionProblem({ connection: options.connection, picker: launch.picker,
           presetId: options.presetId, modelId: id, reading: launch.reading });
         if (problem) { setSendHint(problem); return false; }
+        setGrokChoice(null);
         store.requestModel(id, isCloudTarget ? null : pick?.kind === "remote" ? machineKey : "local", {
           by: "person", machineKey, connection: options.connection,
           ...(options.presetId ? { presetId: options.presetId } : {}),
         });
       } else {
         if (isConnectionRoute(options?.presetId)) return false;
+        if (nextProvider !== "grok" || provider !== "grok" || options?.presetId || isFreeModelId(id)) {
+          setGrokChoice(null);
+        }
         store.requestModel(null);
         recordRecent(id);
       }
@@ -1413,6 +1530,7 @@ export default function HomeComposer({
       clearPendingHomeOperation(accountProjectListUserId());
       useHomeComposerDraftStore.getState().requestModel(null);
       setModelChoice(null);
+      setGrokChoice(null);
       setDraft("");
     },
     onSubmit: () => void triggerSend(),

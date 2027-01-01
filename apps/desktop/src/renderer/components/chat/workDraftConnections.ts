@@ -232,6 +232,169 @@ export function resolveStagedGrokModelPick(args: {
   return { kind: "select", connection: nativeKeyConnection("grok", keyVersion) };
 }
 
+export type HomeGrokChoice = {
+  /** Destination + project + machine scope key; never transfers across changes. */
+  scopeKey: string;
+  machineKey: string;
+  projectId: string;
+  isCloud: boolean;
+  mode: "account" | "key";
+  /** Reviewed xAI API key revision when `mode === "key"`. */
+  keyVersion?: string;
+};
+
+export type HomeGrokKeyInfo = {
+  status: "available" | "rejected" | "unavailable";
+  version: string | null;
+  tail: string | null;
+};
+
+export type HomeGrokBillingResolution = {
+  /** Scoped explicit choice that still matches the active destination and provider. */
+  activeChoice: HomeGrokChoice | null;
+  /** Effective billing mode shown pre-send (on the trigger and in the picker). */
+  effectiveMode: "account" | "key";
+  /** Blocking error shown above Home composer when an explicit key choice is stale/rejected/unavailable. */
+  problem: string | null;
+  /** Whether the Grok Build billing switcher should be rendered in Home's model picker. */
+  showControl: boolean;
+};
+
+/**
+ * Resolve Home's Grok Build billing state across DAEX Cloud and personal
+ * computers. Keeps explicit choices strictly scoped to project + destination +
+ * machine + Grok provider, and refuses stale/rotated/rejected keys without
+ * silently rerouting to sign-in or a newer key revision.
+ */
+export function resolveHomeGrokBilling(args: {
+  enabled: boolean;
+  personal: boolean;
+  isCloudTarget: boolean;
+  machineKey: string | null;
+  scopeKey: string;
+  provider: string;
+  modelId: string;
+  hasExplicitOtherRoute: boolean;
+  choice: HomeGrokChoice | null;
+  grokKey: HomeGrokKeyInfo;
+  cloudKeyStatus?: CloudKeyStatus;
+  reading: boolean;
+}): HomeGrokBillingResolution {
+  const {
+    enabled, personal, isCloudTarget, machineKey, scopeKey, provider, modelId,
+    hasExplicitOtherRoute, choice, grokKey, cloudKeyStatus, reading,
+  } = args;
+  const eligibleGrok = enabled && !personal && Boolean(machineKey)
+    && provider === "grok" && !hasExplicitOtherRoute && !isFreeModelId(modelId);
+  const activeChoice = eligibleGrok && choice && choice.scopeKey === scopeKey && choice.machineKey === machineKey
+    ? choice
+    : null;
+  const cloudKeyUnsettledOrRejected = isCloudTarget
+    && (cloudKeyStatus === "rejected" || cloudKeyStatus === "unknown");
+  const showControl = Boolean(enabled && !personal && machineKey)
+    && (grokKey.status !== "unavailable" || cloudKeyUnsettledOrRejected || activeChoice !== null);
+
+  const effectiveMode: "account" | "key" = provider !== "grok"
+    ? (isCloudTarget && cloudKeyStatus === "saved" ? "key" : "account")
+    : activeChoice?.mode === "key"
+      ? "key"
+      : activeChoice?.mode === "account"
+        ? "account"
+        : (isCloudTarget && cloudKeyStatus === "saved" ? "key" : "account");
+
+  if (!activeChoice || activeChoice.mode === "account") {
+    return { activeChoice, effectiveMode, problem: null, showControl };
+  }
+
+  // Explicit xAI API key choice: validate reviewed revision without silent fallback.
+  if (activeChoice.isCloud !== isCloudTarget || activeChoice.machineKey !== machineKey) {
+    return {
+      activeChoice,
+      effectiveMode,
+      problem: "The destination changed. Choose Grok Build or your xAI API key again in the model picker.",
+      showControl,
+    };
+  }
+  if ((isCloudTarget && cloudKeyStatus === "loading") || reading) {
+    return { activeChoice, effectiveMode, problem: "Checking the xAI API key…", showControl };
+  }
+  if (grokKey.status === "rejected" || (isCloudTarget && cloudKeyStatus === "rejected")) {
+    return {
+      activeChoice,
+      effectiveMode,
+      problem: "xAI rejected the saved API key. Test or replace it in Settings, or switch to Grok Build sign-in.",
+      showControl,
+    };
+  }
+  if (grokKey.status !== "available" || !grokKey.version) {
+    return {
+      activeChoice,
+      effectiveMode,
+      problem: isCloudTarget
+        ? "The xAI API key is no longer available on DAEX Cloud. Check it in Settings or switch to Grok Build sign-in."
+        : "The xAI API key is no longer available on this computer. Check it in Settings or switch to Grok Build sign-in.",
+      showControl,
+    };
+  }
+  if (!activeChoice.keyVersion || activeChoice.keyVersion !== grokKey.version) {
+    return {
+      activeChoice,
+      effectiveMode,
+      problem: "The xAI API key changed after you chose it. Choose it again in the model picker.",
+      showControl,
+    };
+  }
+  return { activeChoice, effectiveMode, problem: null, showControl };
+}
+
+/**
+ * Validate a staged Grok Build billing connection picked from Home's model
+ * picker (e.g. when browsing Grok Build from another provider tab).
+ */
+export function applyHomeGrokModelPick(args: {
+  connection: GrokNativeAccountConnection | GrokNativeKeyConnection;
+  nextProvider: string | null;
+  machineKey: string | null;
+  selectedId: string | null;
+  personal: boolean;
+  isCloudTarget: boolean;
+  scopeKey: string;
+  grokKey: HomeGrokKeyInfo;
+}): { ok: true; choice: HomeGrokChoice } | { ok: false; reason: string } {
+  const { connection, nextProvider, machineKey, selectedId, personal, isCloudTarget, scopeKey, grokKey } = args;
+  if (nextProvider !== "grok" || personal || !machineKey || !selectedId) {
+    return { ok: false, reason: "Choose a destination computer before selecting Grok Build billing." };
+  }
+  if (connection.id === "account:grok") {
+    return {
+      ok: true,
+      choice: { scopeKey, machineKey, projectId: selectedId, isCloud: isCloudTarget, mode: "account" },
+    };
+  }
+  const check = resolveStagedGrokModelPick({
+    staged: { mode: "key", keyVersion: connection.keyVersion },
+    keyStatus: grokKey.status,
+    keyVersion: grokKey.version,
+  });
+  if (check.kind === "refuse") {
+    return { ok: false, reason: check.reason };
+  }
+  if (check.kind !== "select" || check.connection.id !== "key:xai:default" || !check.connection.keyVersion) {
+    return { ok: false, reason: "Choose Grok Build or your xAI API key again in the model picker." };
+  }
+  return {
+    ok: true,
+    choice: {
+      scopeKey,
+      machineKey,
+      projectId: selectedId,
+      isCloud: isCloudTarget,
+      mode: "key",
+      keyVersion: check.connection.keyVersion,
+    },
+  };
+}
+
 /**
  * Keep an explicit Grok Build draft billing choice only when switching between
  * Grok models on the same destination. Never carry a Claude/Codex/Antigravity
@@ -405,10 +568,10 @@ export function implicitCloudKeyProblem(
 /** Home can carry a preview of a Settings default, or a one-time choice.
  * Rebuild the former on the destination. Never promote it to one-time consent. */
 export function homeLaunchPayer(
-  launch: Pick<HomePromptLaunch, "connection" | "connectionMachineKey" | "connectionDefaultModelId" | "connectionAutomaticKey" | "grokAutomaticCloudKeyVersion" | "grokAccount" | "presetId" | "credentialId">,
+  launch: Pick<HomePromptLaunch, "connection" | "connectionMachineKey" | "connectionDefaultModelId" | "connectionAutomaticKey" | "grokAutomaticCloudKeyVersion" | "grokKeyVersion" | "grokAccount" | "presetId" | "credentialId">,
   modelId: string | null | undefined, picker: ModelPickerConnections | undefined, reading: boolean,
 ): { payer: WorkDraftPayer; problem: string | null } {
-  const { connection, connectionMachineKey, connectionDefaultModelId, grokAutomaticCloudKeyVersion, grokAccount } = launch;
+  const { connection, connectionMachineKey, connectionDefaultModelId, grokAutomaticCloudKeyVersion, grokKeyVersion, grokAccount } = launch;
   const stop = (problem: string) => ({ payer: INVALID_PAYER, problem });
   if (!modelId || !connectionMachineKey) return stop(CHOOSE_AGAIN);
   if (!picker?.machineKey) return stop("Work couldn’t verify this computer. Check the destination before sending.");
@@ -419,16 +582,36 @@ export function homeLaunchPayer(
     const modelDescriptor = resolveModelDescriptor(modelId);
     const isGrokModel = modelDescriptor ? resolveProviderGroupForModel(modelDescriptor) === "grok" : /^xai\//i.test(modelId);
     if (grokAccount === true) {
-      if (!isGrokModel || connectionMachineKey !== DAEX_CLOUD_WHERE_KEY || isFreeModelId(modelId)
+      if (!isGrokModel || isFreeModelId(modelId)
         || launch.credentialId || launch.presetId || grokAutomaticCloudKeyVersion !== undefined
-        || launch.connectionAutomaticKey !== undefined || connectionDefaultModelId !== undefined) {
+        || grokKeyVersion !== undefined || launch.connectionAutomaticKey !== undefined || connectionDefaultModelId !== undefined) {
         return stop(CHOOSE_AGAIN);
       }
       const payer: WorkDraftPayer = {
         brain: {},
         grokAccount: true,
-        grokMachineKey: DAEX_CLOUD_WHERE_KEY,
+        grokMachineKey: connectionMachineKey,
       };
+      const problem = picker.error ? picker.error : picker.loading || reading ? "Checking accounts and keys…" : null;
+      return { payer, problem };
+    }
+    if (grokKeyVersion !== undefined) {
+      if (!isGrokModel || isFreeModelId(modelId) || typeof grokKeyVersion !== "string" || !grokKeyVersion
+        || launch.credentialId !== "default" || launch.presetId
+        || grokAutomaticCloudKeyVersion !== undefined || launch.connectionAutomaticKey !== undefined
+        || connectionDefaultModelId !== undefined) {
+        return stop(CHOOSE_AGAIN);
+      }
+      const payer: WorkDraftPayer = connectionMachineKey === DAEX_CLOUD_WHERE_KEY
+        ? {
+          brain: { credentialId: "default" },
+          cloudKey: { provider: "grok", version: grokKeyVersion },
+          grokMachineKey: DAEX_CLOUD_WHERE_KEY,
+        }
+        : {
+          brain: { credentialId: "default", connectionKeyVersion: grokKeyVersion },
+          grokMachineKey: connectionMachineKey,
+        };
       const problem = picker.error ? picker.error : picker.loading || reading ? "Checking accounts and keys…" : null;
       return { payer, problem };
     }
@@ -447,7 +630,7 @@ export function homeLaunchPayer(
     const problem = picker.error ? picker.error : picker.loading || reading ? "Checking accounts and keys…" : null;
     return { payer, problem };
   }
-  if (grokAccount !== undefined) return stop(CHOOSE_AGAIN);
+  if (grokAccount !== undefined || grokKeyVersion !== undefined) return stop(CHOOSE_AGAIN);
   let payer: WorkDraftPayer;
   if (launch.connectionAutomaticKey !== undefined) {
     const { harness, keyVersion } = connection;
