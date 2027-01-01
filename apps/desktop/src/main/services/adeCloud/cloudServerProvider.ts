@@ -28,7 +28,6 @@ import {
   type CloudCopyRecord,
   type CloudFreeRecord,
   type CloudMoveRecord,
-  type CloudPhoneCallRequest,
   type CloudPhoneExtendResponse,
   type CloudPhoneProviderChoice,
   type CloudPhoneStart,
@@ -1012,15 +1011,19 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       };
     },
 
-    async phoneCall(input: CloudPhoneCallRequest, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<{ status: number; type: string | null; body: Buffer }> {
+    async phoneCall(input, options) {
       const base = deps.baseUrl()?.replace(/\/+$/, "");
       if (!base) throw new CloudProviderError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "network", 0);
       const deadline = Date.now() + Math.max(1, options?.timeoutMs ?? 150_000);
       const totalTimeoutSignal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
       const signal = options?.signal ? AbortSignal.any([totalTimeoutSignal, options.signal]) : totalTimeoutSignal;
-      let response: Response;
+      let token: string;
+      const networkFailure = (error: unknown) => error instanceof CloudProviderError ? error : markExpected(
+        new CloudProviderError(`Could not reach ${BRAND.CLOUD_NAME}: ${error instanceof Error ? error.message : String(error)}`, "network", 0),
+        "network",
+      );
       try {
-        const token = await new Promise<string>((resolve, reject) => {
+        token = await new Promise<string>((resolve, reject) => {
           if (signal.aborted) {
             reject(signal.reason ?? new Error("aborted"));
             return;
@@ -1041,7 +1044,13 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         if (Date.now() >= deadline || signal.aborted) {
           throw new Error("timed out");
         }
-        response = await fetcher(`${base}${CLOUD_PATHS.phoneCall}`, {
+      } catch (error) {
+        throw networkFailure(error);
+      }
+      // The owner may have stopped while authentication was pending. Preserve its cancellation error.
+      options?.beforeSend?.();
+      try {
+        const response = await fetcher(`${base}${CLOUD_PATHS.phoneCall}`, {
           method: "POST",
           headers: { accept: "*/*", authorization: `Bearer ${token}`, "content-type": "application/json" },
           body: JSON.stringify(input),
@@ -1051,11 +1060,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         // Bytes as they are: a screenshot's PNG, a recording's video, or JSON.
         return { status: response.status, type: response.headers.get("content-type"), body: Buffer.from(await response.arrayBuffer()) };
       } catch (error) {
-        if (error instanceof CloudProviderError) throw error;
-        throw markExpected(
-          new CloudProviderError(`Could not reach ${BRAND.CLOUD_NAME}: ${error instanceof Error ? error.message : String(error)}`, "network", 0),
-          "network",
-        );
+        throw networkFailure(error);
       }
     },
   };

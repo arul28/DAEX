@@ -118,7 +118,7 @@ export function refusedError(raw: Raw): CloudPhoneError {
   return new CloudPhoneError(message || `The cloud iPhone answered ${raw.status}.`, code);
 }
 
-export type AccountCallOptions = { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; phoneId?: string; run?: CloudPhoneRunnerRun };
+export type AccountCallOptions = { query?: Record<string, string>; timeoutMs?: number; builds?: readonly CloudPhoneBuildNeed[]; slot?: string; phoneId?: string; run?: CloudPhoneRunnerRun; check?: () => void };
 
 /** Calls to `POST /cloud/phone/call` for one account (`cloudPhoneArtifacts.ts` makes its own through these). */
 export function createAccountCalls(ctx: Pick<CloudPhoneDriverContext, "client">) {
@@ -137,9 +137,11 @@ export function createAccountCalls(ctx: Pick<CloudPhoneDriverContext, "client">)
     const by = Date.now() + CONNECT_WAIT_MS;
     let retryAttempt = 0;
     for (;;) {
+      options.check?.();
       const client = await ctx.client();
       if (!client.phoneCall) throw new CloudPhoneError(`Update ${BRAND.NAME} to drive this cloud iPhone.`, "no_account");
       if ((client.account ?? null) !== account) throw new CloudPhoneError(`The ${BRAND.NAME} account changed while the cloud iPhone was in use. Try again.`, "no_account");
+      options.check?.();
       const raw = await client.phoneCall({
         action,
         body,
@@ -154,7 +156,7 @@ export function createAccountCalls(ctx: Pick<CloudPhoneDriverContext, "client">)
           ...(options.run?.dailyCapMinutes != null ? { dailyCapMinutes: options.run.dailyCapMinutes } : {}),
         } : {}),
         providers: CLOUD_PHONE_PROVIDERS,
-      }, { timeoutMs: options.timeoutMs });
+      }, { timeoutMs: options.timeoutMs, beforeSend: options.check });
       if (SAFE_TO_REPEAT.has(action) && (raw.status === 502 || raw.status === 503) && Date.now() < by) {
         const delayMs = Math.min(jitteredRetryMs(retryAttempt++), Math.max(0, by - Date.now()));
         if (delayMs > 0) {
