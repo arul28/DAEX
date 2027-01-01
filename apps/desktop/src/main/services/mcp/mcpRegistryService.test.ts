@@ -3,8 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { MCP_SERVERS_SETTING_KEY, mcpSecretVaultKey, type McpRegistryServer } from "../../../shared/mcpRegistry";
+import { MCP_REGISTRY_LIMITS, MCP_SECRET_VAULT_KIND, MCP_SERVERS_SETTING_KEY, mcpSecretVaultKey, type McpRegistryServer } from "../../../shared/mcpRegistry";
 import type { McpConnectionCheck } from "../../../shared/types/mcpRegistry";
+import { desktopMachineVaultService } from "../adeCloud/cloudVaultItems";
 import { createMcpRegistryService, type McpRegistryServiceOptions } from "./mcpRegistryService";
 
 let adeHome: string;
@@ -167,5 +168,88 @@ describe("the MCP registry's transport repair", () => {
     const projects = { mode: "all" as const, projects: [], personalChats: false };
     const imported = await service.importServer("docs", null, { projects });
     expect(imported).toMatchObject({ ok: true, value: { name: "docs", projects } });
+  });
+
+  it("allows legacy and documented registration slots in the projectless machine vault while rejecting malformed slots and keeping entries isolated", () => {
+    type StoredItem = { scope: string; kind: string; key: string; value: string | null; refreshOwner?: string | null };
+    const stored = new Map<string, StoredItem>();
+    const whereCalls: Array<{ items: unknown[]; change: unknown; options: unknown }> = [];
+    const raw = {
+      get: (scope: string, kind: string, key: string) => stored.get(`${scope}:${kind}:${key}`)?.value ?? null,
+      set: (scope: string, kind: string, key: string, value: string, options?: { refreshOwner?: string | null }) => {
+        stored.set(`${scope}:${kind}:${key}`, { scope, kind, key, value, refreshOwner: options?.refreshOwner });
+        return true;
+      },
+      remove: (scope: string, kind: string, key: string) => stored.delete(`${scope}:${kind}:${key}`),
+      list: (scope: string) => [...stored.values()].filter((item) => item.scope === scope),
+      setWhere: (items: unknown[], change: unknown, options?: unknown) => {
+        whereCalls.push({ items, change, options });
+        return true;
+      },
+      sync: () => "ready",
+    };
+    const machine = desktopMachineVaultService(raw) as Record<string, (...args: unknown[]) => unknown>;
+    const legacy = "mcp/docs/header/Authorization";
+    const registered = "mcp/_conn_123/header/Authorization";
+    const oauthToken = "mcp/_conn_123/oauth/token";
+    const oauthRequired = "mcp/_conn_123/oauth/required";
+    const maxLenId = "a".repeat(MCP_REGISTRY_LIMITS.maxNameLength);
+    const maxLenKey = `mcp/_${maxLenId}/env/API_KEY`;
+    const withheldKey = "mcp/_conn_withheld/oauth/token";
+
+    // Unrelated secret & withheld entry in underlying store.
+    stored.set("all:secret:other/private", { scope: "all", kind: MCP_SECRET_VAULT_KIND, key: "other/private", value: "hidden" });
+    stored.set(`all:secret:${withheldKey}`, { scope: "all", kind: MCP_SECRET_VAULT_KIND, key: withheldKey, value: null });
+
+    expect(machine.set("all", MCP_SECRET_VAULT_KIND, legacy, "legacy-val")).toBe(true);
+    expect(machine.set("all", MCP_SECRET_VAULT_KIND, registered, "reg-val", { refreshOwner: "dev-1" })).toBe(true);
+    expect(machine.set("all", MCP_SECRET_VAULT_KIND, oauthToken, "tok-val", { refreshOwner: "dev-1" })).toBe(true);
+    expect(machine.set("all", MCP_SECRET_VAULT_KIND, oauthRequired, "https://docs.example/mcp")).toBe(true);
+    expect(machine.set("all", MCP_SECRET_VAULT_KIND, maxLenKey, "max-val")).toBe(true);
+
+    // Reads distinguish legacy vs registration slot (no fallback on reused tool name) and preserve withheld nulls.
+    expect(machine.get("all", MCP_SECRET_VAULT_KIND, legacy)).toBe("legacy-val");
+    expect(machine.get("all", MCP_SECRET_VAULT_KIND, registered)).toBe("reg-val");
+    expect(machine.get("all", MCP_SECRET_VAULT_KIND, withheldKey)).toBeNull();
+    expect(stored.get(`all:secret:${oauthToken}`)?.refreshOwner).toBe("dev-1");
+
+    // List exposes legacy and registered MCP entries (so pruning sees them), never non-MCP secrets.
+    const listedKeys = (machine.list("all") as Array<{ key: string }>).map((item) => item.key);
+    expect(listedKeys).toEqual(expect.arrayContaining([legacy, registered, oauthToken, oauthRequired, maxLenKey, withheldKey]));
+    expect(listedKeys).not.toContain("other/private");
+
+    // setWhere accepts both legacy and registered slots, and rejects any mixed batch containing an invalid slot.
+    const validBatch = [
+      { scope: "all", kind: MCP_SECRET_VAULT_KIND, key: legacy },
+      { scope: "all", kind: MCP_SECRET_VAULT_KIND, key: registered },
+    ];
+    expect(machine.setWhere(validBatch, { mode: "all" }, { expectedAccountUserId: "user_1" })).toBe(true);
+    expect(whereCalls).toHaveLength(1);
+    expect(() => machine.setWhere([
+      ...validBatch,
+      { scope: "all", kind: MCP_SECRET_VAULT_KIND, key: "mcp/__conn/oauth/token" },
+    ], { mode: "all" })).toThrow();
+    expect(whereCalls).toHaveLength(1);
+
+    // Removing a registered slot leaves a legacy entry of the same name untouched, and vice versa.
+    expect(machine.remove("all", MCP_SECRET_VAULT_KIND, registered)).toBe(true);
+    expect(machine.get("all", MCP_SECRET_VAULT_KIND, registered)).toBeNull();
+    expect(machine.get("all", MCP_SECRET_VAULT_KIND, legacy)).toBe("legacy-val");
+
+    // Reject malformed registration slots, double underscores, over-length IDs, bad fields, extra segments, wrong scope/kind.
+    const rejected = [
+      ["all", MCP_SECRET_VAULT_KIND, "mcp/_/oauth/token"],
+      ["all", MCP_SECRET_VAULT_KIND, "mcp/__conn_123/oauth/token"],
+      ["all", MCP_SECRET_VAULT_KIND, `mcp/_${maxLenId}a/env/API_KEY`],
+      ["all", MCP_SECRET_VAULT_KIND, "mcp/_conn_123/oauth/other"],
+      ["all", MCP_SECRET_VAULT_KIND, "mcp/_conn_123/header/Authorization/extra"],
+      ["all", "integration", oauthToken],
+      ["repo:github.com/acme/app", MCP_SECRET_VAULT_KIND, oauthToken],
+    ] as const;
+    for (const [scope, kind, key] of rejected) {
+      expect(() => machine.get(scope, kind, key)).toThrow();
+      expect(() => machine.set(scope, kind, key, "v")).toThrow();
+      expect(() => machine.remove(scope, kind, key)).toThrow();
+    }
   });
 });
