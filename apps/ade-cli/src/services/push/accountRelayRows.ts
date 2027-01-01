@@ -59,6 +59,13 @@ export type AccountSettingWrite = {
   changedAt?: string;
   /** When this machine made the write, on its clock; see `AccountWriteResult`. */
   writtenAt?: string;
+  /**
+   * The server revision (`updatedAt`, or `"absent"` when no live row existed)
+   * this write replaces atomically. A relay that supports conditional settings
+   * writes answers `stale` with the current row on mismatch; an older relay
+   * ignores it and writes as before.
+   */
+  ifRevision?: string;
 };
 
 /**
@@ -70,7 +77,7 @@ export type AccountSettingWrite = {
  * An older relay answers the whole batch instead, so `results` is absent.
  */
 export type AccountWriteResult<TRow> =
-  | { status: "written" }
+  | { status: "written"; updatedAt?: string }
   | { status: "rejected"; reason: string }
   | { status: "stale"; current: TRow | null };
 
@@ -87,8 +94,10 @@ export function decodeAccountWriteResults<TRow>(
   const results: AccountWriteResult<TRow>[] = [];
   for (const entry of value) {
     if (!isRecord(entry)) return undefined;
-    if (entry.status === "written") results.push({ status: "written" });
-    else if (entry.status === "rejected") {
+    if (entry.status === "written") {
+      const updatedAt = readTimestamp(entry.updatedAt);
+      results.push(updatedAt ? { status: "written", updatedAt } : { status: "written" });
+    } else if (entry.status === "rejected") {
       const reason = typeof entry.reason === "string" && entry.reason.trim() ? entry.reason.slice(0, 120) : "refused";
       results.push({ status: "rejected", reason });
     } else if (entry.status === "stale") {

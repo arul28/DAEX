@@ -1,13 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { GithubLogo, Plugs, ShareNetwork } from "@phosphor-icons/react";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { captureError } from "../../../shared/sentry/capture";
-import { PROVIDER_LOGINS_CLOUD_SETTING, readCloudSetting } from "../../../shared/providerLoginsCloudSetting";
+import {
+  PROVIDER_LOGINS_CLOUD_SETTING,
+  readCloudSetting,
+  saveCloudSignInSharingEnabled,
+} from "../../../shared/providerLoginsCloudSetting";
 import { MCP_SERVERS_SETTING_KEY, MCP_TRANSPORT_LABEL, normalizeMcpRegistry, type McpRegistryServer } from "../../../shared/mcpRegistry";
 import { DAEX_CLOUD_WHERE_KEY, normalizeProjectsScope, normalizeWhereScope, whereAllowsMachine } from "../../../shared/whereScope";
 import { settingsRouteFor } from "../../../shared/settingsManifest";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { Banner } from "../ui/notice";
 import { describeCloudGithubSignIn } from "./cloudDashboard/CloudSignIns";
 import { mcpServerTargetLine } from "./mcp/mcpServerStatus";
@@ -45,8 +50,11 @@ function readAccountSetting(key: string): Promise<{ ok: true; value: unknown } |
 function useAccountSetting(key: string): [AccountRead<unknown>, () => void, (value: unknown) => void] {
   const pageShown = useProjectPageShown();
   const [read, setRead] = useState<AccountRead<unknown>>({ state: "loading" });
+  const revision = useRef(0);
   const load = useCallback(() => {
+    const request = ++revision.current;
     void readAccountSetting(key).then((answer) => {
+      if (request !== revision.current) return;
       setRead(answer.ok ? { state: "ready", value: answer.value } : { state: "failed" });
     });
   }, [key]);
@@ -54,9 +62,15 @@ function useAccountSetting(key: string): [AccountRead<unknown>, () => void, (val
     if (!pageShown) return undefined;
     load();
     window.addEventListener("focus", load);
-    return () => window.removeEventListener("focus", load);
+    return () => {
+      revision.current++;
+      window.removeEventListener("focus", load);
+    };
   }, [load, pageShown]);
-  const replace = useCallback((value: unknown) => setRead({ state: "ready", value }), []);
+  const replace = useCallback((value: unknown) => {
+    revision.current++;
+    setRead({ state: "ready", value });
+  }, []);
   return [read, load, replace];
 }
 
@@ -100,28 +114,23 @@ export function WebSignInSharingCard() {
   const setOn = async (next: boolean) => {
     const store = window.ade?.accountSettings;
     if (!store || read.state !== "ready") return;
+    const stamp = accountReadStamp();
+    if (stamp.scope === null) return;
     setPending(next);
     setError(null);
-    // Read again right before the write, so a change from another device to
-    // the other fields is kept.
-    // If that read fails, nothing is written: a write with no base would
-    // erase the picks and the keys switched off.
-    const fresh = await readAccountSetting(PROVIDER_LOGINS_CLOUD_SETTING);
-    if (!fresh.ok) {
-      setError(READ_FAILED);
-      setPending(null);
-      return;
-    }
-    const base = fresh.value && typeof fresh.value === "object" && !Array.isArray(fresh.value)
-      ? (fresh.value as Record<string, unknown>)
-      : {};
-    const value = { ...base, v: 1, enabled: next };
+    // Read the latest row + server revision and write with atomic `ifRevision`
+    // CAS, merging and retrying on conflict so a concurrent edit from another
+    // device (e.g. excluding a sign-in or changing a pick) is never clobbered.
+    const expectedAccountUserId = stamp.scope ?? undefined;
     try {
-      const answer = await store.set({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value });
-      if (answer.ok) replace(value);
+      const saved = await saveCloudSignInSharingEnabled(store, next, expectedAccountUserId);
+      if (!isAccountReadCurrent(stamp)) return;
+      if (saved.ok) replace(saved.value);
+      else if (saved.reason === "read_failed") setError(READ_FAILED);
       else setError(`${BRAND.NAME} couldn't save that to your account. Try again.`);
-    } catch {
-      setError(`${BRAND.NAME} couldn't save that to your account. Try again.`);
+    } catch (err: unknown) {
+      captureError(err, { level: "warning", handled: true, fingerprint: ["account-settings", "web-card-write", PROVIDER_LOGINS_CLOUD_SETTING] });
+      if (isAccountReadCurrent(stamp)) setError(`${BRAND.NAME} couldn't save that to your account. Try again.`);
     } finally {
       setPending(null);
     }

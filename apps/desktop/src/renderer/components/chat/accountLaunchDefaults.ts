@@ -34,16 +34,17 @@ export function newerLaunchDefaults(
   return Date.parse(account.updatedAt) > Date.parse(machine.updatedAt) ? account : machine;
 }
 
-/** The account's row, or null (signed out, no bridge, nothing saved, unreadable). Account level: no pin. */
-export async function readAccountLaunchDefaults(): Promise<AgentChatLaunchDefaults | null> {
+/** Null means no saved row. Undefined means we can't safely publish over it. */
+export async function readAccountLaunchDefaults(fresh = false): Promise<AgentChatLaunchDefaults | null | undefined> {
   const api = window.ade?.accountSettings;
-  if (!api) return null;
+  if (!api) return undefined;
   try {
-    const result = await api.get({ scope: ACCOUNT_SCOPE_ALL, key: ACCOUNT_LAUNCH_DEFAULTS_KEY });
-    return result.ok ? accountLaunchDefaultsOf(result.value) : null;
+    const result = await api.get({ scope: ACCOUNT_SCOPE_ALL, key: ACCOUNT_LAUNCH_DEFAULTS_KEY, fresh });
+    if (!result.ok) return undefined;
+    return result.value == null ? null : accountLaunchDefaultsOf(result.value) ?? undefined;
   } catch (error) {
     captureError(error, { level: "warning", handled: true, fingerprint: ["chat-launch-defaults", "account-read"] });
-    return null;
+    return undefined;
   }
 }
 
@@ -55,6 +56,7 @@ export async function readAccountLaunchDefaults(): Promise<AgentChatLaunchDefaul
 export async function publishLaunchDefaults(
   machine: AgentChatLaunchDefaults,
   account: AgentChatLaunchDefaults | null,
+  expectedAccountUserId: string,
 ): Promise<void> {
   const api = window.ade?.accountSettings;
   if (!api || (account && Date.parse(account.updatedAt) >= Date.parse(machine.updatedAt))) return;
@@ -62,7 +64,7 @@ export async function publishLaunchDefaults(
   const { fastModeAllowed: _policy, ...value } = machine as AgentChatLaunchDefaults & { fastModeAllowed?: unknown };
   try {
     if (JSON.stringify(value).length >= MAX_ROW_BYTES) return;
-    await api.set({ scope: ACCOUNT_SCOPE_ALL, key: ACCOUNT_LAUNCH_DEFAULTS_KEY, value: { ...value, fastMode: false } });
+    await api.set({ scope: ACCOUNT_SCOPE_ALL, key: ACCOUNT_LAUNCH_DEFAULTS_KEY, value: { ...value, fastMode: false }, expectedAccountUserId });
   } catch (error) {
     // As above: the machine's copy stays.
     captureError(error, { level: "warning", handled: true, fingerprint: ["chat-launch-defaults", "account-publish"] });

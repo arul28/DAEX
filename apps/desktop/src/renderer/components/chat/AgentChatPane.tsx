@@ -28216,6 +28216,7 @@ function AgentChatPaneContent({
   useEffect(() => {
     if (launchDefaultsBindingKey == null || lockSessionId) return undefined;
     let cancelled = false;
+    let latestLoad = 0;
     // A new target machine starts from nothing: the previous machine's
     // defaults must never seed this one's draft, even when it cannot answer.
     // A refetch for the same machine keeps what it has until the answer lands.
@@ -28228,6 +28229,10 @@ function AgentChatPaneContent({
       setMachineLaunchDefaults((current) => (current?.updatedAt === next?.updatedAt ? current : next));
     };
     const load = () => {
+      // Focus and account changes can overlap within the same binding.
+      const request = ++latestLoad;
+      const owner = accountReadStamp();
+      const current = () => !cancelled && request === latestLoad && isAccountReadCurrent(owner);
       // The account's row (`chat.launchDefaults.v1`): the last launch on any
       // computer. Account level, no pin. With no machine picked yet (ADE
       // Cloud, or a web tab with no computer) it alone seeds the draft.
@@ -28245,18 +28250,27 @@ function AgentChatPaneContent({
         })
         : Promise.resolve(null);
       void Promise.all([machine, account])
-        .then(([defaults, accountDefaults]) => {
-          if (cancelled) return;
+        .then(async ([defaults, accountDefaults]) => {
+          if (!current()) return;
+          // A web display read can be cached or shared with a previous load.
+          // Only a potential write needs to check the relay again.
+          if (defaults && owner.scope && accountDefaults !== undefined && isWebClientMode()
+            && (!accountDefaults || Date.parse(defaults.updatedAt) > Date.parse(accountDefaults.updatedAt))) {
+            accountDefaults = await readAccountLaunchDefaults(true);
+            if (!current()) return;
+          }
           // The machine that will run this draft also owns the account policy
           // it enforces. Adopt its answer for the Fast-mode lock.
           if (defaults) noteFastModeAllowedFromHost(defaults.fastModeAllowed);
           // The machine's newer pick goes to the account for the others.
-          if (defaults) void publishLaunchDefaults(defaults, accountDefaults);
-          apply(newerLaunchDefaults(defaults, accountDefaults));
+          if (defaults && owner.scope && accountDefaults !== undefined) {
+            void publishLaunchDefaults(defaults, accountDefaults, owner.scope);
+          }
+          apply(newerLaunchDefaults(defaults, accountDefaults ?? null));
         })
         .catch((error: unknown) => {
           captureError(error, { level: "warning", handled: true, fingerprint: ["chat-launch-defaults", "apply"] });
-          if (!cancelled) setMachineLaunchDefaults(null);
+          if (current()) setMachineLaunchDefaults(null);
         });
     };
     load();
