@@ -49,6 +49,7 @@ import {
 import { accountProjectIdOfTarget } from "../../../shared/deeplinks";
 import type { WebOwnedLinkState } from "../workspace/WebWorkspaceContext";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
+import { reportWebBootError } from "./WebBootErrorBoundary";
 import { installSessionLifecycleChrome } from "./sessionLifecycleChrome";
 import { primaryButton } from "./shellTokens";
 import { requirePin } from "../../lib/requirePin";
@@ -1017,9 +1018,13 @@ export function WebClientRoot({
         return;
       }
       const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      const isChunk = isChunkLoadFailure(error);
+      if (!(isChunk && offline)) {
+        reportWebBootError(error, { boundary: "web_root_async" });
+      }
       setPhase({
         kind: "error",
-        message: isChunkLoadFailure(error)
+        message: isChunk
           ? (offline
               ? `You're offline. Reconnect to the internet to load ${BRAND.NAME}.`
               : `A new version of ${BRAND.NAME} is available. Reload this tab to continue.`)

@@ -29,12 +29,58 @@ const INITIAL_STATE: BootBoundaryState = {
   message: "",
 };
 
+type WebBootErrorBoundaryTag = "web_boot" | "web_boot_async" | "web_root_async";
+
+/**
+ * Lazily initializes Sentry and reports persistent web boot errors once
+ * automatic stale-chunk reload recovery is exhausted (or for non-chunk crashes).
+ * Offline chunk failures stay silent so browser disconnects never flood Sentry.
+ */
+export function reportWebBootError(
+  error: unknown,
+  options: { boundary: WebBootErrorBoundaryTag; componentStack?: string | null },
+): void {
+  const isGuardedChunk = isChunkLoadFailure(error);
+  if (isGuardedChunk && typeof navigator !== "undefined" && navigator.onLine === false) {
+    return;
+  }
+  const route = window.location.hash || window.location.pathname;
+  void withOptionalChunkImport(() => import("../sentry"))
+    .then((sentryMod) => {
+      sentryMod.initWebClientSentry();
+      if (isGuardedChunk) {
+        captureError(error, {
+          handled: true,
+          level: "warning",
+          fingerprint: ["web", "stale_chunk_after_reload"],
+          tags: {
+            boundary: options.boundary,
+            route,
+            chunk_reload_guarded: "true",
+          },
+        });
+      } else {
+        captureError(error, {
+          handled: options.boundary !== "web_boot",
+          level: options.boundary === "web_boot" ? "fatal" : "error",
+          tags: {
+            boundary: options.boundary,
+            route,
+          },
+          ...(options.componentStack !== undefined ? { extra: { componentStack: options.componentStack } } : {}),
+        });
+      }
+    })
+    .catch(() => undefined);
+}
+
 /**
  * Minimal ErrorBoundary around `WebClientBoot` (signed-out & pre-workspace tree).
  *
  * Kept strictly entry-budget-safe: imports only `ScreenShell`, `primaryButton`,
- * `BRAND`, and `staleChunkReload` (all already in the entry chunk) and loads
- * Sentry lazily only when a real crash or post-guard exhausted chunk failure occurs.
+ * `BRAND`, `captureError`, and `staleChunkReload` (all already in the entry
+ * chunk) and loads `@sentry/react` lazily only when a real crash or post-guard
+ * exhausted chunk failure occurs.
  */
 export class WebBootErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -91,35 +137,10 @@ export class WebBootErrorBoundary extends React.Component<
     }
     if (this.captured) return;
     this.captured = true;
-    const isGuardedChunk = isChunkLoadFailure(error);
-    const route = window.location.hash || window.location.pathname;
-    void withOptionalChunkImport(() => import("../sentry"))
-      .then((sentryMod) => {
-        sentryMod.initWebClientSentry();
-        if (isGuardedChunk) {
-          captureError(error, {
-            handled: true,
-            level: "warning",
-            fingerprint: ["web", "stale_chunk_after_reload"],
-            tags: {
-              boundary: "web_boot",
-              route,
-              chunk_reload_guarded: "true",
-            },
-          });
-        } else {
-          captureError(error, {
-            handled: false,
-            level: "fatal",
-            tags: {
-              boundary: "web_boot",
-              route,
-            },
-            extra: { componentStack: info.componentStack ?? null },
-          });
-        }
-      })
-      .catch(() => undefined);
+    reportWebBootError(error, {
+      boundary: "web_boot",
+      componentStack: info.componentStack ?? null,
+    });
   }
 
   private handleReload = (): void => {

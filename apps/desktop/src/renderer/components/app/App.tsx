@@ -86,7 +86,7 @@ function InviteFriendsDialogHost() {
 }
 
 class LaneShareHostChunkBoundary extends React.Component<
-  { onChunkError: (error: unknown) => void; children: React.ReactNode },
+  { onHostError: (error: unknown) => void; children: React.ReactNode },
   { hasError: boolean }
 > {
   state = { hasError: false };
@@ -97,8 +97,8 @@ class LaneShareHostChunkBoundary extends React.Component<
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    this.props.onHostError(error);
     if (isExpectedWebChunkNoise(error)) {
-      this.props.onChunkError(error);
       return;
     }
     if (this.reported) return;
@@ -119,16 +119,24 @@ class LaneShareHostChunkBoundary extends React.Component<
 
 function LaneShareSheetHost() {
   const sheet = useLaneShareStore((s) => s.sheet);
-  const [hostChunkError, setHostChunkError] = React.useState<unknown>(null);
+  const [hostError, setHostError] = React.useState<unknown>(null);
 
   React.useEffect(() => {
-    if (!hostChunkError || !sheet) return;
-    handleActionChunkFailure(hostChunkError);
+    if (!hostError || !sheet) return;
+    if (!handleActionChunkFailure(hostError)) {
+      showToast({
+        id: "ade-lane-share-unavailable",
+        tone: "warning",
+        title: "Couldn't open Share",
+        message: "Reload this window and try again.",
+        durationMs: READABLE_TOAST_DURATION_MS,
+      });
+    }
     closeLaneShareSheet();
-  }, [hostChunkError, sheet]);
+  }, [hostError, sheet]);
 
   return (
-    <LaneShareHostChunkBoundary onChunkError={setHostChunkError}>
+    <LaneShareHostChunkBoundary onHostError={setHostError}>
       <React.Suspense fallback={null}>
         <LazyLaneShareSheetHost />
       </React.Suspense>
