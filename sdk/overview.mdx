@@ -56,6 +56,12 @@ SDK 0.7 uses isolated provider logins by default; set `useMachineLogin: true`
 to reuse the host machine's Claude or Codex login. `doctor()` reports the active
 login mode. See [Accounts](/sdk/accounts).
 
+## What's new in 0.9
+
+`@daex-dev/sdk` 0.9.0 and `@daex-dev/chat-ui` 0.9.0 keep `SUPPORTED_RUNTIME_RANGE` at `>=1.2.82 <2.0.0`.
+
+- **BREAKING: Cursor provider retired.** Removed `"cursor"` from `SUPPORTED_PROVIDERS` and `PendingInputSource`, dropped the optional `@cursor/sdk` peer dependency, and removed Cursor exports, types, and `/cursor/*` routes from `@daex-dev/sdk/connect` (ChatGPT remains supported). Existing archived transcripts keep open `DaexProvider` strings and remain readable and exportable.
+
 ## What's new in 0.7
 
 SDK 0.7 keeps the runtime range at `>=1.2.82 <2.0.0`; new runtime actions are
