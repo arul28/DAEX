@@ -18,7 +18,9 @@ import { readScreenPixels, screenCopySize, type ScreenPixels } from "./sceneLibr
 import type { SceneCopyRequest, SceneCopyResponse } from "./sceneCopy.worker";
 import { BRAND } from "../../shared/brand";
 import { captureError } from "../../shared/sentry/capture";
-import { attachWorkerErrorHandlers } from "../lib/workerErrors";
+import { isExpectedWebChunkNoise } from "../lib/staleChunkReload";
+import { isWebClientMode } from "../lib/webClientMode";
+import { attachWorkerErrorHandlers, isOpaqueWorkerLoadError } from "../lib/workerErrors";
 
 const DB_NAME = "ade-scenes";
 const STORE = "images";
@@ -222,7 +224,13 @@ async function deleteCopy(key: string): Promise<void> {
 let reportedSceneCopyWorkerError = false;
 
 function reportSceneCopyWorkerError(error: unknown): void {
-  if (reportedSceneCopyWorkerError) return;
+  if (
+    reportedSceneCopyWorkerError
+    || isExpectedWebChunkNoise(error)
+    || (isWebClientMode() && isOpaqueWorkerLoadError(error))
+  ) {
+    return;
+  }
   reportedSceneCopyWorkerError = true;
   captureError(error, {
     fingerprint: ["user_scenes", "copy_worker"],

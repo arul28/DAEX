@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import type KatexModule from "katex";
 
 import { captureError } from "../../../shared/sentry/capture";
+import { isExpectedWebChunkNoise } from "../../lib/staleChunkReload";
 import { LRUCache } from "./lruCache";
 
 /**
@@ -36,7 +37,9 @@ function loadKatex(): Promise<void> {
       // Formulas stay readable as source, but a chunk that will not load is a
       // packaging failure worth knowing about. Once per session by design.
       loadFailed = true;
-      captureError(error, { fingerprint: ["chat", "katex", "load"], handled: true });
+      if (!isExpectedWebChunkNoise(error)) {
+        captureError(error, { fingerprint: ["chat", "katex", "load"], handled: true });
+      }
     });
   return loading;
 }

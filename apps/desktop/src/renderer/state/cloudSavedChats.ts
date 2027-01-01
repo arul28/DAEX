@@ -43,6 +43,7 @@ import type { TerminalSessionSummary } from "../../shared/types/sessions";
 import type { AgentChatApi } from "../components/chat/agentChatApi";
 import { savedCopyHistoryCursor, savedCopyPartOf } from "../components/chat/chatHistoryWindow";
 import { personErrorText } from "../lib/format";
+import { isExpectedWebChunkNoise } from "../lib/staleChunkReload";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { getModelById, resolveProviderGroupForModel } from "../../shared/modelRegistry";
 import { capPermissionsForProviderSwitch, sessionPermissionLevel, SESSION_PERMISSION_FIELDS, type SessionPermissionFields } from "../../shared/permissionLadder";
@@ -1269,7 +1270,7 @@ export function withSavedChatReads(
     void import("../components/chat/threadCommentsSync")
       .then(({ reconcileThreadComments }) => reconcileThreadComments(sessionId, pin, api.threadComments))
       .catch((error: unknown) => {
-        if (!isRemoteMachineAwayError(error)) {
+        if (!isRemoteMachineAwayError(error) && !isExpectedWebChunkNoise(error)) {
           captureError(error, { fingerprint: ["thread-comments", "reconcile"], level: "warning", handled: true });
         }
       });

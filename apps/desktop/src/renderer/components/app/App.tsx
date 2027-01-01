@@ -60,14 +60,81 @@ const ProjectWelcomePage = React.lazy(() => import("../projects/ProjectWelcomePa
 const AppleRenderHost = React.lazy(() => import("../apple/AppleRenderHost").then((module) => ({ default: module.AppleRenderHost })));
 const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").then((module) => ({ default: module.InboundDeeplinkModal })));
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
-const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
+const LazyInviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
+import { ActionDialogErrorBoundary } from "./ActionDialogErrorBoundary";
+import { handleActionChunkFailure } from "../../lib/actionChunkImport";
+import { closeInviteDialog, useInviteDialogSource } from "../../lib/invitePill";
+import { closeLaneShareSheet, useLaneShareStore } from "../laneShare/laneShareStore";
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
 import { HELD_CALL_TTL_MS, showCallNotStarted, targetAfterHold } from "./callLinkNotice";
 import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
-const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
+const LazyLaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
 const HarnessArtifactPreviewModal = React.lazy(() => import("../chat/HarnessArtifactPreviewModal").then((module) => ({ default: module.HarnessArtifactPreviewModal })));
 const CopyToResourceDialog = React.lazy(() => import("../files/v2/CopyToResourceDialog").then((module) => ({ default: module.CopyToResourceDialog })));
+
+function InviteFriendsDialogHost() {
+  const source = useInviteDialogSource();
+  if (!source) return null;
+  return (
+    <ActionDialogErrorBoundary key={source} name="invite_friends_dialog" onRecover={closeInviteDialog}>
+      <React.Suspense fallback={null}>
+        <LazyInviteFriendsDialogHost />
+      </React.Suspense>
+    </ActionDialogErrorBoundary>
+  );
+}
+
+class LaneShareHostChunkBoundary extends React.Component<
+  { onChunkError: (error: unknown) => void; children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+  private reported = false;
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    if (isExpectedWebChunkNoise(error)) {
+      this.props.onChunkError(error);
+      return;
+    }
+    if (this.reported) return;
+    this.reported = true;
+    captureError(error, {
+      handled: true,
+      level: "warning",
+      tags: { boundary: "silent_shell", component: "lane_share_sheet_host" },
+      extra: { componentStack: info.componentStack ?? null },
+      fingerprint: ["silent_shell", "lane_share_sheet_host"],
+    });
+  }
+
+  render(): React.ReactNode {
+    return this.state.hasError ? null : this.props.children;
+  }
+}
+
+function LaneShareSheetHost() {
+  const sheet = useLaneShareStore((s) => s.sheet);
+  const [hostChunkError, setHostChunkError] = React.useState<unknown>(null);
+
+  React.useEffect(() => {
+    if (!hostChunkError || !sheet) return;
+    handleActionChunkFailure(hostChunkError);
+    closeLaneShareSheet();
+  }, [hostChunkError, sheet]);
+
+  return (
+    <LaneShareHostChunkBoundary onChunkError={setHostChunkError}>
+      <React.Suspense fallback={null}>
+        <LazyLaneShareSheetHost />
+      </React.Suspense>
+    </LaneShareHostChunkBoundary>
+  );
+}
 
 function CopyToResourceDialogHost() {
   const request = useCopyToResourceRequest();
@@ -139,7 +206,7 @@ import { linearIssueRef } from "../../../shared/issueRefs";
 import { openIssueRef } from "../../lib/issueNavigation";
 import { openLaneInLanesTabPath, openLaneOnMachinePath } from "../../lib/laneNavigation";
 import { isWebClientMode } from "../../lib/webClientMode";
-import { withOptionalChunkImport } from "../../lib/staleChunkReload";
+import { isExpectedWebChunkNoise, withOptionalChunkImport } from "../../lib/staleChunkReload";
 import { captureError } from "../../../shared/sentry/capture";
 import { whenBootPriorityOpen } from "../../webclient/adapter/infra/bootPriority";
 import { getProjectHostRecoveryState, subscribeProjectHostRecovery } from "../../webclient/sync/projectHostRecoveryStore";
@@ -167,13 +234,18 @@ import {
 function warmRouteChunk<T>(load: () => Promise<T>, hasLoadJoined?: () => boolean): Promise<T> {
   if (!isWebClientMode()) return load();
   return withOptionalChunkImport(load).catch((error) => {
-    // A hidden surface can also request the pending module. This only describes the loader at capture time.
-    captureError(error, {
-      handled: true,
-      level: "warning",
-      tags: { area: "route_preload" },
-      ...(hasLoadJoined ? { extra: { routeLoadState: hasLoadJoined() ? "load_joined" : "preload_only" } } : {}),
-    });
+    // Stale deploy chunks during speculative route warmup must not flood Sentry;
+    // if a foreground route opens and still fails, PageErrorBoundary reloads or
+    // reports `stale_chunk_after_reload` once recovery is exhausted.
+    if (!isExpectedWebChunkNoise(error)) {
+      // A hidden surface can also request the pending module. This only describes the loader at capture time.
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        tags: { area: "route_preload" },
+        ...(hasLoadJoined ? { extra: { routeLoadState: hasLoadJoined() ? "load_joined" : "preload_only" } } : {}),
+      });
+    }
     throw error;
   });
 }
@@ -3334,7 +3406,9 @@ export function App() {
           <React.Suspense fallback={null}>
             {import.meta.env.MODE !== "demo" ? <AdeTipsDialogHost /> : null}
             <SilentErrorBoundary name="spotlight_host">
-              <SpotlightHost />
+              <React.Suspense fallback={null}>
+                <SpotlightHost />
+              </React.Suspense>
             </SilentErrorBoundary>
             <LaneShareSheetHost />
             <HarnessArtifactPreviewHost />
@@ -3343,7 +3417,9 @@ export function App() {
             {/* The invite held at sign-in, entered once the account is signed in. */}
             {import.meta.env.MODE !== "demo" ? (
               <SilentErrorBoundary name="pending_invite_redeemer">
-                <PendingInviteRedeemer />
+                <React.Suspense fallback={null}>
+                  <PendingInviteRedeemer />
+                </React.Suspense>
               </SilentErrorBoundary>
             ) : null}
             {!isWebClientMode() ? (
