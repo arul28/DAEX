@@ -458,6 +458,34 @@ describe("createSentryEventHooks", () => {
     expect(other?.tags).not.toHaveProperty("reason");
   });
 
+  it("keeps startup diagnostics only for isolated fatal serve module failures", () => {
+    const mirrored: unknown[] = [];
+    setSentryEventMirror((event) => mirrored.push(event));
+    const hooks = createSentryEventHooks();
+    const closed = { startup_step: "binding", module_target: "node-pty" };
+    const send = (stage: string, kind: string, level = "fatal", tags: Record<string, string> = {}) =>
+      hooks.beforeSend({
+        level, fingerprint: ["brain", stage, kind], extra: { detail: "private-extra" },
+        exception: { values: [{ type: "AdeProblem", value: "DAEX operation failed", mechanism: { type: "ade", handled: true } }] },
+        tags: { daex_isolated: "brain_failure", area: "brain", stage, failure_kind: kind,
+          detail_code: "MODULE_NOT_FOUND", ...closed, ...tags },
+      });
+    expect(send("serve", "module")?.tags).toMatchObject(closed);
+    for (const event of [
+      send("serve", "module", "fatal", { startup_step: "private-step", module_target: "ws/private-path" }),
+      send("serve", "module", "fatal", { detail_code: "EIO" }),
+      send("serve", "module", "error"),
+      send("serve", "resource"),
+      send("sync_initialize", "module"),
+    ]) {
+      expect(event?.tags.daex_isolated).toBe("brain_failure");
+      expect(event?.tags).not.toHaveProperty("startup_step");
+      expect(event?.tags).not.toHaveProperty("module_target");
+      expect(JSON.stringify(event)).not.toContain("private-");
+    }
+    expect(mirrored).toEqual([]);
+  });
+
   it("keeps only the closed account failure diagnostics, and only on the account stages", () => {
     const hooks = createSentryEventHooks();
     const send = (stage: string, kind: string, tags: Record<string, string>) => hooks.beforeSend({
