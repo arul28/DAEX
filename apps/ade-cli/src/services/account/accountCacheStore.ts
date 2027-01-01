@@ -118,6 +118,8 @@ export type AccountCacheParked = { reason: string; at: string };
 /** What a store's `upload` reports back; see `AccountCacheStoreConfig.upload`. */
 export type AccountCacheUploadResult<TRemote> = {
   updatedAt: string | null;
+  /** Per-seq server stamp when a batch or multi-group upload assigns distinct timestamps. */
+  updatedAtBySeq?: ReadonlyMap<number, string>;
   completedSeqs?: readonly number[];
   /** Writes the relay refused for themselves: parked with the reason. */
   rejected?: ReadonlyArray<{ seq: number; reason: string }>;
@@ -1246,20 +1248,21 @@ export function createAccountCacheStore<
     // cached row still carries a local provisional time, and the pull — which
     // asks from a cursor taken BEFORE this upload — would hand back the older
     // server row and revert the user's own edit.
-    if (result.updatedAt) {
-      const landedByKey = new Map<string, TPending>();
+    if (result.updatedAt || result.updatedAtBySeq?.size) {
+      const landedByKey = new Map<string, { entry: TPending; stamp: string }>();
       for (const entry of due) {
         if (entry.deleted || !completed.has(entry.seq)) continue;
+        const stamp = result.updatedAtBySeq?.get(entry.seq) ?? result.updatedAt;
+        if (!stamp) continue;
         const key = config.pendingKey(entry);
-        landedByKey.set(key, entry);
+        landedByKey.set(key, { entry, stamp });
         const cached = after.rows[key];
-        if (cached) cached.updatedAt = result.updatedAt;
+        if (cached) cached.updatedAt = stamp;
       }
       if (config.advancePendingOnLanded && landedByKey.size > 0 && after.pending.length > 0) {
-        const landedStamp = result.updatedAt;
         after.pending = after.pending.map((entry) => {
           const landed = landedByKey.get(config.pendingKey(entry));
-          return landed ? config.advancePendingOnLanded!(entry, landed, landedStamp) : entry;
+          return landed ? config.advancePendingOnLanded!(entry, landed.entry, landed.stamp) : entry;
         });
       }
     }

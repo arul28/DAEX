@@ -3835,6 +3835,28 @@ describe("adeRpcServer", () => {
     expect(deviceDeleteInstalled).toHaveBeenCalledTimes(1);
   });
 
+  it("passes the usage timeout phase only to the desktop reporting the failure", async () => {
+    const { runtime } = createRuntime();
+    const message = "Usage statistics read timed out.";
+    let phase = "read";
+    runtime.usageTrackingService.getAdeUsageStats = async () => {
+      throw Object.defineProperty(new Error(message), "usageStatsPhase", { value: phase });
+    };
+    const desktop = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    const agent = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(desktop, { callerId: "desktop-1", role: "cto" }, { clientInfo: { name: "ade-desktop-local" } });
+    await initialize(agent, { callerId: "agent-a", role: "agent", chatSessionId: "chat-a" });
+    const read = (handler: typeof desktop, callerReportsFailure: boolean) => handler({
+      jsonrpc: "2.0", id: 2, method: "ade/actions/call",
+      params: { name: "run_ade_action", callerReportsFailure, arguments: { domain: "usage", action: "getAdeUsageStats", args: {} } },
+    });
+    expect(await read(desktop, true)).toMatchObject({ ok: false, error: { message, code: -32011, usageStatsPhase: "read" } });
+    expect(await read(desktop, false)).not.toHaveProperty("error.usageStatsPhase");
+    expect(await read(agent, true)).not.toHaveProperty("error.usageStatsPhase");
+    phase = "unknown";
+    expect(await read(desktop, true)).not.toHaveProperty("error.usageStatsPhase");
+  });
+
   it("keeps private trigger reports out of MCP while allowing ordinary usage reads", async () => {
     const fixture = createRuntime();
     const getTurnUsageSummary = vi.fn(async () => ({ available: true, turns: 1, rows: [] }));

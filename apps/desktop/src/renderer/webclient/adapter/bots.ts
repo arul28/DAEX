@@ -32,7 +32,7 @@
  */
 
 import { BRAND } from "../../../shared/brand";
-import { BOT_SETTING_SCOPE, parseBotRows } from "../../../shared/botRegistry";
+import { BOT_SETTING_SCOPE, parseBotRows, parseBotSettingKey, type BotRegistryRowInput } from "../../../shared/botRegistry";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { newClientSendId } from "../../../shared/adeCloud/chatQueue";
@@ -459,12 +459,14 @@ export function createWebBots(
 
   /* ── Registry ── */
 
+  // The store already debounces registry events and serializes refreshes. Each
+  // refresh and each edit preflight must see tombstones from other devices.
   const list = async (): Promise<AccountSettingsResult<BotRegistryParse>> => {
     // A read starts: the next notice is news again.
     registryUnread = false;
     if (!registry.signedIn()) return signedOutAnswer();
     try {
-      const rows = await registry.settings.list({ scope: BOT_SETTING_SCOPE });
+      const rows = await registry.settings.list({ scope: BOT_SETTING_SCOPE, fresh: true });
       if (!rows.ok) return registry.signedIn() ? rows : signedOutAnswer();
       const parsed = parseBotRows(botRegistryRowsOf(rows.value));
       for (const bot of parsed.bots) {
@@ -479,19 +481,33 @@ export function createWebBots(
 
   const namespace: Window["ade"]["bots"] = {
     list,
-    registryWrite: async (raw: BotRegistryRequest): Promise<AccountSettingsResult<true>> => {
+    registryWrite: async (raw: BotRegistryRequest) => {
       if (!registry.signedIn()) return signedOutAnswer();
       const expectedAccountUserId = registry.accountClient.getSnapshot().userId ?? undefined;
+      let checked: readonly BotRegistryRowInput[] = [];
       const plan = await prepareBotRegistryRequest(raw,
-        () => registry.settings.list({ scope: BOT_SETTING_SCOPE }),
+        async () => {
+          const rows = await registry.settings.list({ scope: BOT_SETTING_SCOPE, fresh: true });
+          if (rows.ok) checked = rows.value;
+          return rows;
+        },
         async () => expectedAccountUserId ? await webAccountCloudApi(registry.accountClient)?.accountSignIns() ?? null : null,
       );
-      if (!plan.ok) return plan;
+      let tombstoneSaved = false;
+      // A repeat deletion can pass planning even when the tombstone exists.
+      // On either failure, preserve what this request already read or saved.
+      const failure = (result: Extract<AccountSettingsResult<never>, { ok: false }>) => {
+        const confirmedDeleted = tombstoneSaved || (checked.length > 0 && "botId" in raw
+          && parseBotRows(botRegistryRowsOf(checked)).deleted.some((gone) => gone.id === raw.botId));
+        return confirmedDeleted ? { ...result, confirmedDeleted } : result;
+      };
+      if (!plan.ok) return failure(plan);
       writing += 1;
       try {
         for (const row of plan.value.rows) {
           const result = await registry.settings.set({ ...row, expectedAccountUserId });
-          if (!result.ok) return result;
+          if (!result.ok) return failure(result);
+          if (parseBotSettingKey(row.key)?.part === "deleted") tombstoneSaved = true;
         }
       } finally {
         writing -= 1;

@@ -18,6 +18,7 @@ function fakeBrowserConnection(tab: { targetId: string; title: string; url: stri
     if (closed) throw new Error("CDP connection closed.");
     if (method === "Target.getTargets") return { targetInfos: [{ type: "page", ...tab }] };
     if (method === "Target.attachToTarget") return { sessionId: `session-${tab.targetId}` };
+    if (method === "Page.captureScreenshot") return { data: "iVBORw0KGgo=" };
     if (method === "Runtime.evaluate") return { result: { value: { visible: true, focused: true } } };
     return {};
   };
@@ -47,9 +48,9 @@ function chromeProfileWithDebugging(): string {
   return dir;
 }
 
-function createService() {
+function createService(projectRoot = os.tmpdir()) {
   return createUserBrowserAttachService({
-    projectRoot: os.tmpdir(),
+    projectRoot,
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger,
     machineName: () => "Test Mac",
   });
@@ -61,6 +62,29 @@ afterEach(() => {
 });
 
 describe("userBrowserAttachService attach lifecycle", () => {
+  it.each(["session", "cache"])("does not prune another project's observations through a linked %s", async (link) => {
+    const userDataDir = chromeProfileWithDebugging();
+    const projectRoot = path.join(userDataDir, "project");
+    fs.mkdirSync(projectRoot);
+    const browser = fakeBrowserConnection({ targetId: "t-1", title: "Docs", url: "https://docs.test/" });
+    vi.spyOn(CdpClient, "connect").mockResolvedValue(browser.client);
+    const service = createService(projectRoot);
+    const observe = () => service.dispatch("observe", { chatSessionId: "chat-1", includeDom: false, keepCount: 1 });
+    try {
+      await service.attach({ chatSessionId: "chat-1", userDataDir });
+      const first = await observe() as { filePath: string };
+      const dir = path.dirname(first.filePath);
+      const redirected = link === "session" ? dir : path.dirname(dir);
+      const outside = path.join(userDataDir, "outside");
+      fs.renameSync(redirected, outside);
+      fs.symlinkSync(outside, redirected, "junction");
+      await observe();
+      expect(fs.existsSync(first.filePath)).toBe(true);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it.each([
     ["a detach", async (service: ReturnType<typeof createService>) => {
       expect((await service.detach({ chatSessionId: "chat-1" })).detached).toBe(true);
@@ -179,5 +203,82 @@ describe("userBrowserAttachService lane screen takeover", () => {
     );
     expect(afterRelease).not.toMatch(/driving this lane's screen/);
     service.dispose();
+  });
+
+  it("handles owned headless redirects, disconnects, sibling .ade links, and Desktop-only errors", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "ade-owned-headless-"));
+    tempDirs.push(base);
+    const projectRoot = path.join(base, "project");
+    fs.mkdirSync(path.join(projectRoot, ".daex"), { recursive: true });
+    fs.symlinkSync(".daex", path.join(projectRoot, ".ade"), "junction");
+
+    let closed = false;
+    const listeners = new Map<string, Set<(params: unknown) => void>>();
+    const closeListeners = new Set<() => void>();
+    const emit = (method: string, params: unknown) => {
+      for (const fn of listeners.get(method) ?? []) fn(params);
+    };
+    let navigateMode: "redirect" | "disconnect" = "redirect";
+    const send = async (method: string): Promise<unknown> => {
+      if (closed) throw new Error("CDP connection closed.");
+      if (method === "Target.getTargets") return { targetInfos: [{ type: "page", targetId: "t-owned", title: "App", url: "https://app.test/" }] };
+      if (method === "Target.attachToTarget") return { sessionId: "session-t-owned" };
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "frame-1", loaderId: "L0" } } };
+      if (method === "Page.navigate") {
+        if (navigateMode === "redirect") {
+          queueMicrotask(() => {
+            emit("Page.frameNavigated", { frame: { id: "frame-1", loaderId: "L2" } });
+            emit("Page.lifecycleEvent", { frameId: "frame-1", name: "DOMContentLoaded", loaderId: "L2" });
+          });
+        } else {
+          queueMicrotask(() => {
+            closed = true;
+            for (const fn of [...closeListeners]) fn();
+          });
+        }
+        return { frameId: "frame-1", loaderId: "L1" };
+      }
+      if (method === "Page.captureScreenshot") return { data: "iVBORw0KGgo=" };
+      if (method === "Runtime.evaluate") return { result: { value: { visible: true, focused: true } } };
+      return {};
+    };
+    const channel = {
+      send,
+      on: (method: string, fn: (params: unknown) => void) => {
+        const set = listeners.get(method) ?? new Set();
+        set.add(fn);
+        listeners.set(method, set);
+        return () => set.delete(fn);
+      },
+    };
+    const client = {
+      ...channel,
+      session: () => channel,
+      onClose: (fn: () => void) => { closeListeners.add(fn); return () => closeListeners.delete(fn); },
+      isClosed: () => closed,
+      close: async () => { closed = true; },
+    } as unknown as CdpClient;
+
+    const service = createService(projectRoot);
+    const onLost = vi.fn();
+    try {
+      await service.attachOwned(client, "chat-owned", "lane-1", onLost);
+      // Sibling .ade -> .daex link is allowed; unsupported commands name DAEX Desktop (not detach/screen).
+      const obs = await service.dispatch("observe", { chatSessionId: "chat-owned", includeDom: false }) as { filePath: string };
+      expect(fs.existsSync(obs.filePath)).toBe(true);
+      for (const method of ["setEmulation", "startHandoff", "signin"]) {
+        await expect(service.dispatch(method, { chatSessionId: "chat-owned" })).rejects.toThrow(/DAEX Desktop/);
+      }
+      // Client-side redirect (L1 -> L2) resolves cleanly without waiting out the 15s navigation timeout.
+      await expect(service.dispatch("navigate", { chatSessionId: "chat-owned", url: "https://app.test/next" }))
+        .resolves.toMatchObject({ targetTabId: "t-owned" });
+      // Mid-navigation disconnect fails fast instead of hanging 15s.
+      navigateMode = "disconnect";
+      await expect(service.dispatch("navigate", { chatSessionId: "chat-owned", url: "https://app.test/drop" }))
+        .rejects.toThrow(/disconnected|closed/i);
+      expect(onLost).toHaveBeenCalledTimes(1);
+    } finally {
+      service.dispose();
+    }
   });
 });

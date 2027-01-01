@@ -591,7 +591,7 @@ export type SyncJobs = {
   ofSameSignIn(meta: { familyHash: string; lineage: string[]; takenFrom: string | null }, login: LoginMemo, state: ProviderLoginStateFile): boolean;
   // status and the person's writes (providerLoginStatus.ts, providerLoginWrites.ts)
   status(provider?: ProviderLoginProvider | null): Promise<ProviderLoginStatus>;
-  saveSetting(next: CloudSetting): Promise<ProviderLoginStatus>;
+  saveSetting(next: CloudSetting | ((current: CloudSetting) => CloudSetting)): Promise<ProviderLoginStatus>;
   // apply on a cloud computer, the sync down on an own computer (providerLoginApplyPass.ts)
   runApply(
     vault: ProviderLoginVault,

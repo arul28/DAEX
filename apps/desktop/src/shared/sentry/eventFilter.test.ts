@@ -1,6 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as Renderer from "@sentry/electron/renderer";
 import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
-import { captureProblem, connectSentry, wasReportedToSentry, type SentryApi } from "./capture";
+import { initRendererSentry } from "../../renderer/sentry/initRenderer";
+import { exceptionPayloadFromSentryEvent } from "../../main/services/analytics/exceptionProductAnalytics";
+import { IPC } from "../ipc";
+import { captureError, captureProblem, connectSentry, wasReportedToSentry, type SentryApi } from "./capture";
 import { ISOLATED_FAILURES } from "./isolatedFailures";
 import {
   enableSentryDiagnostics, recordLogTailLine, registerSentryDiagnosticAttachment,
@@ -353,6 +357,107 @@ describe("createSentryEventHooks", () => {
     const unreported = runtimeActionReplyError({ message: "plain error" }, "fallback");
     expect(wasReportedToSentry(reported)).toBe(true);
     expect(wasReportedToSentry(unreported)).toBe(false);
+  });
+
+  it("keeps renderer error details on the event and out of main's persistent scope", async () => {
+    const scopes: TestEvent[] = [];
+    const events: unknown[] = [];
+    const bridge = {
+      sendRendererStart() {},
+      sendScope(json: string) { scopes.push(JSON.parse(json)); },
+    };
+    // Isolate the SDK's scope listeners and use the preload bridge in memory.
+    vi.stubGlobal("__SENTRY__", {});
+    vi.stubGlobal("window", { __SENTRY_IPC__: { "sentry-ipc": bridge } });
+    try {
+      const hooks = createSentryEventHooks();
+      Renderer.init({
+        defaultIntegrations: [Renderer.breadcrumbsIntegration({ dom: false, xhr: false, fetch: false, history: false })],
+        beforeSend: hooks.beforeSend,
+        beforeBreadcrumb: hooks.beforeBreadcrumb,
+        transport: () => ({
+          send: async (envelope) => { events.push(envelope[1][0]![1]); return { statusCode: 200 }; },
+          flush: async () => true,
+        }),
+      });
+      // Electron reuses the client initialized by the preload.
+      initRendererSentry();
+      Renderer.setTag("ambient", "desktop");
+      const id = captureError(new Error("worker stalled"), {
+        tags: { area: "logo_reveal" }, extra: { attempts: 2 }, level: "warning", fingerprint: ["logo_reveal", "stuck"],
+      });
+      await Renderer.getClient()!.flush();
+      expect(id).toBeTruthy();
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        event_id: id, tags: { ambient: "desktop", area: "logo_reveal" }, extra: { attempts: 2 },
+        level: "warning", fingerprint: ["logo_reveal", "stuck"],
+        exception: { values: [{ mechanism: { type: "ade", handled: true } }] },
+      });
+      expect(scopes).toContainEqual(expect.objectContaining({
+        tags: { ambient: "desktop" },
+        breadcrumbs: expect.arrayContaining([expect.objectContaining({ category: "sentry.event", event_id: id })]),
+      }));
+      for (const scope of scopes) {
+        expect(scope.tags).not.toHaveProperty("area");
+        expect(scope.extra).not.toHaveProperty("attempts");
+      }
+    } finally {
+      connectSentry(null as unknown as SentryApi);
+      await Renderer.getClient()?.close();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reports only the usage worker's observed phase without changing grouping or product analytics", async () => {
+    let invoke: (event: unknown, label: string, error: Error) => Promise<unknown>;
+    const ipcMain = { handle(_channel: string, handler: typeof invoke) { invoke = handler; } };
+    vi.doMock("electron", () => ({ ipcMain, app: { isReady: () => false }, BrowserWindow: {}, powerMonitor: {} }));
+    const events: TestEvent[] = [];
+    let scope: Scope;
+    connectSentry({
+      withScope: (fn) => { scope = new Scope(); fn(scope); },
+      captureException: (error) => {
+        const { tags, extra, fingerprint } = scope.getScopeData();
+        const event = errorEvent((error as Error).message, { tags, extra, fingerprint });
+        events.push(createSentryEventHooks().beforeSend(event) as TestEvent);
+      },
+      addBreadcrumb() {}, logger: { warn() {}, error() {} },
+    });
+    try {
+      const { installIpcErrorCapture } = await import("../../main/sentry/ipcCapture");
+      installIpcErrorCapture((_channel, args) => String(args[0]));
+      const action = "usage.getAdeUsageStats";
+      const timeout = { code: -32011, message: "Usage statistics read timed out.", frames: ["read:12"] };
+      const report = async (record: object, label = action, channel: string = IPC.localRuntimeCallAction) => {
+        const error = runtimeActionReplyError(record, timeout.message);
+        ipcMain.handle(channel, async (_event, _label, failure) => { throw failure; });
+        await expect(invoke({}, label, error)).rejects.toBe(error);
+        return events.pop()!;
+      };
+      const legacy = await report(timeout);
+      expect(legacy.extra).toEqual({ durationMs: expect.any(Number), brainFrames: timeout.frames });
+      for (const usageStatsPhase of ["init", "read", "close"]) {
+        const event = await report({ ...timeout, usageStatsPhase });
+        expect(event.extra).toEqual({ ...legacy.extra, durationMs: expect.any(Number), usageStatsPhase });
+        expect(event.tags).toEqual(legacy.tags);
+        expect(event.fingerprint).toEqual(legacy.fingerprint);
+        expect(exceptionPayloadFromSentryEvent(event)).toEqual(exceptionPayloadFromSentryEvent(legacy));
+      }
+      const read = { ...timeout, usageStatsPhase: "read" };
+      expect((await report(read, action, IPC.remoteRuntimeCallAction)).extra.usageStatsPhase).toBe("read");
+      for (const changed of [{ usageStatsPhase: "private" }, { usageStatsPhase: ["read"] }, { code: -1 },
+        { message: "different failure" }, { message: undefined }]) {
+        expect((await report({ ...read, ...changed })).extra).not.toHaveProperty("usageStatsPhase");
+      }
+      expect((await report(read, "usage.getUsageSnapshot")).extra).not.toHaveProperty("usageStatsPhase");
+      expect((await report(read, action, IPC.usageGetAdeStats)).extra).not.toHaveProperty("usageStatsPhase");
+      expect(await report({ ...read, expected: "network" })).toBeUndefined();
+      expect(await report({ ...read, reported: true })).toBeUndefined();
+    } finally {
+      connectSentry(null as unknown as SentryApi);
+      vi.doUnmock("electron");
+    }
   });
 
   // Keep diagnostics tests last: they turn diagnostics on for the rest of this process.

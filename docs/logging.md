@@ -184,6 +184,12 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   and sustained OpenCode event-stream stalls with active listeners (3
   consecutive stalls, one warning per server, fingerprinted
   `["opencode", "event_stream_stalled", platform]`).
+  On a final launch timeout, `opencode.first_timeout_stage` and
+  `opencode.final_timeout_stage` describe what the launcher observed at each
+  deadline. `worker_pending` means the worker had yet to report a process ID.
+  `worker_started`, `direct_started` and `wrapper_started` mean a process ID
+  was observed for that launch method. A wrapper can start before the server
+  does. Other cases use `unknown`. Neither tag contains the ID.
 - The brain's `sync_tunnel.relay_outage` warning after five continuous minutes
   down following a successful connection. Sleep, offline and no-route time
   are excluded. A stable sample of one in four non-Cloud machines reports

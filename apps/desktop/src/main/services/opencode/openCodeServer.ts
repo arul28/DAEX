@@ -203,6 +203,8 @@ const TIMED_OUT_SERVER_EXIT_WAIT_MS = 3_000;
 /** Consecutive event-stream stalls with active listeners before raising one warning issue per server. */
 const EVENT_STREAM_STALL_REPORT_THRESHOLD = 3;
 
+type LaunchStage = "worker_pending" | "worker_started" | "wrapper_started" | "direct_started" | "unknown";
+
 /** A start that printed no listen line in time; keeps what the server did print. */
 class OpenCodeStartTimeoutError extends Error {
   readonly outputTail: string;
@@ -210,7 +212,7 @@ class OpenCodeStartTimeoutError extends Error {
   readonly sawListenLine: boolean;
   /** Settles once the timed-out server process has exited. */
   readonly exited: Promise<void>;
-  constructor(timeoutMs: number, output: string, exited: Promise<void>, sawListenLine = false) {
+  constructor(timeoutMs: number, output: string, exited: Promise<void>, readonly stage: LaunchStage, sawListenLine: boolean) {
     super(`Timeout waiting for server to start after ${timeoutMs}ms`);
     this.name = "OpenCodeStartTimeoutError";
     const trimmed = output.trim();
@@ -807,7 +809,13 @@ async function launchOpenCodeServer(args: OpenCodeServerLaunchArgs): Promise<Ope
       reject(error);
     };
 
-    const timedOut = (): void => fail(new OpenCodeStartTimeoutError(args.startTimeoutMs, output, exited, resolved));
+    const timedOut = (): void => {
+      // A worker can still deliver a PID during cleanup. Record only what we observed at the deadline.
+      let stage: LaunchStage = "unknown";
+      if (proc instanceof OffThreadChild) stage = proc.pid ? "worker_started" : "worker_pending";
+      else if (proc.pid) stage = launchSpec.wrapped ? "wrapper_started" : "direct_started";
+      fail(new OpenCodeStartTimeoutError(args.startTimeoutMs, output, exited, stage, resolved));
+    };
     // After a frozen event loop the deadline timer runs before the poll phase
     // reads the pipe, so a server that printed its listen line during the
     // freeze would lose to it. One I/O turn first lets that line land.
@@ -921,6 +929,7 @@ async function launchOpenCodeServerWithRetry(
   const binaryPath = resolveOpenCodeBinaryPath();
   let portConflicts = 0;
   let slowStartRetried = false;
+  let firstTimeoutStage: LaunchStage | undefined;
   let attempts = 0;
   for (;;) {
     attempts += 1;
@@ -944,6 +953,7 @@ async function launchOpenCodeServerWithRetry(
         });
         // One longer try, not a failed turn: the slow start is almost always the machine, not OpenCode.
         if (!slowStartRetried) {
+          firstTimeoutStage = error.stage;
           slowStartRetried = true;
           // The stopped server may still hold OpenCode's database: let it go first, briefly.
           let exitWaitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -969,6 +979,9 @@ async function launchOpenCodeServerWithRetry(
             tags: {
               area: "opencode",
               "opencode.diagnostic": launchError.diagnostic.kind,
+              ...(error instanceof OpenCodeStartTimeoutError && launchError.diagnostic.kind === "launch-timeout"
+                ? { "opencode.first_timeout_stage": firstTimeoutStage, "opencode.final_timeout_stage": error.stage }
+                : {}),
               platform: process.platform,
             },
             extra: {

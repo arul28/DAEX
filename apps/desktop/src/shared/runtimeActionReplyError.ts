@@ -1,6 +1,7 @@
 import { isErrnoLikeCode, withRefusalCode } from "./codedError";
 import { markExpectedFromWire } from "./expectedError";
 import { markReportedToSentry } from "./sentry/capture";
+import { markUsageStatsPhase, readUsageStatsPhase } from "./usageStatsTimeout";
 
 /**
  * The error a caller throws for a brain's `{ ok: false, error }` action reply.
@@ -45,6 +46,11 @@ export function runtimeActionReplyError(errorRecord: unknown, fallbackMessage: s
   else if (typeof code === "number" && Number.isInteger(code)) error.rpcCode = code;
   const frames = wireBrainFrames(record.frames);
   if (frames.length) error.brainFrames = frames;
+  // JsonRpcErrorCode.toolFailed. Check the wire message before any fallback.
+  if (code === -32011 && record.expected === undefined && record.reported === undefined) {
+    const phase = readUsageStatsPhase(record);
+    if (phase) markUsageStatsPhase(error, phase);
+  }
   if (record.reported === true) markReportedToSentry(error);
   return markExpectedFromWire(error, record.expected);
 }
