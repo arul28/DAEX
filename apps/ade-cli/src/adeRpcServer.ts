@@ -219,6 +219,7 @@ import { forwardLogToSentry } from "../../desktop/src/shared/sentry/logBridge";
 import { expectedErrorKind, markExpected } from "../../desktop/src/shared/expectedError";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { brainStackFrames } from "../../desktop/src/shared/runtimeActionReplyError";
+import { readUsageStatsPhase } from "../../desktop/src/shared/usageStatsTimeout";
 import {
   ADE_AGENT_SKILLS_DIRS_ENV,
   joinAdeAgentSkillRoots,
@@ -2766,7 +2767,7 @@ function reportFailedAction(
   error: unknown,
   session: SessionState,
   callerReportsFailure: boolean,
-): void {
+): "desktop" | void {
   if (isMovedAwayChatError(error)) return;
   // The action reported it itself (the ADE Cloud iPhone's domain): one issue, not two.
   if (wasReportedToSentry(error)) return;
@@ -2784,7 +2785,7 @@ function reportFailedAction(
   // Calls the desktop's main process makes on its own carry no flag.
   if (callerReportsFailure && mayUseUserOnlyActions(session)) {
     logOnly("desktop");
-    return;
+    return "desktop";
   }
   // An agent driving `ade` is answered with the error and fixes its call: a
   // closed tab, a device another lane owns, a note too long. Only a defect
@@ -13067,7 +13068,7 @@ export function createAdeRpcRequestHandler(args: {
         const reportedAction = actionName === "run_ade_action" && domain && domainAction
           ? `${domain}.${domainAction}`
           : actionName;
-        reportFailedAction(reportedAction, error, session, params.callerReportsFailure === true);
+        const reporter = reportFailedAction(reportedAction, error, session, params.callerReportsFailure === true);
         const reported = wasReportedToSentry(error);
         // An ADE coded error (a definitive cross-machine return refusal, …)
         // keeps its code across the wire so the caller can tell it apart;
@@ -13094,6 +13095,10 @@ export function createAdeRpcRequestHandler(args: {
         // the error it rebuilds has no stack of the brain's. Additive; older
         // callers ignore it.
         const frames = !expected && !reported && !movedAway && !(error instanceof JsonRpcError) ? brainStackFrames(error) : [];
+        const usageStatsPhase = reporter === "desktop" && actionName === "run_ade_action"
+          && domain === "usage" && domainAction === "getAdeUsageStats"
+          && !expected && !reported && !adeCode && error instanceof Error && !(error instanceof JsonRpcError)
+          ? readUsageStatsPhase(error) : undefined;
         const isDuplicateProof = error instanceof ProofDuplicateError
           || (adeCode === PROOF_DUPLICATE_CODE && isRecord(error));
         const duplicateExistingId = isDuplicateProof
@@ -13119,6 +13124,7 @@ export function createAdeRpcRequestHandler(args: {
             ...(expected ? { expected } : {}),
             ...(reported ? { reported: true } : {}),
             ...(frames.length ? { frames } : {}),
+            ...(usageStatsPhase ? { usageStatsPhase } : {}),
             ...(movedAway ? {
               sessionId: error.sessionId,
               destinationSessionId: error.targetSessionId,

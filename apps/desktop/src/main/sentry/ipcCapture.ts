@@ -25,6 +25,7 @@ import { forwardLogToSentry } from "../../shared/sentry/logBridge";
 import { runInCapturedIpcCall, type CloudLaneProgress } from "./ipcCallScope";
 import { failureReason } from "./desktopFailure";
 import { readBrainFrames } from "../../shared/runtimeActionReplyError";
+import { readUsageStatsPhase } from "../../shared/usageStatsTimeout";
 import { IpcHandlerTimeoutError, ipcTimerFiredWhilePaused } from "./ipcHandlerTimeout";
 
 const SLOW_CALL_BREADCRUMB_MS = 250;
@@ -400,6 +401,8 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
           const runtimeAction = RUNTIME_ACTION_CHANNELS.has(channel);
           const rpcCode = (error as { rpcCode?: unknown } | null)?.rpcCode;
           const brainFrames = runtimeAction ? readBrainFrames(error) : null;
+          const usageStatsPhase = runtimeAction && label === "usage.getAdeUsageStats" && rpcCode === -32011
+            ? readUsageStatsPhase(error) : undefined;
           captureError(error, {
             tags: {
               "ipc.channel": channel,
@@ -417,6 +420,7 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
               ...(timeout ? timeoutDiagnostics(timeout, startedAt, startedMono) : {}),
               // Where the brain failed: its own top frames, `function:line`.
               ...(brainFrames ? { brainFrames } : {}),
+              ...(usageStatsPhase ? { usageStatsPhase } : {}),
             },
             // A runtime action's failure is rebuilt from the brain's reply and
             // has no stack of its own: group it by what failed, not by which
