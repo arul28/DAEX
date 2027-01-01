@@ -242,6 +242,17 @@ export class ChatFindIndex {
     return { done: true, foldedAny };
   }
 
+  /** True when any already-folded row has newer text waiting to be re-folded. */
+  hasStaleRefolds(): boolean {
+    this.skipReady();
+    for (let i = this.cursor; i < this.order.length; i += 1) {
+      const entry = this.order[i]!;
+      const previous = this.folded.get(entry.key);
+      if (previous && previous.source !== entry.text) return true;
+    }
+    return false;
+  }
+
   /**
    * True when every row still to fold was folded before with older text: a
    * streaming reply, whose count can wait for the next live recount.

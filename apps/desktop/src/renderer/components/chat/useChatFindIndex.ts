@@ -118,7 +118,9 @@ export function useChatFindIndex({
           return;
         }
         setIndexing(true);
-        scheduleRecount();
+        // Flush the freshly refolded count right away so queued Enter navigation
+        // does not wait for the paced live-recount timer while history finishes.
+        recount();
         indexDueAtRef.current = performance.now();
         indexTimerRef.current = setTimeout(slice, 0);
         return;
@@ -222,6 +224,9 @@ export function useChatFindIndex({
     return Boolean(index?.hasPending() && (!index.onlyRefoldsPending() || urgentRefoldRef.current));
   }, []);
 
+  const hasStaleRefolds = useCallback(() => Boolean(indexRef.current?.hasStaleRefolds()), []);
+  const urgentRefoldPending = useCallback(() => urgentRefoldRef.current, []);
+
   return {
     matches,
     matchesRef,
@@ -233,6 +238,10 @@ export function useChatFindIndex({
      * reader action), so a count of 0 is not final yet.
      */
     rowsStillFolding,
+    /** True when at least one already-folded row has newer text waiting to be re-folded. */
+    hasStaleRefolds,
+    /** True while a reader-triggered refold spilled past one slice and is finishing. */
+    urgentRefoldPending,
     recountNow,
   };
 }

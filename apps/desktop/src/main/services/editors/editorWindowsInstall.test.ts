@@ -104,20 +104,23 @@ describe("resolveWindowsEditorExecutable", () => {
   });
 
   it("enforces word-boundary DisplayName matching, prefers InstallLocation, and rejects non-executable or relative registry paths", () => {
-    // Unbounded substring must not hijack unrelated apps (e.g. "Optimized Audio Driver" for Zed).
+    // Unbounded substring must not hijack unrelated apps (e.g. "Optimized Audio Driver" for Zed);
+    // give the entry a valid zed.exe so only the word-boundary DisplayName check can reject it.
     const unrelatedIo = fakeIo({
-      files: ["C:\\Audio\\audio.exe"],
+      files: ["C:\\Audio\\zed.exe"],
       registryApps: [{
         displayName: "Optimized Audio Driver",
-        displayIcon: "C:\\Audio\\audio.exe,0",
+        displayIcon: "C:\\Audio\\zed.exe,0",
       }],
     });
     expect(resolveWindowsEditorExecutable("zed", unrelatedIo)).toBeNull();
 
-    // Non-executable DisplayIcon (.ico / uninstaller) and relative paths are rejected;
-    // InstallLocation (even quoted with trailing slash) wins and stale exact entries fall through.
+    // Non-matching executable (audio.exe), non-executable DisplayIcon (.ico / uninstaller), and
+    // relative paths are rejected; InstallLocation (even quoted with trailing slash) wins and
+    // stale exact entries fall through.
     const fallbackIo = fakeIo({
       files: [
+        "C:\\Tools\\Zed\\audio.exe",
         "C:\\Tools\\Zed\\zed.ico",
         "C:\\Tools\\Zed\\unins000.exe",
         "C:\\Tools\\Zed\\Zed.exe",
@@ -125,6 +128,7 @@ describe("resolveWindowsEditorExecutable", () => {
         "C:\\Tools\\VSCodium\\VSCodium.exe",
       ],
       registryApps: [
+        { displayName: "Zed", displayIcon: "C:\\Tools\\Zed\\audio.exe,0" },
         { displayName: "Zed", installLocation: "C:\\Deleted\\Zed\\" },
         { displayName: "Zed (User)", installLocation: "\"C:\\Tools\\Zed\\\"", displayIcon: "C:\\Tools\\Zed\\zed.ico" },
         { displayName: "Visual Studio Code", displayIcon: "Code.exe,0", installLocation: "." },

@@ -64,7 +64,7 @@ export type AdeCloudComputerFacts = {
  * `facts`: only for a computer with no lane (a scout's), and never from the
  * saved copy.
  */
-export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; hasLane?: true; signedOut?: true; facts?: AdeCloudComputerFacts };
+export type AdeCloudComputerId = { instanceId: string; machineKey: string | null; botId?: string; hasLane?: true; signedOut?: true; facts?: AdeCloudComputerFacts };
 
 /** Who owns a borrowed DAEX Cloud runner computer: one legacy chat, or one lane. */
 export type CloudRunnerOwner =
@@ -143,11 +143,12 @@ function parseSavedCloudComputers(raw: unknown): AdeCloudComputerId[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((entry: unknown) => {
     if (!entry || typeof entry !== "object") return [];
-    const { instanceId, machineKey, hasLane } = entry as Record<string, unknown>;
+    const { instanceId, machineKey, botId, hasLane } = entry as Record<string, unknown>;
     return typeof instanceId === "string" && instanceId
       ? [{
           instanceId,
           machineKey: typeof machineKey === "string" && machineKey ? machineKey : null,
+          ...(typeof botId === "string" && botId.trim() ? { botId: botId.trim() } : {}),
           ...(hasLane === true ? { hasLane: true as const } : {}),
         }]
       : [];
@@ -243,7 +244,7 @@ function signature(
 ): string {
   return [
     ...computers.map((computer) => [computer.instanceId, computer.laneId, computer.laneName, computer.projectOrigin ?? "", computer.machineKey ?? "", computer.state, computer.os ?? "", computer.macPhase ?? "", computer.unsupported?.join(",") ?? "", computer.unavailable ? 1 : 0, computer.signedOut ? 1 : 0, computer.restart ?? "", computer.updateFailed ?? "", computer.formerMachineKeys?.join(",") ?? ""].join("\u0001")),
-    ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.hasLane ? "lane" : ""}\u0001${computer.signedOut ? 1 : 0}\u0001${computer.facts ? factsSignature(computer.facts) : ""}`),
+    ...cloudComputers.map((computer) => `box\u0001${computer.instanceId}\u0001${computer.machineKey ?? ""}\u0001${computer.botId ?? ""}\u0001${computer.hasLane ? "lane" : ""}\u0001${computer.signedOut ? 1 : 0}\u0001${computer.facts ? factsSignature(computer.facts) : ""}`),
     ...runners.map((runner) => `run\u0001${runner.instanceId}\u0001${runner.chatId ?? ""}\u0001${runner.laneId ?? ""}\u0001${runner.runnerGeneration ?? ""}\u0001${runner.name}\u0001${runner.projectOrigin ?? ""}\u0001${runner.machineKey ?? ""}\u0001${runner.chatInstanceIds?.join(",") ?? "?"}\u0001${factsSignature(runner)}`),
   ].join("\u0002");
 }
@@ -290,6 +291,7 @@ export function noteCloudLaneMachines(machines: readonly CloudMachine[]): void {
     .map((machine): AdeCloudComputerId => ({
       instanceId: machine.instanceId,
       machineKey: machine.machineKey?.trim() || null,
+      ...(machine.botId?.trim() ? { botId: machine.botId.trim() } : {}),
       ...((machine as CloudLaneMachine).lane ? { hasLane: true as const } : {}),
       ...(machine.signedOut ? { signedOut: true as const } : {}),
       ...(!(machine as CloudLaneMachine).lane && !cloudRunnerOwnerOf(machine) ? { facts: factsOf(machine) } : {}),
@@ -321,8 +323,13 @@ function noteCloudLaneComputers(
   /** When the account's computers were read; a change this window makes itself is no read. */
   readAtMs: number | null = Date.now(),
 ): void {
-  if (state.known && state.readAtMs !== null && signature(computers, cloudComputers, runners) === signature(state.computers, state.cloudComputers, state.runners)) {
-    // Same list: fresher, but nothing for a listener to redraw.
+  if (
+    state.known
+    && readAtMs !== null
+    && cloudLaneIndexFresh(readAtMs)
+    && signature(computers, cloudComputers, runners) === signature(state.computers, state.cloudComputers, state.runners)
+  ) {
+    // Same list and already fresh: extend the timestamp without redrawing listeners.
     state = { ...state, readAtMs };
     return;
   }
@@ -360,7 +367,7 @@ registerAccountOwnedCache("cloud: forgotten lane computers", () => {
 /** Whether a machine is a DAEX Cloud computer this window deleted (`forgetCloudLaneComputer`). */
 export function isForgottenAdeCloudComputer(machine: { hostname?: string | null; machineKey?: string | null }): boolean {
   const host = machine.hostname?.trim().toLowerCase() ?? "";
-  const key = machine.machineKey?.trim() ?? "";
+  const key = machine.machineKey?.trim().toLowerCase() ?? "";
   return (host !== "" && forgotten.has(host)) || (key !== "" && forgotten.has(key));
 }
 
@@ -381,15 +388,26 @@ export function isRestingAdeCloudMachine(machineKey: string | null | undefined, 
  */
 export function forgetCloudLaneComputer(instanceId: string, machineKey: string | null = null): void {
   const gone = state.cloudComputers.find((computer) => computer.instanceId === instanceId);
-  forgotten.add(instanceId.toLowerCase());
-  for (const key of [gone?.machineKey, machineKey]) if (key?.trim()) forgotten.add(key.trim());
+  const forgottenBefore = forgotten.size;
+  const normalizedId = instanceId.trim().toLowerCase();
+  if (normalizedId) forgotten.add(normalizedId);
+  for (const key of [gone?.machineKey, machineKey]) {
+    const normalizedKey = key?.trim().toLowerCase();
+    if (normalizedKey) forgotten.add(normalizedKey);
+  }
   const computers = state.computers.filter((computer) => computer.instanceId !== instanceId);
   const cloudComputers = state.cloudComputers.filter((computer) => computer.instanceId !== instanceId);
   // A chat that borrowed lives there no longer: a delete question counts only the computers that stay.
   const runners = state.runners.filter((runner) => runner.instanceId !== instanceId)
     .map((runner) => (runner.chatInstanceIds?.includes(instanceId) ? { ...runner, chatInstanceIds: runner.chatInstanceIds.filter((id) => id !== instanceId) } : runner));
   if (computers.length === state.computers.length && cloudComputers.length === state.cloudComputers.length
-    && runners.length === state.runners.length && runners.every((runner, index) => runner === state.runners[index])) return;
+    && runners.length === state.runners.length && runners.every((runner, index) => runner === state.runners[index])) {
+    if (forgotten.size !== forgottenBefore) {
+      state = { ...state };
+      emit();
+    }
+    return;
+  }
   noteCloudLaneComputers(computers, cloudComputers, runners, state.readAtMs);
 }
 

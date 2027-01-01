@@ -21,7 +21,7 @@ import {
   type CloudMachine,
 } from "./adeCloud";
 import { cloudKnownSize, cloudTierUsesHours } from "./cloudTiers";
-import { cloudAdsViewOf, cloudPricingOf } from "./cloudAdPriceWords";
+import { cloudAdsViewOf, cloudComputerPriceOf, cloudPricingOf } from "./cloudAdPriceWords";
 import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 import type { ChatLaunchArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot } from "./types/chatLaunch";
 import type { AgentChatFileRef } from "./types/chat";
@@ -393,6 +393,43 @@ export function cloudLaneStartBlock(
     return { code: "computer_limit", message: computerLimitSentence(detail), short: `You're using all ${detail.limit} cloud computers.` };
   }
   return null;
+}
+
+/**
+ * Whether an automatic event wake (such as a scout text wake, which carries no
+ * fresh interactive ad proof) is refused for lack of credits right now.
+ * Mirrors the account server's `eventWakeComputer` -> `wakeBlocker` ->
+ * `wakeRateMilli`: a paid Small (0 full rate) or a Free Small with a live
+ * 0-credit ad proof still wakes, while a Free Small without a live proof is
+ * refused at its full rate.
+ */
+export function cloudEventWakeOutOfCredits(
+  account: CloudAccountState | null | undefined,
+  options: {
+    instanceId?: string | null;
+    sizeId?: string | null;
+    os?: "linux" | "mac" | null;
+    nowMs?: number;
+  } = {},
+): boolean {
+  if (!account) return false;
+  const { extraHours } = account as Partial<CloudAccountState>;
+  if (!cloudOutOfHours(account) || extraHours?.enabled) return false;
+  const freePlan = (account as Partial<CloudAccountState>).rules === "free" ? cloudFreePlanOf(account) : null;
+  if (freePlan && (freePlan.state === "refused" || (freePlan.github && freePlan.github.state !== "ok"))) {
+    return true;
+  }
+  if (options.os === "mac") return true;
+  const nowMs = options.nowMs ?? Date.now();
+  const price = cloudComputerPriceOf(account, options.instanceId);
+  if (price) {
+    const liveAd = price.now === "ad" && (price.adUntil == null || price.adUntil > nowMs);
+    const effectiveRateMilli = liveAd ? price.rateMilli : (price.now === "ad" ? price.otherRateMilli : price.rateMilli);
+    return effectiveRateMilli > 0;
+  }
+  const catalog = cloudCatalogOf(account);
+  const size = options.sizeId ? cloudKnownSize(catalog, options.sizeId) : null;
+  return size != null && cloudTierUsesHours(size);
 }
 
 /** `--machine cloud`: a new lane on its own new ADE Cloud computer (the CLI and the ADE MCP policy). */

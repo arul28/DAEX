@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { cloudCatalogOf } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
-import { cloudLaneStartBlock } from "../../../shared/cloudLaneLaunch";
+import { cloudEventWakeOutOfCredits } from "../../../shared/cloudLaneLaunch";
 import { cloudAllSizes, cloudTierOfMachine } from "../../../shared/cloudTiers";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { sameMachineKey } from "../../../shared/machineAddress";
@@ -11,7 +11,12 @@ import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
 import { isDegradedSyncSnapshot, peekLocalSyncStatus, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { connectMachine } from "../../lib/machineConnect";
-import { useAdeCloudFactsForMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import {
+  cloudLaneIndexFresh,
+  isForgottenAdeCloudComputer,
+  useAdeCloudFactsForMachine,
+  useAdeCloudLaneComputers,
+} from "../../state/adeCloudLaneIndex";
 import { adeCloudDoBlock, useAdeCloudAccess } from "../../state/cloudAccess";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { connectionOnline } from "../../state/laneMachineRouting";
@@ -141,20 +146,35 @@ export function useBotSignedOutComputer(home: BotHomeView): string | null {
 
 /**
  * True when a resting scout's DAEX Cloud computer cannot wake for a text right
- * now (blocked/signed-out account, unavailable, lost Mac drive, or the account
- * refuses starting the computer's current size).
+ * now (confirmed deleted without replacement, unavailable/deleting/errored,
+ * lost Mac drive, blocked/signed-out account, or refused by the server's
+ * event-wake credit check).
  */
 export function useBotTextWakeBlocked(bot: BotSummary, home: BotHomeView): boolean {
   const restingCloud = !home.live && home.kind === "cloud";
-  const { cloudComputers } = useAdeCloudLaneComputers();
+  const { cloudComputers, readAtMs } = useAdeCloudLaneComputers();
   const account = useCloudAccount(restingCloud);
   const cloudAccess = useAdeCloudAccess(restingCloud);
   if (!restingCloud) return false;
   const instanceId = home.target?.cloudInstanceId ?? (bot.home?.kind === "cloud" ? bot.home.instanceId : null);
-  const computer = cloudComputers.find((entry) => (
-    (instanceId && entry.instanceId === instanceId) || sameMachineKey(entry.machineKey, home.machineKey)
+  const matching = cloudComputers.filter((entry) => (
+    (instanceId && entry.instanceId === instanceId)
+    || sameMachineKey(entry.machineKey, home.machineKey)
+    || entry.botId === bot.id
   ));
-  if (computer?.facts?.unavailable === true || computer?.facts?.macPhase === "drive_lost") return true;
+  const computer = matching.find((entry) => entry.facts?.state !== "deleting") ?? matching[0];
+  if (!computer) {
+    const deletedHere = isForgottenAdeCloudComputer({ hostname: instanceId, machineKey: home.machineKey });
+    if (deletedHere || (readAtMs != null && cloudLaneIndexFresh())) return true;
+  }
+  if (
+    computer?.facts?.unavailable === true
+    || computer?.facts?.macPhase === "drive_lost"
+    || computer?.facts?.state === "deleting"
+    || computer?.facts?.state === "error"
+  ) {
+    return true;
+  }
   if (computer?.facts?.state === "starting" || computer?.facts?.state === "running") return false;
   if (adeCloudDoBlock(cloudAccess) !== null) return true;
   const liveSizeId = computer?.facts?.machineType && computer.facts.resources
@@ -163,12 +183,11 @@ export function useBotTextWakeBlocked(bot: BotSummary, home: BotHomeView): boole
         cloudAllSizes(cloudCatalogOf(account)),
       )?.id
     : null;
-  return cloudLaneStartBlock(account, {
-    newLane: false,
+  return cloudEventWakeOutOfCredits(account, {
+    instanceId: computer?.instanceId ?? instanceId,
     sizeId: liveSizeId ?? scoutCloudSizeOf(bot.home),
     os: computer?.facts?.os ?? null,
-    personMessage: true,
-  }) !== null;
+  });
 }
 
 /** Waits between tries to join a cloud home on its way up; the last one repeats while the scout is at work. */

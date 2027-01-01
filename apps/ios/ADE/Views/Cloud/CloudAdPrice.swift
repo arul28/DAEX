@@ -823,3 +823,29 @@ func cloudManualWakeRefusal(_ account: CloudPhoneAccount?, tier: CloudPhoneTier?
   let words = CloudBalanceWords(account)
   return "No \(words.cloudUnit) left this period, so it can't wake until they reset."
 }
+
+/// Whether an automatic event wake (such as a scout text wake, which carries no
+/// fresh interactive ad proof) is refused for lack of credits right now.
+/// Matches the account server's `eventWakeComputer` -> `wakeBlocker` ->
+/// `wakeRateMilli`: a paid Small (0 full rate) or a Free Small with a live
+/// 0-credit ad proof still wakes, while a Free Small without a live proof is
+/// refused at its full rate.
+func cloudEventWakeOutOfCredits(
+  _ account: CloudPhoneAccount,
+  instance: CloudServerInstance?,
+  nowMs: Double = Date().timeIntervalSince1970 * 1000
+) -> Bool {
+  guard account.outOfHours, account.extraHours?.enabled != true else { return false }
+  if cloudFreeGithubHoldLine(account) != nil || cloudFreePlanRefused(account) { return true }
+  guard let instance else { return false }
+  if instance.isMac { return true }
+  if let price = account.pricing?.computer(instance.id) {
+    let liveAd = price.isAd && (price.adUntil.map { $0 > nowMs } ?? true)
+    let effectiveRateMilli = liveAd ? price.rateMilli : (price.isAd ? price.otherRateMilli : price.rateMilli)
+    return effectiveRateMilli > 0
+  }
+  guard let resources = instance.resources,
+        let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: cloudAllSizes(account.catalog))
+  else { return false }
+  return tier.multiplierMilli > 0
+}

@@ -701,6 +701,39 @@ final class LaneKeyboardTests: XCTestCase {
         XCTAssertTrue(finds("Shared", frame), "exact frame fallback still resolves the unidentified window")
         frame.size.height += 9
         XCTAssertFalse(finds(nil, frame))
+        // Failed or timed-out title reads on either an unidentified window or an
+        // identified sibling must refuse title matching so frame fallback runs instead.
+        let unnamedFailed = WindowControl.resolveUniqueTitleMatch(
+            targetTitle: "Doc",
+            unnamed: ["u1", "u2"],
+            identified: ["id1"]
+        ) { id in
+            switch id {
+            case "u1": return .value("Doc")
+            case "u2": return .unreadable(timedOut: true)
+            default: return .value("Other")
+            }
+        }
+        XCTAssertNil(unnamedFailed.match)
+        XCTAssertTrue(unnamedFailed.timedOut)
+        let siblingFailed = WindowControl.resolveUniqueTitleMatch(
+            targetTitle: "Doc",
+            unnamed: ["u1"],
+            identified: ["id1"]
+        ) { id in
+            id == "u1" ? .value("Doc") : .unreadable(timedOut: false)
+        }
+        XCTAssertNil(siblingFailed.match)
+        XCTAssertFalse(siblingFailed.timedOut)
+        let untitledSibling = WindowControl.resolveUniqueTitleMatch(
+            targetTitle: "Doc",
+            unnamed: ["u1"],
+            identified: ["id1"]
+        ) { id in
+            id == "u1" ? .value("Doc") : .noTitle
+        }
+        XCTAssertEqual(untitledSibling.match, "u1")
+        XCTAssertFalse(untitledSibling.timedOut)
     }
 
     /// The system draws the Open panel of an app in a process of its own. Each lane on the

@@ -773,33 +773,39 @@ final class WindowControl {
         let windows = elements.compactMap { element in AXWindowBridge.windowId(of: element).map { (element, $0) } }
         var windowIds: Set<CGWindowID> = []
         var below: [(window: CGWindowID, sheets: [CGWindowID])] = []
+        func partialResult(unscannedFrom index: Int) -> [CGWindowID: CGWindowID] {
+            // Preserve valid sheet mappings already discovered from earlier
+            // windows in this pass without caching the incomplete scan.
+            // Exclude windows already known to be sheets and any scanned
+            // window positioned as a sheet of an unscanned window so an
+            // `AXWindow`-role sheet scanned before a timed-out parent
+            // cannot claim a nested sheet (and bypass the stall guard).
+            let unscannedFrames = windows[index...].compactMap { shown[$0.1] }
+            let safeParents = windowIds.subtracting(known.keys).filter { id in
+                shown[id].map {
+                    !WindowLayerPolicy.couldBeSheet(frame: $0, otherWindowFrames: unscannedFrames)
+                } ?? true
+            }
+            let partial = Self.sheetParents(
+                from: below,
+                nonSheetWindows: safeParents
+            )
+            return known.merging(partial) { _, fresh in fresh }
+        }
         for (index, (window, windowId)) in windows.enumerated() {
             guard let sheets = sheets(below: window, pid: pid) else {
-                // Preserve valid sheet mappings already discovered from earlier
-                // windows in this pass without caching the incomplete scan.
-                // Exclude windows already known to be sheets and any scanned
-                // window positioned as a sheet of an unscanned window so an
-                // `AXWindow`-role sheet scanned before its timed-out parent
-                // cannot claim a nested sheet (and bypass the stall guard).
-                let unscannedFrames = windows[index...].compactMap { shown[$0.1] }
-                let safeParents = windowIds.subtracting(known.keys).filter { id in
-                    shown[id].map {
-                        !WindowLayerPolicy.couldBeSheet(frame: $0, otherWindowFrames: unscannedFrames)
-                    } ?? true
-                }
-                let partial = Self.sheetParents(
-                    from: below,
-                    nonSheetWindows: safeParents
-                )
-                return known.merging(partial) { _, fresh in fresh }
+                return partialResult(unscannedFrom: index)
             }
             below.append((windowId, sheets.map(\.id).filter { $0 != windowId }))
             // An app can list a new sheet before the window of it does.
             AXUIElementSetMessagingTimeout(window, AXTimeouts.walkRead)
             var roleValue: CFTypeRef?
             let roleStatus = AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &roleValue)
-            if AXCallResult.classify(rawError: roleStatus.rawValue) != .timedOut,
-               (roleValue as? String) != kAXSheetRole {
+            if AXCallResult.classify(rawError: roleStatus.rawValue) == .timedOut {
+                noteStall(pid: pid, during: "reading a window's role")
+                return partialResult(unscannedFrom: index)
+            }
+            if (roleValue as? String) != kAXSheetRole {
                 windowIds.insert(windowId)
             }
         }
@@ -1107,28 +1113,97 @@ final class WindowControl {
         // so filtering out identified windows cannot make an unrelated window look unique.
         let unnamed = named.filter { $0.id == nil }.map(\.element)
         guard !unnamed.isEmpty else { return nil }
+        var titleTimedOut = false
         if let title = window.title, !title.isEmpty {
-            let titled = unnamed.filter { element in
-                AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
-                return Self.stringAttribute(element, kAXTitleAttribute) == title
-            }
-            if titled.count == 1 {
-                let identifiedSharesTitle = named.contains { entry in
-                    guard entry.id != nil else { return false }
-                    AXUIElementSetMessagingTimeout(entry.element, AXTimeouts.walkRead)
-                    return Self.stringAttribute(entry.element, kAXTitleAttribute) == title
-                }
-                if !identifiedSharesTitle { return titled[0] }
-            }
+            let identified = named.compactMap { $0.id != nil ? $0.element : nil }
+            let result = Self.resolveUniqueTitleMatch(
+                targetTitle: title,
+                unnamed: unnamed,
+                identified: identified,
+                readTitle: Self.readTitle
+            )
+            titleTimedOut = result.timedOut
+            if let matched = result.match { return matched }
         }
-        let matching = unnamed.filter { element in
-            guard let frame = Self.frame(of: element) else { return false }
-            return abs(frame.origin.x - window.frame.origin.x) < 2
+        var frameReader = AXWalkReader(deadline: .distantFuture)
+        var matching: [AXUIElement] = []
+        for element in unnamed {
+            AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
+            let frame = frameReader.frame(element)
+            if frameReader.timedOut {
+                noteStall(pid: window.pid, during: "reading a window's frame")
+                return nil
+            }
+            guard let frame else { continue }
+            if abs(frame.origin.x - window.frame.origin.x) < 2
                 && abs(frame.origin.y - window.frame.origin.y) < 2
                 && abs(frame.width - window.frame.width) < 2
-                && abs(frame.height - window.frame.height) < 2
+                && abs(frame.height - window.frame.height) < 2 {
+                matching.append(element)
+            }
         }
-        return matching.count == 1 ? matching[0] : nil
+        if matching.count == 1 { return matching[0] }
+        if titleTimedOut {
+            noteStall(pid: window.pid, during: "reading a window's title")
+        }
+        return nil
+    }
+
+    enum TitleReadResult: Equatable {
+        case value(String)
+        case noTitle
+        case unreadable(timedOut: Bool)
+    }
+
+    /// Reads `kAXTitleAttribute`, distinguishing an untitled window (`.noValue` /
+    /// `.attributeUnsupported`) from a failed or timed-out accessibility read.
+    private static func readTitle(_ element: AXUIElement) -> TitleReadResult {
+        AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &value)
+        switch status {
+        case .success:
+            if let title = value as? String { return .value(title) }
+            return .unreadable(timedOut: false)
+        case .noValue, .attributeUnsupported:
+            return .noTitle
+        default:
+            return .unreadable(timedOut: AXCallResult.classify(rawError: status.rawValue) == .timedOut)
+        }
+    }
+
+    /// Matches a unique unidentified window by title only when every unidentified
+    /// window and every identified sibling's title could be reliably read (so a
+    /// failed or timed-out read never makes an unrelated window look uniquely titled).
+    static func resolveUniqueTitleMatch<T>(
+        targetTitle: String,
+        unnamed: [T],
+        identified: [T],
+        readTitle: (T) -> TitleReadResult
+    ) -> (match: T?, timedOut: Bool) {
+        var titled: [T] = []
+        for element in unnamed {
+            switch readTitle(element) {
+            case .value(let candidate) where candidate == targetTitle:
+                titled.append(element)
+            case .value, .noTitle:
+                break
+            case .unreadable(let timedOut):
+                return (nil, timedOut)
+            }
+        }
+        guard titled.count == 1 else { return (nil, false) }
+        for sibling in identified {
+            switch readTitle(sibling) {
+            case .value(let candidate) where candidate == targetTitle:
+                return (nil, false)
+            case .value, .noTitle:
+                break
+            case .unreadable(let timedOut):
+                return (nil, timedOut)
+            }
+        }
+        return (titled[0], false)
     }
 
     /// `axWindow`, but patient.
