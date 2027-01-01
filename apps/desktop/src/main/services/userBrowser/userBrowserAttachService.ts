@@ -60,10 +60,11 @@ import {
   BUILT_IN_BROWSER_ACKNOWLEDGE_REMOTE_REQUEST_METHOD,
   BUILT_IN_BROWSER_REPLY_REMOTE_CALL_METHOD,
 } from "../../../../../ade-cli/src/services/builtInBrowser/desktopBridgeMethods";
-import { CdpClient, type CdpCommandChannel } from "../shared/cdpClient";
+import { redactBuiltInBrowserConsoleMessage, redactUrlUserInfoAndQuery } from "../builtInBrowser/builtInBrowserCapabilities";
+import { CdpClient, CdpTimeoutError, type CdpCommandChannel } from "../shared/cdpClient";
 import { subscribeCdpPageDiagnostics, type CdpPendingRequest } from "../shared/cdpPageDiagnostics";
 import { imageDimensions } from "../shared/imageDimensions";
-import { withTimeout } from "../shared/withTimeout";
+import { withDeadline, withTimeout } from "../shared/withTimeout";
 import { nowIso } from "../shared/utils";
 import {
   UserBrowserAttachError,
@@ -144,6 +145,8 @@ export type UserBrowserStatus = {
 type Attachment = {
   /** Set for a lane screen's own Chromium (`UserBrowserAttachInput.laneScreenLaneId`). */
   laneScreenLaneId: string | null;
+  ownedHeadless?: boolean;
+  onOwnedTabLost?: () => void;
   chatSessionId: string;
   browser: UserBrowserId;
   browserLabel: string;
@@ -343,6 +346,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
   const markLost = (attachment: Attachment, reason: string): void => {
     if (attachments.get(attachment.chatSessionId) !== attachment || attachment.lostReason) return;
     attachment.lostReason = reason;
+    if (attachment.onOwnedTabLost) return attachment.onOwnedTabLost();
     deps.logger.info("user_browser.attachment_lost", {
       chatSessionId: attachment.chatSessionId,
       browser: attachment.browser,
@@ -407,21 +411,27 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
 
   const subscribePage = (attachment: Attachment): void => {
     subscribeCdpPageDiagnostics(attachment.page, {
-      pushConsole: (entry) => pushBounded(attachment.console, entry, MAX_APP_CONTROL_CONSOLE_DIAGNOSTICS),
+      pushConsole: (entry) => pushBounded(attachment.console, attachment.ownedHeadless ? {
+        ...entry, message: redactBuiltInBrowserConsoleMessage(entry.message),
+        sourceId: entry.sourceId ? redactUrlUserInfoAndQuery(entry.sourceId) : null,
+      } : entry, MAX_APP_CONTROL_CONSOLE_DIAGNOSTICS),
       pushNetwork: (entry: AppControlNetworkDiagnostic) =>
-        pushBounded(attachment.network, entry, MAX_APP_CONTROL_NETWORK_DIAGNOSTICS),
+        pushBounded(attachment.network, attachment.ownedHeadless ? {
+          ...entry, url: redactUrlUserInfoAndQuery(entry.url),
+        } : entry, MAX_APP_CONTROL_NETWORK_DIAGNOSTICS),
       pendingRequests: attachment.pendingRequests,
       noteNetworkActivity: () => { attachment.lastNetworkActivityAtMs = Date.now(); },
       onMainFrameNavigated: (frame) => {
         attachment.url = frame.url ?? attachment.url;
+        if (attachment.ownedHeadless) return;
         attachment.console = [];
         attachment.network = [];
         attachment.pendingRequests.clear();
       },
     }, {
-      consoleLevels: KEPT_CONSOLE_LEVELS,
+      consoleLevels: attachment.ownedHeadless ? undefined : KEPT_CONSOLE_LEVELS,
       consoleValues: "description",
-      logEntries: false,
+      logEntries: Boolean(attachment.ownedHeadless),
       exceptions: true,
       failedRequestFields: "request-first",
       httpErrorIsActivity: true,
@@ -475,6 +485,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       getLastScreencastFrame: () => null,
       imageDimensions,
       observationCacheDir: OBSERVATION_CACHE_DIR,
+      secureObservationRoot: attachment.ownedHeadless ? deps.projectRoot : undefined,
     });
 
   // ── Attach / detach / status ─────────────────────────────────────────────
@@ -588,8 +599,23 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       );
     }
 
+    return bindTab(chatSessionId, client, chosen, host, laneScreenLaneId, stringOrNull(input.tab), superseded);
+  };
+
+  // Owned tabs enter here with an already connected client, never through
+  // profile discovery. This capability cannot be supplied in RPC arguments.
+  const bindTab = async (
+    chatSessionId: string,
+    client: CdpClient,
+    chosen: Pick<DiscoveredUserBrowser, "id" | "label" | "debugging">,
+    host: string,
+    laneScreenLaneId: string | null,
+    query: string | null,
+    superseded: () => boolean,
+    owned?: { laneId: string | null; onLost: () => void },
+  ): Promise<UserBrowserAttachResult> => {
     try {
-      const { tab, visible } = await chooseUserBrowserTab(client, stringOrNull(input.tab), chosen.label);
+      const { tab, visible } = await chooseUserBrowserTab(client, query, chosen.label);
       const attachedTarget = await client.send<{ sessionId?: string }>("Target.attachToTarget", {
         targetId: tab.targetId,
         flatten: true,
@@ -599,7 +625,9 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       const attachedAt = nowIso();
       const sessionId = `user-browser-${randomUUID()}`;
       const attachment: Attachment = {
-        laneScreenLaneId,
+        laneScreenLaneId: owned ? null : laneScreenLaneId,
+        ownedHeadless: Boolean(owned),
+        onOwnedTabLost: owned?.onLost,
         chatSessionId,
         browser: chosen.id,
         browserLabel: chosen.label,
@@ -618,13 +646,13 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
           appKind: "electron",
           label: `${chosen.label} on ${host}`,
           projectRoot: deps.projectRoot,
-          laneId: null,
+          laneId: owned ? owned.laneId : null,
           cwd: null,
           command: null,
           pid: null,
           terminalSessionId: null,
           terminalPtyId: null,
-          cdpPort: chosen.debugging!.port,
+          cdpPort: chosen.debugging?.port ?? null,
           cdpEndpoint: null,
           cdpTargetId: tab.targetId,
           provider: "cdp",
@@ -679,7 +707,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
         : ["This tab is in the background. Screenshots can fail or show an old frame until the user brings it forward."];
       deps.logger.info("user_browser.attached", { chatSessionId, browser: chosen.id });
       try {
-        if (!attachment.laneScreenLaneId) deps.captureAttached?.();
+        if (!attachment.laneScreenLaneId && !attachment.ownedHeadless) deps.captureAttached?.();
       } catch {
         // Analytics never fails an attach.
       }
@@ -820,6 +848,56 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
     // Without `Page.enable`, `Page.loadEventFired` never arrives and every
     // first navigation waits out the whole timeout.
     await ensurePageEnabled(attachment);
+    if (attachment.ownedHeadless) {
+      // A hash change does not load a document. Match the loader of a new
+      // document (or a client-side redirect that supersedes it) instead of
+      // accepting a late event from the previous one.
+      const { frameTree } = await attachment.page.send<{ frameTree: { frame: { id: string; loaderId: string } } }>("Page.getFrameTree");
+      const main = frameTree.frame;
+      const seen = new Set<string>();
+      let expected: string | null = null;
+      let latestLoader: string | null = null;
+      const subscriptions: (() => void)[] = [];
+      const ready = new Promise<void>((resolve, reject) => {
+        const note = (loader: string) => {
+          seen.add(loader);
+          if (loader === expected || expected === "*") resolve();
+        };
+        subscriptions.push(
+          attachment.client.onClose(() => reject(new Error("CDP connection closed."))),
+          attachment.page.on("Page.lifecycleEvent", (event) => {
+            if (isRecord(event) && event.frameId === main.id && event.name === "DOMContentLoaded"
+              && typeof event.loaderId === "string" && event.loaderId !== main.loaderId) note(event.loaderId);
+          }),
+          attachment.page.on("Page.navigatedWithinDocument", (event) => {
+            if (isRecord(event) && event.frameId === main.id) note("same-document");
+          }),
+          attachment.page.on("Page.frameNavigated", (event) => {
+            if (!isRecord(event) || !isRecord(event.frame) || event.frame.id !== main.id) return;
+            if (event.type === "BackForwardCacheRestore") { note("restored"); return; }
+            const loaderId = stringOrNull(event.frame.loaderId);
+            if (!loaderId || loaderId === main.loaderId) return;
+            latestLoader = loaderId;
+            if (expected && expected !== "*") {
+              expected = loaderId;
+              if (seen.has(expected)) resolve();
+            }
+          }),
+        );
+      });
+      ready.catch(() => {});
+      try {
+        const response = await action();
+        expected = isRecord(response) && response.frameId ? stringOrNull(response.loaderId) : "*";
+        if (expected && expected !== "*" && latestLoader && latestLoader !== expected) expected = latestLoader;
+        if (expected && !seen.has(expected) && !(expected === "*" && seen.size)) {
+          await withDeadline(ready, NAVIGATION_TIMEOUT_MS, () => new CdpTimeoutError("Chromium navigation timed out."));
+        }
+      } finally {
+        for (const off of subscriptions) off();
+      }
+      return;
+    }
     let stop: (() => void) | null = null;
     const loaded = new Promise<void>((resolve) => {
       stop = attachment.page.on("Page.loadEventFired", () => resolve());
@@ -887,6 +965,9 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
 
   /** `signin` / `signup` in the Chromium on a lane's or a scout's own screen. */
   const passwordStep = async (attachment: Attachment, action: "signin" | "signup", args: Record<string, unknown>) => {
+    if (attachment.ownedHeadless) {
+      throw new UserBrowserAttachError("Saved logins require DAEX Desktop (not supported in headless Linux Chromium).");
+    }
     if (!attachment.laneScreenLaneId) {
       throw new UserBrowserAttachError(
         "Saved logins are never typed into the user's own browser. Ask the user to sign in there, or run `daex browser detach` and sign in in DAEX's browser.",
@@ -987,8 +1068,9 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       }
       const url = navigableUrl(stringOrNull(input.url) ?? "");
       await waitForLoad(attachment, async () => {
-        const response = await attachment.page.send<{ errorText?: string }>("Page.navigate", { url });
+        const response = await attachment.page.send<{ errorText?: string; loaderId?: string }>("Page.navigate", { url });
         if (response?.errorText) throw new UserBrowserAttachError(`Navigation failed: ${response.errorText}`);
+        return response;
       });
       return await tabStatus(attachment, "navigated");
     },
@@ -1059,6 +1141,11 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
     const handler = Object.hasOwn(ROUTED_HANDLERS, method) ? ROUTED_HANDLERS[method] : null;
     if (!handler) {
       const word = METHOD_COMMAND_WORDS[method] ?? method;
+      if (attachment.ownedHeadless) {
+        throw new UserBrowserAttachError(
+          `\`daex browser ${word}\` requires DAEX Desktop (not supported in headless Linux Chromium).`,
+        );
+      }
       throw new UserBrowserAttachError(
         `\`daex browser ${word}\` works only in DAEX's browser, and this chat is attached to ${target}. Run \`daex browser detach\` first, or do the step with observe/click/fill/type/press/scroll/wait.`,
       );
@@ -1071,13 +1158,14 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       recordingController.noteAction(attachment.chatSessionId, method);
       const result = await handler(attachment, engineArgs(record), record);
       rememberPage(attachment, result);
+      if (attachment.ownedHeadless) return result;
       return isRecord(result) ? { ...result, userBrowserTarget: target } : result;
     } catch (error) {
       if (attachment.lostReason) requireAttachment(chatSessionId);
       // Passwords' own answer to the agent: it already names the site.
-      if (error instanceof AdeExpectedError) throw error;
+      if (error instanceof AdeExpectedError || (attachment.ownedHeadless && error instanceof CdpTimeoutError)) throw error;
       const message = errorMessage(error).replace(/App Control /g, "");
-      throw new UserBrowserAttachError(`${message} (in ${target})`);
+      throw new UserBrowserAttachError(attachment.ownedHeadless ? message : `${message} (in ${target})`);
     }
   };
 
@@ -1092,6 +1180,18 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
   };
 
   return {
+    async attachOwned(client: CdpClient, chatSessionId: string, laneId: string | null, onLost: () => void) {
+      await bindTab(chatSessionId, client, { id: "chromium", label: "Chromium", debugging: null },
+        USER_BROWSER_PRIVATE_SCREEN, null, null, () => disposed || client.isClosed(), { laneId, onLost });
+      const tab = requireAttachment(chatSessionId);
+      return {
+        page: tab.page,
+        tabId: tab.targetId,
+        touch: () => { requireAttachment(chatSessionId); },
+        consoleEntries: () => tab.console,
+        status: () => pseudoSession(tab),
+      };
+    },
     attach,
     detach,
     status,
