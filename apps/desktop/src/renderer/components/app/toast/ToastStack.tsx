@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, type CSSProperties } from "react";
+import { SilentErrorBoundary } from "../SilentErrorBoundary";
 import { useNoticeCornerHeld } from "./cornerNoticeDock";
 import { AnimatePresence, motion, type HTMLMotionProps } from "motion/react";
 
@@ -90,15 +91,26 @@ export function ToastStack() {
             ))}
             {deletes.length ? (
               <motion.div key="deletes" {...TOAST_MOTION_PROPS}>
-                <Suspense fallback={null}>
-                  <DeleteCard toasts={deletes} />
-                </Suspense>
+                <SilentErrorBoundary name="delete_card" fallback={<PlainDeleteCards toasts={deletes} />}>
+                  <Suspense fallback={null}>
+                    <DeleteCard toasts={deletes} />
+                  </Suspense>
+                </SilentErrorBoundary>
               </motion.div>
             ) : null}
           </AnimatePresence>
         </div>
       </motion.div>
     </>
+  );
+}
+
+/** The delete card's code can't load (offline, or a tab older than a deploy): each delete still says how it goes. */
+function PlainDeleteCards({ toasts }: { toasts: readonly Toast[] }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      {toasts.map((toast) => <ToastStackCard key={toast.id} toast={toast} />)}
+    </div>
   );
 }
 

@@ -1034,9 +1034,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       setInfoPopover((current) => (current?.session.id === session.id ? null : current));
       const undo = showDeletedChatToast(session, label, pin ?? null, recoverable, takeBack, quiet);
       if (recoverable) noteTipMoment("deleted-chat");
-      await work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
+      const refreshed = work.refresh({ showLoading: false, force: true }).catch((refreshErr: unknown) => {
         console.error("[TerminalsPage] refresh after delete failed", { sessionId: session.id, refreshErr });
       });
+      // Delete Lead's row waits for this to say the Lead is gone.
+      if (!quiet) await refreshed;
       return undo;
     },
     [showDeletedChatToast, work],

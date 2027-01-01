@@ -281,9 +281,7 @@ async function deleteLocalLane(
   }
   const row = markRow(store, pin, target.laneId);
   const ended = noteLaneDeleteHere(target.laneId);
-  const unfollow = window.ade.lanes.onDeleteEvent?.((event) => {
-    if (event.progress.laneId === target.laneId) onProgress(event.progress);
-  }, pin);
+  let unfollow: (() => void) | undefined;
   const { beforeDelete } = target;
   // A failed membership read can itself be a lost reply. Only a delete's
   // lost reply can be reconciled by looking for the lane on the other machine.
@@ -298,6 +296,14 @@ async function deleteLocalLane(
     }
   });
   try {
+    // The web client throws here for a computer it can't reach any more: the delete's own refusal says why.
+    try {
+      unfollow = window.ade.lanes.onDeleteEvent?.((event) => {
+        if (event.progress.laneId === target.laneId) onProgress(event.progress);
+      }, pin);
+    } catch (error) {
+      console.warn("[lanes] following a lane delete failed", error);
+    }
     if (check) await check();
     const result: DeleteLaneResult = await withChatPin(pin, (chatPin) => window.ade.lanes.delete(
       request,
@@ -421,10 +427,12 @@ export type LaneDeleteSubject = {
   name: string;
   /** Resolves with what a lane that went with it did (the Lead's own lane), for the one result. */
   remove: () => Promise<readonly LaneDeleteOutcome[]>;
-  /** What the result says and offers once all of it went. */
-  gone: () => { summary: string | null; actions: ToastCardAction[] };
+  /** What the result says and offers once all of it went. `listOn`: the computer whose Recently deleted has it. */
+  gone: () => { summary: string | null; undo: ToastCardAction | null; listOn: OpenProjectBinding | null };
   /** What the result offers when something stayed. */
-  retry?: ToastCardAction;
+  retry: ToastCardAction;
+  /** Something stayed: finds out what went all the same, before the result says so. */
+  reconcile: () => Promise<void>;
 };
 
 const RESULT_STAYS = 0;
@@ -437,6 +445,8 @@ export function leadDeleteReport(why: string): NoticeReport {
 function resultToast(
   outcomes: readonly LaneDeleteOutcome[],
   subject: (Pick<LaneDeleteSubject, "name" | "gone" | "retry"> & { error: string | null }) | null,
+  /** The toast it becomes, which "Restore lane" turns into its progress. */
+  id: string,
 ): Omit<ToastInput, "id"> | null {
   const lanes = outcomes.filter((outcome) => outcome.pick.target.place.kind !== "chats");
   const deleted = lanes.filter((outcome) => outcome.deleted);
@@ -467,6 +477,9 @@ function resultToast(
   if (only?.keptChats) notes.push(only.keptChats);
   // What stayed names the reason itself; the subject's own is for when nothing else did.
   if (subject?.error && outcomes.every((outcome) => outcome.deleted)) notes.unshift(subject.error);
+  if (subject?.error && deleted.length) {
+    notes.push(`Deleted ${deleted.length < lanes.length ? `${deleted.length} of ` : ""}${count(lanes.length, "lane")}.`);
+  }
   const incomplete = subject?.error != null || outcomes.some((outcome) => !outcome.deleted || outcome.stays.length > 0);
   const allGone = subject && !subject.error ? subject.gone() : null;
   if (allGone?.summary) notes.unshift(allGone.summary);
@@ -478,9 +491,18 @@ function resultToast(
         : deleted.length === 1 ? deleted[0]!.pick.target.laneName : count(deleted.length, "lane"),
     ]),
   ];
-  const actions: ToastCardAction[] = [...(allGone?.actions ?? []), ...(subject?.error && subject.retry ? [subject.retry] : [])];
-  const saved = only?.saved ?? null;
-  const savedOn = only?.pick.target.place.kind === "local" ? only.pick.target.place.pin : null;
+  // One copy can come back from here; more are in the list.
+  const copy = copies.length === 1 && (only || allGone) ? copies[0]! : null;
+  const copyPlace = copies[0]?.pick.target.place;
+  const savedOn = copyPlace?.kind === "local" ? copyPlace.pin : null;
+  const listOn = allGone?.listOn ?? null;
+  const actions: ToastCardAction[] = [
+    ...(allGone?.undo ? [allGone.undo] : []),
+    ...(subject?.error ? [subject.retry] : []),
+    ...(copy?.saved && savedOn ? [restoreSavedLaneAction(copy.saved, savedOn, id)] : []),
+    ...(copies.length || listOn
+      ? [{ ...openDeletedLanesAction(listOn ?? (only || subject ? savedOn : null)), ...(subject ? { label: "See deleted" } : {}) }] : []),
+  ];
   return {
     tone: !incomplete ? "success" : names.length ? "warning" : "error",
     title: subject?.error ? `${subject.name} stays`
@@ -488,14 +510,9 @@ function resultToast(
     ...(subject?.error ? { report: leadDeleteReport(notes.join("\n")) } : {}),
     ...(notes.length ? { message: notes.join("\n") } : {}),
     // Long enough to press Undo.
-    ...(incomplete ? { durationMs: RESULT_STAYS } : actions.length ? { durationMs: READABLE_TOAST_DURATION_MS } : {}),
+    ...(incomplete ? { durationMs: RESULT_STAYS } : subject && actions.length ? { durationMs: READABLE_TOAST_DURATION_MS } : {}),
     replayMask,
-    ...(actions.length ? { actions } : copies.length ? {
-      actions: [
-        ...(saved && savedOn ? [restoreSavedLaneAction(saved, savedOn, laneDeleteToastId(outcomes.map((outcome) => outcome.pick)))] : []),
-        openDeletedLanesAction(savedOn),
-      ],
-    } : {}),
+    ...(actions.length ? { actions } : {}),
   };
 }
 
@@ -575,7 +592,7 @@ export async function runLaneDeletes(
         deleted: false,
         stays: check.issues[pick.target.key] ? [check.issues[pick.target.key]!] : [],
       }));
-      finish(resultToast(blockedOutcomes, subject ? { ...subject, error: "Nothing was deleted." } : null), false);
+      finish(resultToast(blockedOutcomes, subject ? { ...subject, error: "Nothing was deleted." } : null, row.id), false);
       return { outcomes: blockedOutcomes, done: false, preflightFailed: true, freshWork: check.freshWork };
     }
     effectivePicks = picks.map((pick) => {
@@ -617,7 +634,8 @@ export async function runLaneDeletes(
     }
   }
   const done = rowsDone && subjectError == null;
+  if (subject && !done) await subject.reconcile();
   const reason = rowsDone ? subjectError : "Not everything was deleted.";
-  finish(resultToast([...all, ...withSubject], subject ? { ...subject, error: reason } : null), done);
+  finish(resultToast([...all, ...withSubject], subject ? { ...subject, error: reason } : null, row.id), done);
   return { outcomes: all, done, ...(subject ? { subjectError } : {}) };
 }

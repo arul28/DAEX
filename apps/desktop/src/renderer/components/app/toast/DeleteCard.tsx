@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CaretRight, Check, CircleNotch, Minus } from "@phosphor-icons/react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { LeadAvatar } from "../../leads/LeadAvatar";
@@ -38,6 +38,12 @@ export function DeleteCard({ toasts }: { toasts: readonly Toast[] }) {
   useEffect(() => {
     for (const toast of toasts) (hovered ? pauseToast : resumeToast)(toast.id);
   }, [hovered, toasts]);
+  // It can leave under the pointer with no mouse-leave: no countdown stays stopped.
+  const shown = useRef(toasts);
+  shown.current = toasts;
+  useEffect(() => () => {
+    for (const toast of shown.current) resumeToast(toast.id);
+  }, []);
 
   const many = rows.length > 1;
   const running = rows.some((row) => !row.deletion.ended);

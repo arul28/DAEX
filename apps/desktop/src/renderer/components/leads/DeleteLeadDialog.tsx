@@ -7,7 +7,6 @@ import { primarySessionLabel } from "../../lib/sessions";
 import { rootAppStoreApi, useAppStoreApi, type AppStoreApi } from "../../state/appStore";
 import { cancelCrossMachineOptimisticChatSession } from "../../state/crossMachineLanes";
 import { deletePartsSummary, showDeleteRow, type DeletePart } from "../app/toast/deleteRow";
-import { openDeletedLanesAction } from "../app/toast/savedLaneActions";
 import type { ToastCardAction } from "../app/toast/toastStore";
 import { borrowedRunnersWarningForLead, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
 import { useLaneDeleteRun } from "../lanes/laneDelete/LaneDeleteDialog";
@@ -227,7 +226,7 @@ async function runDeleteLeadInBackground(input: {
     }
 
     // 2. Preflight passed — run deletions (with execution-time checks still active for races).
-    const result = await deleteLanes(
+    await deleteLanes(
       attempt.picks,
       {
         name: title,
@@ -237,31 +236,26 @@ async function runDeleteLeadInBackground(input: {
         },
         gone: () => ({
           summary: deletePartsSummary(parts),
-          actions: [
-            ...(undo ? [undo] : []),
-            // A sleeping or deleted computer has no list of its own to open.
-            ...(sources.some((source) => source.pin.key === pin.key && source.state === "live")
-              ? [{ ...openDeletedLanesAction(pin), label: "See deleted" }] : []),
-          ],
+          undo,
+          // A sleeping or deleted computer has no list of its own to open.
+          listOn: sources.some((source) => source.pin.key === pin.key && source.state === "live") ? pin : null,
         }),
         retry: review,
+        reconcile: async () => {
+          await attempt.reconcileConfirmedDeleted();
+          for (const entry of rows) {
+            if (entry.source.state !== "live") continue;
+            for (const chat of entry.chats) {
+              if (attempt.confirmedDeleted.has(chatKey(entry, chat.session.id))) {
+                cancelCrossMachineOptimisticChatSession(entry.source.pin, chat.session.id);
+              }
+            }
+          }
+          if (progress.leadDeleted) cancelCrossMachineOptimisticChatSession(pin, session.id);
+        },
       },
       { preflight: false, row },
     );
-    if (!result.done) {
-      await attempt.reconcileConfirmedDeleted();
-      for (const row of rows) {
-        if (row.source.state !== "live") continue;
-        for (const chat of row.chats) {
-          if (attempt.confirmedDeleted.has(chatKey(row, chat.session.id))) {
-            cancelCrossMachineOptimisticChatSession(row.source.pin, chat.session.id);
-          }
-        }
-      }
-      if (progress.leadDeleted) {
-        cancelCrossMachineOptimisticChatSession(pin, session.id);
-      }
-    }
   } catch (error) {
     captureError(error, { fingerprint: ["leads", "delete-lead-background"] });
     failed(message(error));
