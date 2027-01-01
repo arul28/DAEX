@@ -462,5 +462,43 @@ describe("ade_owner_day nightly P&L rollup and daily email", () => {
     await expect(
       backfillOwnerDays(harness.env, ["2027-01-02"], { now: Date.parse("2027-01-02T03:00:00Z") }),
     ).rejects.toThrow(/incomplete or future UTC day/);
+
+    await expect(
+      backfillOwnerDays(harness.env, ["2026-02-30"], { now: Date.parse("2027-01-02T03:00:00Z") }),
+    ).rejects.toThrow(/Invalid UTC day/);
+  });
+
+  it("rejects null OpenRouter credit fields and truncated Stripe pagination instead of publishing incomplete figures", async () => {
+    const prevFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith("https://openrouter.ai/api/v1/credits")) {
+        return Response.json({ data: { total_credits: null, total_usage: null } });
+      }
+      if (url.startsWith("https://api.stripe.com/v1/charges")) {
+        return Response.json({
+          has_more: true,
+          data: [{ id: "ch_page", amount: 1000, status: "succeeded", paid: true, livemode: true, customer: "cus_paid_real", balance_transaction: { fee: 59 } }],
+        });
+      }
+      return prevFetch(input as RequestInfo, init);
+    });
+
+    const { ownerDay, emailText } = await runDailyCostReport(harness.env, REPORT_DAY, {
+      provider: createCloudProvider("a37_test_key"),
+      dryRun: true,
+      now: NOW,
+    });
+
+    expect(ownerDay.balanceOpenrouterUsd).toBeNull();
+    expect(ownerDay.stripeGrossUsd).toBeNull();
+    expect(ownerDay.stripeNetUsd).toBeNull();
+    expect(ownerDay.sourceGaps).toEqual(expect.arrayContaining([
+      "balance_openrouter_unreadable",
+      "stripe_pagination_truncated",
+      "income_total_partial",
+    ]));
+    expect(emailText).toContain("Real income (partial)");
+    expect(emailText).toContain("stripe_pagination_truncated");
   });
 });

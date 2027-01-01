@@ -859,7 +859,7 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
   const ownerLine = ownerUsersInMonth.size > 0
     ? `Owner accounts this month: ${ownerUsersInMonth.size} account${ownerUsersInMonth.size === 1 ? "" : "s"}, ${usd(ownerMonthCost)} cost.`
     : null;
-  const giftedIncomeNote = giftedMonthIncome > 0 ? `${usd(giftedMonthIncome)} Stripe income` : "$0 income";
+  const giftedIncomeNote = giftedMonthIncome > 0 ? `${usd(giftedMonthIncome)} prorated plan estimate` : "$0 income";
   const compLine = giftedUsersInMonth.size > 0
     ? `Gifted plans this month: ${giftedUsersInMonth.size} account${giftedUsersInMonth.size === 1 ? "" : "s"}, ${usd(giftedMonthCost)} cost (${giftedIncomeNote}).`
     : null;
@@ -1037,7 +1037,36 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
     if (row.category === "gifted" || row.comp) return `${row.planId}, gifted`;
     return row.planId;
   };
-  const realCashLine = `Real income (${day} UTC): ${fmtNullableUsd(ownerDay.incomeTotalUsd)} (Stripe net ${fmtNullableUsd(ownerDay.stripeNetUsd)}, Gravity ads ${fmtNullableUsd(ownerDay.gravityPublisherAdsUsd)}, Index ${fmtNullableUsd(ownerDay.gravityPublisherIndexUsd)}) vs total spend ${fmtNullableUsd(ownerDay.spendTotalUsd)}, net ${fmtNullableSignedUsd(ownerDay.netUsd)}.`;
+  const spendPartialGaps = new Set([
+    "spend_total_partial",
+    "provider_spend_breakdown_unreadable",
+    "provider_compute_split_unreadable",
+    "mac_upkeep_unreadable",
+    "phone_split_unreadable",
+    "revyl_builds_unreadable",
+    "composio_spend_unreadable",
+    "voice_spend_unreadable",
+    "cloudflare_invoice_unreadable",
+    "fixed_costs_unreadable",
+  ]);
+  const incomePartialGaps = new Set([
+    "income_total_partial",
+    "stripe_api_unreadable",
+    "stripe_fees_incomplete",
+    "stripe_pagination_truncated",
+    "stripe_classification_incomplete",
+    "gravity_ads_unreadable",
+    "gravity_index_unreadable",
+    "sponsored_report_unreadable",
+  ]);
+  const spendGaps = ownerDay.sourceGaps.filter((gap) => spendPartialGaps.has(gap));
+  const incomeGaps = ownerDay.sourceGaps.filter((gap) => incomePartialGaps.has(gap));
+  const cashGaps = [...new Set([...incomeGaps, ...spendGaps])];
+  const incomeLabel = incomeGaps.length > 0 ? "Real income (partial)" : "Real income";
+  const spendLabel = spendGaps.length > 0 ? "total spend (partial)" : "total spend";
+  const netLabel = cashGaps.length > 0 ? "net (partial)" : "net";
+  const cashGapSuffix = cashGaps.length > 0 ? ` [missing/partial: ${cashGaps.join(", ")}]` : "";
+  const realCashLine = `${incomeLabel} (${day} UTC): ${fmtNullableUsd(ownerDay.incomeTotalUsd)} (Stripe net ${fmtNullableUsd(ownerDay.stripeNetUsd)}, Gravity ads ${fmtNullableUsd(ownerDay.gravityPublisherAdsUsd)}, Index ${fmtNullableUsd(ownerDay.gravityPublisherIndexUsd)}) vs ${spendLabel} ${fmtNullableUsd(ownerDay.spendTotalUsd)}, ${netLabel} ${fmtNullableSignedUsd(ownerDay.netUsd)}.${cashGapSuffix}`;
   const lines = [
     `${day}: cost ${usd(dayCost)}, prorated plan estimate ${usd(dayIncome)}, margin ${margin(dayCost, dayIncome)}, ${rows.length} accounts.`,
     realCashLine,

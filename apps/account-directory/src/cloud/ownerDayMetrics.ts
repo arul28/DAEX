@@ -59,6 +59,8 @@ export type AccountClassification = {
   ownerUserIds: ReadonlySet<string>;
   testUserIds: ReadonlySet<string>;
   excludedStripeCustomerIds: ReadonlySet<string>;
+  /** True when `owner_user_ids` or `test_user_ids` settings could not be read cleanly. */
+  settingsUnreadable: boolean;
   gaps: string[];
   categoryOf: (
     userId: string,
@@ -113,9 +115,26 @@ export async function loadAccountClassification(
   env: CloudEnv,
   extraAccounts: ReadonlyArray<Pick<AccountRow, "user_id" | "stripe_customer_id" | "comp_plan" | "comp_note" | "test_plan" | "test_computers" | "test_hours_milli" | "test_note">> = [],
 ): Promise<AccountClassification> {
+  const gaps: string[] = [];
+  let ownerSettingFailed = false;
+  let testSettingFailed = false;
   const [ownerSetting, testSetting, specialRows] = await Promise.all([
-    readSetting(env, OWNER_USER_IDS_KEY).catch(() => null),
-    readSetting(env, TEST_USER_IDS_KEY).catch(() => null),
+    readSetting(env, OWNER_USER_IDS_KEY).catch((error: unknown) => {
+      ownerSettingFailed = true;
+      reportCloudFailure("cloud.owner_day_classification_setting_failed", {
+        key: OWNER_USER_IDS_KEY,
+        message: error instanceof Error ? error.message : "unknown",
+      });
+      return null;
+    }),
+    readSetting(env, TEST_USER_IDS_KEY).catch((error: unknown) => {
+      testSettingFailed = true;
+      reportCloudFailure("cloud.owner_day_classification_setting_failed", {
+        key: TEST_USER_IDS_KEY,
+        message: error instanceof Error ? error.message : "unknown",
+      });
+      return null;
+    }),
     env.DB.prepare(`
       select user_id, plan, paid_plan, stripe_status, stripe_customer_id, comp_plan, comp_note,
         test_plan, test_computers, test_hours_milli, test_note
@@ -131,6 +150,9 @@ export async function loadAccountClassification(
       )
     `).all<AccountCandidate>(),
   ]);
+  if (ownerSettingFailed) gaps.push("owner_user_ids_unreadable");
+  if (testSettingFailed) gaps.push("test_user_ids_unreadable");
+  const settingsUnreadable = ownerSettingFailed || testSettingFailed;
 
   const ownerUserIds = parseUserIdList(ownerSetting);
   const testUserIds = parseUserIdList(testSetting);
@@ -145,7 +167,6 @@ export async function loadAccountClassification(
     else if (hasTestFields(row) || TEST_NOTE_RE.test(row.comp_note ?? "")) testUserIds.add(row.user_id);
   }
 
-  const gaps: string[] = [];
   const ownerEmail = env.CLOUD_ALERT_EMAIL?.trim().toLowerCase() || null;
   const candidates = [...byUser.values()].filter((row) => !ownerUserIds.has(row.user_id));
   if (candidates.length > 0 && !env.CLERK_SECRET_KEY?.trim()) {
@@ -197,6 +218,7 @@ export async function loadAccountClassification(
     ownerUserIds,
     testUserIds,
     excludedStripeCustomerIds,
+    settingsUnreadable,
     gaps,
     categoryOf(userId, account, opts) {
       if (ownerUserIds.has(userId) || OWNER_NOTE_RE.test(account?.comp_note ?? "")) return "owner";
@@ -304,7 +326,7 @@ function isExcludedStripeCharge(
 export async function readStripeDayIncome(
   env: Pick<CloudEnv, "STRIPE_SECRET_KEY" | "CLOUD_ALERT_EMAIL">,
   day: string,
-  classification: Pick<AccountClassification, "ownerUserIds" | "testUserIds" | "excludedStripeCustomerIds">,
+  classification: Pick<AccountClassification, "ownerUserIds" | "testUserIds" | "excludedStripeCustomerIds"> & { settingsUnreadable?: boolean },
 ): Promise<StripeDayIncome> {
   if (!env.STRIPE_SECRET_KEY?.trim()) {
     return {
@@ -314,6 +336,16 @@ export async function readStripeDayIncome(
       netUsd: null,
       excludedOwnerAndTestUsd: null,
       gaps: ["stripe_key_unset"],
+    };
+  }
+  if (classification.settingsUnreadable) {
+    return {
+      grossUsd: null,
+      feesUsd: null,
+      refundsUsd: null,
+      netUsd: null,
+      excludedOwnerAndTestUsd: null,
+      gaps: ["stripe_classification_incomplete"],
     };
   }
   const dayStartSec = Math.floor(Date.parse(`${day}T00:00:00Z`) / 1000);
@@ -351,8 +383,23 @@ export async function readStripeDayIncome(
       };
     }
 
+    if (chargesRes.truncated || refundsRes.truncated) {
+      reportCloudFailure("cloud.owner_day_stripe_pagination_truncated", {
+        day,
+        chargesCount: chargesRes.items.length,
+        refundsCount: refundsRes.items.length,
+      });
+      return {
+        grossUsd: null,
+        feesUsd: null,
+        refundsUsd: null,
+        netUsd: null,
+        excludedOwnerAndTestUsd: null,
+        gaps: ["stripe_pagination_truncated"],
+      };
+    }
+
     const gaps: string[] = [];
-    if (chargesRes.truncated || refundsRes.truncated) gaps.push("stripe_pagination_truncated");
 
     let grossCents = 0;
     let feesCents = 0;
@@ -437,11 +484,24 @@ async function readOpenRouterBalanceUsd(env: Pick<CloudEnv, never> & { OPENROUTE
     });
     if (!response.ok) return { usd: null, gap: "balance_openrouter_unreadable" };
     const body = await response.json() as { data?: { total_credits?: unknown; total_usage?: unknown } } | null;
-    const total = Number(body?.data?.total_credits);
-    const used = Number(body?.data?.total_usage);
+    const rawTotal = body?.data?.total_credits;
+    const rawUsed = body?.data?.total_usage;
+    const total = typeof rawTotal === "number"
+      ? rawTotal
+      : typeof rawTotal === "string" && rawTotal.trim() !== ""
+        ? Number(rawTotal)
+        : Number.NaN;
+    const used = typeof rawUsed === "number"
+      ? rawUsed
+      : typeof rawUsed === "string" && rawUsed.trim() !== ""
+        ? Number(rawUsed)
+        : Number.NaN;
     if (!Number.isFinite(total) || !Number.isFinite(used)) return { usd: null, gap: "balance_openrouter_unreadable" };
     return { usd: roundUsd(total - used), gap: null };
-  } catch {
+  } catch (error) {
+    reportCloudFailure("cloud.owner_day_openrouter_balance_failed", {
+      message: error instanceof Error ? error.message : "unknown",
+    });
     return { usd: null, gap: "balance_openrouter_unreadable" };
   }
 }
@@ -466,7 +526,10 @@ export async function readPartnerBalances(
       } else {
         gaps.push("balance_agent37_unreadable");
       }
-    } catch {
+    } catch (error) {
+      reportCloudFailure("cloud.owner_day_agent37_balance_failed", {
+        message: error instanceof Error ? error.message : "unknown",
+      });
       gaps.push("balance_agent37_unreadable");
     }
   } else {
@@ -564,12 +627,18 @@ export async function readProviderDaySpendParts(
         return null;
       }),
     env.DB.prepare("select coalesce(sum(cost_micros), 0) as cost from composio_usage_days where day = ?")
-      .bind(day).first<{ cost: number }>().catch(() => {
+      .bind(day).first<{ cost: number }>().catch((error: unknown) => {
+        reportCloudFailure("cloud.owner_day_composio_spend_failed", {
+          message: error instanceof Error ? error.message : "unknown",
+        });
         gaps.push("composio_spend_unreadable");
         return null;
       }),
     env.DB.prepare("select coalesce(sum(estimated_cost_micros), 0) as cost from voice_usage_days where user_id = ? and day = ?")
-      .bind(VOICE_FLEET_ROW, day).first<{ cost: number }>().catch(() => {
+      .bind(VOICE_FLEET_ROW, day).first<{ cost: number }>().catch((error: unknown) => {
+        reportCloudFailure("cloud.owner_day_voice_spend_failed", {
+          message: error instanceof Error ? error.message : "unknown",
+        });
         gaps.push("voice_spend_unreadable");
         return null;
       }),
@@ -713,7 +782,11 @@ export function buildOwnerDaySummary(input: OwnerDayBuildInput): OwnerDaySummary
   // When every provider breakdown read succeeded, sum the non-overlapping provider totals directly.
   // If a breakdown query failed, fall back to the authoritative `cloud_account_days` usage sum + Mac upkeep if readable, and mark `spend_total_partial`.
   const providerSplitComplete = spendAgent37Usd != null && spendNomacUsd != null && spendRevylUsd != null;
-  if (!providerSplitComplete) gaps.push("spend_total_partial");
+  const supplementarySpendMissing = gaps.includes("composio_spend_unreadable")
+    || gaps.includes("voice_spend_unreadable")
+    || gaps.includes("cloudflare_invoice_unreadable")
+    || gaps.includes("fixed_costs_unreadable");
+  if (!providerSplitComplete || supplementarySpendMissing) gaps.push("spend_total_partial");
   const coreCloudSpendUsd = providerSplitComplete
     ? spendAgent37Usd + spendNomacUsd + spendRevylUsd + spendOpenrouterUsd
     : roundUsd(

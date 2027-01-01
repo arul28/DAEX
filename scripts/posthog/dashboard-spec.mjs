@@ -2813,24 +2813,25 @@ export const dashboardSpec = Object.freeze({
         insight(
           "free-models-ad-delivery-rates",
           "Daily ad fill rate, CTR & hide rate (30d UTC)",
-          "UTC daily fill rate (overall, Free Models, and Cloud/Phone), CTR (clicks / impressions), and hide rate (hides / filled) from deduplicated ade_owner_day and ade_free_models_day records. Per-product impressions/clicks stay null until Gravity splits them.",
+          "UTC daily fill rate (overall, Free Models, and Cloud/Phone), CTR (clicks / impressions), and hide rate (hides / filled) from the same deduplicated ade_owner_day scope, alongside source_gaps. Per-product impressions/clicks stay null until Gravity splits them.",
           hogqlTable(`
             SELECT
-              o.day AS day,
-              o.ad_requests_total AS total_req,
-              o.ad_filled_total AS total_fill,
-              round(100.0 * o.ad_filled_total / nullIf(o.ad_requests_total, 0), 2) AS total_fill_pct,
-              round(100.0 * fm.fm_filled / nullIf(fm.fm_requests, 0), 2) AS fm_fill_pct,
-              round(100.0 * o.cp_filled / nullIf(o.cp_requests, 0), 2) AS cloud_phone_fill_pct,
-              o.ad_impressions AS impressions,
-              o.ad_clicks AS clicks,
-              round(100.0 * o.ad_clicks / nullIf(o.ad_impressions, 0), 2) AS ctr_pct,
-              o.ad_hides AS hides,
-              round(100.0 * o.ad_hides / nullIf(o.ad_filled_total, 0), 2) AS hide_pct,
-              o.fm_impressions AS fm_impressions,
-              o.fm_clicks AS fm_clicks,
-              o.cp_impressions AS cloud_phone_impressions,
-              o.cp_clicks AS cloud_phone_clicks
+              day,
+              ad_requests_total AS total_req,
+              ad_filled_total AS total_fill,
+              round(100.0 * ad_filled_total / nullIf(ad_requests_total, 0), 2) AS total_fill_pct,
+              round(100.0 * (ad_filled_total - cp_filled) / nullIf(ad_requests_total - cp_requests, 0), 2) AS fm_fill_pct,
+              round(100.0 * cp_filled / nullIf(cp_requests, 0), 2) AS cloud_phone_fill_pct,
+              ad_impressions AS impressions,
+              ad_clicks AS clicks,
+              round(100.0 * ad_clicks / nullIf(ad_impressions, 0), 2) AS ctr_pct,
+              ad_hides AS hides,
+              round(100.0 * ad_hides / nullIf(ad_filled_total, 0), 2) AS hide_pct,
+              fm_impressions AS fm_impressions,
+              fm_clicks AS fm_clicks,
+              cp_impressions AS cloud_phone_impressions,
+              cp_clicks AS cloud_phone_clicks,
+              source_gaps
             FROM (
               SELECT
                 properties.activity_day AS day,
@@ -2844,24 +2845,14 @@ export const dashboardSpec = Object.freeze({
                 ${ownerDayInt(PROPERTIES.FREE_MODELS_AD_IMPRESSIONS)} AS fm_impressions,
                 ${ownerDayInt(PROPERTIES.FREE_MODELS_AD_CLICKS)} AS fm_clicks,
                 ${ownerDayInt(PROPERTIES.CLOUD_PHONE_AD_IMPRESSIONS)} AS cp_impressions,
-                ${ownerDayInt(PROPERTIES.CLOUD_PHONE_AD_CLICKS)} AS cp_clicks
+                ${ownerDayInt(PROPERTIES.CLOUD_PHONE_AD_CLICKS)} AS cp_clicks,
+                toString(${ownerDayRaw(PROPERTIES.SOURCE_GAPS)}) AS source_gaps
               FROM events
               WHERE event = '${EVENTS.OWNER_DAY}'
                 AND timestamp >= now() - INTERVAL 31 DAY
                 AND {filters}
               GROUP BY day
-            ) o
-            LEFT JOIN (
-              SELECT
-                properties.activity_day AS day,
-                argMax(toInt64OrNull(toString(properties.ad_requests)), timestamp) AS fm_requests,
-                argMax(toInt64OrNull(toString(properties.ad_filled)), timestamp) AS fm_filled
-              FROM events
-              WHERE event = '${EVENTS.FREE_MODELS_DAY}'
-                AND timestamp >= now() - INTERVAL 31 DAY
-                AND {filters}
-              GROUP BY day
-            ) fm ON fm.day = o.day
+            )
             ORDER BY day DESC
             LIMIT 31
           `),
@@ -3000,19 +2991,28 @@ export const dashboardSpec = Object.freeze({
         insight(
           "money-daily-income-vs-spend-net",
           "Daily income vs. total spend and net (30d UTC)",
-          "UTC daily real income (Stripe net + Gravity ads + Gravity Index), non-overlapping total spend, and net cash margin from deduplicated ade_owner_day records.",
+          "UTC daily real income (Stripe net + Gravity ads + Gravity Index), non-overlapping total spend, net cash margin, and completeness status from deduplicated ade_owner_day records.",
           hogqlTable(`
             SELECT
               day,
               round(income_total_usd, 2) AS income_total_usd,
               round(spend_total_usd, 2) AS spend_total_usd,
-              round(net_usd, 2) AS net_usd
+              round(net_usd, 2) AS net_usd,
+              if(
+                income_total_usd IS NULL
+                  OR position(source_gaps, 'income_total_partial') > 0
+                  OR position(source_gaps, 'spend_total_partial') > 0,
+                'partial',
+                'complete'
+              ) AS completeness,
+              source_gaps
             FROM (
               SELECT
                 properties.activity_day AS day,
                 ${ownerDayFloat(PROPERTIES.INCOME_TOTAL_USD)} AS income_total_usd,
                 ${ownerDayFloat(PROPERTIES.SPEND_TOTAL_USD)} AS spend_total_usd,
-                ${ownerDayFloat(PROPERTIES.NET_USD)} AS net_usd
+                ${ownerDayFloat(PROPERTIES.NET_USD)} AS net_usd,
+                toString(${ownerDayRaw(PROPERTIES.SOURCE_GAPS)}) AS source_gaps
               FROM events
               WHERE event = '${EVENTS.OWNER_DAY}'
                 AND timestamp >= now() - INTERVAL 31 DAY

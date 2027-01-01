@@ -59,7 +59,8 @@ export async function backfillOwnerDays(
   const results: OwnerDayBackfillEntry[] = [];
 
   for (const day of days) {
-    if (!UTC_DAY_RE.test(day)) {
+    const parsedMs = Date.parse(`${day}T00:00:00Z`);
+    if (!UTC_DAY_RE.test(day) || !Number.isFinite(parsedMs) || utcDay(parsedMs) !== day) {
       throw new Error(`Invalid UTC day "${day}" (expected YYYY-MM-DD).`);
     }
     if (day >= today) {
