@@ -1188,6 +1188,8 @@ export type CloudIdleCleanupEntry = {
   borrowed?: string | null;
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
+  /** True on Free-plan warnings where deletion proceeds at `deletesAt` even if an automatic save couldn't finish. */
+  deleteEvenIfUnsaved?: true;
   /**
    * Kept because its save failed; ADE tries again at `retryAt` (an older server
    * leaves it out: use `deletesAt`). `kind` is what the person can do about it,

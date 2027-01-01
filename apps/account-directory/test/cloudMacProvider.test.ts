@@ -360,10 +360,17 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     }
   });
 
-  it("an upkeep session ready before DAEX kept its id is stopped all the same", async () => {
-    seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_last_session_at: NOW - 26 * DAY, created_at: NOW - 60 * DAY });
+  it("an upkeep session ready before DAEX kept its id is stopped all the same; imminent-delete Macs skip upkeep while Paid held Macs keep it", async () => {
+    // Free warned (even held) Mac skips upkeep; unheld Paid Mac with imminent delete also skips upkeep.
+    seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_last_session_at: NOW - 26 * DAY, created_at: NOW - 60 * DAY, idle_warned_at: NOW - HOUR, idle_deletes_at: NOW + DAY, idle_held_at: NOW - DAY });
+    expect(await runMacDriveUpkeep(harness.env, clock)).toBe(0);
+    harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = ?", OWNER);
+    harness.exec("update cloud_computers set idle_held_at = null where instance_id = ?", MAC);
+    expect(await runMacDriveUpkeep(harness.env, clock)).toBe(0);
+    // Paid held Mac keeps upkeep so NoMac's 30-day TTL never wipes held work.
+    harness.exec("update cloud_computers set idle_held_at = ? where instance_id = ?", NOW - DAY, MAC);
     provider.readyAfterStart = true;
-    await runMacDriveUpkeep(harness.env, clock);
+    expect(await runMacDriveUpkeep(harness.env, clock)).toBe(1);
     expect([session.state, upkeepRow().end_reason]).toEqual(["ended", "upkeep"]);
     expect(computer(harness, MAC).mac_last_session_at).toBe(NOW);
   });

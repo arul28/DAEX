@@ -256,10 +256,11 @@ const SECRET_PATHSPECS = ADE_DIR_NAMES.flatMap((name) => [`${name}/secrets`, `${
 const isLiveDataPath = (file: string): boolean => isVolatileAdeRuntimePath(FOLDS_CASE ? file.toLowerCase() : file, "live");
 
 /**
- * Stages every change in a private index but those in the data folders. They
- * are added apart: a primary checkout holds DAEX's live state there. New files
- * are added by the name of their top folder: `git add` fails when a folder it
- * is told to leave out is ignored, as DAEX's own exclude rule has `.daex/`.
+ * Stages every change in a private index except those in the data folders,
+ * which are added separately because a primary checkout holds DAEX's live state
+ * there. Untracked paths come straight from `git ls-files --others
+ * --exclude-standard --directory --no-empty-directory` so negated files inside
+ * ignored folders are staged without failing on an ignored parent directory.
  */
 async function stageOutsideDataFolders(topLevel: string, env: NodeJS.ProcessEnv): Promise<void> {
   // A personal `core.safecrlf` must not refuse a file DAEX only snapshots.
@@ -270,9 +271,24 @@ async function stageOutsideDataFolders(topLevel: string, env: NodeJS.ProcessEnv)
     // Git refuses when it tracks no file there, as in a project with no file committed yet.
     if ((await gitFiles(topLevel, ["ls-files", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env)).length) throw error;
   }
-  const listed = await gitFiles(topLevel, ["ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
-  const names = [...new Set(listed.map((file) => file.split("/", 1)[0]!))];
-  if (names.length) await gitOut(topLevel, ["--literal-pathspecs", ...add, "--pathspec-from-file=-", "--pathspec-file-nul"], env, `${names.join("\0")}\0`);
+  // `ls-files --others --exclude-standard -z` already filters through `.gitignore` (preserving negated files inside
+  // ignored directories like `foo/*` + `!foo/bar`). Stage regular files directly via `update-index` (O(N), avoiding
+  // both ignored-parent `git add` failures and O(N²) pathspec matching on huge untracked trees), and keep nested
+  // repositories (`dir/`) on `git add` so submodule/gitlink checks behave identically.
+  const listed = await gitFiles(topLevel, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
+  const files: string[] = [];
+  const nested: string[] = [];
+  for (const entry of listed) {
+    if (!entry) continue;
+    if (entry.endsWith("/")) nested.push(entry.slice(0, -1));
+    else files.push(entry);
+  }
+  if (files.length) {
+    await gitOut(topLevel, ["-c", "core.safecrlf=false", "-c", "core.sparseCheckout=false", "update-index", "--add", "--replace", "-z", "--stdin"], env, `${files.join("\0")}\0`);
+  }
+  if (nested.length) {
+    await gitOut(topLevel, ["--literal-pathspecs", ...add, "--pathspec-from-file=-", "--pathspec-file-nul"], env, `${nested.join("\0")}\0`);
+  }
 }
 
 /** Files to take out of a private index, and files to record in it as they are on disk. */

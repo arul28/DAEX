@@ -30,9 +30,16 @@
  *    history must show that sleep and no start since (`sleptSince`).
  * 8. `fresh_save`: it is awake, and saved everything just now, frozen, under
  *    this claim.
+ * 9. `free_idle_expired`: it is a resting Free-plan computer (not Paid/Gifted,
+ *    not blocked, not out-of-hours, not PR-watched, not starting) whose in-app
+ *    idle warning deadline elapsed (3 days, or 2 days for >40 GB disks without
+ *    event wakes), verified directly from D1 under this claim.
  *
- * One that never joined the account has no proof of its own: a command can have
- * written files on it, and DAEX can't look. Only the person's word deletes it.
+ * One that never joined the account has no save proof of its own: a command
+ * can have written files on it, and DAEX can't look. On Paid/Gifted plans only
+ * the person's word deletes it; on the Free plan `free_idle_expired` still
+ * deletes abandoned computers after their in-app warning deadline elapses so
+ * unjoined Free VMs never linger indefinitely.
  *
  * A save counts only when it says itself that it has the files git ignores; an
  * older DAEX never says so. When a delete does not happen, the gate ends the
@@ -46,18 +53,43 @@
  * (`closedComputerStatements`), so its undo is there.
  */
 import { captureCloudWork, workRefusal } from "./analytics";
-import { ComputerCloseError, deleteComputer, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow, type DeleteArgs } from "./store";
-import { CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_BACKUP_NOT_SAVED_SENTENCE, type CloudInstance, type CloudLaneWithoutComputer } from "./contract";
+import { isCloudBlocked } from "./blocks";
+import {
+  ComputerCloseError,
+  deleteComputer,
+  hydrateUpstreamCredits,
+  isCompAccount,
+  isOutOfHoursFor,
+  liveUsedMilli,
+  logCloud,
+  reportCloudFailure,
+  withBotLinks,
+  type AccountRow,
+  type CloudEnv,
+  type ComputerRow,
+  type DeleteArgs,
+} from "./store";
+import {
+  CLOUD_IDLE_BIG_DISK_OVER_GB,
+  CLOUD_IDLE_CLEANUP_DAYS,
+  CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
+  CLOUD_BACKUP_NOT_SAVED_SENTENCE,
+  CLOUD_PR_WAKE_MAX_AGE_MS,
+  cloudIdleCleanupDays,
+  type CloudInstance,
+  type CloudLaneWithoutComputer,
+} from "./contract";
 import { CLOUD_MACHINE_KEY_METADATA, MOVE_STILL_HELD_COMMAND, moveStillHeld } from "./computerCommands";
 import { dropAskStatements, writeAskStatement, type DeleteNote } from "./deleteAskRows";
 import { BACKUP_NOT_CURRENT_CODE, lastSave, readInstance, saveFrozen, unfreezeComputer, type DeleteRefusal } from "./deleteSave";
 import { claimComputerDelete, unclaimComputerDelete } from "./jobs";
 import { laneFactsOf, laneFactsOfRow, markKeepLaneStatement, mergeLaneFacts, namesLane, unmarkKeepLaneStatement, type CloudLaneFacts } from "./lanesWithoutComputer";
 import { LAUNCH_AGENT_STAGE, launchComputerInUse, type LaunchComputerRow } from "./launchComputerUse";
-import { MAC_DELETE_FAILED_CODE, MAC_DELETE_WAIT_SENTENCES, isMacRow, macStoppedForDelete, markMacDeleteAfterSave, type MacDeleteAfterSave } from "./macProvider";
+import { MAC_DELETE_FAILED_CODE, MAC_DELETE_WAIT_SENTENCES, MAC_START_CLAIM_MS, MAC_START_HELD, isMacRow, macStoppedForDelete, markMacDeleteAfterSave, type MacDeleteAfterSave } from "./macProvider";
 import { oweDelete } from "./owedDeletes";
 import { isMeteredStatus, isRestingStatus } from "./plans";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudEvent, type CloudProvider } from "./provider";
+import { timerIdleSql } from "./timerIdle";
 
 export const WORK_CHANGED_CODE = "work_changed";
 export const COMPUTER_AWAKE_CODE = "computer_awake";
@@ -71,7 +103,7 @@ const NOT_JOINED_MESSAGE = "This computer never finished its setup, so DAEX can'
 const NO_PROOF_CODE = "computer_in_use";
 const NO_PROOF_MESSAGE = "This computer may hold work that isn't saved, so DAEX kept it.";
 
-type Proof = "gone" | "account_deleted" | "answered" | "replaced" | "unfinished_copy" | "unused_launch" | "rested_save" | "fresh_save" | "owed";
+type Proof = "gone" | "account_deleted" | "answered" | "replaced" | "unfinished_copy" | "unused_launch" | "rested_save" | "fresh_save" | "free_idle_expired" | "owed";
 
 /** Not exported: the one way to a pass. */
 let makePass: (computer: ComputerRow, instance: CloudInstance | null, proof: Proof, events: CloudEvent[] | null) => DeletePass;
@@ -111,6 +143,8 @@ export type DeleteAsk = {
   restedAt?: number | null;
   /** The end of a move or a size change: only the copy counts, so newer work on the old computer keeps it. */
   replaced?: boolean;
+  /** Free-plan idle deadline elapsed after in-app warning lead time; verified directly from D1 under claim. */
+  freeIdleExpired?: boolean;
   /** What else the delete depends on, read again under the claim. False: it stays. */
   stands?: () => Promise<boolean>;
   /** What the person asked, written down with the claim: their "delete without a copy" is read back from there, and it counts for this delete only. */
@@ -185,6 +219,80 @@ const sleptSince = (events: CloudEvent[], restedAt: number): boolean => {
 const notSaved = (computer: ComputerRow, instance: CloudInstance, why: DeleteRefusal): DeleteRefusal =>
   computer.machine_key == null && !instance.metadata?.[CLOUD_MACHINE_KEY_METADATA] ? { ...why, reason: NOT_JOINED_MESSAGE } : why;
 
+const DAY_MS = 24 * 60 * 60_000;
+
+/**
+ * Self-contained D1 verification for `free_idle_expired` under the delete claim.
+ * Never trusts caller flags: re-verifies Free plan (non-comp), not blocked, not
+ * out-of-hours, resting (and not mid-Mac-start), not PR-watched, not used/kept
+ * since warning, and deadline elapsed respecting big-disk event-wake protection.
+ */
+async function verifyFreeIdleExpired(
+  env: CloudEnv,
+  computer: ComputerRow,
+  instance: CloudInstance,
+  ask: DeleteAsk,
+  changed: DeleteRefusal,
+): Promise<{ proof: "free_idle_expired" | "account_deleted" } | DeleteRefusal> {
+  if (isMeteredStatus(instance.status) || !isRestingStatus(instance.status)) {
+    return { code: COMPUTER_AWAKE_CODE, reason: COMPUTER_AWAKE_MESSAGE };
+  }
+  const [account, row, ownedRes, prWake, blocked] = await Promise.all([
+    env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(computer.user_id).first<AccountRow>(),
+    env.DB.prepare(`
+      select c.deleted_at, c.awake_since, c.last_awake_at, c.created_at, c.idle_kept_at,
+        c.idle_warned_at, c.idle_deletes_at, c.idle_claimed_at, c.last_active_at,
+        c.disk_gb, c.disk_confirmed_gb, c.multiplier_milli,
+        c.provider, c.mac_start_token, c.mac_session_id, c.mac_state,
+        ${timerIdleSql("c")} as timer_idle_since
+      from cloud_computers c where c.instance_id = ?
+    `).bind(computer.instance_id).first<Pick<
+      ComputerRow,
+      | "deleted_at" | "awake_since" | "last_awake_at" | "created_at" | "idle_kept_at"
+      | "idle_warned_at" | "idle_deletes_at" | "idle_claimed_at" | "last_active_at"
+      | "disk_gb" | "disk_confirmed_gb" | "multiplier_milli"
+      | "provider" | "mac_start_token" | "mac_session_id" | "mac_state"
+    > & { timer_idle_since: number | null }>(),
+    env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null").bind(computer.user_id).all<ComputerRow>(),
+    env.DB.prepare("select 1 from cloud_pr_wakes where user_id = ? and instance_id = ? and pr_state = 'open' and updated_at >= ? limit 1")
+      .bind(computer.user_id, computer.instance_id, Math.trunc(ask.at - CLOUD_PR_WAKE_MAX_AGE_MS)).first(),
+    isCloudBlocked(env, computer.user_id),
+  ]);
+  if (!account) return changed;
+  if (account.deleted_at != null) return { proof: "account_deleted" };
+  if (blocked || account.plan !== "free" || isCompAccount(account)) return changed;
+  if (!row || row.deleted_at != null || row.awake_since != null || prWake != null) return changed;
+  if (row.provider === "nomac") {
+    const tokenMs = row.mac_start_token != null ? Number.parseInt(row.mac_start_token, 10) : NaN;
+    const macStartInFlight = row.mac_start_token != null
+      && (row.mac_start_token === MAC_START_HELD || !(Number.isFinite(tokenMs) && tokenMs > 0 && tokenMs <= ask.at - MAC_START_CLAIM_MS));
+    if (macStartInFlight || row.mac_session_id != null || (row.mac_state ?? "stopped") !== "stopped") {
+      return changed;
+    }
+  }
+  if (row.idle_warned_at == null || row.idle_deletes_at == null || row.idle_deletes_at > ask.at) return changed;
+  const owned = ownedRes.results ?? [];
+  await Promise.all([hydrateUpstreamCredits(env, [account]), withBotLinks(env, owned)]);
+  if (isOutOfHoursFor(account, liveUsedMilli(account, owned, ask.at), row.multiplier_milli)) return changed;
+  const since = Math.max(row.timer_idle_since ?? row.last_awake_at ?? row.created_at, account.hours_restored_at ?? 0, row.idle_kept_at ?? 0);
+  if (row.idle_warned_at < since) return changed;
+  if (row.last_active_at != null && row.idle_claimed_at != null && row.last_active_at > row.idle_claimed_at) return changed;
+  if (row.last_awake_at != null && row.idle_claimed_at != null && row.last_awake_at > row.idle_claimed_at) return changed;
+  const diskGb = row.disk_confirmed_gb ?? row.disk_gb;
+  let requiredDays = cloudIdleCleanupDays("free", diskGb);
+  if (diskGb > CLOUD_IDLE_BIG_DISK_OVER_GB && requiredDays < CLOUD_IDLE_CLEANUP_DAYS.free) {
+    const hasEventWake = await env.DB.prepare(`
+      select 1 from cloud_event_wakes ew where ew.instance_id = ?
+        and (coalesce(ew.filter_json, '') not like '{%' or exists (
+          select 1 from json_each(ew.filter_json, '$.waits') w where unixepoch(json_extract(w.value, '$.waitUntil')) > ?
+        )) limit 1
+    `).bind(computer.instance_id, Math.trunc(ask.at / 1000)).first();
+    if (hasEventWake) requiredDays = CLOUD_IDLE_CLEANUP_DAYS.free;
+  }
+  if (row.idle_deletes_at < since + requiredDays * DAY_MS) return changed;
+  return { proof: "free_idle_expired" };
+}
+
 /** The proof that lets this computer go, or why it stays: the list in this file's header, in its order. `freeze` is told before the computer is frozen. */
 async function findProof(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, instance: CloudInstance | null, events: CloudEvent[] | null, ask: DeleteAsk, reason: string, freeze: () => void): Promise<{ proof: Proof } | DeleteRefusal> {
   if (!instance) return { proof: "gone" };
@@ -206,15 +314,21 @@ async function findProof(env: CloudEnv, provider: CloudProvider, computer: Compu
   }
   if (ask.ownJob && await unfinishedCopy(env, provider, computer, ask.ownJob)) return { proof: "unfinished_copy" };
   if (await unusedLaunch(env, computer)) return { proof: "unused_launch" };
-  if (ask.save === "none") return { code: NO_PROOF_CODE, reason: NO_PROOF_MESSAGE };
+  if (ask.save === "none") {
+    if (ask.freeIdleExpired === true) return verifyFreeIdleExpired(env, computer, instance, ask, changed);
+    return { code: NO_PROOF_CODE, reason: NO_PROOF_MESSAGE };
+  }
   const chats = ask.chatsGo !== true;
   if (!awake) {
     const saved = await lastSave(env, computer.instance_id, { chats, restingOnly: true });
+    if (saved.ok && isRestingStatus(instance.status) && (isMacRow(computer) || (events != null && sleptSince(events, saved.restedAt!)))) {
+      return { proof: "rested_save" };
+    }
+    // Free-plan idle deletes still try `rested_save` first, and fall back to `free_idle_expired` if the
+    // save or provider event history (`sleptSince`) couldn't prove a current resting save.
+    if (ask.freeIdleExpired === true) return verifyFreeIdleExpired(env, computer, instance, ask, changed);
     if (!saved.ok) return notSaved(computer, instance, saved);
-    // On its way to sleep or to a start, or started since: what it did then is in no save.
-    // Nothing but DAEX starts a Mac, and each start takes the mark of its rest away.
-    if (!isRestingStatus(instance.status) || (!isMacRow(computer) && (events == null || !sleptSince(events, saved.restedAt!)))) return { code: BACKUP_NOT_CURRENT_CODE, reason: CLOUD_BACKUP_NOT_SAVED_SENTENCE, unsaved: true };
-    return { proof: "rested_save" };
+    return { code: BACKUP_NOT_CURRENT_CODE, reason: CLOUD_BACKUP_NOT_SAVED_SENTENCE, unsaved: true };
   }
   if (ask.save === "rest") return { code: COMPUTER_AWAKE_CODE, reason: COMPUTER_AWAKE_MESSAGE };
   freeze();
@@ -332,7 +446,7 @@ export async function deleteThroughGate(...args: Parameters<typeof runDelete>) {
   if (!result.ok) captureCloudWork(env, computer, action, "held", workRefusal(result.code), Date.now());
   else if (result.proof !== "account_deleted") {
     captureCloudWork(env, computer, action, result.state === "owed" ? "pending" : "completed",
-      result.proof === "answered" ? "without_copy" : result.proof === "gone" ? "gone" : null, Date.now());
+      result.proof === "answered" || result.proof === "free_idle_expired" ? "without_copy" : result.proof === "gone" ? "gone" : null, Date.now());
   }
   return result;
 }

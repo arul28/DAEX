@@ -531,7 +531,7 @@ const SUBAGENT_SCAN_BYTES = 4 * 1024 * 1024;
  * `provider`: an ADE child chat has one, and is saved as its own chat), the
  * newest `SUBAGENTS_PER_CHAT`, oldest first.
  */
-export function readNativeSubagents(transcriptPath: string): Array<{ agentId: string; taskId: string | null; description: string | null }> {
+export function readNativeSubagents(transcriptPath: string, provider?: string | null): Array<{ agentId: string; taskId: string | null; description: string | null }> {
   let text = "";
   try {
     const fd = fs.openSync(transcriptPath, "r");
@@ -553,13 +553,16 @@ export function readNativeSubagents(transcriptPath: string): Array<{ agentId: st
     try {
       const event = (JSON.parse(line) as { event?: Record<string, unknown> }).event;
       if (!event || event.type !== "subagent_started" || event.provider) continue;
-      const agentId = typeof event.agentId === "string" && event.agentId.trim() ? event.agentId.trim() : null;
+      const rawAgentId = typeof event.agentId === "string" && event.agentId.trim() ? event.agentId.trim() : null;
+      const rawTaskId = typeof event.taskId === "string" && event.taskId.trim() ? event.taskId.trim() : null;
+      // OpenCode emits native children with `taskId: "ses_..."` and no `agentId`.
+      const agentId = rawAgentId ?? (provider === "opencode" && rawTaskId && /^ses_[A-Za-z0-9]+$/.test(rawTaskId) ? rawTaskId : null);
       if (!agentId) continue;
       // The newest start of an agent goes last.
       byAgent.delete(agentId);
       byAgent.set(agentId, {
         agentId,
-        taskId: typeof event.taskId === "string" ? event.taskId : null,
+        taskId: rawTaskId,
         description: typeof event.description === "string" ? event.description.slice(0, 300) : null,
       });
     } catch {
@@ -1764,24 +1767,35 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               if (!summary || !SUBAGENT_COPY_PROVIDERS.has(summary.provider)) return;
               const scanMark = summary.lastActivityAt ?? "";
               if (state.subagentScans![row.id] === scanMark) return;
-              const spawned = readNativeSubagents(path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`));
-              // OpenCode's subagents are read through its server; the idle step never starts one.
-              if (summary.provider === "opencode" && options.reason === "idle") {
-                if (spawned.length) copiesSaved = false;
-                return;
-              }
+              const spawned = readNativeSubagents(path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`), summary.provider);
+              // On idle, query OpenCode only if its server is already live (`liveOnly: true`) so we never spawn a
+              // cold server during sleep, yet freshly-idle OpenCode turns still upload their subagent transcripts
+              // and certify `allSaved: true`. If the server is not live and an uncopied subagent remains, leave
+              // `copiesSaved = false` so Paid deletion never drops uncopied subagent transcripts.
+              const openCodeIdleLiveOnly = summary.provider === "opencode" && options.reason === "idle";
               let complete = true;
               for (const sub of spawned) {
                 if (!idle() || Date.now() >= deadline) {
                   complete = false;
                   break;
                 }
-                const messages = await chat.getSubagentTranscript({ sessionId: row.id, agentId: sub.agentId, ...(sub.taskId ? { taskId: sub.taskId } : {}) }).catch(() => {
+                const chatId = nativeSubagentCopyId(row.id, sub.agentId);
+                const messages = await chat.getSubagentTranscript({
+                  sessionId: row.id,
+                  agentId: sub.agentId,
+                  ...(sub.taskId ? { taskId: sub.taskId } : {}),
+                  ...(openCodeIdleLiveOnly ? { liveOnly: true } : {}),
+                }).catch(() => {
                   copiesSaved = false;
+                  complete = false;
                   return null;
                 });
-                if (!messages?.length) continue;
-                const chatId = nativeSubagentCopyId(row.id, sub.agentId);
+                if (messages === null) {
+                  // Server unavailable without spawning on idle: fail closed unless already uploaded earlier.
+                  if (!state.subagents![chatId]) complete = false;
+                  continue;
+                }
+                if (!messages.length) continue;
                 const mark = `${messages.length}|${messages[messages.length - 1]?.uuid ?? ""}`;
                 if (state.subagents![chatId] === mark) continue;
                 const copy = subagentCopyText(chatId, messages);
@@ -1820,9 +1834,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
 
     // Git first (small), then capsules (what a continue needs), then the `@` menus (their file lists can be long),
     // the copies and subagents. The chats' proof is optional: it gets only the time left after all of them, so a
-    // conversion never starves a save.
-    const notStarted = await runLimited([...gitTasks, ...capsuleTasks, ...mentionTasks, ...sessionTasks, ...subagentTasks], UPLOAD_PARALLEL, deadline)
-      + await runLimited(proof.tasks, UPLOAD_PARALLEL, deadline);
+    // conversion never starves a save or blocks `allSaved: true`.
+    const notStarted = await runLimited([...gitTasks, ...capsuleTasks, ...mentionTasks, ...sessionTasks, ...subagentTasks], UPLOAD_PARALLEL, deadline);
+    const proofNotStarted = await runLimited(proof.tasks, UPLOAD_PARALLEL, deadline);
     if (proof.counts.sent > 0) report.proofs = proof.counts.sent;
     // 5. The events that wake this computer at rest: a Linear workspace or webhook a rule here acts on.
     if (idle()) await syncEventWakes({ api, state, runtimes, partial });
@@ -1860,10 +1874,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     writeState(state);
     if (notStarted > 0) report.error = "The save ran out of time; the rest is saved next time.";
     // Last, with everything of the lanes on the account. Not told, an archived lane's computer sleeps as any other, and the next save tells.
+    let allSavedSent = false;
     if (tellSaved && copiesSaved && notStarted === 0 && idle()) {
-      await (tellSaved as () => Promise<void>)().catch((error: unknown) => {
-        logger.warn("cloud.rest_save_all_saved_failed", { error: errorText(error) });
-      });
+      await (tellSaved as () => Promise<void>)().then(
+        () => { allSavedSent = true; },
+        (error: unknown) => {
+          logger.warn("cloud.rest_save_all_saved_failed", { error: errorText(error) });
+        },
+      );
     }
     logger.info("cloud.rest_save", {
       reason: options.reason,
@@ -1873,6 +1891,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       skipped: report.skipped,
       proofs: report.proofs ?? 0,
       notStarted,
+      proofNotStarted,
+      copiesSaved,
+      allSavedSent,
       ms: Date.now() - started,
     });
     return report;
