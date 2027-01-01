@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { CircleNotch } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { isConnectionHarness } from "../../../shared/connectionPreferences";
 import { isFreeModelId } from "../../../shared/freeModels";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import type { AgentChatHandoffArgs, AgentChatModelCatalog, AgentChatModelCatalogModel, OpenProjectBinding } from "../../../shared/types";
@@ -71,13 +70,7 @@ function handoffArgs(
     && (!models.has(modelId) || (connection && models.get(modelId)?.provider !== connection.harness))) {
     throw new Error("This computer no longer offers that model. Choose another one.");
   }
-  if (connection && !isConnectionHarness(connection.harness)) {
-    throw new Error("Choose a Chat account or API key and a model, or choose a free model.");
-  }
-  const targetConnection = connection && isConnectionHarness(connection.harness)
-    ? { source: connection.source, id: connection.id, harness: connection.harness, ...(connection.keyVersion ? { keyVersion: connection.keyVersion } : {}) }
-    : undefined;
-  const harness = targetConnection?.harness ?? "opencode";
+  const harness = connection?.harness ?? "opencode";
   const { permissionMode } = summarizeNativeControls(harness, draft.nativeControls);
   // The handoff carries a single mode. Codex custom policies have no such
   // mode, and OpenCode and Antigravity share a field but offer different modes.
@@ -88,7 +81,7 @@ function handoffArgs(
   }
   return {
     sourceSessionId, mode, targetModelId: modelId,
-    ...(targetConnection ? { targetConnection } : {}),
+    ...(connection ? { targetConnection: connection } : {}),
     ...(presetId ? { targetPresetId: presetId } : {}),
     reasoningEffort: draft.reasoningEffort, fastMode: !presetId && draft.fastMode,
     permissionMode,

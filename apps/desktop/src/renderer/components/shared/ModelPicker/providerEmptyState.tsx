@@ -54,15 +54,6 @@ const PROVIDER_COPY: Partial<Record<ProviderFamily, ProviderCopy>> = {
       action: { kind: "open-external", url: PROVIDER_REMEDIATION.muse.docsUrl },
     },
   },
-  cursor: {
-    title: "Sign in to Cursor",
-    body: "Sign in with your Cursor account to use Cursor models here.",
-    primary: { label: "Sign in", action: { kind: "open-settings" } },
-    secondary: {
-      label: "Get Cursor API key",
-      action: { kind: "open-external", url: PROVIDER_REMEDIATION.cursor.docsUrl },
-    },
-  },
   factory: {
     title: "Sign in to Droid",
     body: "Sign in with your Factory account to use Droid models here.",
@@ -119,11 +110,11 @@ const PROVIDER_COPY: Partial<Record<ProviderFamily, ProviderCopy>> = {
   },
   xai: {
     title: "Sign in to Grok Build",
-    body: "Sign in with your Grok Build account to use Grok models here.",
+    body: "Sign in to Grok Build or add an xAI API key in Settings.",
     primary: { label: "Sign in", action: { kind: "open-settings" } },
     secondary: {
       label: "Grok Build docs",
-      action: { kind: "open-external", url: "https://docs.x.ai/docs/grok-cli" },
+      action: { kind: "open-external", url: "https://docs.grok.com/build/overview" },
     },
   },
   "github-copilot": {
@@ -185,7 +176,6 @@ const PROVIDER_DISPLAY_LABELS: Partial<Record<ProviderFamily, string>> = {
   anthropic: "Claude",
   openai: "OpenAI Codex",
   muse: PROVIDER_DISPLAY_NAME.muse,
-  cursor: "Cursor",
   factory: "Droid",
   pi: "Pi",
   qwen: "Qwen",
@@ -220,17 +210,6 @@ function opencodeRequiredCopy(forProvider: "opencode" | "ollama" | "lmstudio"): 
 
 function discoveryEmptyCopy(family: ProviderFamily): ProviderCopy {
   const label = PROVIDER_DISPLAY_LABELS[family] ?? family;
-  if (family === "cursor") {
-    return {
-      title: "No Cursor models found",
-      body: `Cursor is connected, but ${BRAND.NAME} did not receive any Cursor SDK models yet.`,
-      primary: { label: "Open Settings", action: { kind: "open-settings" } },
-      secondary: {
-        label: "Get Cursor API key",
-        action: { kind: "open-external", url: PROVIDER_REMEDIATION.cursor.docsUrl },
-      },
-    };
-  }
   return {
     title: `No ${label} models found`,
     body: `${label} is connected, but ${BRAND.NAME} did not receive any models yet.`,

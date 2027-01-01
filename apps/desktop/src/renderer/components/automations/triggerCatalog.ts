@@ -22,16 +22,7 @@ import { LANE_MERGED_TRIGGER_TYPE } from "./localAutomationConfig";
 import { BRAND } from "../../../shared/brand";
 
 export type TriggerSource =
-  | "schedule"
-  | "github"
-  | "linear"
-  | "cursor"
-  | "lane"
-  | "git"
-  | "file"
-  | "session"
-  | "webhook"
-  | "manual";
+  "schedule" | "github" | "linear" | "lane" | "git" | "file" | "session" | "webhook" | "manual";
 
 export type TriggerEvent = {
   value: AutomationTrigger["type"];
@@ -96,17 +87,6 @@ export const TRIGGER_SOURCES: readonly TriggerSourceDef[] = [
       { value: "linear.user_joined", label: "Member joined" },
       { value: "linear.agent_delegated", label: `Delegated to ${BRAND.NAME}` },
       { value: "linear.agent_mentioned", label: `Mentioned @${BRAND.NAME}` },
-    ],
-  },
-  {
-    value: "cursor",
-    label: "Cloud",
-    icon: Cloud,
-    accent: "#F54E00",
-    hint: "Cloud agent finished or errored",
-    events: [
-      { value: "cursor.cloud_finished", label: "Cloud agent finished" },
-      { value: "cursor.cloud_error", label: "Cloud agent errored" },
     ],
   },
   {
@@ -180,7 +160,6 @@ export function sourceForTriggerType(type: string): TriggerSource {
   if (type.startsWith("github.") || type.startsWith("git.pr_")) return "github";
   if (type === "git.commit" || type === "git.push") return "git";
   if (type.startsWith("linear.")) return "linear";
-  if (type.startsWith("cursor.")) return "cursor";
   if (type === "file.change") return "file";
   if (type === "lane.created" || type === "lane.archived" || type === LANE_MERGED_TRIGGER_TYPE) return "lane";
   if (type === "session-end" || type.startsWith("session.")) return "session";
@@ -226,8 +205,6 @@ export function defaultTriggerForSource(source: TriggerSource): AutomationTrigge
       return { type: "github.issue_opened" };
     case "linear":
       return { type: "linear.issue_created" };
-    case "cursor":
-      return { type: "cursor.cloud_finished" };
     case "lane":
       return { type: LANE_MERGED_TRIGGER_TYPE };
     case "git":

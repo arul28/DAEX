@@ -63,7 +63,6 @@ function batchLaunchNativeDefaults(): NativeControlState {
   const controls = defaultNativeControls();
   return {
     ...controls,
-    cursorConfigValues: { ...controls.cursorConfigValues },
   };
 }
 
@@ -353,7 +352,6 @@ export function BatchLaunchModal({
           fastMode: rowConfig.fastMode,
           nativeControls: {
             ...rowConfig.nativeControls,
-            cursorConfigValues: { ...rowConfig.nativeControls.cursorConfigValues },
           },
         };
       }

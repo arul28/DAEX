@@ -10,7 +10,6 @@ import { BRAND } from "../../../../shared/brand";
 import {
   CONNECTION_HARNESSES,
   isConnectionEnabled,
-  isConnectionHarness,
   parseOpenCodeSelection,
   preferredConnection,
   type ConnectionHarness,
@@ -45,12 +44,9 @@ export type PickerBlock = {
   retryMachineMetadata?: boolean;
 };
 
-/** Grok is a picker payer for the saved xAI key. It is not a Settings connection harness. */
-export type PickerHarnessId = ConnectionHarness | "grok";
-
 export type PickerConnection = {
   id: ConnectionId;
-  harness: PickerHarnessId;
+  harness: ConnectionHarness;
   source: string;
   sourceLabel: string;
   kind: "account" | "key" | "api";
@@ -83,7 +79,7 @@ export type PickerSource = {
 };
 
 export type PickerHarness = {
-  harness: PickerHarnessId;
+  harness: ConnectionHarness;
   sources: readonly PickerSource[];
   /** The source and connection a new chat on this target starts with, if the person chose one. */
   defaultSelection?: ConnectionSelection;
@@ -102,7 +98,7 @@ const CONSOLE_PLANS = Object.keys(CONSOLE_PLAN_LABELS) as ConsolePlan[];
 export type ModelPickerConnections = {
   /** Account machine key, or `__ade_cloud__`. Changing it drops every choice made in an open picker. */
   machineKey: string;
-  harnesses: Partial<Record<PickerHarnessId, PickerHarness>>;
+  harnesses: Partial<Record<ConnectionHarness, PickerHarness>>;
   /** Paid plan inventory for fresh picks only. Never replaces a key's saved model list. */
   consoleModels?: readonly ModelDescriptor[];
   /** Account `/cloud/models` listing status for OpenCode Console (Zen/Go) plans. */
@@ -126,23 +122,22 @@ export type ModelPickerConnections = {
    * Opens the place that fixes a block. Without it, the button opens the
    * provider's Settings card for the picker's own computer. The picker closes first.
    */
-  onFix?: (request: { harness: PickerHarnessId; source: string; id?: ConnectionId; kind: PickerBlockKind }) => void;
+  onFix?: (request: { harness: ConnectionHarness; source: string; id?: ConnectionId; kind: PickerBlockKind }) => void;
 };
 
-export type PickerActiveConnection = ConnectionSelection & { harness: PickerHarnessId };
+export type PickerActiveConnection = ConnectionSelection & { harness: ConnectionHarness };
 
 /** A bare account tab can open sign-in for an existing chat, never select a payer for a draft. */
 export type CloudCliTarget = { harness: "claude" | "codex"; source: string; id?: ConnectionId };
 
 export function cloudCliTarget(
   picker: ModelPickerConnections,
-  harness: PickerHarnessId,
+  harness: ConnectionHarness,
   source: string,
   id?: ConnectionId,
 ): CloudCliTarget | null {
-  if (harness !== "codex" && harness !== "claude") return null;
   if (picker.machineKey !== DAEX_CLOUD_WHERE_KEY || picker.loading || picker.error || picker.machineRead?.status === "pending"
-    || source !== NATIVE_SOURCES[harness].account?.id) return null;
+    || (harness !== "codex" && harness !== "claude") || source !== NATIVE_SOURCES[harness].account?.id) return null;
   const tab = picker.harnesses[harness]?.sources.find(item => item.id === source);
   if (tab?.kind !== "account" || tab.blocked?.kind !== "mode") return null;
   if (id === undefined) {
@@ -156,7 +151,7 @@ export function cloudCliTarget(
 
 /** Set on `ModelPickerSelection.connection` when a pick names its payer. */
 export type ModelPickerConnectionPick = {
-  harness: PickerHarnessId;
+  harness: ConnectionHarness;
   source: string;
   id: ConnectionId;
   /** Native key version, or API connection revision, that the person saw. */
@@ -199,7 +194,7 @@ export type PickerConnectionInputs = {
   /** Backing scopes for `nativeKeyRef` links from the account list. */
   nativeKeySources?: readonly NativeKeySource[];
   /** An absent harness means its accounts are not read yet, not that it has none. */
-  accounts: Partial<Record<PickerHarnessId, readonly PickerAccount[]>>;
+  accounts: Partial<Record<ConnectionHarness, readonly PickerAccount[]>>;
   /** The one saved key of each provider as this target sees it. Absent: not read yet. */
   nativeKeys: Partial<Record<NativeKeyProvider, PickerNativeKey>>;
   active?: PickerActiveConnection | null;
@@ -216,13 +211,12 @@ export type PickerConnectionInputs = {
   onFix?: ModelPickerConnections["onFix"];
 };
 
-const HARNESS_LABELS: Record<PickerHarnessId, string> = {
+const HARNESS_LABELS: Record<ConnectionHarness, string> = {
   claude: "Claude Code",
   codex: "Codex",
   antigravity: "Antigravity",
   copilot: "Copilot",
   opencode: "OpenCode",
-  grok: "Grok Build",
 };
 
 type NativeSource = {
@@ -239,30 +233,28 @@ const NATIVE_SOURCES: Record<ConnectionHarness, NativeSource> = {
   opencode: { account: null, key: null },
 };
 
-const FAMILY_BY_HARNESS: Record<PickerHarnessId, ProviderFamily> = {
+const FAMILY_BY_HARNESS: Record<ConnectionHarness, ProviderFamily> = {
   claude: "anthropic",
   codex: "openai",
   antigravity: "antigravity",
   copilot: "github-copilot",
   opencode: "opencode",
-  grok: "xai",
 };
 
-export function connectionHarnessFamily(harness: PickerHarnessId): ProviderFamily {
+export function connectionHarnessFamily(harness: ConnectionHarness): ProviderFamily {
   return FAMILY_BY_HARNESS[harness];
 }
 
-export function connectionHarnessForFamily(family: ProviderFamily | null | undefined): PickerHarnessId | null {
-  if (family === "xai") return "grok";
+export function connectionHarnessForFamily(family: ProviderFamily | null | undefined): ConnectionHarness | null {
   return CONNECTION_HARNESSES.find((harness) => FAMILY_BY_HARNESS[harness] === family) ?? null;
 }
 
-export function connectionHarnessLabel(harness: PickerHarnessId): string {
+export function connectionHarnessLabel(harness: ConnectionHarness): string {
   return HARNESS_LABELS[harness];
 }
 
 /** The Settings card where the person can fix a block. */
-export function connectionSettingsEntry(harness: PickerHarnessId): string {
+export function connectionSettingsEntry(harness: ConnectionHarness): string {
   return `agents.provider.${harness}`;
 }
 
@@ -592,59 +584,6 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
     };
   }
 
-  // Saved xAI key pays for Grok Build. Launch already injects the key; the tab
-  // is how a person names it. Grok stays off CONNECTION_HARNESSES so Settings
-  // connection routes do not grow a new harness.
-  {
-    const key = nativeKeys.xai;
-    const keyId: ConnectionId = `key:xai:${DEFAULT_API_CREDENTIAL_ID}`;
-    const account = (accounts.grok ?? [{ id: "grok", label: "Grok" }])[0]!;
-    harnesses.grok = {
-      harness: "grok",
-      sources: [
-        {
-          id: "grok",
-          label: "Grok",
-          kind: "account",
-          blocked: waiting,
-          connections: [{
-            id: `account:${account.id}`,
-            harness: "grok",
-            source: "grok",
-            sourceLabel: "Grok",
-            kind: "account",
-            label: account.label,
-            ...(account.isDefault ? { isDefaultAccount: true } : {}),
-            ...(account.signedIn === false ? { needsSignIn: true } : {}),
-            blocked: waiting ?? (account.signedIn === false ? {
-              kind: "missing",
-              reason: `${account.label} is signed out here. Sign in again or choose the xAI API key.`,
-              actionLabel: "Sign in",
-            } : null),
-          }],
-        },
-        {
-          id: "xai",
-          label: "xAI API",
-          kind: "key",
-          blocked: null,
-          connections: [{
-            id: keyId,
-            harness: "grok",
-            source: "xai",
-            sourceLabel: "xAI API",
-            kind: "key",
-            label: key?.label?.trim() || "xAI API key",
-            ...(key?.maskedTail ? { detail: tailText(key.maskedTail) } : {}),
-            ...(key?.keyVersion ? { keyVersion: key.keyVersion } : {}),
-            ...(cloud && key?.status === "manual" ? { manualOnly: true } : {}),
-            blocked: waiting ?? keyBlock(key, "xAI API", cloud),
-          }],
-        },
-      ],
-    };
-  }
-
   return {
     machineKey, harnesses, active,
     ...(input.supportsConnectionRoutes !== undefined ? { supportsConnectionRoutes: input.supportsConnectionRoutes } : {}),
@@ -687,7 +626,7 @@ export function pickerActiveIsCurrent(active: PickerActiveConnection, connection
  */
 export function initialSourceConnection(
   source: PickerSource,
-  options: { active: PickerActiveConnection | null; harness: PickerHarnessId; preferred?: ConnectionSelection },
+  options: { active: PickerActiveConnection | null; harness: ConnectionHarness; preferred?: ConnectionSelection },
 ): PickerConnection | null {
   const find = (id: ConnectionId | undefined) => source.connections.find((entry) => entry.id === id);
   return (options.active?.harness === options.harness && options.active.source === source.id ? find(options.active.id) : undefined)
@@ -740,13 +679,13 @@ export function withPickerConnection(model: ModelDescriptor, connection: PickerC
  */
 export function apiConnectionModelRows(connection: PickerConnection, options?: { every?: boolean }): PickerModelRow[] {
   const { api, harness } = connection;
-  if (!api || harness === "opencode" || !isConnectionHarness(harness)) return [];
+  if (!api || harness === "opencode") return [];
   // A reason about the whole connection is its own notice: the rows then stay, dimmed.
   const perModel = !options?.every && directConnectionReason(api, harness, "chat") === null;
   const models = perModel ? api.models.filter((id) => directConnectionReason(api, harness, "chat", id) === null) : api.models;
   return connectionModelOptions(models, api.modelNicknames).map(({ value: id, label }) => {
     // Only what the connection states. A registry row with the same ID describes another provider's
-    // limits and speeds, and an ID such as "cursor/x" must not pick up that harness's behavior.
+    // limits and speeds, and an ID such as "copilot/x" must not pick up that harness's behavior.
     return withPickerConnection({
       // Not the raw ID: rules that read an ID (free models, Pi, newer versions) would take a paid
       // "opencode/…" or "pi/…" row for their own. `pickerModelId` gives the raw one back.
@@ -800,7 +739,7 @@ export function withConsoleKey(model: ModelDescriptor, connection: PickerConnect
 /** A fresh pick needs both the exact saved plan/model and a current listing. */
 export function consoleModelRows(connection: PickerConnection, catalog: readonly ModelDescriptor[]): PickerModelRow[] {
   const { api, source } = connection;
-  if (!api?.openCodeConsole || !isConnectionHarness(connection.harness) || !matchesConsoleSource(api, connection.harness, source)) return [];
+  if (!api?.openCodeConsole || !matchesConsoleSource(api, connection.harness, source)) return [];
   const saved = new Set(api.models);
   return catalog.filter(model => saved.has(model.id) && openCodeConsoleModelSource(model.id) === source)
     .map(model => withConsoleKey(model, connection));
@@ -844,7 +783,7 @@ export function pickerRowBlock(model: ModelDescriptor, mode: "chat" | "cli"): Pi
   if (connection.blocked) return connection.blocked;
   if (connection.api?.openCodeConsole) {
     const { api, harness, id, source, keyVersion } = connection;
-    if (!isConnectionHarness(harness) || !matchesConsoleSource(api, harness, source) || openCodeConsoleModelSource(model.id) !== source
+    if (!matchesConsoleSource(api, harness, source) || openCodeConsoleModelSource(model.id) !== source
       || !api.models.includes(model.id) || id !== `api:${api.id}` || !api.keyTail
       || keyVersion !== api.revision || !parseOpenCodeSelection(connection)) {
       return { kind: "checking", reason: "Check this Console key and its models in Settings.", actionLabel: "Open settings" };
@@ -853,7 +792,7 @@ export function pickerRowBlock(model: ModelDescriptor, mode: "chat" | "cli"): Pi
   if (!supportsPickerModel(connection, model)) {
     return { kind: "unsupported", reason: "Use Google sign-in for this model. Gemini API keys only work with Gemini models." };
   }
-  if (!connection.api || connection.harness === "opencode" || !isConnectionHarness(connection.harness)) return null;
+  if (!connection.api || connection.harness === "opencode") return null;
   const reason = directConnectionReason(connection.api, connection.harness, mode, pickerModelId(model));
   if (reason) return { kind: "unsupported", reason };
   if (!connection.api.revision) return { kind: "checking", reason: `Refresh ${connection.label} before you use it.` };
@@ -875,7 +814,7 @@ export function pickerConnectionSelection(model: ModelDescriptor): {
   if (entry.kind === "account") return { connection };
   if (entry.kind === "key") return { connection, credentialId: DEFAULT_API_CREDENTIAL_ID };
   if (entry.harness === "opencode") return { connection };
-  if (!isConnectionHarness(entry.harness) || !entry.api?.revision) return null;
+  if (!entry.api?.revision) return null;
   try {
     return {
       connection,

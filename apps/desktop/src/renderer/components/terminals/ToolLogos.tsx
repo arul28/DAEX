@@ -1,5 +1,5 @@
 import React from "react";
-import { Claude, Codex, Cursor, GithubCopilot, Grok, Kimi, OpenCode, Qwen } from "../../lib/lobeIcons";
+import { Claude, Codex, Cursor, GithubCopilot, Kimi, OpenCode, Qwen } from "../../lib/lobeIcons";
 import type { TerminalToolType } from "../../../shared/types";
 import { cn } from "../ui/cn";
 import { toneText } from "../lanes/laneDesignTokens";
@@ -80,12 +80,6 @@ export const ShellLogo: React.FC<LogoProps> = ({ size = 16, className }) => (
   </svg>
 );
 
-export const CursorAgentLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
-  appearance === "provider-mark"
-    ? <Cursor size={size} className={lobeMarkClass(className)} style={{ color: toneText("#62B6FF") }} />
-    : <Cursor.Avatar size={size} className={lobeMarkClass(className)} />
-);
-
 export const OpenCodeLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
     ? <OpenCode size={size} className={lobeMarkClass(className)} style={{ color: toneText("#FF9A6B") }} />
@@ -106,10 +100,11 @@ export const KimiLogo: React.FC<LogoProps> = ({ size = 16, className }) => (
   <Kimi.Color size={size} className={lobeMarkClass(cn(className, "ade-mark-kimi"))} />
 );
 
+// Grok Build retains the Cursor cube. Individual Grok models keep their own mark.
 export const GrokLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <Grok size={size} className={lobeMarkClass(className)} style={{ color: toneText("#D69BFF") }} />
-    : <Grok.Avatar size={size} className={lobeMarkClass(className)} />
+    ? <Cursor size={size} className={lobeMarkClass(className)} style={{ color: toneText("#62B6FF") }} />
+    : <Cursor.Avatar size={size} className={lobeMarkClass(className)} />
 );
 
 const DroidToolLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
@@ -147,7 +142,6 @@ const AntigravityToolLogo: React.FC<LogoProps> = ({ size = 16, className }) => (
 const USAGE_PROVIDER_LOGOS = {
   claude: ClaudeLogo,
   codex: CodexLogo,
-  cursor: CursorAgentLogo,
   copilot: CopilotLogo,
   grok: GrokLogo,
   opencode: OpenCodeLogo,
@@ -169,8 +163,6 @@ const LOGO_MAP: Partial<Record<TerminalToolType, React.FC<LogoProps>>> = {
   codex: CodexLogo,
   "codex-chat": CodexLogo,
   "codex-orchestrated": CodexLogo,
-  cursor: CursorAgentLogo,
-  "cursor-cli": CursorAgentLogo,
   droid: DroidToolLogo,
   "droid-chat": DroidToolLogo,
   opencode: OpenCodeLogo,

@@ -132,11 +132,11 @@ describe("picker connections", () => {
     expect(apiConnectionModelRows(unlisted).map(pickerModelId)).toEqual(["a/one", "b/two"]);
   });
 
-  it("offers the saved xAI key as a Grok Build payer", () => {
+  it("keeps the xAI fallback inside one Grok Build provider without a second payer picker", () => {
     const { harnesses } = build({ nativeKeys: { xai: { status: "saved", keyVersion: "k-xai", maskedTail: "wxyz" } } });
-    const key = harnesses.grok!.sources.find((entry) => entry.id === "xai")!.connections[0]!;
-    expect(key).toMatchObject({ harness: "grok", kind: "key", id: "key:xai:default", keyVersion: "k-xai", blocked: null });
-    expect(connectionHarnessForFamily("xai")).toBe("grok");
+    expect(connectionHarnessForFamily("xai")).toBeNull();
+    expect(Object.values(harnesses).flatMap((view) => view.sources.flatMap((source) =>
+      source.connections.map((connection) => connection.id)))).not.toContain("key:xai:default");
   });
 
   it("offers a saved connection only to the agents and computers it names", () => {

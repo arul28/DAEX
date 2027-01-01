@@ -7,7 +7,6 @@ import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexConfigSource,
   AgentChatCodexSandbox,
-  AgentChatCursorConfigValue,
   AgentChatDevinPermissionMode,
   AgentChatDroidPermissionMode,
   AgentChatInteractionMode,
@@ -33,7 +32,6 @@ import {
   getModelById,
   getRuntimeModelRefForDescriptor,
   modelSupportsFastMode,
-  resolveCursorCliModelVariant,
   resolveProviderGroupForModel,
   type ModelDescriptor,
 } from "../../shared/modelRegistry";
@@ -429,14 +427,9 @@ export function resolveCliLaunchProviderAndModel(
     return { provider: "opencode", model: modelId };
   }
   const group = resolveProviderGroupForModel(descriptor);
-  const model = group === "cursor"
-    ? resolveCursorCliModelVariant(descriptor, {
-        reasoningEffort: options?.reasoningEffort,
-        fastMode: options?.fastMode,
-      })
-    : group === "opencode"
+  const model = (group === "opencode"
       ? modelId
-      : getRuntimeModelRefForDescriptor(descriptor, group);
+      : getRuntimeModelRefForDescriptor(descriptor, group));
   return { provider: group as AgentChatCliLaunchProvider, model };
 }
 
@@ -522,8 +515,6 @@ export type BatchLaunchDeps = {
     codexConfigSource?: AgentChatCodexConfigSource;
     opencodePermissionMode?: AgentChatOpenCodePermissionMode;
     droidPermissionMode?: AgentChatDroidPermissionMode;
-    cursorModeId?: string | null;
-    cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
     kickoffText: string;
     contextAttachments: AgentChatContextAttachment[];
   }) => Promise<{ id: string }>;

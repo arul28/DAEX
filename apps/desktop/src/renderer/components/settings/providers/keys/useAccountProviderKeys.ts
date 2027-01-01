@@ -50,6 +50,11 @@ import type { MachineFirstSettingsProvider } from "../providerPageModel";
 /** Providers whose page or sheet manages one native API key. Grok Build is not machine-first. */
 export type NativeKeySettingsProvider = MachineFirstSettingsProvider | "grok";
 
+/** Key support is independent of which layout the provider settings page uses. */
+export function hasAccountKeySheet(id: string): id is NativeKeySettingsProvider {
+  return Object.prototype.hasOwnProperty.call(NATIVE_KEYS, id);
+}
+
 type NativeKeySpec = {
   store: NativeKeyProvider;
   /** What the key is called where the person makes it. */
@@ -68,7 +73,7 @@ export const NATIVE_KEYS: Record<NativeKeySettingsProvider, NativeKeySpec> = {
   codex: { store: "openai", name: "OpenAI API key", billing: "OpenAI API account", url: "https://platform.openai.com/api-keys", hostLabel: "Codex", cloudId: "codex" },
   antigravity: { store: "antigravity-gemini", name: "Gemini API key", billing: "Gemini API account", url: "https://aistudio.google.com/apikey", hostLabel: "Antigravity", cloudId: "antigravity" },
   copilot: { store: "copilot", name: "Copilot token", billing: "GitHub Copilot plan", url: "https://github.com/settings/personal-access-tokens/new", hostLabel: "GitHub Copilot", cloudId: "copilot" },
-  grok: { store: "xai", name: "xAI API key", billing: "xAI API credit", url: "https://console.x.ai", hostLabel: "Grok Build", cloudId: null },
+  grok: { store: "xai", name: "xAI API key", billing: "xAI API account", url: "https://console.x.ai", hostLabel: "Grok Build", cloudId: null },
 };
 
 export const ONLY_CLOUD: WhereScope = { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] };
@@ -690,7 +695,7 @@ export function useAccountProviderKeys({ provider, pin, place, enabled = true, k
 }
 
 /** "×" on a key that is not on this computer: the suggestion stays hidden for this account, computer and provider. */
-export function useKeySuggestionDismissed(provider: MachineFirstSettingsProvider, placeId: string): { dismissed: boolean; dismiss: () => void } {
+export function useKeySuggestionDismissed(provider: NativeKeySettingsProvider, placeId: string): { dismissed: boolean; dismiss: () => void } {
   const [, redraw] = useState(0);
   const storageKey = accountScopedKey("ade.providers.key-suggestion-hidden", provider, placeId);
   let dismissed = storageKey === null;

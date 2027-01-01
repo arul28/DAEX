@@ -13,7 +13,7 @@ import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import type { OpenProjectBinding } from "../../shared/types";
 import { machineOnline, subscribeCloudConnectionOnline } from "../state/cloudSavedChatsSync";
 
-/** `cli`: the model was picked for a terminal session (Cursor's CLI is its own download). */
+/** `cli`: the model was picked for a terminal session. */
 export type PrefetchAgentTool = (provider: string | null | undefined, options?: { cli?: boolean }) => void;
 
 /**

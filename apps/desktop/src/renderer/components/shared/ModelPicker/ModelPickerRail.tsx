@@ -203,7 +203,7 @@ const RailButton = memo(function RailButton({
     ) : entry.kind === "apiKeys" ? (
       <Key size={20} weight={isSelected ? "fill" : "bold"} className="text-amber-400" />
     ) : (
-      <ProviderLogo family={entry.family} size={18} />
+      <ProviderLogo family={entry.family === "xai" ? "grok" : entry.family} size={18} />
     );
 
   const dotColor =

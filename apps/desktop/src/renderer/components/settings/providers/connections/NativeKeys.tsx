@@ -102,6 +102,7 @@ export function NativeKeyRow({ keys, context, onLink, onManage }: {
       mark={NATIVE_MARK[provider]}
       keyTail={saved?.maskedTail ?? undefined}
       facts={[
+        ...(!harness ? [spec.hostLabel] : []),
         ...(saved?.endpoint ? [endpointHost(saved.endpoint) ?? saved.endpoint] : []),
         ...(saved && saved.where === null ? [`Only ${computer}`] : []),
         ...(saved?.otherKeyWhere ? ["Your account has a different key"] : []),
@@ -109,6 +110,7 @@ export function NativeKeyRow({ keys, context, onLink, onManage }: {
       ]}
       where={where}
       harnesses={harness ? [harness] : []}
+      hideAccess={!harness}
       problem={problem}
       context={context}
       // Keys with their own endpoint live on the provider's page, not in its sheet.

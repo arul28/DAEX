@@ -611,7 +611,7 @@ export function CrossMachineHandoffModal({
           {...(modelIdsForMode ? { availableModelIds: modelIdsForMode } : {})}
           {...(mode === "fork" ? { filter: forkModelFilter } : {})}
           {...(selectedMachine && isAdeCloudComputer({ machineKey: selectedMachine.machineKey })
-            ? { cursorAvailabilityMode: "all" as const }
+            ? { }
             : {})}
           {...(onOpenSignIn ? {
             onOpenSignIn: (family?: ProviderFamily) => onOpenSignIn(family, selectedMachineBinding),

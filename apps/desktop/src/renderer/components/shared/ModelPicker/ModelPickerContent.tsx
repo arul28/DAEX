@@ -22,13 +22,11 @@ import {
   getModelById,
   modelSupportsFastMode,
   type FastTier,
-  modelSupportsServiceTier,
   resolveCliProviderForModel,
   type AuthType,
   type ModelDescriptor,
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
-import type { CursorCloudServiceTier } from "../../../../shared/types/config";
 import {
   MODEL_PICKER_PROVIDER_ORDER,
   type ProviderGroupKey,
@@ -39,7 +37,6 @@ import { AutomationKeyNotice, unattendedProviderOf, useAutomationKey, type Unatt
 import { MenuSettingsFooter, openSettingsLink } from "../../ui/MenuSettingsFooter";
 import { Banner } from "../../ui/notice/Banner";
 import { POPOVER_SURFACE_CLASS } from "../../ui/paneMenuTokens";
-import { cursorProviderAvailable } from "../../../lib/platform";
 import { resolveProviderGroupForModel } from "../../../../shared/modelRegistry";
 import { CloudChatKeyNotice, useCloudKeyChoice } from "./CloudChatKeyNotice";
 import { ModelListRow } from "./ModelListRow";
@@ -149,12 +146,11 @@ const MODEL_ROW_HEIGHT = 50;
 // then local runtimes. Listed here (not derived from PROVIDER_LABELS) because
 // PROVIDER_LABELS may include experimental entries we don't want surfaced.
 // ACP CLI families (Qwen / Kimi / Grok / Copilot) are first-class rails so
-// they stay reachable before catalog refresh, same as Cursor and Droid.
+// they stay reachable before catalog refresh, same as Droid.
 const PICKER_FAMILY_BY_GROUP: Record<ProviderGroupKey, ProviderFamily> = {
   claude: "anthropic",
   codex: "openai",
   muse: "muse",
-  cursor: "cursor",
   opencode: "opencode",
   pi: "pi",
   copilot: "github-copilot",
@@ -221,7 +217,6 @@ function modelRequiresConfiguration(model: ModelDescriptor): boolean {
  */
 export type ModelPickerSelection = {
   fastMode: boolean;
-  serviceTier?: CursorCloudServiceTier | null;
   /** Set when the selection came from a saved harness preset. */
   presetId?: string;
   /**
@@ -237,6 +232,15 @@ export type ModelPickerSelection = {
    * the connection's own, and must never replace it with another payer.
    */
   connection?: ModelPickerConnectionPick;
+};
+
+export type GrokBillingControl = {
+  /** Active (or pending) payer for Grok Build on this chat or draft. */
+  active: "account" | "key";
+  /** Availability of the saved xAI API key on this computer or DAEX Cloud. */
+  keyStatus: "available" | "rejected" | "unavailable";
+  keyTail?: string | null;
+  onSelectMode: (mode: "account" | "key") => void;
 };
 
 export type ModelPickerContentProps = {
@@ -291,6 +295,8 @@ export type ModelPickerContentProps = {
   cloudCodexKeyStatus?: CloudKeyStatus;
   cloudClaudeKeyDefault?: boolean;
   cloudCodexKeyDefault?: boolean;
+  /** Single-provider Grok Build billing switch (Grok Build sign-in vs saved xAI API key). */
+  grokBilling?: GrokBillingControl | null;
   allowCliOnlyModels?: boolean;
   /**
    * Whether this picker offers the Custom rail entry at all.
@@ -311,7 +317,6 @@ export type ModelPickerContentProps = {
   harnessLaunchMode?: "chat" | "cli";
   /** The saved preset or ad-hoc route id the surface runs on, for the Custom tab's highlight. */
   activePresetId?: string | null;
-  cursorAvailabilityMode?: "chat" | "cli" | "all";
   allowRegistryExpansion?: boolean;
   registryFilter?: (model: ModelDescriptor) => boolean;
   /** Explains why a provider family is excluded by this picker (e.g. scout eligibility). */
@@ -341,9 +346,6 @@ export type ModelPickerContentProps = {
   onFastModeLocked?: () => void;
   /** Why Fast cannot run with the selected model's other picks; shown on its chip. */
   fastModeUnavailableReason?: string | null;
-  serviceTierMode?: boolean;
-  serviceTier?: CursorCloudServiceTier | null;
-  onServiceTierChange?: (modelId: string, next: CursorCloudServiceTier | null) => void;
   copilotContextTier?: "default" | "long_context";
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
   /** Prompt-box / chat machine for OpenCode-installed and auth probes. */
@@ -407,7 +409,6 @@ const HARNESS_PICKER_FAMILY: Record<HarnessPresetBody, ProviderFamily> = {
   kimi: "moonshot",
   grok: "xai",
   copilot: "github-copilot",
-  cursor: "cursor",
 };
 
 /** The provider pages an automation's key line stays on, with or without models. */
@@ -469,11 +470,11 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   cloudCodexKeyStatus = "unknown",
   cloudClaudeKeyDefault = false,
   cloudCodexKeyDefault = false,
+  grokBilling = null,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
   activePresetId = null,
-  cursorAvailabilityMode = allowCliOnlyModels ? "cli" : "chat",
   allowRegistryExpansion = true,
   registryFilter,
   unsupportedProviderReason,
@@ -484,9 +485,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   ultrafastEnabled = false,
   effectiveFastTier = null,
   fastModeUnavailableReason = null,
-  serviceTierMode = false,
-  serviceTier = null,
-  onServiceTierChange,
   copilotContextTier = "default",
   onCopilotContextTierChange,
   runtimePin = null,
@@ -584,25 +582,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [familyIsReady, familyRuntimeMissing],
   );
 
-  const selectedCursorModel = Boolean(
-    value && (getModelById(value)?.family === "cursor" || models.some((model) => model.id === value && model.family === "cursor")),
-  );
-  // New local chats use Grok Build. Cursor stays for Cloud (`all`) and for a chat already on a Cursor model.
-  const showCursorFamily = cursorAvailabilityMode === "all" || selectedCursorModel;
-
-  const matchesCursorAvailabilityMode = useCallback(
-    (m: ModelDescriptor): boolean => {
-      if (m.family !== "cursor") return true;
-      if (!showCursorFamily) return false;
-      if (cursorAvailabilityMode === "all") return true;
-      const availability = m.cursorAvailability;
-      if (!availability) return false;
-      if (cursorAvailabilityMode === "cli") return availability.cli === true;
-      return availability.sdk === true;
-    },
-    [cursorAvailabilityMode, showCursorFamily],
-  );
-
   // ADE Free Models are the account's to offer: only the ids it lists here,
   // added when the machine's list lacks them, and none in CLI mode.
   const adeFreeModelIdsKey = adeFreeModelIds.join("\n");
@@ -667,19 +646,13 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [ambientModels, listedConsole]);
 
   const providersPresent = useMemo<ProviderFamily[]>(() => {
-    // Cursor drops out of the rail on Windows on ARM, where @cursor/sdk has no
-    // build — otherwise the rail would offer a provider that can never load.
-    // See shared/providerPlatformSupport.ts.
-    const families = cursorProviderAvailable() && showCursorFamily
-      ? ALL_PROVIDER_FAMILIES
-      : ALL_PROVIDER_FAMILIES.filter((family) => family !== "cursor");
+    const families = ALL_PROVIDER_FAMILIES;
     const set = new Set<ProviderFamily>();
     for (const m of expandedModels) {
       const pickerFamily = pickerFamilyForModel(m);
-      if (pickerFamily === "cursor" && (!cursorProviderAvailable() || !showCursorFamily)) continue;
       set.add(pickerFamily);
     }
-    // Always include first-class provider families (Cursor, Droid, ACP CLIs,
+    // Always include first-class provider families (Droid, ACP CLIs,
     // OpenCode, local runtimes). Their models may not exist until a catalog
     // refresh runs, but the rail entry must still be reachable with
     // "Only models I can use" on.
@@ -687,7 +660,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     // Stabilize rail order so it doesn't flicker as catalog discovery streams in.
     return families.filter((family) => set.has(family))
       .concat([...set].filter((family) => !families.includes(family)));
-  }, [expandedModels, showCursorFamily]);
+  }, [expandedModels]);
 
   // A CLI draft can still offer the switch when its machine has no free CLI models.
   const showsFreeEntry = useMemo(
@@ -854,7 +827,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       if (opencodeMissing && isOpencodeRequiredFamily(pickerFamilyForModel(m))) {
         return false;
       }
-      if (!matchesCursorAvailabilityMode(m)) return false;
       // A free model needs no sign-in, so "Only models I can use" keeps it.
       if (!authOnly || isFreeModel(m)) return true;
       if (pickerRowBlock(m, harnessLaunchMode)) return false;
@@ -875,7 +847,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       }
       return isAvailable(m.id);
     },
-    [authOnly, effectiveAuth, familyIsReady, familyRuntimeMissing, forAutomation, harnessLaunchMode, isAvailable, isOpencodeRequiredFamily, matchesCursorAvailabilityMode, opencodeMissing],
+    [authOnly, effectiveAuth, familyIsReady, familyRuntimeMissing, forAutomation, harnessLaunchMode, isAvailable, isOpencodeRequiredFamily, opencodeMissing],
   );
 
   const searchActive = query.trim().length > 0;
@@ -1361,16 +1333,12 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         return !familyRuntimeMissing(pickerFamilyForModel(m));
       }
       if (m.apiKeyTested) return !opencodeMissing && isAvailable(m.id);
-      if (!matchesCursorAvailabilityMode(m)) return false;
       // A configuration-gated model is never directly selectable — the row
       // dims and its click routes to the connect affordance instead. This
       // overrides the family-ready shortcut below, which would otherwise mark
       // a gated Claude/Codex/Droid model available just because its provider
       // family is authed.
       if (modelRequiresConfiguration(m)) return false;
-      if (cursorAvailabilityMode === "cli" && pickerFamilyForModel(m) === "cursor" && m.cursorAvailability?.cli === true) {
-        return Object.keys(effectiveAuth).length > 0 ? familySelectable("cursor") : true;
-      }
       if (Object.keys(effectiveAuth).length > 0) {
         const family = pickerFamilyForModel(m);
         if (providerAuthEstablishesModelAvailability(m)) return familySelectable(family);
@@ -1381,7 +1349,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       }
       return isAvailable(m.id);
     },
-    [cursorAvailabilityMode, effectiveAuth, familyIsReady, familyRuntimeMissing, familySelectable, harnessLaunchMode, isAvailable, matchesCursorAvailabilityMode, opencodeMissing],
+    [ effectiveAuth, familyIsReady, familyRuntimeMissing, familySelectable, harnessLaunchMode, isAvailable, opencodeMissing],
   );
 
   // A Cloud chat's native Claude or Codex model. The key line above the list
@@ -1405,18 +1373,16 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   );
 
   // Only reserve the speed/mode column when at least one visible row renders
-  // a fast, service-tier, or long-context chip — tabs with no speed controls
+  // a fast or long-context chip — tabs with no speed controls
   // (such as Free) give that width back to long model names.
   const listReservesSpeed = useMemo(() => {
-    const fastEnabled = !serviceTierMode && Boolean(onFastModeChange || onFastModeLocked);
-    const serviceEnabled = serviceTierMode && Boolean(onServiceTierChange);
+    const fastEnabled = Boolean(onFastModeChange || onFastModeLocked);
     const copilotContextEnabled = Boolean(onCopilotContextTierChange);
-    if (!fastEnabled && !serviceEnabled && !copilotContextEnabled) return false;
+    if (!fastEnabled && !copilotContextEnabled) return false;
     return visibleModels.some((m) =>
       (fastEnabled && modelSupportsFastMode(m))
-      || (serviceEnabled && (modelSupportsServiceTier(m, "fast") || modelSupportsServiceTier(m, "standard")))
       || (copilotContextEnabled && m.family === "github-copilot" && m.supportedContextTiers?.includes("long_context") === true));
-  }, [onCopilotContextTierChange, onFastModeChange, onFastModeLocked, onServiceTierChange, serviceTierMode, visibleModels]);
+  }, [onCopilotContextTierChange, onFastModeChange, onFastModeLocked, visibleModels]);
 
   // An automation's keys. The picker holds back what its computer said it can't
   // run; a computer that could not answer holds back nothing.
@@ -1797,31 +1763,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [hideSignInFamilies, isAvailableForUse, onCopilotContextTierChange, onOpenSignIn, pickRow, rowByKey, rowIsActive],
   );
 
-  const handleServiceTierChange = useCallback(
-    (modelId: string, next: CursorCloudServiceTier | null) => {
-      const model = expandedModels.find((entry) => entry.id === modelId);
-      if (!model) return;
-      if (next === "fast" && !modelSupportsServiceTier(model, "fast")) return;
-      if (next === "standard" && !modelSupportsServiceTier(model, "standard")) return;
-      if (!isAvailableForUse(model)) {
-        const family = pickerFamilyForModel(model);
-        if (!hideSignInFamilies?.includes(family)) onOpenSignIn?.(family, model.authTypes);
-        return;
-      }
-      if (next === "fast" && onFastModeLocked) {
-        onFastModeLocked();
-        return;
-      }
-      recordUsage(modelId);
-      if (modelId === value) {
-        onServiceTierChange?.(modelId, next);
-      } else {
-        onSelect(modelId, { fastMode: next === "fast", serviceTier: next });
-      }
-    },
-    [expandedModels, hideSignInFamilies, isAvailableForUse, onFastModeLocked, onOpenSignIn, onSelect, onServiceTierChange, recordUsage, value],
-  );
-
   const handleCopyId = useCallback((modelId: string) => {
     try {
       void navigator.clipboard.writeText(modelId).catch(() => {
@@ -1837,7 +1778,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   // defeat its memo: an arrow key re-renders only the old and new focused rows.
   const rowSelect = useLatestCallback(handleRowSelect);
   const rowFastChipChange = useLatestCallback(handleFastChipChange);
-  const rowServiceTierChange = useLatestCallback(handleServiceTierChange);
   const rowCopilotContextTierChange = useLatestCallback(handleCopilotContextTierChange);
   const rowFocus = useCallback((index: number) => setFocusedIndex(index), []);
   const openSignIn = useLatestCallback(onOpenSignIn);
@@ -2324,6 +2264,59 @@ export const ModelPickerContent = memo(function ModelPickerContent({
             <CloudChatKeyNotice states={cloudKeyStates} onChoose={setCloudKeyChosen} />
           )}
 
+          {activeProviderFamily === "xai" && !searchActive && grokBilling
+            && (grokBilling.keyStatus !== "unavailable" || grokBilling.active === "key") ? (
+            <div
+              data-testid="grok-billing-switcher"
+              className="mx-2.5 mb-1.5 flex shrink-0 items-center justify-between gap-2 rounded-lg border border-fg/[0.08] bg-fg/[0.03] px-2.5 py-1.5 text-[11px]"
+            >
+              <span className="text-muted-fg">Billing</span>
+              <div role="radiogroup" aria-label="Grok Build billing" className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={grokBilling.active === "account"}
+                  onClick={() => grokBilling.onSelectMode("account")}
+                  className={cn(
+                    "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    grokBilling.active === "account"
+                      ? "bg-fg text-bg"
+                      : "text-muted-fg hover:bg-fg/[0.06] hover:text-fg",
+                  )}
+                >
+                  Grok Build
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={grokBilling.active === "key"}
+                  disabled={grokBilling.keyStatus !== "available"}
+                  title={grokBilling.keyStatus === "rejected"
+                    ? "xAI API key rejected. Test or replace it in Settings."
+                    : grokBilling.keyStatus !== "available"
+                      ? "No xAI API key available here."
+                      : "Use your saved xAI API key (bills xAI API credit)"}
+                  onClick={() => grokBilling.onSelectMode("key")}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    grokBilling.active === "key"
+                      ? "bg-fg text-bg"
+                      : grokBilling.keyStatus === "available"
+                        ? "text-muted-fg hover:bg-fg/[0.06] hover:text-fg"
+                        : "cursor-not-allowed text-muted-fg/45",
+                  )}
+                >
+                  <span>xAI API key</span>
+                  {grokBilling.keyStatus === "rejected" ? (
+                    <span className="text-[10px] text-amber-500">Rejected</span>
+                  ) : grokBilling.keyTail ? (
+                    <code className="text-[10px] opacity-75" data-ph-mask="" data-streamer-private="">{grokBilling.keyTail}</code>
+                  ) : null}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
 	          <div
 	            ref={listRef}
 	            id="model-picker-model-list"
@@ -2525,17 +2518,12 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                         index={virtualRow.index}
                         onFocus={rowFocus}
                         onCopyId={handleCopyId}
-                        fastModeOn={!serviceTierMode && fastMode && isActive}
+                        fastModeOn={fastMode && isActive}
                         fastTier={isActive ? fastTier : null}
                         ultrafastEnabled={ultrafastEnabled}
                         effectiveFastTier={effectiveFastTier}
-                        {...(!block && !serviceTierMode && (onFastModeChange || onFastModeLocked) ? { onFastModeChange: rowFastChipChange } : {})}
+                        {...(!block && (onFastModeChange || onFastModeLocked) ? { onFastModeChange: rowFastChipChange } : {})}
                         {...(isActive && fastModeUnavailableReason ? { fastUnavailableReason: fastModeUnavailableReason } : {})}
-                        {...(serviceTierMode ? {
-                          serviceTierMode: true,
-                          serviceTier: isActive ? serviceTier : null,
-                          onServiceTierChange: rowServiceTierChange,
-                        } : {})}
                         {...(onCopilotContextTierChange ? {
                           copilotContextTier: isActive ? copilotContextTier : "default",
                           onCopilotContextTierChange: rowCopilotContextTierChange,
@@ -2676,10 +2664,7 @@ const ConnectionSourceLogo = memo(function ConnectionSourceLogo({ source }: { so
 });
 
 /**
- * The maker's mark on a sub-provider tab ("Anthropic (via Cursor)" gets the
- * Claude mark, "Cursor Composer" the Cursor one). Taken from the tab's first
- * model, which shares the tab's maker by construction; a catch-all group mixes
- * makers, so it gets no mark rather than a misleading one.
+ * Use the first model's maker for a single-maker tab. Catch-all tabs have no mark.
  */
 const ProviderTabLogo = memo(function ProviderTabLogo({
   tabKey,

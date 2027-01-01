@@ -297,7 +297,7 @@ export type WorkToolContext = {
    * The lane lives on a provider's cloud VM, not an ADE machine. Tools that
    * drive a real machine have nothing to drive there.
    */
-  cloudLane?: "devin" | "cursor" | null;
+  cloudLane?: "devin" | null;
   /**
    * The chat the pane serves has a side chat (or one is starting). The Side
    * chat tool exists only for that chat, and only while it has one.
@@ -407,7 +407,7 @@ export function workToolAvailability(
     return context.hasSideChat ? AVAILABLE : { available: false, reason: SIDE_CHAT_TOOL_UNAVAILABLE_REASON };
   }
   if (context.cloudLane && CLOUD_MACHINE_TOOLS.has(id)) {
-    const cloud = context.cloudLane === "devin" ? "Devin Cloud" : "Cursor Cloud";
+    const cloud = "Devin Cloud";
     return {
       available: false,
       reason: `This lane lives on ${cloud}. This tool drives a real machine, and the lane's machine is ${cloud}'s VM.`,

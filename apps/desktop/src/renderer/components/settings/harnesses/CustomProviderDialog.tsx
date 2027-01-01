@@ -128,6 +128,7 @@ export function CustomProviderDialog({
   missing = [],
   status,
   reach,
+  platform,
   onClose,
   onSave,
   onRetryAccountSync,
@@ -140,6 +141,8 @@ export function CustomProviderDialog({
   missing?: readonly HarnessPresetMissing[];
   status: AiSettingsStatus | null;
   reach: HarnessReach;
+  /** Target machine platform (`win32` / `darwin` / `linux`) for the copied terminal launcher. */
+  platform?: string;
   onClose: () => void;
   /**
    * Save, and answer what the account said. A non-null string is the reason the
@@ -389,6 +392,7 @@ export function CustomProviderDialog({
       source: initialDraft.source,
       ...(initialDraft.reasoningEffort ? { reasoningEffort: initialDraft.reasoningEffort } : {}),
       ...(initialDraft.reasoningTiers?.length ? { reasoningTiers: initialDraft.reasoningTiers } : {}),
+      ...(platform ? { platform } : {}),
     })
     : null;
 

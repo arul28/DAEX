@@ -14,12 +14,23 @@ export const ACCOUNT_LAUNCH_DEFAULTS_KEY = "chat.launchDefaults.v1";
 /** The account settings store takes rows under this size. */
 const MAX_ROW_BYTES = 16_000;
 
-/** A row this build can read, else null (a newer ADE's shape, or garbage). */
+/** Retired providers never seed new chats or overwrite live account defaults. */
+function isRetiredLaunchDefaults(
+  value: { provider?: unknown; modelId?: unknown } | null | undefined,
+): boolean {
+  if (!value) return false;
+  const provider = typeof value.provider === "string" ? value.provider.trim().toLowerCase() : "";
+  const modelId = typeof value.modelId === "string" ? value.modelId.trim() : "";
+  return provider === "cursor" || /^cursor\//i.test(modelId);
+}
+
+/** A row this build can read, else null (a newer ADE's shape, retired provider, or garbage). */
 export function accountLaunchDefaultsOf(value: unknown): AgentChatLaunchDefaults | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const row = value as Partial<AgentChatLaunchDefaults>;
   if (row.version !== 1 || typeof row.modelId !== "string" || !row.modelId.trim()) return null;
   if (typeof row.provider !== "string" || typeof row.updatedAt !== "string" || !Number.isFinite(Date.parse(row.updatedAt))) return null;
+  if (isRetiredLaunchDefaults(row)) return null;
   // Fast is picked per chat, never carried into the next one.
   return { ...row, fastMode: false } as AgentChatLaunchDefaults;
 }
@@ -29,9 +40,11 @@ export function newerLaunchDefaults(
   machine: AgentChatLaunchDefaults | null,
   account: AgentChatLaunchDefaults | null,
 ): AgentChatLaunchDefaults | null {
-  if (!machine) return account;
-  if (!account) return machine;
-  return Date.parse(account.updatedAt) > Date.parse(machine.updatedAt) ? account : machine;
+  const liveMachine = isRetiredLaunchDefaults(machine) ? null : machine;
+  const liveAccount = isRetiredLaunchDefaults(account) ? null : account;
+  if (!liveMachine) return liveAccount;
+  if (!liveAccount) return liveMachine;
+  return Date.parse(liveAccount.updatedAt) > Date.parse(liveMachine.updatedAt) ? liveAccount : liveMachine;
 }
 
 /** The account's row, or null (signed out, no bridge, nothing saved, unreadable). Account level: no pin. */
@@ -57,7 +70,9 @@ export async function publishLaunchDefaults(
   account: AgentChatLaunchDefaults | null,
 ): Promise<void> {
   const api = window.ade?.accountSettings;
-  if (!api || (account && Date.parse(account.updatedAt) >= Date.parse(machine.updatedAt))) return;
+  if (!api || isRetiredLaunchDefaults(machine)) return;
+  const liveAccount = isRetiredLaunchDefaults(account) ? null : account;
+  if (liveAccount && Date.parse(liveAccount.updatedAt) >= Date.parse(machine.updatedAt)) return;
   // Only the fields the defaults hold: a host may add its own (Fast policy).
   const { fastModeAllowed: _policy, ...value } = machine as AgentChatLaunchDefaults & { fastModeAllowed?: unknown };
   try {

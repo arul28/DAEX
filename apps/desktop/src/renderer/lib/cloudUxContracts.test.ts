@@ -9,12 +9,25 @@ import { shouldGateCloudTool } from "../components/terminals/cloudToolGate";
 import type { AdeCloudLaneComputer } from "../state/adeCloudLaneIndex";
 import { selectUnpairedRunningCloudLaneKeys } from "../state/crossMachineLanes";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, type OtherMachines } from "./otherMachineNavigation";
+import {
+  assertConnectionApplied,
+  chatConnection,
+  connectionBillingLine,
+  grokAccountConnection,
+  nativeKeyConnection,
+  payerCreateFields,
+  sessionRunsOnConnection,
+} from "./connectionLaunch";
+import { DAEX_CLOUD_WHERE_KEY } from "../../shared/whereScope";
+import { homeLaunchPayer, implicitCloudKeyProblem, workPayerFields } from "../components/chat/workDraftConnections";
+import { lastFailure } from "../components/chat/useCloudChatRecovery";
 import { readCloudKeys } from "./readCloudKeys";
 
 it("uses only the selected Cloud key's eligibility and revision for draft billing", async () => {
   const personal = { provider: "antigravity-gemini", availableOnCloud: true, useForCloudChats: true, keyVersion: "a".repeat(32) };
   const claude = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   const antigravity = "vault:" + "c".repeat(64);
+  const grok = "d".repeat(32);
   const eligible = { saved: true, eligibleForExplicitUse: true, eligibleForAutomaticUse: true, useForCloudChats: true };
   const legacy = async () => ({ saved: [{ id: "codex", saved: true }] });
   const apiCredentials = { listAccount: async () => [personal] };
@@ -22,24 +35,177 @@ it("uses only the selected Cloud key's eligibility and revision for draft billin
     { id: "codex", saved: false, eligibleForExplicitUse: false, useForCloudChats: false },
     { id: "antigravity", ...eligible, keyVersion: antigravity, useForCloudChats: false, eligibleForAutomaticUse: false },
     { id: "claude", ...eligible, keyVersion: claude },
+    { id: "grok", ...eligible, keyVersion: grok, useForCloudChats: false, eligibleForAutomaticUse: false },
   ];
   try {
     vi.stubGlobal("window", { ade: { apiCredentials, cloud: { cloudSignInStatus: legacy, providerKeys } } });
     expect(await readCloudKeys()).toEqual({
-      codex: "absent", antigravity: "manual", claude: "saved", versions: { claude, antigravity },
+      codex: "absent", antigravity: "manual", claude: "saved", grok: "manual", versions: { claude, antigravity, grok },
     });
     vi.stubGlobal("window", { ade: {
       apiCredentials: { listAccount: async () => [{ provider: "anthropic", availableOnCloud: false, settingsIssue: "unreadable" }] },
       cloud: { providerKeys: async () => [{ id: "codex", ...eligible }, { id: "antigravity", ...eligible, keyVersion: "malformed" }] },
     } });
-    expect(await readCloudKeys()).toEqual({ codex: "unknown", antigravity: "unknown", claude: "unknown", versions: {} });
+    expect(await readCloudKeys()).toEqual({ codex: "unknown", antigravity: "unknown", claude: "unknown", grok: "unknown", versions: {} });
     vi.stubGlobal("window", { ade: { cloud: { cloudSignInStatus: legacy } } });
     expect(await readCloudKeys()).toEqual({
-      codex: "unknown", antigravity: "unknown", claude: "unknown", versions: {},
+      codex: "unknown", antigravity: "unknown", claude: "unknown", grok: "unknown", versions: {},
     });
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("confirms explicit Grok Build account:grok and key:xai:default switches and rejects stale or mismatched state", () => {
+  const keyV1 = "a".repeat(32);
+  const keyV2 = "b".repeat(32);
+  const keyConn = nativeKeyConnection("grok", keyV1);
+  const accountConn = grokAccountConnection();
+  expect(keyConn).toEqual({ harness: "grok", source: "xai", id: "key:xai:default", keyVersion: keyV1 });
+  expect(accountConn).toEqual({ harness: "grok", source: "grok", id: "account:grok" });
+
+  const keyed = {
+    provider: "grok",
+    modelId: "xai/grok-4-6",
+    presetId: undefined as string | undefined,
+    credentialId: "default" as string | undefined,
+    instanceId: undefined as string | undefined,
+    connectionKeyVersion: keyV1 as string | undefined,
+    openCodeSelection: undefined,
+    antigravityGoogle: undefined,
+  };
+  const subscription = { ...keyed, credentialId: undefined, connectionKeyVersion: undefined };
+
+  expect(chatConnection(keyed, [])).toEqual(keyConn);
+  expect(chatConnection(subscription, [])).toEqual(accountConn);
+  expect(sessionRunsOnConnection(keyed, "key:xai:default", keyV1)).toBe(true);
+  expect(sessionRunsOnConnection(keyed, "key:xai:default", keyV2)).toBe(false);
+  expect(sessionRunsOnConnection(subscription, "account:grok")).toBe(true);
+  expect(sessionRunsOnConnection(keyed, "account:grok")).toBe(false);
+
+  // Switching account:grok -> key:xai:default (including Cloud subscription override) passes confirmation.
+  expect(() => assertConnectionApplied(
+    { modelId: "xai/grok-4-6", connection: { id: "key:xai:default", keyVersion: keyV1 } },
+    keyed,
+    "grok",
+  )).not.toThrow();
+
+  // Switching key:xai:default -> account:grok passes confirmation when credential is cleared.
+  expect(() => assertConnectionApplied(
+    { modelId: "xai/grok-4-6", connection: { id: "account:grok" } },
+    subscription,
+    "grok",
+  )).not.toThrow();
+
+  // Unkeyed Grok session cannot confirm key:xai:default; keyed session cannot confirm account:grok.
+  expect(() => assertConnectionApplied(
+    { modelId: "xai/grok-4-6", connection: { id: "key:xai:default", keyVersion: keyV1 } },
+    subscription,
+    "grok",
+  )).toThrow();
+  expect(() => assertConnectionApplied(
+    { modelId: "xai/grok-4-6", connection: { id: "account:grok" } },
+    keyed,
+    "grok",
+  )).toThrow();
+
+  // Stale key version or unexpected preset/instance is rejected.
+  expect(() => assertConnectionApplied(
+    { modelId: "xai/grok-4-6", connection: { id: "key:xai:default", keyVersion: keyV2 } },
+    keyed,
+    "grok",
+  )).toThrow();
+  expect(() => assertConnectionApplied(
+    { modelId: "xai/grok-4-6", connection: { id: "key:xai:default", keyVersion: keyV1 } },
+    { ...keyed, presetId: "custom-preset" },
+    "grok",
+  )).toThrow();
+  expect(() => assertConnectionApplied(
+    { modelId: "xai/grok-4-6", connection: { id: "account:grok" } },
+    { ...subscription, instanceId: "grok-1" },
+    "grok",
+  )).toThrow();
+
+  // Explicit Grok Build account draft choice passes disableAutomaticApiKey for both Chat and CLI.
+  const grokSubDraft = { brain: {}, grokAccount: true };
+  expect(payerCreateFields(grokSubDraft, "grok")).toEqual({ disableAutomaticApiKey: true });
+  expect(workPayerFields(grokSubDraft, "grok", "xai/grok-4-6", "cli")).toEqual({ disableAutomaticApiKey: true });
+  expect(connectionBillingLine(accountConn, null, false)).toContain("Grok Build sign-in");
+  expect(connectionBillingLine(keyConn, null, false)).toContain("xAI API key");
+
+  // Finding 1 (renderer): automatic Cloud Grok key pins cloudKeyVersion without granting one-time credentialId consent.
+  const autoCloudGrokDraft = {
+    brain: {},
+    automaticCloudKey: { provider: "grok" as const, version: keyV1 },
+    baseModelId: "xai/grok-4-6",
+    homeDefault: "automaticKey" as const,
+  };
+  expect(workPayerFields(autoCloudGrokDraft, "grok", "xai/grok-4-6", "chat")).toEqual({ cloudKeyVersion: keyV1 });
+  expect(() => workPayerFields(autoCloudGrokDraft, "grok", "xai/grok-4-6", "cli")).toThrow();
+
+  const cloudPicker = { machineKey: DAEX_CLOUD_WHERE_KEY, loading: false, error: null, harnesses: {}, active: null } as never;
+  const localPicker = { machineKey: "local-machine", loading: false, error: null, harnesses: {}, active: null } as never;
+  expect(implicitCloudKeyProblem(cloudPicker, "grok", keyV1, "xai/grok-4-6")).toBeNull();
+  expect(implicitCloudKeyProblem(cloudPicker, "grok", undefined, "xai/grok-4-6")).toBeTruthy();
+  expect(implicitCloudKeyProblem(localPicker, "grok", keyV1, "xai/grok-4-6")).toBeTruthy();
+
+  // Home handoff preserves automatic Cloud Grok key version and rejects wrong destination or conflicting consent.
+  const homeOk = homeLaunchPayer(
+    {
+      connectionAutomaticKey: true,
+      connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+      connectionDefaultModelId: "xai/grok-4-6",
+      grokAutomaticCloudKeyVersion: keyV1,
+    },
+    "xai/grok-4-6",
+    cloudPicker,
+    false,
+  );
+  expect(homeOk.problem).toBeNull();
+  expect(homeOk.payer).toEqual(autoCloudGrokDraft);
+
+  const homeWrongDest = homeLaunchPayer(
+    {
+      connectionAutomaticKey: true,
+      connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+      connectionDefaultModelId: "xai/grok-4-6",
+      grokAutomaticCloudKeyVersion: keyV1,
+    },
+    "xai/grok-4-6",
+    localPicker,
+    false,
+  );
+  expect(homeWrongDest.problem).toBeTruthy();
+  expect(homeWrongDest.payer.invalid).toBe(true);
+
+  const homeWithCred = homeLaunchPayer(
+    {
+      connectionAutomaticKey: true,
+      connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+      connectionDefaultModelId: "xai/grok-4-6",
+      grokAutomaticCloudKeyVersion: keyV1,
+      credentialId: "default",
+    },
+    "xai/grok-4-6",
+    cloudPicker,
+    false,
+  );
+  expect(homeWithCred.problem).toBeTruthy();
+  expect(homeWithCred.payer.invalid).toBe(true);
+
+  // Finding 7: rejected xAI API key turn is classified as reviewKey failure for Cloud chat recovery.
+  const rejectedEvents = [
+    {
+      sessionId: "cloud-grok-1",
+      timestamp: "2027-01-01T00:00:01.000Z",
+      event: { type: "error" as const, message: "Invalid xAI API key", errorInfo: { category: "auth" as const, credentialFailure: "invalid_api_key" as const } },
+    },
+  ];
+  expect(lastFailure(rejectedEvents, "cloud-grok-1")).toEqual({
+    reason: "rejected",
+    timestamp: "2027-01-01T00:00:01.000Z",
+    reviewKey: true,
+  });
 });
 
 describe("Bug B4: sleeping cloud simulator gating and backoff error routing", () => {

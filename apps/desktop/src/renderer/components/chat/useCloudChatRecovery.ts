@@ -63,9 +63,9 @@ export function useCloudKeyStatus(scope: string | null) {
       window.removeEventListener("focus", refresh);
     };
   }, [readKey]);
-  const status = (id: "codex" | "claude" | "antigravity"): CloudKeyStatus => !readKey ? "unknown"
+  const status = (id: "codex" | "claude" | "antigravity" | "grok"): CloudKeyStatus => !readKey ? "unknown"
     : keys?.scope !== readKey ? "loading" : keys.saved?.[id] ?? "unknown";
-  return { versions: keys?.scope === readKey ? keys.saved?.versions : undefined, codex: status("codex"), claude: status("claude"), antigravity: status("antigravity"), refresh: () => setTick(n => n + 1), readKey };
+  return { versions: keys?.scope === readKey ? keys.saved?.versions : undefined, codex: status("codex"), claude: status("claude"), antigravity: status("antigravity"), grok: status("grok"), refresh: () => setTick(n => n + 1), readKey };
 }
 
 /** Opening a saved chat must never wake its host to look up a key. */
@@ -99,8 +99,11 @@ export function useCloudChatRecovery({
   // A failure on a named credential or a preset says nothing about the
   // account's default key. Never make its owner repair another route.
   const geminiKey = session?.provider === "antigravity" && !session.presetId && session.credentialId === "default";
-  const source = geminiKey ? "antigravity" : isProviderInstanceProvider(session?.provider) && !session.presetId
-    && (!session.credentialId || session.credentialId === "default") ? session.provider : null;
+  const grokKey = session?.provider === "grok" && !session.presetId && session.credentialId === "default";
+  const source = geminiKey ? "antigravity"
+    : grokKey ? "grok"
+    : isProviderInstanceProvider(session?.provider) && !session.presetId
+      && (!session.credentialId || session.credentialId === "default") ? session.provider : null;
   const repaired = source && repair?.failureId === failureId && repair.version === keys.versions?.[source];
   const reviewProvider = failure?.reviewKey && !repaired ? source : null;
   // In old chats there may be no credentialId. The computer installed an API
@@ -112,13 +115,18 @@ export function useCloudChatRecovery({
   const needsKey = nativePick && (!current || session?.presetId || loginBlocked || failed);
   const rejected = availability === "rejected" && (needsKey || onKey || explicit);
   const waiting = availability === "loading";
-  // Google sign-in is a valid Chat route. Only a chat bound to the default
-  // Gemini key needs key repair. A switch to another model must still work.
+  // Google sign-in and Grok Build sign-in are valid Chat routes. Only a chat
+  // bound to the default Gemini or xAI key needs key repair. A switch to
+  // another model or sign-in must still work.
   const geminiBlock = active || !geminiKey || provider !== "antigravity" ? null
     : reviewProvider === "antigravity" || keys.antigravity === "rejected" ? "Google rejected the Gemini API key."
     : keys.antigravity === "absent" || keys.antigravity === "elsewhere" ? "This Gemini API key is unavailable on Cloud."
     : null;
-  const blocked = geminiBlock ?? (active || !target || chosen ? null
+  const grokBlock = active || !grokKey || provider !== "grok" ? null
+    : reviewProvider === "grok" || keys.grok === "rejected" ? "xAI rejected the saved API key."
+    : keys.grok === "absent" || keys.grok === "elsewhere" ? "This xAI API key is unavailable on Cloud."
+    : null;
+  const blocked = geminiBlock ?? grokBlock ?? (active || !target || chosen ? null
     : failed === "rejected" || rejected ? "Test or replace the rejected API key, or choose another way to continue."
     : failed === "cli-only" || loginBlocked ? "Use a CLI session, an API key, or another model."
     : needsKey || missing || explicit ? (waiting ? "Checking saved API keys…" : "Choose how to continue this chat.")
@@ -138,7 +146,7 @@ export function useCloudChatRecovery({
     ...keys, provider: target, availability, ready, onKey, rejectedTurn: current && failure?.reason === "rejected",
     reviewProvider, reviewKey: Boolean(target && reviewProvider === target),
     reason: !blocked && dismissed === identity ? null : reason,
-    blocked, geminiBlock,
+    blocked, geminiBlock, grokBlock,
     dismiss: blocked ? undefined : () => setDismissed(identity),
     acknowledgeRepair: (version: string) => setRepair({ failureId, version }),
   };

@@ -38,7 +38,7 @@ import { useConnectionPreferences } from "./useConnectionPreferences";
 
 const ACCOUNT_PROVIDERS = ["claude", "codex"] as const satisfies readonly ProviderInstanceProvider[];
 const KEY_HARNESSES = ["claude", "codex", "antigravity"] as const;
-const GROK_KEY_HARNESS = "grok" as const;
+const LOCAL_KEY_HARNESSES = ["claude", "codex", "antigravity", "grok"] as const;
 type KeyHarness = typeof KEY_HARNESSES[number];
 /** Several tiles on one computer share a read this fresh. */
 const FRESH_MS = 10_000;
@@ -83,7 +83,7 @@ async function readMachine(pin: OpenProjectBinding | null, personal: boolean): P
       if (!Array.isArray(rows)) throw new Error("Account list unavailable");
       result.accounts[provider] = rows;
     })) : []),
-    ...(isAdeAvailable(credentials) && isAdeAvailable(credentials?.list) ? [...KEY_HARNESSES, GROK_KEY_HARNESS].map((harness) => attempt(async () => {
+    ...(isAdeAvailable(credentials) && isAdeAvailable(credentials?.list) ? LOCAL_KEY_HARNESSES.map((harness) => attempt(async () => {
       const provider = nativeKeyProvider(harness)!;
       const rows = await credentials!.list({ provider }, keyPin);
       result.keys[provider] = rows.find((row) => row.provider === provider && row.credentialId === DEFAULT_API_CREDENTIAL_ID) ?? null;
@@ -147,10 +147,14 @@ export type LaunchConnections = {
   picker: ModelPickerConnections | undefined;
   /** This place's accounts or keys are not all read yet. */
   reading: boolean;
+  /** Verified xAI key version for Grok Build (kept independent of multi-account preferences). */
+  grokKeyVersion: string | null;
+  /** Summary of the xAI API key on this target for single-provider Grok Build billing control. */
+  grokKey: { status: "available" | "rejected" | "unavailable"; version: string | null; tail: string | null };
   refresh: () => void;
 };
 
-export type CloudLaunchKeys = Record<KeyHarness, CloudKeyStatus> & { versions?: Partial<Record<KeyHarness, string>> };
+export type CloudLaunchKeys = Record<KeyHarness, CloudKeyStatus> & { grok?: CloudKeyStatus; versions?: Partial<Record<KeyHarness | "grok", string>> };
 
 /**
  * Every account and key that a draft or chat can pay with in one place, for
@@ -314,10 +318,9 @@ export function useLaunchConnections({
 
   const picker = useMemo<ModelPickerConnections | undefined>(() => {
     if (!enabled || !machineKey) return undefined;
-    const accounts: Partial<Record<ConnectionHarness | "grok", readonly PickerAccount[]>> = {
+    const accounts: Partial<Record<ConnectionHarness, readonly PickerAccount[]>> = {
       antigravity: [{ id: "google", label: "Google" }],
       copilot: [{ id: "github", label: "GitHub" }],
-      grok: [{ id: "grok", label: "Grok", isDefault: true }],
       opencode: !cloud ? machine?.openCode?.map((row, index) => ({
         id: row.id, source: row.providerId, isDefault: row.active,
         label: streamerMode ? `Account ${index + 1}` : row.label || row.providerId,
@@ -346,10 +349,6 @@ export function useLaunchConnections({
         const row = machine.keys[provider];
         nativeKeys[provider] = row === undefined ? { status: "unknown" } : pickerKey(row);
       }
-    }
-    if (!cloud && machine) {
-      const row = machine.keys.xai;
-      nativeKeys.xai = row === undefined ? { status: "unknown" } : pickerKey(row);
     }
     const choices = buildPickerConnections({
       machineKey, keptSeparate, ...(needsKeptSeparate ? { retryKeptSeparate } : {}),
@@ -383,5 +382,23 @@ export function useLaunchConnections({
     if (needsKeptSeparate) loadAccountMachines(true);
     if (hasConsoleKey && (listingError || !catalog)) retryConsoleCatalog();
   }, [catalog, hasConsoleKey, listingError, load, loadAccountMachines, needsKeptSeparate, refreshPreferences, retryConsoleCatalog]);
-  return { picker, reading: (enabled && waiting) || (Boolean(readKey) && !machine), refresh };
+  const grokKey = useMemo<LaunchConnections["grokKey"]>(() => {
+    if (!enabled) return { status: "unavailable", version: null, tail: null };
+    if (cloud) {
+      const status = cloudKeys?.grok;
+      if (status === "rejected") return { status: "rejected", version: null, tail: null };
+      if ((status === "saved" || status === "manual") && cloudKeys?.versions?.grok) {
+        return { status: "available", version: cloudKeys.versions.grok, tail: null };
+      }
+      return { status: "unavailable", version: null, tail: null };
+    }
+    const row = machine?.keys.xai;
+    if (!row || row.source !== "store" || row.baseUrl) return { status: "unavailable", version: null, tail: null };
+    if (row.rejectedAt) return { status: "rejected", version: null, tail: row.maskedTail ?? null };
+    if (row.keyVersion) return { status: "available", version: row.keyVersion, tail: row.maskedTail ?? null };
+    return { status: "unavailable", version: null, tail: row.maskedTail ?? null };
+  }, [cloud, cloudKeys?.grok, cloudKeys?.versions?.grok, enabled, machine]);
+  const grokKeyVersion = grokKey.status === "available" ? grokKey.version : null;
+
+  return { picker, reading: (enabled && waiting) || (Boolean(readKey) && !machine), grokKeyVersion, grokKey, refresh };
 }

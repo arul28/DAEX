@@ -478,7 +478,7 @@ export function ProviderDetailsBody({
   const refreshStatus = ctx.actions.refreshStatus;
   const pinnedTool = usePinnedToolStatus(descriptor.id === "muse" ? null : descriptor.id, pin, {
     onReady: () => void refreshStatus({ force: true, silent: true }),
-    open: descriptor.id !== "cursor",
+    open: true,
   });
   const runtimeReady = pinnedRuntimeReady(descriptor.id, ctx);
   // The pinned line says why a not-downloaded provider is not ready, and says
@@ -578,6 +578,7 @@ export function ProviderDetailsBody({
           : refreshProviderKeys
       }
       onAfterRemove={refreshProviderKeys}
+      onAccountKeyChanged={() => void refreshProviderKeys()}
     />
   );
   const context = machineFirst && !ctx.projectPin ? null : (

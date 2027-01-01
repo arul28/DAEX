@@ -30,6 +30,8 @@ import { HelpHint } from "../primitives/HelpHint";
 import { ModernSection } from "../primitives/SettingsModern";
 import "./customProviders.css";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
+import { useSettingsMachines } from "../machines/settingsMachinesContext";
+import { useMachineFacts } from "../machines/machineFacts";
 import { useSettingsReadPin } from "../ProjectCopyScope";
 import { useApiCredentialsPin } from "../providers/keys/useApiCredentials";
 import { bodyLogoFamily } from "./presetFacts";
@@ -37,7 +39,7 @@ import { CustomHero, CustomEquation } from "./CustomProviderHero";
 import { harnessModelFamily, harnessModelLabel, providerFamilyForSource } from "./harnessModels";
 import { readStoredKeySources } from "./harnessSources";
 import { CustomProviderDialog, emptyCustomProviderDraft } from "./CustomProviderDialog";
-import { buildTerminalLauncher } from "./harnessLauncher";
+import { buildTerminalLauncher, terminalLauncherPlatform } from "./harnessLauncher";
 import { harnessShortLabel, sourceSummary, starterSuggestions, type StarterSuggestion } from "./harnessReach";
 import { routeTestKey, useHarnessReach, type HarnessReach, type HarnessRouteTestState } from "./useHarnessReach";
 import { useHarnessPresets } from "./useHarnessPresets";
@@ -95,7 +97,13 @@ export function CustomProvidersSection({
   /** Legacy stored-key provider list, for import's "do you hold this key" check. */
   storedProviders: readonly string[];
 }) {
-  const { pin, machineName } = useSettingsMachineScope();
+  const { pin, machineId, machineName, isThisMachine, isCloudComputer } = useSettingsMachineScope();
+  const { machines } = useSettingsMachines();
+  const machineFacts = useMachineFacts(machines, null, !isThisMachine);
+  const launcherPlatform = terminalLauncherPlatform(machineFacts.get(machineId)?.platform, {
+    isThisMachine,
+    isCloudComputer,
+  });
   const credentialPin = useApiCredentialsPin();
   const { presets, createPreset, updatePreset, duplicatePreset, deletePreset } = useHarnessPresets();
 
@@ -234,6 +242,7 @@ export function CustomProvidersSection({
       source: preset.source,
       ...(preset.reasoningEffort ? { reasoningEffort: preset.reasoningEffort } : {}),
       ...(preset.reasoningTiers?.length ? { reasoningTiers: preset.reasoningTiers } : {}),
+      ...(launcherPlatform ? { platform: launcherPlatform } : {}),
     });
     if (!line) return;
     void copyTextToClipboard(line).then((ok) =>
@@ -241,7 +250,7 @@ export function CustomProvidersSection({
         ? { tone: "success", title: "Launcher copied", message: "Paste it in any terminal. It holds no key." }
         : { tone: "error", title: "Could not copy the launcher" }),
     );
-  }, []);
+  }, [launcherPlatform]);
 
   const toolbar = (
     <>
@@ -352,6 +361,7 @@ export function CustomProvidersSection({
           missing={dialog.mode === "create" ? dialog.missing : []}
           status={status}
           reach={reach}
+          platform={launcherPlatform}
           onClose={() => setDialog({ mode: "closed" })}
           onSave={async (draft) => {
             const { preset: saved, accountError } = dialog.mode === "edit"

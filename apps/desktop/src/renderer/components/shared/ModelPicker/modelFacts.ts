@@ -30,7 +30,6 @@ export const PROVIDER_LABELS: Partial<Record<ProviderFamily, string>> = {
   openrouter: "OpenRouter",
   ollama: "Ollama",
   lmstudio: "LM Studio",
-  cursor: "Cursor",
   factory: "Droid",
   pi: "Pi",
   muse: "Meta",

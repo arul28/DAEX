@@ -172,7 +172,7 @@ import type { LaneJiraIssue } from "../../../shared/types/jira";
 import { getToolMeta } from "./chatToolAppearance";
 import { deriveChatSources, type ChatSource, type ChatSources } from "../../../shared/chatSources";
 import { ChatSourceIcon } from "./ChatSourcesPanel";
-import { ClaudeLogo, CodexLogo, CursorAgentLogo } from "../terminals/ToolLogos";
+import { ClaudeLogo, CodexLogo, } from "../terminals/ToolLogos";
 import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ModelRowLogo, ProviderLogo } from "../shared/ProviderLogos";
 import { cardAskerFamily, pendingInputHeaderLabel, providerDisplayLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
@@ -286,7 +286,8 @@ import { buildDrawnRowKeyIndex, resolveDrawnRowKey } from "./chatDrawnRowIndex";
 import { AgentCliAuthCard, type AgentCliAuthCardInfo } from "./AgentCliAuthCard";
 import { isInvalidProviderKey } from "../../../shared/types/apiCredentials";
 import { isCloudSubscriptionRefusal } from "../../../shared/cloudSignIns";
-import { ProviderSignInReceipt } from "./ProviderSignInCard";
+import { ModelUnavailableCard } from "./ModelUnavailableCard";
+import { ProviderSignInReceipt, providerSignInSpec } from "./ProviderSignInCard";
 import { ChatContinuityRecoveryCard } from "./ChatContinuityRecoveryCard";
 import { liveTranscriptTurnId, parentChatEvents, underfillPageBytes } from "./chatHistoryWindow";
 import { splitOutgoingBubbles } from "./outgoingMessages";
@@ -2789,15 +2790,14 @@ function resolveModelMeta(modelId?: string, rawModel?: string): {
   const key = modelId ?? model;
   const descriptor = key ? (getModelById(key) ?? resolveModelDescriptor(key)) : undefined;
   const idHint = String(modelId ?? model ?? "").trim();
-  const inferredCursor = !descriptor && idHint.startsWith("cursor/");
   const inferredDroid = !descriptor && idHint.startsWith("droid/");
   return {
     label: resolveModelLabel(modelId, model),
-    family: descriptor?.family ?? (inferredCursor ? "cursor" : inferredDroid ? "factory" : null),
-    cliCommand: descriptor?.cliCommand ?? (inferredCursor ? "cursor" : inferredDroid ? "droid" : null),
+    family: descriptor?.family ?? (inferredDroid ? "factory" : null),
+    cliCommand: descriptor?.cliCommand ?? (inferredDroid ? "droid" : null),
     modelId: descriptor?.id ?? (idHint || null),
     providerModelId: descriptor?.providerModelId
-      ?? (inferredCursor ? idHint.slice("cursor/".length) : inferredDroid ? idHint.slice("droid/".length) : null),
+      ?? (inferredDroid ? idHint.slice("droid/".length) : null),
   };
 }
 
@@ -2875,9 +2875,6 @@ function ModelGlyph({
   className?: string;
 }) {
   const meta = resolveModelMeta(modelId, model);
-  if (meta.family === "cursor" || meta.cliCommand === "cursor") {
-    return <CursorAgentLogo size={size} className={className} />;
-  }
   if (meta.family === "factory" || meta.cliCommand === "droid") {
     return (
       <ModelRowLogo
@@ -5304,6 +5301,21 @@ function renderEvent(
       || event.detail === "free_models_unknown_model"
       || /free_models_(?:too_large|country|off|unknown_model)|account_blocked|turned off for this account|suspended/i.test(`${errorCode ?? ""} ${event.detail ?? ""} ${event.message ?? ""}`)
     );
+    if (recovery?.kind === "model_unavailable" && !freeModelsRefusal && options?.onChooseProviderFailureModel) {
+      const provider = options.sessionProvider;
+      const spec = providerSignInSpec(provider);
+      return (
+        <ModelUnavailableCard
+          provider={spec?.brandId ?? provider ?? "unknown"}
+          providerLabel={spec?.label ?? errorProvider ?? "Model access"}
+          presentation={presentation}
+          disabled={Boolean(options.sessionTurnActive)}
+          repeatCount={envelope.repeatCount ?? 1}
+          onChoose={options.onChooseProviderFailureModel}
+          onRetry={options.onRetryProviderFailure ? () => options.onRetryProviderFailure!(event.turnId ?? null) : undefined}
+        />
+      );
+    }
     const failureActions = ((): TurnFailureAction[] => {
       if (freeModelsRefusal === "no_ads_all") {
         return [
@@ -5331,8 +5343,10 @@ function renderEvent(
         <TurnFailureCard
           presentation={presentation}
           title={recovery?.kind === "capacity" ? "Model at capacity" : undefined}
-          body={freeModelsRefusal ? presentation.body : undefined}
-          mark={failureMark}
+          body={recovery?.kind === "model_unavailable"
+            ? [presentation.body, presentation.nextAction].filter(Boolean).join(" ")
+            : freeModelsRefusal ? presentation.body : undefined}
+          mark={recovery?.kind === "model_unavailable" ? undefined : failureMark}
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
           actions={failureActions}

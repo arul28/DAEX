@@ -298,48 +298,6 @@ export function getPermissionOptions(opts: {
     ];
   }
 
-  // Cursor Agent CLI
-  if (opts.isCliWrapped && opts.family === "cursor") {
-    return [
-      {
-        value: "default",
-        label: "Agent",
-        shortDesc: "Cursor Agent's normal approval flow",
-        detail: "Starts Cursor Agent in its default coding mode. The CLI asks before terminal commands and follows Cursor's configured workspace policy.",
-        allows: ["File reads", "Edits through Cursor Agent", "Command proposals with approval"],
-        gates: ["Terminal commands unless allowed by Cursor policy"],
-        safety: "semi-auto",
-      },
-      {
-        value: "plan",
-        label: "Plan",
-        shortDesc: "Read-only planning mode",
-        detail: "Starts Cursor Agent with --mode plan for analysis and planning without edits.",
-        allows: ["Code search", "File reads", "Plan generation"],
-        blocks: ["File edits", "Command execution"],
-        safety: "safe",
-      },
-      {
-        value: "edit",
-        label: "Ask",
-        shortDesc: "Read-only Q&A mode",
-        detail: "Starts Cursor Agent with --mode ask for explanations and questions without code changes.",
-        allows: ["Questions", "Explanations", "Read-only context use"],
-        blocks: ["File edits", "Command execution"],
-        safety: "safe",
-      },
-      {
-        value: "full-auto",
-        label: "Force",
-        shortDesc: "No sandbox, no prompts, no limits",
-        detail: "Starts Cursor Agent with --force, --sandbox disabled and --approve-mcps: every command runs without asking, outside any sandbox, and the workspace's MCP servers start without asking.",
-        allows: ["Every edit and command", "Files outside the lane", "Workspace MCP servers"],
-        warning: "Use only when you trust the lane and Cursor workspace policy.",
-        safety: "danger",
-      },
-    ];
-  }
-
   // OpenCode CLI
   if (opts.isCliWrapped && opts.family === "opencode") {
     return [
@@ -479,26 +437,20 @@ export function getPermissionOptions(opts: {
   ];
 }
 
-export type PermissionFamilyKey = "claude" | "codex" | "cursor" | "droid" | "muse" | "acp" | "opencode";
+export type PermissionFamilyKey = "claude" | "codex" | "droid" | "muse" | "acp" | "opencode";
 
 /**
  * Map a ProviderFamily string to the permission-family key used by
  * provider permission config.
  *
  * Only CLI-wrapped anthropic → "claude" and CLI-wrapped openai → "codex".
- * Cursor is "cursor" whether or not the model is CLI-wrapped. Cursor SDK
- * models are not CLI-wrapped, and filing their picker value under "opencode"
- * made a Full Auto automation launch in Agent mode.
- * The four ACP families collapse to one "acp" key: they share a host, a
- * permission round-trip, and an abstract posture, so a per-vendor key would
- * duplicate the same setting four times.
+ * ACP families share the permission round-trip through the same host.
  * All API / local models (even anthropic-api or openai-api) use "opencode".
  */
 export function familyToPermissionKey(
   family: string,
   isCliWrapped: boolean,
 ): PermissionFamilyKey {
-  if (family === "cursor") return "cursor";
   if (isCliWrapped) {
     if (family === "anthropic") return "claude";
     if (family === "openai") return "codex";

@@ -22,7 +22,7 @@ import type { ChatNoticeAction } from "./chatNotice";
 /**
  * "New lane"'s start in the composer's lane capsule: this draft's own pick
  * (held on the recipe, sent with the launch, never saved), else the project's
- * default. A cloud lane (DAEX Cloud, Cursor Cloud, Devin Cloud) is made from
+ * default. A cloud lane (DAEX Cloud, Devin Cloud) is made from
  * what is pushed, so its start is always the remote copy.
  *
  * Also the New lane dialog's prefill and settings links for the draft. Every
@@ -110,8 +110,8 @@ export function useDraftLaneStart({
 
   /**
    * The control beside the shelf's lane trigger, only for "New lane": where
-   * it starts, one click to change it for this draft (Cursor Cloud and Devin
-   * Cloud make their lane here first, so they take a start too). A recipe that
+   * it starts, one click to change it for this draft (Devin
+   * Cloud creates a lane here first). A recipe that
    * opens an existing branch names that branch as plain text. A lane that
    * exists shows nothing more: its name is the whole control.
    */

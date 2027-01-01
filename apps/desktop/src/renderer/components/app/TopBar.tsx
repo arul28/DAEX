@@ -157,7 +157,6 @@ import { LinearQuickViewButton } from "./LinearQuickViewButton";
 import { GitHubIssuesButton } from "../issues/GitHubIssuesButton";
 import { JiraIssuesButton } from "../issues/JiraIssuesButton";
 import { CloudAgentsQuickViewButton } from "./cloudAgents/CloudAgentsQuickViewButton";
-import { GROK_BUILD_CLOUD_VISIBLE } from "../../../shared/grokBuildCloud";
 import { useHasOwnComputer } from "../../state/ownComputers";
 import {
   subscribeOpenConnectionsPanel,
@@ -2949,7 +2948,7 @@ export function TopBar({
   const renderDesktopIntegrationControls = () => (
     <>
       <CloudAgentsQuickViewButton provider="devin" showTrigger={projectSurfaceVisible} />
-      {GROK_BUILD_CLOUD_VISIBLE ? <CloudAgentsQuickViewButton provider="cursor" showTrigger={projectSurfaceVisible} /> : null}
+      {(null)}
       <LinearQuickViewButton
         onOpenHarnessSettings={openHarnessSettings}
         showTrigger={projectSurfaceVisible}
@@ -2987,14 +2986,7 @@ export function TopBar({
         onMenuActivate={onActivate}
         showTrigger={projectSurfaceVisible}
       />
-      {GROK_BUILD_CLOUD_VISIBLE ? (
-      <CloudAgentsQuickViewButton
-        provider="cursor"
-        variant="menu-row"
-        onMenuActivate={onActivate}
-        showTrigger={projectSurfaceVisible}
-      />
-      ) : null}
+      {(null)}
       <LinearQuickViewButton
         variant="menu-row"
         onMenuActivate={onActivate}

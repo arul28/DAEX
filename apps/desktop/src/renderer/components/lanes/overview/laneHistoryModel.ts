@@ -25,7 +25,6 @@ export type LaneHistoryActor =
 const PROVIDER_NAMES: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
   droid: "Droid",
   opencode: "OpenCode",
   copilot: "Copilot",
@@ -42,7 +41,7 @@ export function providerDisplayName(provider: string): string {
 }
 
 /**
- * Turns a chat provider or a terminal tool type ("claude-chat", "cursor-cli",
+ * Turns a chat provider or a terminal tool type ("claude-chat", "grok-chat",
  * "codex-orchestrated") into a plain provider key ("claude", "cursor", "codex").
  */
 export function normalizeProvider(raw: string | null | undefined): string | null {

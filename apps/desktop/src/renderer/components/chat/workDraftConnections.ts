@@ -97,9 +97,13 @@ export function workDraftDefault(
 /** Validate the frozen launch itself, including after lane setup has awaited
  * another machine. The picker and host separately check current availability. */
 function matchesPayer(payer: WorkDraftPayer, modelId: string, provider: string): boolean {
-  const { chosen, brain } = payer;
+  const { chosen, brain, automaticCloudKey } = payer;
   const connection = chosen?.connection;
   if (payer.invalid) return false;
+  if (automaticCloudKey) {
+    return !chosen && !payer.cloudKey && !brain.presetId && !brain.credentialId && !payer.grokAccount
+      && automaticCloudKey.provider === provider && Boolean(automaticCloudKey.version) && Boolean(modelId);
+  }
   if (!connection) return !isConnectionRoute(brain.presetId) && Boolean(brain.presetId || !openCodeConnectionModel(modelId));
   if (!chosen?.machineKey || connection.harness !== provider || !modelId) return false;
   const ref = readConnectionId(connection.id);
@@ -155,10 +159,11 @@ export function workPayerProblem(
  * connection. Check the same disabled and replacement rules as a Settings
  * pin, without turning automatic use into explicit one-time consent. */
 export function implicitCloudKeyProblem(
-  picker: ModelPickerConnections, provider: "claude" | "codex" | "antigravity",
+  picker: ModelPickerConnections, provider: "claude" | "codex" | "antigravity" | "grok",
   version: string | undefined, modelId: string,
 ): string | null {
   if (picker.machineKey !== DAEX_CLOUD_WHERE_KEY || !version) return CHOOSE_AGAIN;
+  if (provider === "grok") return null;
   return connectionProblem({
     picker, connection: nativeKeyConnection(provider, version), modelId, reading: false, fromDefault: true,
   });
@@ -167,21 +172,37 @@ export function implicitCloudKeyProblem(
 /** Home can carry a preview of a Settings default, or a one-time choice.
  * Rebuild the former on the destination. Never promote it to one-time consent. */
 export function homeLaunchPayer(
-  launch: Pick<HomePromptLaunch, "connection" | "connectionMachineKey" | "connectionDefaultModelId" | "connectionAutomaticKey" | "presetId" | "credentialId">,
+  launch: Pick<HomePromptLaunch, "connection" | "connectionMachineKey" | "connectionDefaultModelId" | "connectionAutomaticKey" | "grokAutomaticCloudKeyVersion" | "presetId" | "credentialId">,
   modelId: string | null | undefined, picker: ModelPickerConnections | undefined, reading: boolean,
 ): { payer: WorkDraftPayer; problem: string | null } {
-  const { connection, connectionMachineKey, connectionDefaultModelId } = launch;
+  const { connection, connectionMachineKey, connectionDefaultModelId, grokAutomaticCloudKeyVersion } = launch;
   const stop = (problem: string) => ({ payer: INVALID_PAYER, problem });
-  if (!connection || !modelId || !connectionMachineKey) return stop(CHOOSE_AGAIN);
+  if (!modelId || !connectionMachineKey) return stop(CHOOSE_AGAIN);
   if (!picker?.machineKey) return stop("Work couldn’t verify this computer. Check the destination before sending.");
   if (connectionMachineKey !== picker.machineKey) {
     return stop("The destination changed. Choose the account or key and model again here.");
+  }
+  if (!connection) {
+    if (launch.connectionAutomaticKey !== true || !grokAutomaticCloudKeyVersion
+      || connectionMachineKey !== DAEX_CLOUD_WHERE_KEY || connectionDefaultModelId !== modelId
+      || isFreeModelId(modelId) || launch.credentialId || launch.presetId) {
+      return stop(CHOOSE_AGAIN);
+    }
+    const payer: WorkDraftPayer = {
+      brain: {},
+      automaticCloudKey: { provider: "grok", version: grokAutomaticCloudKeyVersion },
+      baseModelId: modelId,
+      homeDefault: "automaticKey",
+    };
+    const problem = picker.error ? picker.error : picker.loading || reading ? "Checking accounts and keys…" : null;
+    return { payer, problem };
   }
   let payer: WorkDraftPayer;
   if (launch.connectionAutomaticKey !== undefined) {
     const { harness, keyVersion } = connection;
     if (launch.connectionAutomaticKey !== true || connectionMachineKey !== DAEX_CLOUD_WHERE_KEY
       || connectionDefaultModelId !== modelId || isFreeModelId(modelId) || launch.credentialId || launch.presetId
+      || grokAutomaticCloudKeyVersion !== undefined
       || (harness !== "claude" && harness !== "codex" && harness !== "antigravity")
       || !keyVersion || !sameConnection(connection, nativeKeyConnection(harness, keyVersion))) return stop(CHOOSE_AGAIN);
     payer = {
@@ -217,6 +238,10 @@ export function workPayerFields(
   payer: WorkDraftPayer, provider: string, modelId: string, mode: "chat" | "cli",
 ): ReturnType<typeof payerCreateFields> {
   if (!matchesPayer(payer, modelId, provider)) throw new Error(CHOOSE_AGAIN);
+  if (payer.automaticCloudKey?.provider === provider) {
+    if (mode === "cli") throw new Error("Choose the API key in the model picker to confirm Cloud billing.");
+    return { cloudKeyVersion: payer.automaticCloudKey.version };
+  }
   if (payer.chosen?.by === "default" && payer.chosen.machineKey === DAEX_CLOUD_WHERE_KEY
     && payer.chosen.connection?.id.startsWith("key:")) {
     if (mode === "cli") throw new Error("Choose the API key in the model picker to confirm Cloud billing.");
@@ -227,7 +252,7 @@ export function workPayerFields(
     return { cloudKeyVersion };
   }
   const fields = payerCreateFields(payer, provider);
-  if (mode === "cli" && provider !== "antigravity" && provider !== "copilot") {
+  if (mode === "cli" && provider !== "antigravity" && provider !== "copilot" && provider !== "grok") {
     const { disableAutomaticApiKey: _chatOnly, ...cli } = fields;
     return cli;
   }

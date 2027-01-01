@@ -17,13 +17,30 @@ import { Plus } from "@phosphor-icons/react";
 import { COLORS, MONO_FONT, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
 import { ProviderPanel } from "../../providerSectionPrimitives";
 import { confirmDialog } from "../../../ui/dialog";
+import { Banner } from "../../../ui/notice/Banner";
 import { ProviderErrorRow, SourceBadge } from "../providerUi";
 import {
   DEFAULT_API_CREDENTIAL_ID,
   nativeKeyProvider,
   type ApiCredentialSummary,
 } from "../../../../../shared/types/apiCredentials";
-import { ProviderApiKeySheet } from "./ProviderApiKeySheet";
+import { useThisMachineKeyRead } from "../../../../state/accountProjectListStore";
+import {
+  AddApiKeyButton,
+  ApiKeyAccountCard,
+  ApiKeySuggestionCard,
+  EnvironmentKeyCard,
+  ExtraKeyCards,
+  useApiKeySheet,
+  useKeySuggestion,
+} from "../accounts/ApiKeyAccountCard";
+import { signInMachineWords } from "../signInSheetParts";
+import {
+  CLOUD_COMPUTER_PLACE,
+  useAccountProviderKeys,
+  useKeyPlace,
+  type KeyPlace,
+} from "./useAccountProviderKeys";
 import type { SettingsProviderId } from "../types";
 import { AddApiKeySheet, type ApiKeyDraft } from "./AddApiKeySheet";
 import { useApiCredentials } from "./useApiCredentials";
@@ -50,6 +67,8 @@ export type ProviderApiKeysPanelProps = {
   onAfterSave?: (draft: ApiKeyDraft) => Promise<void>;
   /** Run after a successful delete, for the same reason. */
   onAfterRemove?: (credential: ApiCredentialSummary) => Promise<void>;
+  /** Run after an account-backed native key (such as xAI for Grok Build) is saved, updated, or deleted. */
+  onAccountKeyChanged?: () => void;
 };
 
 const READ_ONLY_LINE = `Managed outside ${BRAND.NAME} — clear the env/config value to remove.`;
@@ -190,7 +209,103 @@ function KeyRow({
   );
 }
 
-export function ProviderApiKeysPanel({
+/**
+ * Account-backed xAI API key card for Grok Build on a computer's Settings page:
+ * shows the saved key, its computer scope, rejection/test/replace controls,
+ * cross-computer suggestion ("Use here"), environment key fallback, and opens
+ * the full account API key sheet (`ProviderApiKeySheet`).
+ */
+function GrokAccountApiKeyPanel({ onChanged }: { onChanged?: () => void }) {
+  const { pin, isThisMachine, machineName, machineId, isCloudComputer } = useSettingsMachineScope();
+  const pagePlace = useKeyPlace();
+  const thisKey = useThisMachineKeyRead(isThisMachine && !isCloudComputer && !pagePlace.whereKey).machineKey;
+  const place = useMemo<KeyPlace>(
+    () => (isCloudComputer
+      ? CLOUD_COMPUTER_PLACE
+      : { kind: "computer", whereKey: pagePlace.whereKey ?? (isThisMachine ? thisKey : null) }),
+    [isCloudComputer, isThisMachine, pagePlace.whereKey, thisKey],
+  );
+  const keys = useAccountProviderKeys({ provider: "grok", pin, place });
+  const where = signInMachineWords(isThisMachine, machineName);
+  const sheet = useApiKeySheet(keys, where, () => onChanged?.());
+  const suggestion = useKeySuggestion(keys, "grok", machineId);
+  const envKey = keys.environment[0] ?? null;
+  const active = Boolean(
+    keys.saved?.here
+      && !keys.saved.rejectedAt
+      && (isCloudComputer ? keys.saved.useForCloudChats : keys.saved.useWhenSignedOut),
+  );
+
+  return (
+    <ProviderPanel
+      title={keys.spec.name}
+      bodyStyle={{ gap: 10 }}
+      actions={isCloudComputer ? null : <AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={sheet.open} />}
+    >
+      {keys.error ? (
+        <Banner layout="inline" model={{
+          id: "grok-key-read",
+          tone: "warning",
+          title: keys.error,
+          actions: [
+            keys.cloudReplacementId || keys.personalCloudAccess
+              ? { label: "Cloud key settings", variant: "secondary", onClick: sheet.replace }
+              : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() },
+          ],
+        }} />
+      ) : null}
+      {(keys.saved?.here || (!keys.loading && envKey) || keys.extra.length > 0 || suggestion.shown) ? (
+        <div className="ade-pv-signcards">
+          <ApiKeyAccountCard
+            keys={keys}
+            inUse={active}
+            onSelect={null}
+            onManage={sheet.open}
+            onReplace={sheet.replace}
+          />
+          {!keys.saved?.here && !keys.loading && envKey ? (
+            <EnvironmentKeyCard
+              name={keys.spec.name}
+              envVar={envKey.envVar ?? (isCloudComputer ? null : "XAI_API_KEY")}
+              tail={envKey.maskedTail ?? null}
+              inUse={!isCloudComputer}
+              detectedOnCloud={isCloudComputer}
+            />
+          ) : null}
+          <ExtraKeyCards keys={keys} placeName={where} onChanged={onChanged} />
+          {suggestion.shown ? (
+            <ApiKeySuggestionCard
+              keys={keys}
+              onDismiss={suggestion.dismiss}
+              placeName={where}
+              onManage={sheet.open}
+              onAdded={onChanged}
+            />
+          ) : null}
+        </div>
+      ) : null}
+      {keys.loading ? (
+        <p className="ade-pv-signcard-note" role="status">Checking for a saved key…</p>
+      ) : !keys.error && !keys.saved?.here && !envKey && !suggestion.shown ? (
+        <p className="ade-pv-signcard-note">
+          {isCloudComputer
+            ? `Manage your ${keys.spec.name} for all cloud computers under ${BRAND.CLOUD_NAME}.`
+            : `Add an ${keys.spec.name} to run Grok Build chats and terminals when signed out. Bills your ${keys.spec.billing}.`}
+        </p>
+      ) : null}
+      {sheet.element}
+    </ProviderPanel>
+  );
+}
+
+export function ProviderApiKeysPanel(props: ProviderApiKeysPanelProps) {
+  if (nativeKeyProvider(props.provider) === "xai") {
+    return <GrokAccountApiKeyPanel onChanged={props.onAccountKeyChanged} />;
+  }
+  return <LegacyProviderApiKeysPanel {...props} />;
+}
+
+function LegacyProviderApiKeysPanel({
   provider,
   providerLabel,
   additionalProviders,
@@ -400,16 +515,7 @@ export function ProviderApiKeysPanel({
       )}
     </ProviderPanel>
     {/* Outside the panel: a folded panel must still open its own sheet. */}
-    {sheet && nativeKeyProvider(provider) === "xai" ? (
-      <ProviderApiKeySheet
-        provider="xai"
-        open
-        pin={pin}
-        onSaved={() => { void reload(); }}
-        onDeleted={() => { void reload(); }}
-        onClose={() => setSheet(null)}
-      />
-    ) : sheet ? (
+    {sheet ? (
       <AddApiKeySheet
         spec={spec}
         providerLabel={providerLabel}

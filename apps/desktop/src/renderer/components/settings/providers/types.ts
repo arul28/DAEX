@@ -13,13 +13,11 @@
  */
 
 import type React from "react";
-import type { CursorSignInOutcome } from "./ProviderSignInSheet";
 import type {
   AcpProviderDiagnostics,
   AiApiKeyVerificationResult,
   AiProviderSignInCheck,
   AiSettingsStatus,
-  CursorSdkAuthStatus,
   OpenProjectBinding,
   ProjectConfigSnapshot,
 } from "../../../../shared/types";
@@ -33,19 +31,7 @@ import type { ApiKeySource, OpenCodeProviderDetail } from "../OpenCodeProviderDe
 
 /** Every provider with a tile and a page. Same ids as `ModelProviderGroup`. */
 export type SettingsProviderId =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "pi"
-  | "muse"
-  | "opencode"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "droid" | "pi" | "muse" | "opencode" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 
 /** The providers ADE drives over the Agent Client Protocol. */
 export type AcpSettingsProviderId = AcpProviderId;
@@ -131,10 +117,6 @@ export type ProvidersViewContext = {
   verificationByProvider: Record<string, AiApiKeyVerificationResult>;
   verifyingProvider: string | null;
 
-  cursorAuth: CursorSdkAuthStatus | null;
-  cursorLoginBusy: boolean;
-  cursorLoginUrl: string | null;
-
   authMethods: OpenCodeProviderAuthMethods | null;
   authMethodsError: string | null;
   openCodeCatalog: OpenCodeProviderDetail[];
@@ -188,11 +170,6 @@ export type ProvidersActions = {
 
   deleteApiKey: (provider: string, options?: { alsoOpenCode?: boolean }) => Promise<void>;
   verifyApiKey: (provider: string) => Promise<void>;
-
-  /** Cursor's browser sign-in on the page's machine, then its key check. Never rejects. */
-  loginWithCursor: () => Promise<CursorSignInOutcome>;
-  logoutCursor: () => Promise<void>;
-  cancelCursorLogin: () => Promise<void>;
 
   setProviderSearch: (value: string) => void;
   refreshCatalog: () => Promise<void>;

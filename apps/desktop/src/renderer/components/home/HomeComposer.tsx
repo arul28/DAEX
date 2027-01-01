@@ -357,7 +357,6 @@ function controlsFromLaunchDefaults(defaults: AgentChatLaunchDefaults | null): N
   pick("copilotPermissionMode", defaults.copilotPermissionMode);
   pick("musePermissionMode", defaults.musePermissionMode);
   pick("devinPermissionMode", defaults.devinPermissionMode);
-  pick("cursorModeId", defaults.cursorModeId);
   return base;
 }
 
@@ -376,8 +375,6 @@ function providerControls(provider: string, controls: NativeControlState): Parti
         codexSandbox: controls.codexSandbox,
         codexConfigSource: controls.codexConfigSource,
       };
-    case "cursor":
-      return { cursorModeId: controls.cursorModeId };
     case "droid":
       return { droidPermissionMode: controls.droidPermissionMode };
     case "copilot":
@@ -813,7 +810,7 @@ export default function HomeComposer({
   const baseDescriptor = resolveScopedModelDescriptor(baseModelId, destinationScopeKey, isCloudTarget);
   const baseProvider = baseDescriptor && resolveProviderGroupForModel(baseDescriptor);
   const useSettings = !requestedConnection && !requestedPayer && !baseOptions.presetId && !baseOptions.credentialId
-    && !baseOptions.connection && !isFreeModelId(baseModelId) && isConnectionHarness(baseProvider);
+    && !baseOptions.connection && !isFreeModelId(baseModelId) && (isConnectionHarness(baseProvider) || baseProvider === "grok");
   const settings = useSettings && baseProvider
     ? workDraftDefault(launch.picker, baseProvider, baseModelId, EMPTY_PAYER) : null;
   const automatic = useSettings && !settings && isCloudTarget && selected && !personal && baseProvider
@@ -1032,7 +1029,14 @@ export default function HomeComposer({
         launch: {
           ...chosenOptions,
           ...(defaultChoice?.machineKey ? { connectionMachineKey: defaultChoice.machineKey, connectionDefaultModelId: baseModelId } : {}),
-          ...(automatic?.start ? { connectionAutomaticKey: true as const } : {}),
+          ...(automatic?.start ? {
+            connectionAutomaticKey: true as const,
+            ...(automatic.start.payer.automaticCloudKey ? {
+              connectionMachineKey: DAEX_CLOUD_WHERE_KEY,
+              connectionDefaultModelId: baseModelId,
+              grokAutomaticCloudKeyVersion: automatic.start.payer.automaticCloudKey.version,
+            } : {}),
+          } : {}),
           ...(payer?.machineKey ? { connectionMachineKey: payer.machineKey } : {}),
           pick: pick ?? null,
           laneMode,
@@ -1049,7 +1053,6 @@ export default function HomeComposer({
           reasoningEffort,
           fastMode,
           fastTier: fastMode ? modelChoice?.fastTier ?? null : null,
-          serviceTier: fastAllowed ? chosenOptions.serviceTier ?? (fastMode ? "fast" : null) : null,
         },
         laneId: chosenLane?.id ?? null,
         onLaunchAccepted,
@@ -1428,7 +1431,6 @@ export default function HomeComposer({
       devinPermissionMode,
       opencodePermissionMode: openCodePermissionModeForDevin(devinPermissionMode),
     }),
-    onCursorModeChange: (cursorModeId: NativeControlState["cursorModeId"]) => updateControls({ cursorModeId }),
   };
 
   return (
@@ -1560,7 +1562,7 @@ export default function HomeComposer({
                   label: "Import session",
                   description: laneControlValue === "new-lane"
                     ? "Choose the destination lane after opening the importer."
-                    : "Continue a Claude, Codex, Cursor, Droid, OpenCode, or Pi chat here.",
+                    : "Continue a Claude, Codex, Droid, OpenCode, or Pi chat here.",
                 }}
               >
                 <button

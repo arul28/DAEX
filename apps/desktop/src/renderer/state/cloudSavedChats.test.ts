@@ -735,7 +735,7 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
 
   it("resolves newer scoped saved models via location.pinKey in picksChangeAccessLevel and preferAccount", async () => {
     const { picksChangeAccessLevel } = await import("./cloudSavedChats");
-    const { rememberAccountModels, resolveScopedModelDescriptor } = await import("../components/shared/ModelPicker/modelCatalog");
+    const { NEW_CLOUD_CATALOG_SCOPE, rememberAccountModels, resolveScopedModelDescriptor } = await import("../components/shared/ModelPicker/modelCatalog");
     const { clearAccountModelDescriptors, runtimeCatalogScopeDescriptors } = await import("../components/shared/ModelPicker/runtimeCatalogCache");
     const scopeKey = "remote:cloud-box-scope:proj-1";
     try {
@@ -766,6 +766,12 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
         isCliWrapped: true,
       });
 
+      // A future computer cannot assume the account on the sleeping one.
+      expect(resolveScopedModelDescriptor("anthropic/claude-future-9", NEW_CLOUD_CATALOG_SCOPE, true)).toBeUndefined();
+      rememberAccountModels(null, [{ id: "xai/grok-future", provider: "grok", displayName: "Grok Future", reasoningTiers: [] }]);
+      expect(resolveScopedModelDescriptor("xai/grok-future", NEW_CLOUD_CATALOG_SCOPE, true)).toMatchObject({
+        providerRoute: "grok-acp", providerModelId: "grok-future", isCliWrapped: true,
+      });
       const preferred = resolveScopedModelDescriptor("anthropic/claude-future-9", scopeKey, true);
       expect(preferred?.displayName).toBe("Claude Future 9 (saved)");
       expect(preferred?.reasoningTiers).toEqual(["low", "high", "max"]);

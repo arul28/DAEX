@@ -106,19 +106,6 @@ const SPECS: Record<SettingsProviderId, ProviderKeySpec> = {
     legacyDefaultSlot: false,
     note: null,
   },
-  cursor: {
-    provider: "cursor",
-    credentialProvider: HARNESS_CREDENTIAL_STORE_PROVIDER.cursor,
-    keyEnvVar: "CURSOR_API_KEY",
-    keyHelp: "A key from the Cursor dashboard API page. Cursor's SDK signs in with it.",
-    endpoint: null,
-    protocol: false,
-    models: false,
-    providerId: false,
-    verifiable: true,
-    legacyDefaultSlot: true,
-    note: "Cursor holds one key at a time. Saving replaces the key its SDK signs in with.",
-  },
   droid: {
     provider: "droid",
     credentialProvider: HARNESS_CREDENTIAL_STORE_PROVIDER.droid,
@@ -221,7 +208,7 @@ const SPECS: Record<SettingsProviderId, ProviderKeySpec> = {
     providerId: false,
     verifiable: true,
     legacyDefaultSlot: false,
-    note: "A saved grok login on that computer still wins over this key.",
+    note: "New Grok Build chats and terminals can use this key when signed out.",
   },
   copilot: {
     provider: "copilot",

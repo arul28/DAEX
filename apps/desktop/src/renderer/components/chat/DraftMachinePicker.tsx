@@ -16,7 +16,6 @@ import { usePortalContainer } from "../ui/portalContainer";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { Z_LAYERS } from "../ui/zLayers";
 import { BRAND } from "../../../shared/brand";
-import { GROK_BUILD_CLOUD_VISIBLE } from "../../../shared/grokBuildCloud";
 import { useConnectableAccountMachines, type ConnectableMachineRow } from "./useConnectableAccountMachines";
 
 export type DraftMachineOption = {
@@ -24,12 +23,12 @@ export type DraftMachineOption = {
   name: string;
   /**
    * "cloud" entries are not computers ADE is paired with — they are hosted
-   * runtimes (today: Cursor Cloud) that run the chat off-machine. They live in
+   * runtimes (Devin Cloud) that run the chat off-machine. They live in
    * this list because "where does this run" is one question, not two.
    */
   kind?: "machine" | "cloud";
   /** Which provider's mark a cloud entry wears; generic cloud icon when unset. */
-  cloudProvider?: "cursor" | "devin" | "cloud";
+  cloudProvider?: "devin" | "cloud";
   /** Set to render the row disabled with this sentence as its tooltip. */
   unavailableReason?: string | null;
   /** A second line under the name: what picking it does first ("Clone the project here"). */
@@ -343,7 +342,7 @@ export function DraftMachinePicker({
   };
   const computers = machines.filter(machine => machine.kind !== "cloud");
   const daexCloud = machines.find(machine => machine.kind === "cloud" && machine.cloudProvider === "cloud");
-  const otherClouds = machines.filter(machine => machine.kind === "cloud" && machine.cloudProvider !== "cloud" && (GROK_BUILD_CLOUD_VISIBLE || machine.cloudProvider !== "cursor"));
+  const otherClouds = machines.filter(machine => machine.kind === "cloud" && machine.cloudProvider !== "cloud");
   const hasCloudOption = daexCloud != null || otherClouds.length > 0;
   const renderMachine = (machine: DraftMachineOption) => (
     <div key={machine.id} className="contents">
@@ -354,7 +353,6 @@ export function DraftMachinePicker({
   const adeCloudSelected = selected?.kind === "cloud" && selected.cloudProvider === "cloud";
   const cloudNames = [
     ...(daexCloud ? [BRAND.CLOUD_NAME] : []),
-    ...(GROK_BUILD_CLOUD_VISIBLE && machines.some((machine) => machine.kind === "cloud" && machine.cloudProvider === "cursor") ? ["Cursor Cloud"] : []),
     ...(machines.some((machine) => machine.kind === "cloud" && machine.cloudProvider === "devin") ? ["Devin Cloud"] : []),
   ];
   const defaultTriggerDescription = hasCloudOption && cloudNames.length

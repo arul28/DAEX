@@ -106,7 +106,6 @@ import {
   resolveHarnessLaunchTarget,
   type HarnessLaunchTarget,
 } from "../settings/harnesses/harnessLaunchTarget";
-import { cursorCloudAgentWebUrl } from "../../lib/cursorCloudUtils";
 import { openExternalUrl } from "../../lib/openExternal";
 import { readImportedFrom } from "./importSessions/contract";
 import { importProviderLabel } from "../../../shared/externalSessionPolicy";
@@ -244,10 +243,6 @@ const DELTA_CHIP_STYLE: React.CSSProperties = {
   letterSpacing: "0",
   borderRadius: 4,
 };
-
-export function shouldShowCursorCloudRowBadge(connected: boolean, agentHref: string | null): boolean {
-  return connected && Boolean(agentHref);
-}
 
 /**
  * The card's second line, in priority order:
@@ -638,7 +633,7 @@ type SessionCardProps = {
    */
   machineMarker?: CrossMachineLaneMarker | null;
   /** A headerless lane that lives on a cloud: its card carries the cloud mark. */
-  laneCloud?: "devin" | "cursor" | null;
+  laneCloud?: "devin" | null;
   /** Optional lazy nested subagent summaries for the Living Brief hover card (preserves memoization). */
   getNestedSubagents?: () => ReadonlyArray<{
     id: string;
@@ -814,51 +809,7 @@ function SessionCardInner({
     if (!canPrefetchCloudTranscript) cancelCloudPrefetch();
     return cancelCloudPrefetch;
   }, [cancelCloudPrefetch, canPrefetchCloudTranscript, session.id]);
-  const hasCursorCloudAgent = Boolean(session.cursorCloudAgentId?.trim());
-  const [cursorCloudConnected, setCursorCloudConnected] = React.useState(() => {
-    if (!hasCursorCloudAgent) return false;
-    return peekAiStatusCached(activeProjectRoot, statusPin)?.providerConnections?.cursor?.authAvailable === true;
-  });
 
-  React.useEffect(() => {
-    if (!hasCursorCloudAgent) {
-      setCursorCloudConnected(false);
-      return undefined;
-    }
-    let cancelled = false;
-    const pin = statusPinRef.current;
-    const applyCached = () => {
-      const cached = peekAiStatusCached(activeProjectRoot, pin);
-      if (!cancelled) {
-        setCursorCloudConnected(cached?.providerConnections?.cursor?.authAvailable === true);
-      }
-    };
-    applyCached();
-    if (typeof window === "undefined" || typeof window.ade?.ai?.getStatus !== "function") {
-      return undefined;
-    }
-    void getAiStatusCached({
-      projectRoot: activeProjectRoot,
-      pin,
-    }).then((status) => {
-      if (!cancelled) setCursorCloudConnected(status.providerConnections?.cursor?.authAvailable === true);
-    }).catch(() => undefined);
-
-    const isRelevant = (event: Event): boolean => {
-      const projectRoot = (event as CustomEvent<{ projectRoot?: string | null }>).detail?.projectRoot;
-      return !projectRoot || !activeProjectRoot || projectRoot === activeProjectRoot;
-    };
-    const onCacheChange = (event: Event) => {
-      if (isRelevant(event)) applyCached();
-    };
-    window.addEventListener(AI_STATUS_CACHE_UPDATED_EVENT, onCacheChange);
-    window.addEventListener(AI_STATUS_CACHE_INVALIDATED_EVENT, onCacheChange);
-    return () => {
-      cancelled = true;
-      window.removeEventListener(AI_STATUS_CACHE_UPDATED_EVENT, onCacheChange);
-      window.removeEventListener(AI_STATUS_CACHE_INVALIDATED_EVENT, onCacheChange);
-    };
-  }, [activeProjectRoot, hasCursorCloudAgent, statusPinKey]);
   const delta = useSessionDelta(
     session.id,
     deltaEnabled && (!isRemoteProject || isSelected),
@@ -1039,7 +990,7 @@ function SessionCardInner({
   // are the same branch to git and would otherwise read as a difference.
   const branchDiffersFromLane = Boolean(branchName) && branchName !== laneBranchName;
 
-  const cloudName = laneCloud === "devin" ? "Devin Cloud" : laneCloud === "cursor" ? "Cursor Cloud" : null;
+  const cloudName = laneCloud === "devin" ? "Devin Cloud" : (null);
   const cloudGlyph = cloudName ? (
     <span
       data-lane-cloud={laneCloud}
@@ -1563,23 +1514,6 @@ function SessionCardInner({
     />
   ) : null;
 
-  const cloudAgentHref = cursorCloudAgentWebUrl(session.cursorCloudAgentId);
-  const cursorCloudLink = shouldShowCursorCloudRowBadge(cursorCloudConnected, cloudAgentHref) ? (
-    <button
-      type="button"
-      data-testid="session-cursor-cloud-link"
-      className="inline-flex shrink-0 items-center text-violet-300/80 transition-colors hover:text-violet-100"
-      title="Open Cursor Cloud agent in browser"
-      aria-label="Open Cursor Cloud agent in browser"
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        openExternalUrl(cloudAgentHref);
-      }}
-    >
-      <CloudArrowUp size={14} weight="fill" />
-    </button>
-  ) : null;
 
   const subagentMarkLabel = subagentMark ? nestedSubagentMarkLabel(subagentMark) : null;
   const subagentMarkTone = subagentMark?.status
@@ -1763,7 +1697,6 @@ function SessionCardInner({
           {subagentMarkButton}
           {titleNode}
           {compactLineageGlyph}
-          {cursorCloudLink}
           <SessionProviderLogoStack session={session} size={14} />
           {toolUseGlyph}
           {/* Compact rows have no line 1, so this is their only seat for it —
@@ -1881,7 +1814,6 @@ function SessionCardInner({
                 left under the pointer and a click meant for it landed on
                 Un-settle. Nothing on this line moves on hover. */}
             {subagentMarkButton}
-            {cursorCloudLink}
             <SessionProviderLogoStack session={session} size={16} />
           </div>
         </div>

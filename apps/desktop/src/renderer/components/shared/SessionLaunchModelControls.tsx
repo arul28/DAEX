@@ -26,8 +26,6 @@ import {
   applyCodexPresetToControls,
   codexPresetFromControls,
   openCodeModeForProvider,
-  cursorModeChoices,
-  cursorModeLabel,
   devinModeFromControls,
   openCodePermissionModeForDevin,
   openCodePermissionModeForPi,
@@ -45,7 +43,6 @@ import {
   CLAUDE_MODE_OPTIONS,
   CODEX_PERMISSION_OPTIONS,
   COPILOT_PERMISSION_OPTIONS,
-  cursorPermissionPickerOption,
   DEVIN_CHAT_PERMISSION_OPTIONS,
   DEVIN_CLI_PERMISSION_OPTIONS,
   DROID_PERMISSION_OPTIONS,
@@ -172,18 +169,6 @@ function LaunchNativePermissionControls({
           if (next === "custom") return;
           onNativeControlsChange(applyCodexPresetToControls(next, nativeControls));
         }}
-      />
-    );
-  }
-
-  if (provider === "cursor") {
-    return (
-      <PermissionModePicker
-        ariaLabel="Cursor mode"
-        selectedValue={nativeControls.cursorModeId ?? "agent"}
-        options={cursorModeChoices().map((modeId) => cursorPermissionPickerOption(modeId, cursorModeLabel(modeId)))}
-        disabled={disabled}
-        onSelect={(modeId) => onNativeControlsChange({ ...nativeControls, cursorModeId: modeId })}
       />
     );
   }
@@ -351,15 +336,25 @@ export function useSessionLaunchConnections({
     const settings = !base.presetId && !previous.chosen && !previous.google
       ? workDraftDefault(picker, provider, base.modelId, previous) : null;
     const automatic = enabled && cloud && !terminal && !settings && !base.presetId && !previous.chosen
-      && !previous.google && !previous.invalid && !previous.brain.credentialId && !previous.brain.presetId
+      && !previous.google && !previous.grokAccount && !previous.automaticCloudKey
+      && !previous.invalid && !previous.brain.credentialId && !previous.brain.presetId
       ? automaticKey(picker, provider, base.modelId) : null;
     const start = settings ?? automatic?.start;
     const config = { ...base, catalogScopeKey, ...(start ? { ...start, presetId: start.payer.brain.presetId ?? null } : {}) };
     const payer = config.payer ?? EMPTY_PAYER;
     const choice = payer.chosen?.connection;
     const connections = picker && { ...picker, active: choice ?? null };
-    const needsCheck = choice || (!config.presetId && isConnectionHarness(provider) && !isFreeModelId(config.modelId));
+    const needsCheck = choice || Boolean(payer.automaticCloudKey) || (!config.presetId && isConnectionHarness(provider) && !isFreeModelId(config.modelId));
     let problem = automatic?.problem ?? workPayerProblem(payer, config.modelId, choice?.harness ?? provider, connections, launch.reading);
+    if (!problem && payer.automaticCloudKey) {
+      if (!cloud || terminal) {
+        problem = "The destination changed. Choose the account or key again in the model picker.";
+      } else if (cloudKeys.grok === "loading") {
+        problem = "Checking accounts and keys…";
+      } else if (cloudKeys.grok !== "saved" || cloudKeys.versions?.grok !== payer.automaticCloudKey.version) {
+        problem = "The Cloud API key changed. Choose the account or key again in the model picker.";
+      }
+    }
     if (!config.presetId && !choice && openCodeConsoleModelSource(config.modelId)) {
       problem = "This launch can’t bind an OpenCode Console plan. Choose another connection.";
     }
@@ -502,7 +497,7 @@ export function SessionLaunchModelControls({
       <LaunchNativePermissionControls
         modelId={config.modelId}
         cloudCliHandoff={cloudCliHandoff}
-        harness={isConnectionHarness(config.payer?.chosen?.connection?.harness) ? config.payer.chosen.connection.harness : undefined}
+        harness={config.payer?.chosen?.connection?.harness}
         nativeControls={config.nativeControls}
         onNativeControlsChange={patchNative}
         sessionType={config.sessionType}

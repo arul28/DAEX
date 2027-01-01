@@ -39,7 +39,7 @@ import {
   type SessionStatusPresentation,
 } from "../../../shared/sessionStatusPresentation";
 import { relativeTimeCompact } from "../../lib/format";
-import { cursorOwnsSessionName, isChatToolType, shortToolTypeLabel } from "../../lib/sessions";
+import { isChatToolType, shortToolTypeLabel } from "../../lib/sessions";
 import { providerChatAccent } from "../chat/chatSurfaceTheme";
 import { workToolFamily } from "../terminals/workSessionFilters";
 import {
@@ -678,7 +678,7 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
             >
               <Plus size={12} aria-hidden /> New chat
             </button>
-            {!cursorOwnsSessionName(session) && session.cloudSavedCopy !== true ? (
+            {session.cloudSavedCopy !== true ? (
               <button
                 type="button"
                 className={actionButtonClass}

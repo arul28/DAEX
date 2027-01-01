@@ -14,8 +14,6 @@ import type {
   AiProviderSignInCheck,
   AiSettingsStatus,
   ProjectConfigSnapshot,
-  CursorSdkAuthEvent,
-  CursorSdkAuthStatus,
 } from "../../../shared/types";
 import type { OpenCodeAccountActionResult, OpenCodeProviderAuthMethods } from "../../../shared/types/config";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
@@ -38,7 +36,6 @@ import { useProviderAccountCounts } from "./providers/accounts/useProviderInstan
 import { MachineFirstProviderPage, MachineProviderBody } from "./providers/MachineFirstProviderPage";
 import { ProviderDetailPage, type ProviderComputerPart } from "./providers/ProviderDetailPage";
 import { ProviderCatalogBody, ProviderDetailsBody, ProviderSignInControls } from "./providers/ProviderDetails";
-import type { CursorSignInOutcome } from "./providers/ProviderSignInSheet";
 import { CliSignInSheet, agentCliSignInSupported } from "./providers/CliSignInSheet";
 import { TerminalSignInSheet } from "./providers/TerminalSignInSheet";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
@@ -197,9 +194,9 @@ function MachineProvidersSection({
   const [customModelSlugs, setCustomModelSlugs] = useState("");
   const [savingAdvanced, setSavingAdvanced] = useState(false);
   const [statusLoadError, setStatusLoadError] = useState<string | null>(null);
-  const [cursorAuth, setCursorAuth] = useState<CursorSdkAuthStatus | null>(null);
-  const [cursorLoginBusy, setCursorLoginBusy] = useState(false);
-  const [cursorLoginUrl, setCursorLoginUrl] = useState<string | null>(null);
+  const [] = useState<null>(null);
+  const [] = useState(false);
+  const [] = useState<string | null>(null);
   const [savingDisabledFor, setSavingDisabledFor] = useState<SettingsProviderId | null>(null);
   const { acpDiagnostics, acpDiagnosticsBusy, acpDoctorBusy, acpDiagnosticsError, loadAcpDiagnostics, runAcpDoctor } = useAcpDiagnostics(pin);
   /** The sign-in sheet the tiles and the terminal fallbacks open: the headless CLI login, or a terminal. */
@@ -287,18 +284,7 @@ function MachineProvidersSection({
       (next) => setStoredProviders(next.map((entry) => entry.trim().toLowerCase()).filter(Boolean)),
       reportError,
     );
-    const cursorRead = window.ade.ai.cursorAuthStatus(pinRef.current).then(
-      (next) => {
-        if (!next) return;
-        setCursorAuth(next);
-        if (next.loginInProgress) {
-          setCursorLoginBusy(true);
-          if (next.loginUrl) setCursorLoginUrl(next.loginUrl);
-        }
-      },
-      () => undefined,
-    );
-    const [nextStatus, nextProjectConfig] = await Promise.all([statusRead, configRead, keysRead, cursorRead]);
+    const [nextStatus, nextProjectConfig] = await Promise.all([statusRead, configRead, keysRead]);
     if (nextStatus && nextProjectConfig && editingLocalProvider == null && savingLocalProvider == null) {
       setLocalProviderDrafts(buildLocalProviderDrafts(nextProjectConfig, nextStatus));
     }
@@ -363,27 +349,6 @@ function MachineProvidersSection({
     seenRevisionRef.current = detailsRevision;
     void refreshStatusRef.current({ force: true, silent: true });
   }, [detailsRevision]);
-  useEffect(() => {
-    const unsubscribe = window.ade.ai.onCursorAuthStatus((event: CursorSdkAuthEvent) => {
-      if (event.url) setCursorLoginUrl(event.url);
-      if (event.state === "pending") setCursorLoginBusy(true);
-      if (event.state === "success" || event.state === "error" || event.state === "cancelled" || event.state === "logged-out") {
-        setCursorLoginBusy(false);
-        if (event.state === "success" || event.state === "logged-out" || event.state === "cancelled") {
-          setCursorLoginUrl(null);
-        }
-        // Cursor's sign-in says nothing about OpenCode's providers, so this
-        // reads the saved logins again and leaves OpenCode's server alone;
-        // only Cursor's rows in the chat model lists are read again.
-        void refreshStatusRef.current({ force: true, silent: true, refreshProvider: "cursor" });
-      }
-      if (event.state === "error" && event.error) showToast({ tone: "error", title: "Cursor sign-in failed", message: event.error });
-      if (event.state === "success") {
-        showToast({ tone: "success", title: event.email ? `Signed in as ${event.email}` : "Signed in with Cursor" });
-      }
-    }, pinRef.current);
-    return unsubscribe;
-  }, [pinKey]);
 
   useEffect(() => {
     // A convenience refresh when this machine's chats change model state.
@@ -515,82 +480,6 @@ function MachineProvidersSection({
     }
   }, [refreshStatus]);
 
-  const loginWithCursor = useCallback(async (): Promise<CursorSignInOutcome> => {
-    setCursorLoginBusy(true);
-    try {
-      const result = await window.ade.ai.cursorAuthLogin(pinRef.current);
-      if (!result.ok) {
-        showToast({ tone: "error", title: "Cursor sign-in failed", message: result.error || undefined });
-        return { ok: false, error: result.error || "Cursor sign-in failed." };
-      }
-      setVerifyingProvider("cursor");
-      invalidateAiDiscoveryCache();
-      // The key check is Cursor's sign-in check: it asks Cursor itself.
-      const verification = await window.ade.ai.verifyApiKey("cursor", pinRef.current);
-      invalidateAiDiscoveryCache();
-      await refreshStatus({ force: true, refreshProvider: "cursor" });
-      setVerificationByProvider((prev) => ({ ...prev, cursor: verification }));
-      setSignInChecks((prev) => ({
-        ...prev,
-        cursor: {
-          provider: "cursor",
-          state: verification.ok ? "signed-in" : "unknown",
-          reason: verification.ok ? null : verification.message || null,
-          account: result.email ?? null,
-          checkedAt: verification.verifiedAt,
-        },
-      }));
-      if (verification.ok) {
-        showToast({ tone: "success", title: result.email ? `Signed in as ${result.email}` : "Cursor connection verified" });
-        setCursorLoginUrl(null);
-        return { ok: true, email: result.email ?? null };
-      }
-      showToast({ tone: "error", title: "Cursor verification failed", message: verification.message || undefined });
-      return { ok: false, error: verification.message || "Cursor verification failed." };
-    } catch (err) {
-      const message = plainErrorText(err, `${BRAND.NAME} couldn't sign in to Cursor.`);
-      showToast({ tone: "error", title: "Cursor sign-in failed", message });
-      return { ok: false, error: message };
-    } finally {
-      setCursorLoginBusy(false);
-      setVerifyingProvider(null);
-    }
-  }, [refreshStatus]);
-
-  const logoutCursor = useCallback(async () => {
-    try {
-      const result = await window.ade.ai.cursorAuthLogout(pinRef.current);
-      if (!result.ok) {
-        showToast({ tone: "error", title: "Cursor sign-out failed", message: result.error || undefined });
-        return;
-      }
-      invalidateAiDiscoveryCache();
-      await refreshStatus({ force: true, refreshProvider: "cursor" });
-      setVerificationByProvider((prev) => {
-        const next = { ...prev };
-        delete next.cursor;
-        return next;
-      });
-      setSignInChecks((prev) => {
-        const next = { ...prev };
-        delete next.cursor;
-        return next;
-      });
-      showToast({ tone: "success", title: "Signed out of Cursor" });
-    } catch (err) {
-      toastActionError("Couldn't sign out of Cursor", err);
-    }
-  }, [refreshStatus]);
-
-  const cancelCursorLogin = useCallback(async () => {
-    try {
-      await window.ade.ai.cursorAuthCancel(pinRef.current);
-    } catch (err) {
-      toastActionError("Couldn't cancel Cursor sign-in", err);
-    } finally {
-      setCursorLoginBusy(false);
-    }
-  }, []);
 
   const handleRefreshCatalog = useCallback(async () => {
     setRefreshingCatalog(true);
@@ -777,9 +666,6 @@ function MachineProvidersSection({
     hasKeyFor,
     verificationByProvider,
     verifyingProvider,
-    cursorAuth,
-    cursorLoginBusy,
-    cursorLoginUrl,
     authMethods,
     authMethodsError,
     openCodeCatalog,
@@ -808,9 +694,7 @@ function MachineProvidersSection({
       setError: (message) => { if (message) showToast({ tone: "error", title: "Something went wrong", message }); },
       deleteApiKey,
       verifyApiKey,
-      loginWithCursor,
-      logoutCursor,
-      cancelCursorLogin,
+
       setProviderSearch,
       refreshCatalog: handleRefreshCatalog,
       openOpenCodeProviderDetail: openProviderDetail,
@@ -828,11 +712,10 @@ function MachineProvidersSection({
     },
   }), [
     projectConfigLoaded, projectPin, machineName,
-    apiKeySources, authMethods, authMethodsError, beginEditingLocalRuntime, cancelCursorLogin,
-    cancelEditingLocalRuntime, connectedOpenCodeProviders, cursorAuth, cursorLoginBusy,
-    cursorLoginUrl, customModelSlugs, deleteApiKey,
+    apiKeySources, authMethods, authMethodsError, beginEditingLocalRuntime,
+    cancelEditingLocalRuntime, connectedOpenCodeProviders, customModelSlugs, deleteApiKey,
     editingLocalProvider, handleRefreshCatalog, hasKeyFor, isInitialCheckInFlight,
-    loadAuthMethods, loading, localProviderDrafts, localRuntimes, loginWithCursor, logoutCursor,
+    loadAuthMethods, loading, localProviderDrafts, localRuntimes,
     openCodeCatalog, openProviderDetail, popularOpenCodeProviders,
     projectConfigSnapshot, providerSearch, refreshStatus, refreshingCatalog,
     saveCustomModelSlugs, saveLocalProvider, savingAdvanced,
@@ -846,7 +729,7 @@ function MachineProvidersSection({
 
   const descriptors = useMemo(() => availableProviderDescriptors(), []);
   const selectedDescriptor = selectedProviderId
-    ? descriptors.find((descriptor) => descriptor.id === selectedProviderId) ?? null
+    ? availableProviderDescriptors().find((descriptor) => descriptor.id === selectedProviderId) ?? null
     : null;
 
   // An ACP provider's CLI facts are read by the computer's panel on its page
