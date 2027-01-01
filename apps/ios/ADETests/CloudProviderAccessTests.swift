@@ -428,6 +428,118 @@ final class CloudProviderAccessTests: XCTestCase {
     XCTAssertNil(accountFields.cloudKeyVersion)
     XCTAssertTrue(accountFields.disableAutomaticApiKey)
     XCTAssertNil(WorkGrokCloudDraftPayer.staleProblem(selected: .account, liveState: .automatic, liveVersion: v2))
+
+    // Project-scoped consent reset key (Finding #4): switching projects on DAEX Cloud
+    // changes the scope key so explicit one-chat xAI key consent resets in New Chat and Hub.
+    let projectA = WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: "grok", machineKey: IntegrationWhereScope.cloudKey, isCloud: true, isCli: false, projectId: "proj-a"
+    )
+    let projectB = WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: "grok", machineKey: IntegrationWhereScope.cloudKey, isCloud: true, isCli: false, projectId: "proj-b"
+    )
+    let projectACli = WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: "grok", machineKey: IntegrationWhereScope.cloudKey, isCloud: true, isCli: true, projectId: "proj-a"
+    )
+    let projectALocal = WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: "grok", machineKey: "machine:studio", isCloud: false, isCli: false, projectId: "proj-a"
+    )
+    XCTAssertNotEqual(projectA, projectB)
+    XCTAssertNotEqual(projectA, projectACli)
+    XCTAssertNotEqual(projectA, projectALocal)
+  }
+
+  /// Open-chat Grok Build billing switches validate pinned xAI key versions, fail closed
+  /// on rotation/rejection/offline hosts (no silent wake), and allow switching back to `account:grok`.
+  @MainActor
+  func testOpenChatGrokBillingSwitchValidationAndRecoveryCopy() {
+    let v1 = String(repeating: "a", count: 32)
+    let v2 = String(repeating: "b", count: 32)
+    let onAccount = WorkOpenChatPayer(
+      provider: "grok", modelId: "xai/grok-4.7", presetId: nil, selection: nil,
+      grokCredentialId: nil, grokKeyVersion: nil
+    )
+    let onKeyV1 = WorkOpenChatPayer(
+      provider: "grok", modelId: "xai/grok-4.7", presetId: nil, selection: nil,
+      grokCredentialId: "default", grokKeyVersion: v1
+    )
+    let availableV1 = WorkGrokBillingState(activeKey: false, keyStatus: .available(keyVersion: v1, tail: "…9f2a"), isCloud: false)
+    let availableV2 = WorkGrokBillingState(activeKey: false, keyStatus: .available(keyVersion: v2, tail: "…7c4e"), isCloud: true)
+    let rejectedState = WorkGrokBillingState(activeKey: true, keyStatus: .rejected, isCloud: true)
+
+    let keyConnV1 = ChatSessionConnection(id: "key:xai:default", keyVersion: v1)
+    let accountConn = ChatSessionConnection(id: "account:grok", keyVersion: nil)
+
+    // Account -> xAI API key (pinned v1) on live host applies.
+    XCTAssertEqual(
+      WorkPayerModel.validateGrokBillingSwitch(
+        connection: keyConnV1, modelId: "xai/grok-4.7", openChat: onAccount, state: availableV1, isLiveHost: true
+      ),
+      .apply(.grokConnection(keyConnV1))
+    )
+
+    // Sleeping / offline host fails closed without waking.
+    if case .rejected = WorkPayerModel.validateGrokBillingSwitch(
+      connection: keyConnV1, modelId: "xai/grok-4.7", openChat: onAccount, state: availableV1, isLiveHost: false
+    ) {} else {
+      XCTFail("Expected offline/sleeping host to reject billing switch without wake")
+    }
+
+    // Rotated key (v1 pinned vs v2 live) fails closed.
+    if case .rejected = WorkPayerModel.validateGrokBillingSwitch(
+      connection: keyConnV1, modelId: "xai/grok-4.7", openChat: onAccount, state: availableV2, isLiveHost: true
+    ) {} else {
+      XCTFail("Expected rotated xAI key version to fail closed")
+    }
+
+    // Same model + same pinned key version is a no-op (no spurious updateSession).
+    XCTAssertEqual(
+      WorkPayerModel.validateGrokBillingSwitch(
+        connection: keyConnV1, modelId: "xai/grok-4.7", openChat: onKeyV1, state: availableV1, isLiveHost: true
+      ),
+      .unchanged
+    )
+
+    // Rejected Cloud key -> `account:grok` succeeds on live host so user can switch back to Grok Build sign-in.
+    XCTAssertEqual(
+      WorkPayerModel.validateGrokBillingSwitch(
+        connection: accountConn, modelId: "xai/grok-4.7", openChat: onKeyV1, state: rejectedState, isLiveHost: true
+      ),
+      .apply(.grokConnection(accountConn))
+    )
+
+    // Same model already on `account:grok` is a no-op.
+    XCTAssertEqual(
+      WorkPayerModel.validateGrokBillingSwitch(
+        connection: accountConn, modelId: "xai/grok-4.7", openChat: onAccount, state: availableV1, isLiveHost: true
+      ),
+      .unchanged
+    )
+
+    // Staged Grok billing invalidates rotated/rejected/removed xAI keys immediately
+    // without silently falling back to Grok Build sign-in.
+    XCTAssertEqual(availableV1.resolveStaged(keyConnV1), .key(keyConnV1))
+    XCTAssertEqual(availableV1.resolveStaged(accountConn), .account(accountConn))
+    XCTAssertEqual(availableV1.resolveStaged(nil), .none)
+    if case .staleKey = availableV2.resolveStaged(keyConnV1) {} else {
+      XCTFail("Expected rotated live xAI key to invalidate staged key selection without falling back to account")
+    }
+    if case .staleKey = rejectedState.resolveStaged(keyConnV1) {} else {
+      XCTFail("Expected rejected live xAI key to invalidate staged key selection without falling back to account")
+    }
+    let unavailableState = WorkGrokBillingState(activeKey: false, keyStatus: .unavailable, isCloud: false)
+    if case .staleKey = unavailableState.resolveStaged(keyConnV1) {} else {
+      XCTFail("Expected removed live xAI key to invalidate staged key selection without falling back to account")
+    }
+
+    // Cloud billing hold message for Grok xAI key names Grok Build sign-in recovery.
+    let rejectedHold = WorkCloudBillingHold(
+      sessionId: "chat-1", provider: "grok", failureId: "err-1", reason: .rejectedKey, onKey: true
+    )
+    let missingHold = WorkCloudBillingHold(
+      sessionId: "chat-1", provider: "grok", failureId: "err-2", reason: .missingKey, onKey: true
+    )
+    XCTAssertTrue(rejectedHold.message.contains("Grok Build sign-in"))
+    XCTAssertTrue(missingHold.message.contains("Grok Build sign-in"))
   }
 
   /// Recovery picker retry allows re-applying a failed effort after onSelectModel moved a bare Grok chat,

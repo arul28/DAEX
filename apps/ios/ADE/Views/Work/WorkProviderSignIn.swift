@@ -108,8 +108,18 @@ struct WorkCloudBillingHold: Equatable {
       let cli = provider == "codex" ? "Codex CLI" : "Claude Code CLI"
       return "On \(Brand.cloudName), this subscription needs \(cli). Start a CLI session or switch models."
     }
-    if reason == .missingKey { return "This API key isn’t available on \(Brand.cloudName). Check Provider settings or switch models." }
-    if onKey { return "API key rejected. Test or replace it in Provider settings, or switch models." }
+    if reason == .missingKey {
+      if provider == "grok", onKey {
+        return "This xAI API key isn’t available on \(Brand.cloudName). Check Provider settings, use Grok Build sign-in, or switch models."
+      }
+      return "This API key isn’t available on \(Brand.cloudName). Check Provider settings or switch models."
+    }
+    if onKey {
+      if provider == "grok" {
+        return "xAI API key rejected. Test or replace it in Provider settings, use Grok Build sign-in, or switch models."
+      }
+      return "API key rejected. Test or replace it in Provider settings, or switch models."
+    }
     return "API key rejected. Choose a different model or use a subscription in a CLI session."
   }
 

@@ -192,6 +192,25 @@ enum WorkGrokCloudDraftPayer: Equatable {
   /// User explicitly chose Grok Build sign-in (`disableAutomaticApiKey: true`).
   case account
 
+  /// Project-, computer-, Cloud-, provider-, and mode-scoped consent key.
+  /// Mirrors `WorkPayerSync`: a one-chat Cloud xAI key consent does not carry
+  /// across project switches, machine switches, or Chat/CLI switches.
+  static func consentScopeKey(
+    provider: String,
+    machineKey: String?,
+    isCloud: Bool,
+    isCli: Bool,
+    projectId: String?
+  ) -> String {
+    [
+      provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+      machineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+      isCloud ? "cloud" : "machine",
+      isCli ? "cli" : "chat",
+      projectId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+    ].joined(separator: "|")
+  }
+
   /// Credential id shown in the Cloud billing bar (`"default"` when an xAI key
   /// will bill this chat, `nil` when Grok Build sign-in will).
   static func credentialId(
@@ -678,8 +697,68 @@ struct WorkOpenChatPayer: Equatable {
   /// Nil: the computer named none, so the chat runs on its default account.
   let selection: ConnectionSelection?
   var antigravityGoogle: Bool = false
+  /// Grok Build billing state (`credentialId == "default"` + pinned revision when on xAI API key).
+  var grokCredentialId: String? = nil
+  var grokKeyVersion: String? = nil
 
   var onApiConnection: Bool { ConnectionRoute.isConnectionRoute(presetId) }
+  var grokUsingKey: Bool { provider == "grok" && presetId == nil && grokCredentialId == "default" }
+}
+
+/// Live xAI API key availability for an existing chat's computer (local or DAEX Cloud).
+enum WorkGrokKeyStatus: Equatable {
+  case available(keyVersion: String, tail: String?)
+  case rejected
+  case checking
+  case unversioned
+  case elsewhere
+  case failed(String)
+  case unavailable
+}
+
+/// Resolved state of a staged Grok Build billing pick in `WorkModelPickerSheet`
+/// while switching from a non-Grok chat. Invalidates rotated/rejected/removed
+/// keys immediately without silently falling back to Grok Build sign-in.
+enum WorkGrokStagedBillingState: Equatable {
+  case none
+  case account(ChatSessionConnection)
+  case key(ChatSessionConnection)
+  case staleKey(String)
+}
+
+/// Billing state shown on the Grok Build page of an open chat's model picker.
+struct WorkGrokBillingState: Equatable {
+  let activeKey: Bool
+  let keyStatus: WorkGrokKeyStatus
+  let isCloud: Bool
+
+  func resolveStaged(_ staged: ChatSessionConnection?) -> WorkGrokStagedBillingState {
+    guard let staged else { return .none }
+    if staged.id == "account:grok", staged.keyVersion == nil {
+      return .account(staged)
+    }
+    if staged.id == "key:\(NativeApiKeyProvider.xai.rawValue):default" {
+      switch keyStatus {
+      case .available(let liveVersion, _) where staged.keyVersion == liveVersion:
+        return .key(staged)
+      case .available:
+        return .staleKey("Your xAI API key changed. Choose xAI API key again or switch to Grok Build.")
+      case .rejected:
+        return .staleKey("Your xAI API key was rejected. Check it in Settings or choose Grok Build.")
+      case .checking:
+        return .staleKey("Checking your xAI API key. Choose again once ready.")
+      case .unversioned, .elsewhere, .failed, .unavailable:
+        return .staleKey("Your xAI API key is no longer available here. Choose Grok Build or check Settings.")
+      }
+    }
+    return .staleKey("Your billing selection is no longer valid. Choose again.")
+  }
+}
+
+enum WorkGrokBillingSwitchValidation: Equatable {
+  case apply(WorkPayerChange)
+  case unchanged
+  case rejected(String)
 }
 
 /// How a pick in an open chat changes who pays, sent together with its model.
@@ -695,6 +774,8 @@ enum WorkPayerChange: Equatable {
   /// From a saved API connection back to the agent's own sign-in.
   case leavesPreset
   case connection(ChatSessionConnection, target: ConnectionHarness)
+  /// Explicit Grok Build billing switch (`account:grok` or `key:xai:default` + pinned `keyVersion`).
+  case grokConnection(ChatSessionConnection)
 
   var usesSavedAPI: Bool {
     switch self {
@@ -898,6 +979,81 @@ final class WorkPayerModel: ObservableObject {
 
   private func shortTail(_ tail: String) -> String {
     tail.first.map { "•…*.".contains($0) } == true ? tail : "…\(tail)"
+  }
+
+  /// Grok Build billing status for an open chat on its own computer (local or Cloud).
+  /// Mirrors desktop `grokBillingControl`: shown when the chat already uses an
+  /// xAI API key (even if rejected/removed so the user can switch back to Grok Build)
+  /// or when an xAI API key state is known on this computer.
+  func grokBillingState() -> WorkGrokBillingState? {
+    guard let openChat, let place else { return nil }
+    let keyStatus: WorkGrokKeyStatus
+    switch nativeKey(.xai, in: place) {
+    case .saved(let selection, _, let tail, _):
+      if let version = selection.keyVersion {
+        keyStatus = .available(keyVersion: version, tail: tail.map(shortTail))
+      } else {
+        keyStatus = .unversioned
+      }
+    case .rejected:
+      keyStatus = .rejected
+    case .checking:
+      keyStatus = .checking
+    case .unversioned:
+      keyStatus = .unversioned
+    case .elsewhere:
+      keyStatus = .elsewhere
+    case .failed(let message):
+      keyStatus = .failed(message)
+    case .absent:
+      keyStatus = .unavailable
+    }
+    let activeKey = openChat.grokUsingKey
+    guard activeKey || keyStatus != .unavailable else { return nil }
+    return WorkGrokBillingState(activeKey: activeKey, keyStatus: keyStatus, isCloud: place.isCloud)
+  }
+
+  /// Validates an existing-chat Grok Build billing switch against the live host,
+  /// current chat summary, and pinned xAI key version. Never wakes a sleeping
+  /// computer and fails closed on version drift or unavailable/rejected keys.
+  static func validateGrokBillingSwitch(
+    connection: ChatSessionConnection,
+    modelId: String,
+    openChat: WorkOpenChatPayer?,
+    state: WorkGrokBillingState?,
+    isLiveHost: Bool
+  ) -> WorkGrokBillingSwitchValidation {
+    guard isLiveHost else {
+      return .rejected("Wake or reconnect this chat’s computer before changing billing.")
+    }
+    let trimmedModel = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let openChat, let state, connection.isValid, !trimmedModel.isEmpty else {
+      return .rejected("Couldn’t verify this billing option. Choose again.")
+    }
+    let sameModel = openChat.provider == "grok"
+      && openChat.presetId == nil
+      && workModelIdsEquivalent(openChat.modelId, trimmedModel)
+    if connection.id == "account:grok" {
+      guard connection.keyVersion == nil else {
+        return .rejected("Couldn’t verify Grok Build sign-in. Choose again.")
+      }
+      if sameModel && !openChat.grokUsingKey {
+        return .unchanged
+      }
+      return .apply(.grokConnection(connection))
+    }
+    if connection.id == "key:\(NativeApiKeyProvider.xai.rawValue):default" {
+      guard case .available(let liveVersion, _) = state.keyStatus,
+            let pinnedVersion = connection.keyVersion,
+            pinnedVersion == liveVersion else {
+        return .rejected("xAI API key changed or isn’t available here. Choose again.")
+      }
+      if sameModel && openChat.grokUsingKey && openChat.grokKeyVersion == liveVersion {
+        return .unchanged
+      }
+      return .apply(.grokConnection(connection))
+    }
+    return .rejected("Couldn’t verify this billing option. Choose again.")
   }
 
   /// The tabs of one harness, in the desktop's order (`pickerConnections.ts`).
@@ -1726,7 +1882,9 @@ struct WorkOpenChatPayers<Content: View>: View {
     return WorkOpenChatPayer(
       provider: summary.provider, modelId: summary.modelId ?? summary.model, presetId: summary.presetId,
       selection: summary.connectionSelection(in: saved.connections),
-      antigravityGoogle: summary.antigravityGoogle == true
+      antigravityGoogle: summary.antigravityGoogle == true,
+      grokCredentialId: summary.provider == "grok" && nonEmptyTrimmed(summary.presetId) == nil ? summary.credentialId : nil,
+      grokKeyVersion: summary.provider == "grok" && nonEmptyTrimmed(summary.presetId) == nil ? summary.connectionKeyVersion : nil
     )
   }
 }

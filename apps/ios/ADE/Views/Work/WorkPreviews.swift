@@ -575,7 +575,9 @@ func workPreviewChatSessionView(
   openCodeKey: WorkOpenCodeKeyActions? = nil,
   onSend: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool)? = nil,
   onSelectModel: (@MainActor (String, String?) async -> Bool)? = nil,
-  onSelectEffort: (@MainActor (String) async -> Void)? = nil
+  onSelectPayer: (@MainActor (String, String?, WorkPayerChange) async -> Bool)? = nil,
+  onSelectEffort: (@MainActor (String) async -> Void)? = nil,
+  onUseGrokSignIn: (@MainActor () async -> Void)? = nil
 ) -> WorkChatSessionView {
   var summary = WorkPreviewData.chatSummary
   if let provider {
@@ -629,6 +631,8 @@ func workPreviewChatSessionView(
     onSelectCopilotTiers: { _, _ in true }
   )
   if billingHold != nil { actions.onReviewCloudKey = {} }
+  if let onSelectPayer { actions.onSelectPayer = onSelectPayer }
+  actions.onUseGrokSignIn = onUseGrokSignIn
   actions.openCodeKey = openCodeKey
   var view = WorkChatSessionView(
     session: WorkChatSessionRenderContext(WorkPreviewData.terminalSession),
@@ -2632,6 +2636,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case grokSignInCard = "grok-signin-card"
   case grokModelRecovery = "grok-model-recovery"
   case grokArchivedCursor = "grok-archived-cursor"
+  case grokCloudRejectedKey = "grok-cloud-rejected-key"
   case grokNewChat = "grok-new-chat"
   case grokModelPicker = "grok-model-picker"
   case grokSessionSettings = "grok-session-settings"
@@ -3177,6 +3182,8 @@ struct ADEPreviewScreenHost: View {
       GrokBuildModelRecoveryPreviewHost()
     case .grokArchivedCursor:
       GrokBuildArchivedCursorPreviewHost()
+    case .grokCloudRejectedKey:
+      GrokBuildCloudRejectedKeyPreviewHost()
     case .grokNewChat:
       WorkNewChatPreviewHost(grokFixture: true)
     case .grokModelPicker:
@@ -8068,6 +8075,8 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
   @State private var currentProvider = "grok"
   @State private var currentModelId = "xai/grok-5-beta"
   @State private var currentEffort = ""
+  @State private var currentCredentialId: String? = nil
+  @State private var currentKeyVersion: String? = nil
   @State private var transcript: [WorkChatEnvelope] = Self.initialTranscript
 
   /// Exact wire JSONL emitted by `agentChatService.ts` when a signed-in Grok Build
@@ -8079,7 +8088,13 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
   {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:02.000Z","sequence":4,"event":{"type":"done","turnId":"turn-1","status":"failed","provider":"grok","model":"xai/grok-5-beta"}}
   """)
 
-  private func syncCachedSummary(provider: String, modelId: String, effort: String) {
+  private func syncCachedSummary(
+    provider: String,
+    modelId: String,
+    effort: String,
+    credentialId: String?,
+    keyVersion: String?
+  ) {
     var summary = WorkPreviewData.chatSummary
     summary.sessionId = WorkPreviewData.terminalSession.id
     summary.surface = "work"
@@ -8087,6 +8102,8 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
     summary.provider = provider
     summary.model = modelId
     summary.modelId = modelId
+    summary.credentialId = credentialId
+    summary.connectionKeyVersion = keyVersion
     summary.reasoningEffort = effort.isEmpty ? nil : effort
     summary.permissionMode = "auto"
     summary.status = "idle"
@@ -8108,6 +8125,8 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
               summary.provider = currentProvider
               summary.model = currentModelId
               summary.modelId = currentModelId
+              summary.credentialId = currentCredentialId
+              summary.connectionKeyVersion = currentKeyVersion
               summary.reasoningEffort = currentEffort.isEmpty ? nil : currentEffort
               summary.permissionMode = "auto"
               summary.status = "idle"
@@ -8116,9 +8135,10 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
             onSend: { text, _, _ in
               let nextSeq = (transcript.last?.sequence ?? 0) + 1
               let effortSuffix = currentEffort.isEmpty ? "" : " (\(currentEffort))"
+              let billingSuffix = currentCredentialId == "default" ? " · xAI API key" : ""
               let retried = parseWorkChatTranscript("""
               {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:01:00.000Z","sequence":\(nextSeq),"event":{"type":"user_message","text":"\(text.replacingOccurrences(of: "\"", with: "\\\""))","turnId":"turn-2"}}
-              {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:01:02.000Z","sequence":\(nextSeq + 1),"event":{"type":"text","text":"Retried on \(workKnownModelDisplayName(currentModelId) ?? currentModelId)\(effortSuffix).","turnId":"turn-2"}}
+              {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:01:02.000Z","sequence":\(nextSeq + 1),"event":{"type":"text","text":"Retried on \(workKnownModelDisplayName(currentModelId) ?? currentModelId)\(effortSuffix)\(billingSuffix).","turnId":"turn-2"}}
               {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:01:02.000Z","sequence":\(nextSeq + 2),"event":{"type":"done","turnId":"turn-2","status":"completed","provider":"\(currentProvider)","model":"\(currentModelId)"}}
               """)
               transcript.append(contentsOf: retried)
@@ -8128,12 +8148,52 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
               let nextProvider = provider ?? currentProvider
               currentModelId = modelId
               currentProvider = nextProvider
-              syncCachedSummary(provider: nextProvider, modelId: modelId, effort: currentEffort)
+              syncCachedSummary(
+                provider: nextProvider, modelId: modelId, effort: currentEffort,
+                credentialId: currentCredentialId, keyVersion: currentKeyVersion
+              )
               return true
+            },
+            onSelectPayer: { modelId, provider, change in
+              guard case .grokConnection(let connection) = change, (provider ?? currentProvider) == "grok" else {
+                return false
+              }
+              let request = AgentChatUpdateSessionRequest(
+                sessionId: WorkPreviewData.terminalSession.id,
+                modelId: modelId,
+                presetId: .some(nil),
+                connection: connection
+              )
+              do {
+                try request.validateConnection(isCloud: false, target: nil, currentCloudVersion: nil)
+                let nextCred = connection.id == "account:grok" ? nil : "default"
+                let nextVersion = connection.id == "account:grok" ? nil : connection.keyVersion
+                let credJson = nextCred.map { #""\#($0)""# } ?? "null"
+                let verJson = nextVersion.map { #""\#($0)""# } ?? "null"
+                let sessionJson = """
+                {"sessionId":"\(WorkPreviewData.terminalSession.id)","laneId":"\(WorkPreviewData.lane.id)","provider":"grok","model":"\(modelId)","modelId":"\(modelId)","credentialId":\(credJson),"connectionKeyVersion":\(verJson),"status":"idle","createdAt":"2026-12-31T10:00:00Z"}
+                """
+                let applied = try JSONDecoder().decode(AgentChatSession.self, from: Data(sessionJson.utf8))
+                try request.confirmAppliedConnection(in: applied, registryVersion: nil, target: nil)
+                currentProvider = "grok"
+                currentModelId = modelId
+                currentCredentialId = nextCred
+                currentKeyVersion = nextVersion
+                syncCachedSummary(
+                  provider: "grok", modelId: modelId, effort: currentEffort,
+                  credentialId: nextCred, keyVersion: nextVersion
+                )
+                return true
+              } catch {
+                return false
+              }
             },
             onSelectEffort: { effort in
               currentEffort = effort
-              syncCachedSummary(provider: currentProvider, modelId: currentModelId, effort: effort)
+              syncCachedSummary(
+                provider: currentProvider, modelId: currentModelId, effort: effort,
+                credentialId: currentCredentialId, keyVersion: currentKeyVersion
+              )
             }
           )
         }
@@ -8144,9 +8204,82 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
       }
     }
     .task {
-      syncCachedSummary(provider: currentProvider, modelId: currentModelId, effort: currentEffort)
+      syncCachedSummary(
+        provider: currentProvider, modelId: currentModelId, effort: currentEffort,
+        credentialId: currentCredentialId, keyVersion: currentKeyVersion
+      )
       seeded = true
     }
+  }
+}
+
+private struct GrokBuildCloudRejectedKeyPreviewHost: View {
+  @State private var host = GrokBuildPreviewHost(savedKey: true)
+  @State private var credentialId: String? = "default"
+  @State private var keyVersion: String? = "v1-fixture"
+  @State private var switchedToAccount = false
+
+  private static let rejectedTranscript: [WorkChatEnvelope] = parseWorkChatTranscript("""
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:00.000Z","sequence":1,"event":{"type":"user_message","text":"Check the staging deployment logs","turnId":"turn-1"}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:02.000Z","sequence":2,"event":{"type":"error","turnId":"turn-1","message":"xAI API key rejected.","errorInfo":{"category":"api_key_rejected"}}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-31T10:00:02.000Z","sequence":3,"event":{"type":"done","turnId":"turn-1","status":"failed","provider":"grok","model":"xai/grok-4.7"}}
+  """)
+
+  private var hold: WorkCloudBillingHold? {
+    guard credentialId == "default" else { return nil }
+    return WorkCloudBillingHold(
+      sessionId: WorkPreviewData.terminalSession.id,
+      provider: "grok",
+      failureId: "err-xai-rejected",
+      reason: .rejectedKey,
+      onKey: true
+    )
+  }
+
+  var body: some View {
+    NavigationStack {
+      workPreviewChatSessionView(
+        transcript: Self.rejectedTranscript,
+        provider: "grok",
+        providerSignInHost: host,
+        providerSignInMachineName: Brand.cloudName,
+        billingHold: hold,
+        editSummary: { summary in
+          summary.surface = "work"
+          summary.title = "Staging deployment logs"
+          summary.provider = "grok"
+          summary.model = "xai/grok-4.7"
+          summary.modelId = "xai/grok-4.7"
+          summary.credentialId = credentialId
+          summary.connectionKeyVersion = keyVersion
+          summary.status = "idle"
+        },
+        artifacts: [],
+        onUseGrokSignIn: hold == nil ? nil : {
+          let request = AgentChatUpdateSessionRequest(
+            sessionId: WorkPreviewData.terminalSession.id,
+            modelId: "xai/grok-4.7",
+            presetId: .some(nil),
+            connection: ChatSessionConnection(id: "account:grok")
+          )
+          do {
+            try request.validateConnection(isCloud: true, target: nil, currentCloudVersion: nil)
+            let sessionJson = """
+            {"sessionId":"\(WorkPreviewData.terminalSession.id)","laneId":"\(WorkPreviewData.lane.id)","provider":"grok","model":"xai/grok-4.7","modelId":"xai/grok-4.7","credentialId":null,"connectionKeyVersion":null,"status":"idle","createdAt":"2026-12-31T10:00:00Z"}
+            """
+            let applied = try JSONDecoder().decode(AgentChatSession.self, from: Data(sessionJson.utf8))
+            try request.confirmAppliedConnection(in: applied, registryVersion: nil, target: nil)
+            credentialId = nil
+            keyVersion = nil
+            switchedToAccount = true
+          } catch {}
+        }
+      )
+      .navigationTitle(switchedToAccount ? "Grok Build · Sign-in active" : "DAEX Cloud · xAI Key Rejected")
+      .navigationBarTitleDisplayMode(.inline)
+    }
+    .environmentObject(WorkPreviewData.syncService)
+    .environmentObject(WorkPreviewData.dictationController)
   }
 }
 

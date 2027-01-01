@@ -5221,10 +5221,38 @@ struct WorkSessionDestinationContent: View {
     // the person must be able to go back without changing the running chat.
     actions.onUndoHeldModel = nil
     actions.onOpenCloudCliDraft = nil
+    actions.onUseGrokSignIn = nil
     if billingHold?.failureId == "held-model", let held = heldModelPick(for: sessionId) {
       actions.onUndoHeldModel = {
         guard heldModelPick(for: sessionId) == held, cloudBillingHold == billingHold else { return }
         heldModelPick = nil
+      }
+    } else if let billingHold, billingHold.provider == "grok", billingHold.onKey,
+              billingHold.reason == .rejectedKey || billingHold.reason == .missingKey,
+              !isRetiredCursorChat, !personalChat, !summaryContext.isSideChat,
+              !holdsModelPicks, !picksRideCloudSend,
+              providerSignInHost?.providerAccountsConnected == true,
+              let chat = composerChatSummary, chat.sessionId == sessionId,
+              chat.provider == "grok", chat.credentialId == "default",
+              nonEmptyTrimmed(chat.presetId) == nil,
+              let targetModelId = nonEmptyTrimmed(chat.modelId ?? chat.model) {
+      actions.onUseGrokSignIn = {
+        guard cloudBillingHold == billingHold,
+              !holdsModelPicks, !picksRideCloudSend,
+              providerSignInHost?.providerAccountsConnected == true,
+              composerChatSummary?.sessionId == sessionId,
+              composerChatSummary?.provider == "grok",
+              composerChatSummary?.credentialId == "default",
+              composerChatSummary?.modelId == chat.modelId,
+              composerChatSummary?.model == chat.model else {
+          errorMessage = "Chat changed. Check its computer and account."
+          return
+        }
+        _ = await selectModel(
+          targetModelId,
+          provider: "grok",
+          payer: .grokConnection(ChatSessionConnection(id: "account:grok"))
+        )
       }
     } else if let openCloudCliDraft, let billingHold, billingHold.reason == .subscription, !billingHold.onKey,
               !personalChat, !isCrossProject || isOtherCheckoutChatOfOpenProject, !summaryContext.isSideChat,

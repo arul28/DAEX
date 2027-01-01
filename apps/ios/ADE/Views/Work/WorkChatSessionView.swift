@@ -1141,6 +1141,7 @@ func workChatTranscriptRowRevision(
 /// between `nil` and non-`nil` always invalidates `Equatable`.
 final class WorkChatSessionActions {
   var onReviewCloudKey: (() -> Void)?
+  var onUseGrokSignIn: (@MainActor () async -> Void)?
   var onUndoHeldModel: (() -> Void)?
   var onOpenCloudCliDraft: (() -> Void)?
   var onOpenLane: (() -> Void)?
@@ -1430,6 +1431,7 @@ final class WorkChatSessionActions {
     if onOpenCloudCliDraft != nil { mask |= 1 << 53 }
     if onUndoHeldModel != nil { mask |= 1 << 54 }
     if openCodeKey != nil { mask |= 1 << 55 }
+    if onUseGrokSignIn != nil { mask |= 1 << 56 }
     return mask
   }
 }
@@ -1825,8 +1827,16 @@ struct WorkChatSessionView: View, Equatable {
     let tiers: (String, String?)?
   }
 
+  private struct GrokBillingPick {
+    let scope: [String?]
+    let modelId: String
+    let connection: ChatSessionConnection
+    let effort: String?
+  }
+
   @State private var pickGeneration = 0
   @State private var retryPick: ModelPick?
+  @State private var retryGrokBillingPick: GrokBillingPick?
   @State private var pickFailure: String?
   /// A newer version of the chat's model its machine runs (ADE-300), and
   /// that machine's models, read with it. Only suggested: an open chat keeps
@@ -2303,6 +2313,7 @@ struct WorkChatSessionView: View, Equatable {
     pickGeneration &+= 1
     modelUpdateInFlight = false
     retryPick = nil
+    retryGrokBillingPick = nil
     pickFailure = nil
     pickedCopilotTiers = nil
     modelPickerRequest = nil
@@ -2885,6 +2896,7 @@ struct WorkChatSessionView: View, Equatable {
       return
     }
     retryPick = nil
+    retryGrokBillingPick = nil
     let option = pick.model
     guard pick.scope == pickerScope else {
       pickFailure = "Computer or account changed. Choose again."
@@ -2971,6 +2983,82 @@ struct WorkChatSessionView: View, Equatable {
          tiers.0 != chatSummaryContext.copilotContextTier || tiers.1 != chatSummaryContext.copilotAutoTier,
          !(await onSelectCopilotTiers(tiers.0, tiers.1)) {
         failed()
+      }
+    }
+  }
+
+  /// Applies an explicit Grok Build billing switch (`account:grok` or
+  /// `key:xai:default` + pinned `keyVersion`) on the chat's own live computer.
+  /// Never wakes a sleeping computer and never auto-sends.
+  private func applyGrokBillingPick(_ pick: GrokBillingPick, payers: WorkPayerModel) {
+    guard !modelUpdateInFlight else {
+      retryGrokBillingPick = pick
+      pickFailure = "Still applying the first change."
+      return
+    }
+    retryPick = nil
+    retryGrokBillingPick = nil
+    guard pick.scope == pickerScope else {
+      pickFailure = "Computer or account changed. Choose again."
+      return
+    }
+    if payers.reading || payers.place == nil {
+      retryGrokBillingPick = pick
+      pickFailure = "Checking accounts and keys. Try again shortly."
+      return
+    }
+    guard payers.place?.fleetKey == pickerMachineKey else {
+      pickFailure = "Computer or account changed. Choose again."
+      return
+    }
+    let liveHost = providerSignInHost?.providerAccountsConnected == true && modelPickerCloudCatalog == nil
+    let validation = WorkPayerModel.validateGrokBillingSwitch(
+      connection: pick.connection,
+      modelId: pick.modelId,
+      openChat: payers.openChat,
+      state: payers.grokBillingState(),
+      isLiveHost: liveHost
+    )
+    let change: WorkPayerChange?
+    switch validation {
+    case .unchanged:
+      change = nil
+    case .rejected(let reason):
+      pickFailure = reason
+      return
+    case .apply(let resolved):
+      change = resolved
+    }
+    let needsEffort = pick.effort.map { $0 != chatSummaryContext.reasoningEffort } ?? false
+    if change == nil && !needsEffort {
+      pickFailure = nil
+      return
+    }
+    pickFailure = nil
+    modelUpdateInFlight = true
+    let generation = pickGeneration
+    Task { @MainActor in
+      guard generation == pickGeneration else { return }
+      defer { if generation == pickGeneration { modelUpdateInFlight = false } }
+      if let change {
+        guard await actions.onSelectPayer(pick.modelId, "grok", change) else {
+          guard generation == pickGeneration else { return }
+          if retryGrokBillingPick == nil { retryGrokBillingPick = pick }
+          pickFailure = errorMessage ?? "Couldn’t apply this billing change."
+          return
+        }
+        guard generation == pickGeneration else { return }
+        modelUpgradeHandPicked = nil
+      }
+      guard generation == pickGeneration, !Task.isCancelled else { return }
+      if let effort = pick.effort, effort != chatSummaryContext.reasoningEffort {
+        await onSelectEffort(effort)
+        if errorMessage != nil {
+          guard generation == pickGeneration else { return }
+          if retryGrokBillingPick == nil { retryGrokBillingPick = pick }
+          pickFailure = errorMessage ?? "Couldn’t apply reasoning effort."
+          return
+        }
       }
     }
   }
@@ -5215,6 +5303,20 @@ struct WorkChatSessionView: View, Equatable {
         Text("Wake computer").frame(minHeight: 44).contentShape(Rectangle())
       }
     }
+    if reason != .subscription, let useGrok = actions.onUseGrokSignIn {
+      Button {
+        guard !modelUpdateInFlight else { return }
+        modelUpdateInFlight = true
+        Task { @MainActor in
+          defer { modelUpdateInFlight = false }
+          await useGrok()
+        }
+      } label: {
+        Text("Use Grok Build sign-in").frame(minHeight: 44).contentShape(Rectangle())
+      }
+      .disabled(modelUpdateInFlight)
+      .accessibilityIdentifier("Work.Chat.Billing.UseGrokSignIn")
+    }
     if reason != .subscription, let review = actions.onReviewCloudKey {
       Button(action: review) {
         Text("Provider settings").frame(minHeight: 44).contentShape(Rectangle())
@@ -5845,10 +5947,22 @@ struct WorkChatSessionView: View, Equatable {
               selectionFailure: pickFailure,
               retryLabel: retryPick.map { pick in
                 [pick.model.payer?.label, pick.model.displayName].compactMap { $0 }.joined(separator: " · ")
+              } ?? retryGrokBillingPick.map { pick in
+                let billing = pick.connection.id == "account:grok" ? "Grok Build" : "xAI API key"
+                let modelName = workKnownModelDisplayName(pick.modelId) ?? workPrettyModelNameFromId(pick.modelId) ?? pick.modelId
+                return "\(billing) · \(modelName)"
               },
               retrySelection: retryPick.map { pick in
                 { applyPick(pick, payers: payers) }
+              } ?? retryGrokBillingPick.map { pick in
+                { applyGrokBillingPick(pick, payers: payers) }
               },
+              onSelectGrokBilling: (!chatSummaryContext.isSideChat && !isRetiredCursorChat && openChatPayersSync != nil)
+                ? { connection, modelId, effort in
+                  let pick = GrokBillingPick(scope: pickerScope, modelId: modelId, connection: connection, effort: effort)
+                  applyGrokBillingPick(pick, payers: payers)
+                }
+                : nil,
               onSelect: { option, effort, provider, fast in
                 let tiers = pickedCopilotTiers
                 pickedCopilotTiers = nil

@@ -1107,6 +1107,18 @@ extension WorkSessionDestinationContent {
         _ = try await syncService.updateChatSession(
           sessionId: sessionId, modelId: modelId, connection: connection, connectionTarget: target
         )
+      case .grokConnection(let connection):
+        guard pickedProvider == "grok", connection.isValid else {
+          errorMessage = "Choose a Grok Build model and billing option together."
+          return false
+        }
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId,
+          modelId: modelId,
+          presetId: .some(nil),
+          connection: connection,
+          connectionTarget: nil
+        )
       }
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil

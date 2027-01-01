@@ -1854,7 +1854,13 @@ struct WorkNewChatScreen: View {
     ))
     // A machine with nothing signed in starts the chat on a free model.
     .task(id: freeDefaultTaskKey) { if cloudCliDraft == nil { await applyFreeDefaultIfNeeded() } }
-    .task(id: [provider, payerPlace.machineKey ?? "", isCloudSelected ? "cloud" : "machine", sessionMode == .cli ? "cli" : "chat"]) {
+    .task(id: WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: provider,
+      machineKey: payerPlace.machineKey,
+      isCloud: isCloudSelected,
+      isCli: sessionMode == .cli,
+      projectId: activeProjectId
+    )) {
       grokCloudDraftPayer = nil
       captureAutomaticGrokCloudKeyIfNeeded()
       if isCloudTargetForSignIn, ["claude", "codex", "antigravity", "grok"].contains(provider) {

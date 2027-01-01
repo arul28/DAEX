@@ -219,7 +219,10 @@ struct HubInlineComposer: View {
       _modelPickedByPerson = State(initialValue: live.modelPickedByPerson)
       _launchIssues = State(initialValue: live.launchIssues)
       _adsOffModelId = State(initialValue: live.adsOffModelId)
-      _grokCloudDraftPayer = State(initialValue: live.grokCloudDraftPayer)
+      _grokCloudDraftPayer = State(initialValue: live.grokCloudDraftProjectId == restoredProjectId
+        && live.grokCloudDraftProvider == restoredProvider
+        ? live.grokCloudDraftPayer
+        : nil)
       _composerFocused = State(initialValue: live.isFocused)
       _resumedFreeModelsQuestion = State(initialValue: live.freeModelsQuestion)
       // DAEX Cloud's free default is never saved as the model: it comes from here.
@@ -715,7 +718,7 @@ struct HubInlineComposer: View {
     .onChange(of: adsOffModelId) { _, _ in rememberLiveSelection() }
     .onChange(of: launchIssues.map(\.id)) { _, _ in rememberLiveSelection() }
     .onChange(of: grokCloudDraftPayer) { _, _ in rememberLiveSelection() }
-    .task(id: [provider, payerPlace.machineKey ?? "", pickedAccountCloud ? "cloud" : "machine", sessionMode == .cli ? "cli" : "chat"]) {
+    .task(id: grokCloudConsentScopeKey) {
       if !usesGrokCloudDraftPayer { grokCloudDraftPayer = nil }
       captureAutomaticGrokCloudKeyIfNeeded()
       if pickedMachineIsCloud, ["claude", "codex", "antigravity", "grok"].contains(provider) {
@@ -726,7 +729,7 @@ struct HubInlineComposer: View {
     .onChange(of: grokAutomaticKeyCaptureKey, initial: true) { _, _ in
       captureAutomaticGrokCloudKeyIfNeeded()
     }
-    .onChange(of: [provider, payerPlace.machineKey ?? "", pickedAccountCloud ? "cloud" : "machine", sessionMode == .cli ? "cli" : "chat"]) { _, _ in
+    .onChange(of: grokCloudConsentScopeKey) { _, _ in
       grokCloudDraftPayer = nil
       captureAutomaticGrokCloudKeyIfNeeded()
     }
@@ -2140,6 +2143,16 @@ struct HubInlineComposer: View {
     return cloudLaunches.launchKeyVersion(provider)
   }
 
+  private var grokCloudConsentScopeKey: String {
+    WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: provider,
+      machineKey: payerPlace.machineKey,
+      isCloud: pickedAccountCloud,
+      isCli: sessionMode == .cli,
+      projectId: pickedProjectId
+    )
+  }
+
   private var grokAutomaticKeyCaptureKey: String {
     "\(usesGrokCloudDraftPayer)|\(cloudKeyState)|\(cloudLaunches.launchKeyVersion("grok")?.value ?? "")"
   }
@@ -2607,6 +2620,8 @@ struct HubInlineComposer: View {
     live.payerModelId = modelId
     live.leftDefaultPayer = payers.leftDefault
     live.grokCloudDraftPayer = grokCloudDraftPayer
+    live.grokCloudDraftProjectId = grokCloudDraftPayer == nil ? nil : pickedProjectId
+    live.grokCloudDraftProvider = grokCloudDraftPayer == nil ? nil : provider
     live.launchIssues = launchIssues
   }
 
@@ -2727,6 +2742,8 @@ final class HubComposerLiveSelection: WorkPendingSubmissionStore {
   var leftDefaultPayer = false
   /// Frozen Cloud Grok billing state across Hub layout pose changes.
   var grokCloudDraftPayer: WorkGrokCloudDraftPayer?
+  var grokCloudDraftProjectId: String?
+  var grokCloudDraftProvider: String?
   var launchIssues: [WorkLaunchIssue] = []
   /// The keyboard is up for the composer: the next pose keeps it up. Off when
   /// the Hub goes away.
