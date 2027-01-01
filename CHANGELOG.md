@@ -36,7 +36,7 @@ DAEX 1.2.162 adds Qwen4 and live GitHub Copilot model catalogs, redesigns new-la
 - Keep active chats connected when sync startup times out and keep settings, chat defaults and Scouts up to date across devices (#4346, #4352).
 - Honor GitHub rate limits across overlapping REST and GraphQL requests (#4340).
 - Stop cancelled DAEX Cloud iPhone retries and ignore taps after an expired wait (#4341).
-- Stop error reporting when a parent chat is deleted and prevent duplicate Cloud provider key sync requests (#4330, #4339, #4380).
+- Stop child chats from sending completion reports after their parent chat is deleted and prevent duplicate Cloud provider key sync requests (#4330, #4339, #4380).
 - Handle signed-out push relay notifications cleanly, run large archive unpacking off the main thread and improve startup, stall and timeout diagnostics (#4347, #4348, #4353, #4354, #4357, #4360, #4361, #4366, #4380).
 
 ### iOS
