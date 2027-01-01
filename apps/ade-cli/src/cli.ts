@@ -2156,7 +2156,6 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex update                                   Update ${BRAND.NAME} on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every ${BRAND.NAME} service action
-${("")}
 
   Global options:
     --project-root <path>   ${BRAND.NAME} project root. Inside a lane worktree, this resolves to the parent project.
