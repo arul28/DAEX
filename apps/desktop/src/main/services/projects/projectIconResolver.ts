@@ -104,30 +104,106 @@ const IOS_ASSET_CATALOG_CANDIDATE_DIRS = [
 
 const IOS_ASSET_ICONSET_EXTENSIONS = new Set([".appiconset", ".imageset"]);
 
-// `rel` is an unordered, whitespace-separated token list; any `icon` token marks an icon link.
-const ICON_REL_VALUE = String.raw`(?:"(?:[^"]*[\t\n\f\r ])?icon(?=[\t\n\f\r "])|'(?:[^']*[\t\n\f\r ])?icon(?=[\t\n\f\r ']))`;
-const LINK_ICON_HTML_RE = new RegExp(
-  String.raw`<link\b(?=[^>]*\brel=${ICON_REL_VALUE})(?=[^>]*\bhref=["']([^"'?]+))[^>]*>`,
-  "gi",
-);
-const LINK_ICON_OBJ_RE = new RegExp(
-  String.raw`(?=[^}]*\brel\s*:\s*${ICON_REL_VALUE})(?=[^}]*\bhref\s*:\s*["']([^"'?]+))[^}]*`,
-  "gi",
-);
+/** Cap synchronous source-file reads (index.html, __root.tsx, Contents.json) so multi-MB bundles cannot stall the event loop. */
+const ICON_SOURCE_MAX_BYTES = 256 * 1024;
+
+// Two-stage linear extraction: disjoint tag/object scans prevent O(N^2) backtracking
+// on large HTML files without `}` or repeated unclosed `<link ` / `{` tokens.
+const LINK_TAG_RE = /<link(?=[\t\n\f\r ])[^<>]*>/gi;
+const HTML_ATTR_RE = /(?<![\w:.-])([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const OBJ_BLOCK_RE = /\{[^{}]*\}/g;
+const OBJ_PROP_RE =
+  /(?:"(rel|href)"|'(rel|href)'|(?<![\w$-])(rel|href))\s*:\s*(?:"([^"]*)"|'([^']*)')|"[^"]*"|'[^']*'/gi;
 
 type ProjectIconOverride = string | null | undefined;
+
+function hasIconRelToken(relValue: string): boolean {
+  // `rel` is an unordered, whitespace-separated token list; any `icon` token marks an icon link.
+  for (const token of relValue.toLowerCase().split(/[\t\n\f\r ]+/)) {
+    if (token === "icon") return true;
+  }
+  return false;
+}
+
+function stripHrefQuery(rawHref: string): string {
+  const queryIndex = rawHref.indexOf("?");
+  return queryIndex >= 0 ? rawHref.slice(0, queryIndex) : rawHref;
+}
 
 function extractIconHrefs(source: string): string[] {
   // Every icon link in order, so one unusable href (a missing file, a CDN URL,
   // a `data:` URL) does not mask a later usable icon in the same file.
   const hrefs: string[] = [];
-  for (const match of source.matchAll(LINK_ICON_HTML_RE)) {
-    if (match[1]) hrefs.push(match[1]);
+  const collect = (rel: string | null, rawHref: string | null): void => {
+    if (rel === null || rawHref === null || !hasIconRelToken(rel)) return;
+    const href = stripHrefQuery(rawHref);
+    if (href) hrefs.push(href);
+  };
+
+  for (const tagMatch of source.matchAll(LINK_TAG_RE)) {
+    const body = tagMatch[0].slice(5, -1);
+    let rel: string | null = null;
+    let href: string | null = null;
+    for (const attr of body.matchAll(HTML_ATTR_RE)) {
+      const name = attr[1].toLowerCase();
+      const value = attr[2] ?? attr[3] ?? "";
+      if (name === "rel" && rel === null) rel = value;
+      else if (name === "href" && href === null) href = value;
+      if (rel !== null && href !== null) break;
+    }
+    collect(rel, href);
   }
-  for (const match of source.matchAll(LINK_ICON_OBJ_RE)) {
-    if (match[1]) hrefs.push(match[1]);
+
+  for (const blockMatch of source.matchAll(OBJ_BLOCK_RE)) {
+    const body = blockMatch[0].slice(1, -1);
+    let rel: string | null = null;
+    let href: string | null = null;
+    for (const prop of body.matchAll(OBJ_PROP_RE)) {
+      const rawName = prop[1] ?? prop[2] ?? prop[3];
+      if (!rawName) continue;
+      const name = rawName.toLowerCase();
+      const value = prop[4] ?? prop[5] ?? "";
+      if (name === "rel" && rel === null) rel = value;
+      else if (name === "href" && href === null) href = value;
+      if (rel !== null && href !== null) break;
+    }
+    collect(rel, href);
   }
+
   return hrefs;
+}
+
+function readBoundedUtf8Prefix(filePath: string, maxBytes: number): string | null {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size <= 0) return null;
+  const bytesToRead = Math.min(stat.size, maxBytes);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buffer = Buffer.allocUnsafe(bytesToRead);
+    let offset = 0;
+    while (offset < bytesToRead) {
+      const bytesRead = fs.readSync(fd, buffer, offset, bytesToRead - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return buffer.toString("utf8", 0, offset);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort close.
+      }
+    }
+  }
 }
 
 function isLocalIconHref(href: string): boolean {
@@ -654,6 +730,8 @@ function assetContentsFilenames(scan: ProjectTreeScan, relativeSetDir: string): 
   }
   let parsed: unknown;
   try {
+    const stat = fs.statSync(contentsPath);
+    if (!stat.isFile() || stat.size > ICON_SOURCE_MAX_BYTES) return [];
     parsed = JSON.parse(fs.readFileSync(contentsPath, "utf8"));
   } catch {
     return [];
@@ -836,6 +914,7 @@ export function resolveProjectIconPath(
   if (directMatch) return cacheValue(directMatch);
 
   for (const sourceFile of ICON_SOURCE_FILES) {
+    if (!mayResolveCandidate(scan, sourceFile)) continue;
     // Resolve through the real filesystem so a symlinked source file (e.g.
     // `index.html -> ../outside.html`) can't trick us into reading outside
     // the project root.
@@ -845,12 +924,8 @@ export function resolveProjectIconPath(
     } catch {
       continue;
     }
-    let source: string;
-    try {
-      source = fs.readFileSync(sourcePath, "utf8");
-    } catch {
-      continue;
-    }
+    const source = readBoundedUtf8Prefix(sourcePath, ICON_SOURCE_MAX_BYTES);
+    if (source === null) continue;
     for (const href of extractIconHrefs(source)) {
       if (!isLocalIconHref(href)) continue;
       const existing = findExistingFile(root, resolveIconHref(root, href));

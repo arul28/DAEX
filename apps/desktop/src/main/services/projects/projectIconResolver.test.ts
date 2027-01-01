@@ -468,4 +468,63 @@ describe("projectIconResolver", () => {
     await expect(readProjectIconForUpload(empty)).rejects.toThrow("empty");
     await expect(readProjectIconForUpload(oversized)).rejects.toThrow(/another machine/);
   });
+
+  it("extracts icon hrefs in linear time on large or malformed HTML and TSX files", () => {
+    // Large HTML without closing braces used to trigger O(N^2) scanning in LINK_ICON_OBJ_RE.
+    const largeHtmlRoot = makeProjectRoot();
+    writeFile(
+      largeHtmlRoot,
+      "index.html",
+      `<html><head>${'<meta content="x">\n'.repeat(8_000)}</head><body></body></html>`,
+    );
+    const startedAt = performance.now();
+    expect(resolveProjectIconPath(largeHtmlRoot)).toBeNull();
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
+
+    // Multi-hundred-KB single-file HTML still resolves an icon in <head> via bounded prefix read,
+    // while icons past the 256 KB cap are not read synchronously into memory.
+    const bundledHeadRoot = makeProjectRoot();
+    writeFile(
+      bundledHeadRoot,
+      "index.html",
+      `<html><head><link href='/brand/logo.svg?v=2' rel="SHORTCUT ICON" /></head><body>${"a".repeat(300_000)}</body></html>`,
+    );
+    const bundledIconPath = writeFile(bundledHeadRoot, "public/brand/logo.svg", "<svg>brand</svg>");
+    expect(resolveProjectIconPath(bundledHeadRoot)).toBe(bundledIconPath);
+
+    const pastCapRoot = makeProjectRoot();
+    writeFile(
+      pastCapRoot,
+      "index.html",
+      `<html><body>${"a".repeat(300_000)}<link rel="icon" href="/brand/logo.svg"></body></html>`,
+    );
+    writeFile(pastCapRoot, "public/brand/logo.svg", "<svg>brand</svg>");
+    expect(resolveProjectIconPath(pastCapRoot)).toBeNull();
+
+    // Unclosed <link and { spam must not backtrack quadratically.
+    const malformedRoot = makeProjectRoot();
+    writeFile(malformedRoot, "index.html", `${"<link ".repeat(15_000)}${"{".repeat(30_000)}`);
+    const malformedStart = performance.now();
+    expect(resolveProjectIconPath(malformedRoot)).toBeNull();
+    expect(performance.now() - malformedStart).toBeLessThan(2_000);
+
+    // Quoted/reversed JS object keys resolve, while data-* attributes and strings mentioning rel/href do not.
+    const edgeObjectRoot = makeProjectRoot();
+    writeFile(
+      edgeObjectRoot,
+      "app/routes/__root.tsx",
+      [
+        'export const fake = { note: "rel: \'icon\'", href: "/brand/fake.svg" };',
+        'export const Route = { head: () => ({ links: [{ "href": "/brand/logo.svg?v=1", "rel": "icon" }] }) };',
+      ].join("\n"),
+    );
+    writeFile(edgeObjectRoot, "public/brand/fake.svg", "<svg>fake</svg>");
+    const edgeIconPath = writeFile(edgeObjectRoot, "public/brand/logo.svg", "<svg>real</svg>");
+    expect(resolveProjectIconPath(edgeObjectRoot)).toBe(edgeIconPath);
+
+    const dataAttrRoot = makeProjectRoot();
+    writeFile(dataAttrRoot, "index.html", '<link data-rel="icon" data-href="/brand/fake.svg" href="?v=1">');
+    writeFile(dataAttrRoot, "public/brand/fake.svg", "<svg>fake</svg>");
+    expect(resolveProjectIconPath(dataAttrRoot)).toBeNull();
+  });
 });
