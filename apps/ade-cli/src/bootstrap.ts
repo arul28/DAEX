@@ -308,7 +308,6 @@ import {
   captureFallbackChainAnalytics,
   captureLeadModeAnalytics,
   captureModelFallbackAnalytics,
-  captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
   captureCopilotSessionRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
@@ -4758,12 +4757,6 @@ export async function createAdeRuntime(args: {
           provider,
         }),
         onLeadModeSet: ({ provider, outcome }) => captureLeadModeAnalytics({
-          analytics: productAnalyticsService,
-          surface: "api",
-          outcome,
-          provider,
-        }),
-        onTurnResumed: ({ provider, outcome }) => captureTurnResumedAnalytics({
           analytics: productAnalyticsService,
           surface: "api",
           outcome,

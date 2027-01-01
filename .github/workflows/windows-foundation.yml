@@ -193,6 +193,7 @@ jobs:
           src/main/services/shared/offThreadSpawn.test.ts
           src/main/services/shared/processExecution.test.ts
           src/main/services/ai/cliExecutableResolver.test.ts
+          src/main/services/ai/grokPlatformContracts.test.ts
           src/main/services/updates/autoUpdateService.test.ts
           src/main/services/shared/layers/layerVerifier.test.ts
           src/main/services/shared/layers/layerStore.test.ts

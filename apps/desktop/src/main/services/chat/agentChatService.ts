@@ -14980,14 +14980,11 @@ export function createAgentChatService(args: {
   }) => void;
   /** Content-free hook: a chat became a DAEX Lead (`enabled`) or a normal chat again (`disabled`). */
   onLeadModeSet?: (event: { provider: AgentChatProvider; outcome: "enabled" | "disabled" }) => void;
-  /** Content-free hook: the user resumed an interrupted turn; the provider continued it or DAEX re-asked. */
-  onTurnResumed?: (event: { provider: AgentChatProvider; outcome: "completed" | "re_asked" }) => void;
   /** Content-free hook: Claude answered on its fallback model; the chat moved to it or kept its own. */
   onModelFallback?: (event: { provider: AgentChatProvider; outcome: "completed" | "kept" }) => void;
   /**
    * Content-free hook: a turn-health card's action (Restart, Keep waiting,
-   * Codex's nudge or retry) went through or failed. Resume reports through
-   * `onTurnResumed` instead.
+   * Codex's nudge or retry) went through or failed.
    */
   onTurnRecovered?: (event: { provider: AgentChatProvider; action: TurnHealthCardAction; outcome: "completed" | "failed" }) => void;
   /** Content-free hook: Copilot lost a chat's conversation and the person chose how to go on. */
@@ -15122,7 +15119,6 @@ export function createAgentChatService(args: {
     onAccountSwitched,
     onFallbackChainOutcome,
     onLeadModeSet,
-    onTurnResumed,
     onModelFallback,
     onTurnRecovered,
     onUsageLimitAutoResumed,
