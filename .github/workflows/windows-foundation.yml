@@ -187,6 +187,7 @@ jobs:
           src/main/services/localRuntime/localRuntimeConnectionPool.test.ts
           src/main/services/localRuntime/localRuntimeRepair.test.ts
           src/main/services/chat/cursorSdkPool.test.ts
+          src/main/services/chat/chatStaleRunSweep.test.ts
           src/main/services/chat/piSdkPool.test.ts
           src/main/services/adeCloud/cloudPhonePack.test.ts
           src/main/services/appControl/appControlLaunchCommand.test.ts

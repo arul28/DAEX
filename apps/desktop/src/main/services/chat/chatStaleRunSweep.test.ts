@@ -338,23 +338,31 @@ describe("reconcileStaleRuns", () => {
       { length: STALE_RUN_SWEEP_SESSIONS_PER_PASS * 2 },
       (_unused, index) => `chat-orphan-${index}`,
     );
+    const foreignId = "chat-foreign";
     const transcripts: Record<string, AgentChatEventEnvelope[]> = {
+      [foreignId]: orphanTranscript(foreignId),
       [parentId]: orphanTranscript(parentId, `chat:${childId}`).slice(1),
     };
     for (const id of orphanIds) transcripts[id] = orphanTranscript(id);
 
-    const { sweep, emitted, transcriptReads } = harness({
+    const { sweep, emitted, transcriptReads, chatRuntimeAdoptable } = harness({
       transcripts,
+      adoptable: (id) => id !== foreignId,
       chatRows: { [childId]: { id: childId, status: "running" } },
       ownerLive: (id) => id === childId,
     });
 
     sweep.reconcileStaleRuns();
     expect(transcriptReads[0]).toBe(parentId);
+    // The foreign chat costs no slot. The parent takes one, so the eighth
+    // orphan should not even need an ownership read until the second pass.
+    const deferred = orphanIds[STALE_RUN_SWEEP_SESSIONS_PER_PASS - 1];
+    expect(chatRuntimeAdoptable.mock.calls.map(([id]) => id)).not.toContain(deferred);
     transcriptReads.length = 0;
 
     sweep.reconcileStaleRuns();
 
+    expect(transcriptReads[0]).toBe(deferred);
     expect(transcriptReads).not.toContain(parentId);
     expect(new Set(transcriptReads).size).toBe(STALE_RUN_SWEEP_SESSIONS_PER_PASS);
     // The first pass spent a slot on the parent; the second spends all eight on
