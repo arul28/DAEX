@@ -1623,10 +1623,14 @@ export async function buildAccountMachineListPayload(
     wipes = parseMachineWipeRows(batch[idx++]?.results as Parameters<typeof parseMachineWipeRows>[0]);
   } catch (batchError) {
     // Never fan out 5× into an overloaded/resetting D1 database; fail fast on transient Cloudflare errors.
-    // For deterministic secondary-table or schema errors (e.g. partial-migration tests), fall back to
-    // isolated per-table reads so the primary machine list still succeeds cleanly.
+    // For deterministic secondary-table or schema errors (e.g. partial-migration tests), report any
+    // unclassified batch error before falling back to isolated per-table reads.
     if (cloudflareTransientKind(batchError)) {
       throw batchError;
+    }
+    const batchMessage = batchError instanceof Error ? batchError.message : String(batchError);
+    if (!/no such (?:table|column):/i.test(batchMessage)) {
+      reportCloudFailure("directory.machine_list_batch_failed", { userId, message: scrubString(batchMessage) });
     }
     const [machineResult, cloudRead, forgottenRead, removedRead, wipesRead] = await Promise.all([
       machinesStmt.all<MachineRow>(),

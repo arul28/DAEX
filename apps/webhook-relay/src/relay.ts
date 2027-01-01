@@ -27,6 +27,7 @@ import {
   verifyGitHubSignature,
 } from "./shared";
 import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/crypto";
+import { withCloudflareRetry } from "../../worker-common/src/cloudflareTransient";
 import { authenticateAccount, hasValidBearerAccountToken, readBearerToken } from "./auth";
 import { handleLinearAgentRequest } from "./linearAgent";
 import {
@@ -1573,18 +1574,25 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
   // Compute full-payload JSON lazily only when x-github-delivery is missing.
   const eventId = githubDelivery
     || `sha256:${(await sha256Hex(`${githubEvent}:${JSON.stringify(payload)}`)).slice(0, 32)}`;
-  const [existing, appRepo] = await Promise.all([
+  // Batch the pre-insert dedupe + app-repo reads into 1 D1 RTT, and keep bounded jittered retry on
+  // `d1-overloaded` here because GitHub does not automatically redeliver failed webhook deliveries.
+  const preInsertStmts: D1PreparedStatement[] = [
     env.DB
       .prepare("select event_id from github_events where project_id = ? and event_id = ? limit 1")
-      .bind(projectId, eventId)
-      .first<{ event_id: string }>(),
-    repoFullName
-      ? env.DB
+      .bind(projectId, eventId),
+  ];
+  if (repoFullName) {
+    preInsertStmts.push(
+      env.DB
         .prepare("select account_id, installed, installation_id, removed_at, last_seen_at from github_app_repositories where repository_key = ? limit 1")
-        .bind(repoFullName.toLowerCase())
-        .first<GitHubAppRepoWebhookRow>()
-      : Promise.resolve(null),
-  ]);
+        .bind(repoFullName.toLowerCase()),
+    );
+  }
+  const preInsertResults = await withCloudflareRetry(() => env.DB.batch(preInsertStmts), { retryOverloaded: true });
+  const existing = (preInsertResults[0]?.results?.[0] as { event_id: string } | undefined) ?? null;
+  const appRepo = repoFullName
+    ? ((preInsertResults[1]?.results?.[0] as GitHubAppRepoWebhookRow | undefined) ?? null)
+    : null;
   if (existing) return json({ ok: true, duplicate: true, eventId }, { status: 202 });
   const receivedAt = new Date().toISOString();
   const insertResult = await insertGitHubEvent(env, env.DB

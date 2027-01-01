@@ -180,10 +180,15 @@ export async function noteGravityFailure(env: GravityEnv, event: string, meta: R
   if (streak >= GRAVITY_PAUSE_AFTER) logCloud("cloud.free_models.gravity_paused", { streak, seconds: GRAVITY_PAUSE_MS / 1000 });
 }
 
+/** Statement deleting any active Gravity failure streak row (for inclusion in existing post-call write batches). */
+export function clearGravityStreakStatement(env: GravityEnv): D1PreparedStatement {
+  localGravityFailureAt.delete(env.DB);
+  return env.DB.prepare("delete from cloud_settings where key = ?").bind(GRAVITY_STREAK);
+}
+
 /** Gravity answered a call: the streak is over, and a pause with it. Writes nothing while there is none. */
 export async function noteGravityAnswered(env: GravityEnv): Promise<void> {
-  localGravityFailureAt.delete(env.DB);
-  await env.DB.prepare("delete from cloud_settings where key = ?").bind(GRAVITY_STREAK).run();
+  await clearGravityStreakStatement(env).run();
 }
 
 const keySet = (env: GravityEnv): boolean => Boolean(env.OPENROUTER_FREE_MODELS_KEY?.trim());

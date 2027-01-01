@@ -74,10 +74,11 @@ import {
   throttleOf,
   type FreeModelMeter,
 } from "./freeModelsMeter";
-import { barEmpty, chargeGravityCall, chargeGravityCallPlan, finishGravityBarCharge, readFreeModelsBar, usageOfBar, type HoldRefusal } from "./freeModelsBar";
+import { barEmpty, chargeGravityCallPlan, finishGravityBarCharge, readFreeModelsBar, usageOfBar, type HoldRefusal } from "./freeModelsBar";
 import {
   FALLBACK_STICKY_MS,
   callFallback,
+  clearGravityStreakStatement,
   fallbackMode,
   gravityStreakStatement,
   hasLocalGravityFailureSince,
@@ -1046,20 +1047,35 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     return upstreamRefusal(refused, model, refuse, note, "gravity", fallbackEnabled, diagOf(outgoingBytes, estInputTokens));
   }
 
-  // Only issue the `DELETE` against `cloud_settings` when a streak row existed, we failed over from fallback,
-  // or a same-isolate Gravity failure landed since before the initial streak snapshot (cross-isolate overlap
-  // self-expires on the next call or within `GRAVITY_PAUSE_MS`), eliminating 1 unconditional D1 write per healthy call.
-  if (hadGravityStreak || route === "fallback-first" || hasLocalGravityFailureSince(env.DB, initialReadStartedAt)) {
+  // Clear immediately on headers when a streak/failure was observed locally (so other chats resume right away);
+  // otherwise piggyback `clearGravityStreakStatement` onto the post-call batch so any concurrent cross-isolate
+  // failure streak is still cleared with 0 extra D1 round trips.
+  const clearedOnHeaders = hadGravityStreak || route === "fallback-first" || hasLocalGravityFailureSince(env.DB, initialReadStartedAt);
+  if (clearedOnHeaders) {
     await keep(noteGravityAnswered(env));
   }
-  const charge = (usage: Record<string, unknown>) =>
-    keep(chargeGravityCall(env, userId, model.alias, usage, settings, Date.now(), (work) => { void keep(work); }));
+  const charge = (usage: Record<string, unknown>) => keep((async () => {
+    const at = Date.now();
+    const chargePlan = chargeGravityCallPlan(env, userId, model.alias, usage, settings, at);
+    const stmts = [...(chargePlan?.statements ?? []), ...(!clearedOnHeaders ? [clearGravityStreakStatement(env)] : [])];
+    if (!stmts.length) return;
+    const results = await env.DB.batch(stmts);
+    if (chargePlan) {
+      const mine = results[0]?.results?.[0] as { user_id: string; micros: number; gravity_micros: number } | undefined;
+      finishGravityBarCharge(env, userId, chargePlan, mine, settings, at, (work) => { void keep(work); });
+    }
+  })());
   const record = (usage: Record<string, unknown>, answeredModel: unknown) => keep((async () => {
     const at = Date.now();
     const resolvedModel = typeof answeredModel === "string" ? answeredModel.slice(0, 120) : gravityModel;
     const usageStmts = recordUsageStatements(env, userId, chatId, resolvedModel, usage, at);
     const chargePlan = chargeGravityCallPlan(env, userId, model.alias, usage, settings, at);
-    const results = await env.DB.batch([...usageStmts, ...(chargePlan?.statements ?? [])]);
+    const stmts = [
+      ...usageStmts,
+      ...(chargePlan?.statements ?? []),
+      ...(!clearedOnHeaders ? [clearGravityStreakStatement(env)] : []),
+    ];
+    const results = await env.DB.batch(stmts);
     if (chargePlan) {
       const mine = results[usageStmts.length]?.results?.[0] as { user_id: string; micros: number; gravity_micros: number } | undefined;
       finishGravityBarCharge(env, userId, chargePlan, mine, settings, at, (work) => { void keep(work); });

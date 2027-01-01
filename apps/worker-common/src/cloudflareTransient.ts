@@ -79,12 +79,17 @@ const RETRY_BASE_DELAY_MS = 100;
  * with a retryable Cloudflare error. Only for operations that are safe to run
  * twice: a read, or a write whose second run leaves the same state.
  */
-export async function withCloudflareRetry<T>(operation: () => Promise<T>): Promise<T> {
+export async function withCloudflareRetry<T>(
+  operation: () => Promise<T>,
+  options?: { retryOverloaded?: boolean },
+): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await operation();
     } catch (error) {
-      if (attempt >= RETRY_ATTEMPTS || !isRetryableCloudflareError(error)) throw error;
+      const kind = cloudflareTransientKind(error);
+      const retryable = kind != null && (!BACK_OFF_KINDS.has(kind) || (options?.retryOverloaded === true && kind === "d1-overloaded"));
+      if (attempt >= RETRY_ATTEMPTS || !retryable) throw error;
       // 100–200 ms, then 400–800 ms: past D1's own immediate retries, and
       // jittered so a burst's waiters do not all come back at once.
       const base = RETRY_BASE_DELAY_MS * 4 ** (attempt - 1);

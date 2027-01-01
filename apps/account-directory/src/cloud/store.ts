@@ -1132,9 +1132,13 @@ export async function withBotLinks<
   } catch (batchError) {
     // Never fan out 4-5× into an overloaded/resetting D1 database; fail fast on transient Cloudflare errors.
     // For deterministic secondary-table or schema errors (e.g. partial-migration tests or `readSignedOutAt`),
-    // fall back to isolated per-table reads.
+    // report any unclassified batch error before falling back to isolated per-table reads.
     if (cloudflareTransientKind(batchError)) {
       throw batchError;
+    }
+    const batchMessage = batchError instanceof Error ? batchError.message : String(batchError);
+    if (!/no such (?:table|column):/i.test(batchMessage)) {
+      reportCloudFailure("cloud.bot_links_batch_failed", { message: batchMessage });
     }
     // Partial-migration test harness fallback: tolerate missing optional tables individually.
     const [botRes, runnerRes, signedOutMap, upstreamRes] = await Promise.all([
