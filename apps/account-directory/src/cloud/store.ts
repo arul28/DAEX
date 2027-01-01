@@ -1560,9 +1560,10 @@ export const SAVED_DELETE_CLAIM_STALE_MS = 20 * 60_000;
  */
 export async function takeFromDeletes(env: CloudEnv, instanceId: string, now: number): Promise<boolean> {
   const taken = await env.DB.prepare(`
-    update cloud_computers set backup_rest_at = null, backup_report_state = null, backup_report_id = null
+    update cloud_computers set backup_rest_at = null, backup_report_state = null, backup_report_id = null,
+      idle_claimed_at = null, last_awake_at = max(coalesce(last_awake_at, 0), ?)
     where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null and (idle_deleting_at is null or idle_deleting_at < ?)
-  `).bind(instanceId, now - SAVED_DELETE_CLAIM_STALE_MS).run();
+  `).bind(now, instanceId, now - SAVED_DELETE_CLAIM_STALE_MS).run();
   return (taken.meta?.changes ?? 0) === 1;
 }
 

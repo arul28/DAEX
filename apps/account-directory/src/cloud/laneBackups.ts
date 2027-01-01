@@ -748,7 +748,9 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
       if (lane.fingerprint && committed === lane.fingerprint) continue;
       const code = !lane.fingerprint ? "fingerprint_missing" : committed === undefined ? "backup_missing" : "fingerprint_mismatch";
       failures.push({ code, step: "verify" });
-    } else if (lane.state === "failed" && lane.failurePhase !== "interrupted") {
+    } else if (lane.state === "failed" && lane.failurePhase !== "interrupted" && lane.failurePhase !== "branch_diverged") {
+      // Expected user git state (`branch_diverged` = unpushed work on two separate branches) stays in
+      // `problems` and PostHog `ade_cloud_work`, without firing operational Sentry alerts (`ADE-WORKERS-3P`).
       failures.push({ code: "lane_failed", step: lane.failurePhase ?? "unknown" });
     }
     // Both caps report `too_large`, each with its own sentence.

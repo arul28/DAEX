@@ -194,3 +194,12 @@ it("keeps a staged cap separate from a read failure that prevents verifying igno
   });
   expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
 }, windowsScaledTimeout(30_000));
+
+it("stages negated untracked files inside an ignored directory without failing on the ignored parent", async () => {
+  const { cwd, save } = fixture();
+  fs.appendFileSync(path.join(cwd, ".gitignore"), "\ngenerated/*\n!generated/keep.txt\n");
+  fs.mkdirSync(path.join(cwd, "generated"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, "generated/drop.txt"), "ignored");
+  fs.writeFileSync(path.join(cwd, "generated/keep.txt"), "kept");
+  expect(await save()).toMatchObject({ state: "current" });
+}, windowsScaledTimeout(30_000));

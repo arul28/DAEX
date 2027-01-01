@@ -1764,12 +1764,13 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               if (!summary || !SUBAGENT_COPY_PROVIDERS.has(summary.provider)) return;
               const scanMark = summary.lastActivityAt ?? "";
               if (state.subagentScans![row.id] === scanMark) return;
-              const spawned = readNativeSubagents(path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`));
               // OpenCode's subagents are read through its server; the idle step never starts one.
+              // Return before reading the transcript so we avoid a wasted 4 MiB scan, and do not
+              // poison `copiesSaved` (matching Qwen/Copilot); a later `prepare_stop` still scans them.
               if (summary.provider === "opencode" && options.reason === "idle") {
-                if (spawned.length) copiesSaved = false;
                 return;
               }
+              const spawned = readNativeSubagents(path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`));
               let complete = true;
               for (const sub of spawned) {
                 if (!idle() || Date.now() >= deadline) {
@@ -1820,9 +1821,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
 
     // Git first (small), then capsules (what a continue needs), then the `@` menus (their file lists can be long),
     // the copies and subagents. The chats' proof is optional: it gets only the time left after all of them, so a
-    // conversion never starves a save.
-    const notStarted = await runLimited([...gitTasks, ...capsuleTasks, ...mentionTasks, ...sessionTasks, ...subagentTasks], UPLOAD_PARALLEL, deadline)
-      + await runLimited(proof.tasks, UPLOAD_PARALLEL, deadline);
+    // conversion never starves a save or blocks `allSaved: true`.
+    const notStarted = await runLimited([...gitTasks, ...capsuleTasks, ...mentionTasks, ...sessionTasks, ...subagentTasks], UPLOAD_PARALLEL, deadline);
+    const proofNotStarted = await runLimited(proof.tasks, UPLOAD_PARALLEL, deadline);
     if (proof.counts.sent > 0) report.proofs = proof.counts.sent;
     // 5. The events that wake this computer at rest: a Linear workspace or webhook a rule here acts on.
     if (idle()) await syncEventWakes({ api, state, runtimes, partial });
@@ -1860,10 +1861,14 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
     writeState(state);
     if (notStarted > 0) report.error = "The save ran out of time; the rest is saved next time.";
     // Last, with everything of the lanes on the account. Not told, an archived lane's computer sleeps as any other, and the next save tells.
+    let allSavedSent = false;
     if (tellSaved && copiesSaved && notStarted === 0 && idle()) {
-      await (tellSaved as () => Promise<void>)().catch((error: unknown) => {
-        logger.warn("cloud.rest_save_all_saved_failed", { error: errorText(error) });
-      });
+      await (tellSaved as () => Promise<void>)().then(
+        () => { allSavedSent = true; },
+        (error: unknown) => {
+          logger.warn("cloud.rest_save_all_saved_failed", { error: errorText(error) });
+        },
+      );
     }
     logger.info("cloud.rest_save", {
       reason: options.reason,
@@ -1873,6 +1878,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
       skipped: report.skipped,
       proofs: report.proofs ?? 0,
       notStarted,
+      proofNotStarted,
+      copiesSaved,
+      allSavedSent,
       ms: Date.now() - started,
     });
     return report;

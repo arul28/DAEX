@@ -256,10 +256,11 @@ const SECRET_PATHSPECS = ADE_DIR_NAMES.flatMap((name) => [`${name}/secrets`, `${
 const isLiveDataPath = (file: string): boolean => isVolatileAdeRuntimePath(FOLDS_CASE ? file.toLowerCase() : file, "live");
 
 /**
- * Stages every change in a private index but those in the data folders. They
- * are added apart: a primary checkout holds DAEX's live state there. New files
- * are added by the name of their top folder: `git add` fails when a folder it
- * is told to leave out is ignored, as DAEX's own exclude rule has `.daex/`.
+ * Stages every change in a private index except those in the data folders,
+ * which are added separately because a primary checkout holds DAEX's live state
+ * there. Untracked paths come straight from `git ls-files --others
+ * --exclude-standard --directory --no-empty-directory` so negated files inside
+ * ignored folders are staged without failing on an ignored parent directory.
  */
 async function stageOutsideDataFolders(topLevel: string, env: NodeJS.ProcessEnv): Promise<void> {
   // A personal `core.safecrlf` must not refuse a file DAEX only snapshots.
@@ -270,8 +271,11 @@ async function stageOutsideDataFolders(topLevel: string, env: NodeJS.ProcessEnv)
     // Git refuses when it tracks no file there, as in a project with no file committed yet.
     if ((await gitFiles(topLevel, ["ls-files", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env)).length) throw error;
   }
+  // `ls-files --directory --no-empty-directory` already collapses fully unignored directories to `dir/`
+  // while emitting exact unignored paths inside partially-ignored directories (e.g., `foo/*` + `!foo/bar`).
+  // Pass those exact paths to `git add` so negated files never collapse back to an ignored parent directory.
   const listed = await gitFiles(topLevel, ["ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z", "--", ...OUTSIDE_DATA_FOLDER_PATHSPECS], env);
-  const names = [...new Set(listed.map((file) => file.split("/", 1)[0]!))];
+  const names = [...new Set(listed.map((file) => file.replace(/\/$/, "")).filter(Boolean))];
   if (names.length) await gitOut(topLevel, ["--literal-pathspecs", ...add, "--pathspec-from-file=-", "--pathspec-file-nul"], env, `${names.join("\0")}\0`);
 }
 
