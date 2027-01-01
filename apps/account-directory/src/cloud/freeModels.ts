@@ -199,6 +199,7 @@ const GRAVITY_MODELS: Record<string, string> = {
 const DEFAULT_INFERENCE_BASE = "https://inference.trygravity.ai/v1";
 /** Gravity's refusal of a call that no recent card request in the chat's session covers. */
 const GRAVITY_UNCOVERED = "gravity_turn_uncovered";
+type GravityCoverOutcome = "not_attempted" | "no_retry" | "retried";
 const isUncovered = (refusal: UpstreamRefusal): boolean => refusal.status === 403 && refusal.code === GRAVITY_UNCOVERED;
 const GRAVITY_COUNTRY = "unsupported_country_region_territory";
 /** A per-user limit takes precedence even if the body names a different 429. */
@@ -989,6 +990,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   };
   let upstream: Response;
   let refused: UpstreamRefusal | null = null;
+  let gravityCoverOutcome: GravityCoverOutcome = "not_attempted";
   // Uncovered, and every account's minute at Gravity has no room for a second call: busy, not failed.
   let minuteFull = false;
   // Always re-verify consent + viewer right before sending chat content/IP/email hash to Gravity
@@ -1011,6 +1013,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
         const endedSince = await stopped();
         if (endedSince || !covered) await refundRequest(env, ALL, "free_models_all", now);
         if (endedSince) return endedSince;
+        // A retry can use coverage from a concurrent request. It does not prove an ad was delivered.
+        gravityCoverOutcome = covered ? "retried" : "no_retry";
         if (covered) {
           upstream = await askGravityModel();
           refused = null;
@@ -1044,7 +1048,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     // The fallback took the call, and DAEX pays for it: the owner still hears what is wrong at Gravity.
     if (failed && !passes && answer && !isUncovered(refused)) reportCloudFailure("cloud.free_models.gravity_refused", { ...reported, fallback: answer.ok });
     if (answer) return answer;
-    return upstreamRefusal(refused, model, refuse, note, "gravity", fallbackEnabled, diagOf(outgoingBytes, estInputTokens));
+    return upstreamRefusal(refused, model, refuse, note, "gravity", fallbackEnabled, diagOf(outgoingBytes, estInputTokens), gravityCoverOutcome);
   }
 
   // Clear immediately on headers when a streak/failure was observed locally (so other chats resume right away);
@@ -1337,6 +1341,7 @@ function upstreamRefusal(
   upstream: "gravity" | "fallback",
   fallbackEnabled: boolean,
   diag?: InvalidRequestDiag,
+  gravityCoverOutcome?: GravityCoverOutcome,
 ): Response {
   const { status, code, message } = refusal;
   const detail: RefusalDetail = { scope: "upstream", upstream };
@@ -1366,7 +1371,12 @@ function upstreamRefusal(
   const ours = /^(session_id|email_hash|user_ip)_required$|^invalid_user_ip$/.test(code);
   if (ours || modelGone(refusal) || (status !== 400 && status !== 422)) {
     // Gravity down is reported by rate, where it was found (`noteGravityFailure`).
-    if (upstream === "fallback" || !clearsByItself(refusal)) reportCloudFailure(`cloud.free_models.${upstream}_refused`, { status, code: code || `http_${status}` });
+    if (upstream === "fallback" || !clearsByItself(refusal)) {
+      const coverDetail = upstream === "gravity" && isUncovered(refusal) && gravityCoverOutcome
+        ? { gravityCoverOutcome }
+        : undefined;
+      reportCloudFailure(`cloud.free_models.${upstream}_refused`, { status, code: code || `http_${status}` }, "cloud", coverDetail);
+    }
     return refuse("free_models_unavailable");
   }
   if (diag) {

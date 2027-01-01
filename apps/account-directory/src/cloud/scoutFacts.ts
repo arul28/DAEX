@@ -28,13 +28,16 @@ export function scoutFactsRelay(env: CloudEnv): ScoutFactsRelay | null {
 
 /** The relay's answer by account, or null when it didn't answer (an older relay, a failure). */
 export async function askScoutFacts(relay: ScoutFactsRelay, accounts: ReadonlyMap<string, ReadonlySet<string>>): Promise<Map<string, AccountScoutFacts> | null> {
+  let deadline: AbortSignal | undefined;
   try {
+    const requestBody = JSON.stringify({ accounts: [...accounts].map(([userId, botIds]) => ({ userId, botIds: [...botIds] })) });
+    deadline = AbortSignal.timeout(RELAY_TIMEOUT_MS);
     const response = await relay.fetch(`${relay.base}/directory/scouts/release-facts`, {
       method: "POST",
       headers: { accept: "application/json", "content-type": "application/json", "x-ade-directory-auth": relay.secret },
-      body: JSON.stringify({ accounts: [...accounts].map(([userId, botIds]) => ({ userId, botIds: [...botIds] })) }),
+      body: requestBody,
       redirect: "manual",
-      signal: AbortSignal.timeout(RELAY_TIMEOUT_MS),
+      signal: deadline,
     });
     const body = await response.json().catch(() => null) as { ok?: unknown; accounts?: unknown } | null;
     if (!response.ok || body?.ok !== true || !Array.isArray(body.accounts)) {
@@ -57,7 +60,9 @@ export async function askScoutFacts(relay: ScoutFactsRelay, accounts: ReadonlyMa
     }
     return out;
   } catch (error) {
-    reportCloudFailure("cloud.bot_release_check_failed", { error: error instanceof Error ? error.name : "unknown" });
+    reportCloudFailure("cloud.bot_release_check_failed", { error: error instanceof Error ? error.name : "unknown" }, "cloud", {
+      scoutFactsFailure: deadline?.aborted ? "deadline_elapsed" : "other",
+    });
     return null;
   }
 }
