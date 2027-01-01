@@ -837,7 +837,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         app: EXPO_GO_IOS_BUNDLE_ID,
         args: ["--initialUrl", url],
         skipSettle: true,
-      });
+      }, { check });
       if (launched.failed) {
         expoInstalledBySlot.delete(slot);
         throw new CloudPhoneError(launched.text, "expo_launch_failed");
@@ -1249,7 +1249,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   /** Opens the dev client at the dev server. iOS asks before an app opens from a link: that is answered with Open. */
   const openDevClient = (phone: Held, url: string, active: () => boolean, checkPort: () => Promise<void>): Promise<void> =>
     onPreviewPhone(phone, active, checkPort, async (driver, current, check) => {
-      const opened = await driver.control(current, { action: "open_url", value: url, skipSettle: true });
+      const opened = await driver.control(current, { action: "open_url", value: url, skipSettle: true }, { check });
       if (opened.failed) {
         devClientBySlot.delete(slotOf(phone));
         throw new CloudPhoneError(opened.text, "expo_launch_failed");
@@ -1258,12 +1258,14 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       for (let look = 0; look < OPEN_DIALOG_LOOKS; look += 1) {
         await sleep(OPEN_DIALOG_WAIT_MS);
         check();
-        const seen = await driver.look(current, {}).catch(() => null);
+        const seen = await driver.look(current, {}, { check }).catch(() => null);
+        check();
         if (!seen || seen.failed) continue;
         const labels = parseScreenText(seen.text).map((element) => element.label.trim());
         unanswered = labels.includes("Open") && labels.some((label) => /^Open in .+\?$/.test(label));
         if (!unanswered) continue;
-        const tapped = await driver.act(current, ['tap "Open"']).catch(() => null);
+        const tapped = await driver.act(current, ['tap "Open"'], { check }).catch(() => null);
+        check();
         unanswered = !tapped || tapped.failed;
         if (!unanswered) break;
       }
@@ -2422,43 +2424,60 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * demo draws a ring there; a step whose point can't be found still runs,
    * with no ring); an exact wait (`exactWaitStep`) is polled here.
    */
-  async function actStepByStep(phone: Held, driver: CloudPhoneDriver, steps: string[], ringKey: string | null): Promise<CloudPhoneToolAnswer> {
+  type StepBatch = { check: () => void; completed: boolean; waitBy?: number };
+  async function actStepByStep(phone: Held, driver: CloudPhoneDriver, steps: string[], ringKey: string | null, batch: StepBatch): Promise<CloudPhoneToolAnswer> {
     const lines: string[] = [];
     let last: CloudPhoneToolAnswer | null = null;
     for (const step of steps) {
+      batch.check();
       const wait = exactWaitStep(step);
       if (wait) {
-        last = await waitForExactLabel(phone, driver, wait);
+        // Reconnecting during the first read doesn't grant the same wait a fresh deadline.
+        batch.waitBy ??= Date.now() + wait.seconds * 1_000;
+        last = await waitForExactLabel(phone, driver, wait, batch.waitBy, batch.check);
+        batch.waitBy = undefined;
       } else {
         if (ringKey && isTapStep(step)) {
           const at = await tapPointOf(phone, driver, step).catch(() => null);
+          batch.check();
           if (at) demoTrackRegistry.note(ringKey, { kind: "tap", by: "agent", x: at.x, y: at.y, ...(at.label ? { label: at.label } : {}) });
         }
-        last = await driver.act(phone, [step]);
+        last = await driver.act(phone, [step], { check: batch.check });
       }
       if (last.failed) break;
+      batch.completed = true;
       lines.push(`✓ ${step}`);
     }
     const answer = last!;
     return { ...answer, text: answer.failed ? [...lines, answer.text].join("\n") : `${lines.join("\n")}\n${answer.text}` };
   }
 
-  async function waitForExactLabel(phone: Held, driver: CloudPhoneDriver, wait: { label: string; seconds: number }): Promise<CloudPhoneToolAnswer> {
-    const by = Date.now() + wait.seconds * 1_000;
+  async function waitForExactLabel(phone: Held, driver: CloudPhoneDriver, wait: { label: string; seconds: number }, by: number, check: () => void): Promise<CloudPhoneToolAnswer> {
     const wanted = wait.label.trim();
-    for (;;) {
-      const seen = await driver.look(phone, {});
+    let stopNotice: string | null = null;
+    while (Date.now() < by) {
+      check();
+      let seen: CloudPhoneToolAnswer;
+      try {
+        seen = await driver.look(phone, {}, { check, deadlineMs: by });
+      } catch (error) {
+        check();
+        if (Date.now() >= by) break;
+        throw error;
+      }
+      check();
       // A read the provider refused is its own failure, not "not there yet".
       if (seen.failed) return seen;
-      if (parseScreenText(seen.text).some((element) => element.label.trim() === wanted)) {
-        return { text: `${JSON.stringify(wanted)} is on the screen.`, failed: false, links: [], images: [], stopNotice: seen.stopNotice };
-      }
+      stopNotice = seen.stopNotice;
+      // A late match must not authorize the next action in the batch.
       const left = by - Date.now();
-      if (left <= 0) {
-        return { text: `Nothing on the screen is exactly ${JSON.stringify(wanted)} after ${wait.seconds} s.`, failed: true, links: [], images: [], stopNotice: seen.stopNotice };
+      if (left <= 0) break;
+      if (parseScreenText(seen.text).some((element) => element.label.trim() === wanted)) {
+        return { text: `${JSON.stringify(wanted)} is on the screen.`, failed: false, links: [], images: [], stopNotice };
       }
       await sleep(Math.min(EXACT_WAIT_POLL_MS, left));
     }
+    return { text: `Nothing on the screen is exactly ${JSON.stringify(wanted)} after ${wait.seconds} s.`, failed: true, links: [], images: [], stopNotice };
   }
 
   /** A tap step's point on the screen now, normalized to it; null when it can't be told. */
@@ -4069,13 +4088,20 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (!steps.length || steps.length > 50) throw new CloudPhoneError("steps is a list of 1 to 50 steps, e.g. [\"tap \\\"Sign In\\\"\"].", "bad_request");
       // A pinch needs a phone that does multi-touch.
       const need = steps.some((step) => /^\s*pinch\b/i.test(step)) ? "pinch" as const : undefined;
-      return withPhone(cloudPhoneCallerChat(args), (phone, driver) => {
+      const command = phoneCommand(slot);
+      const batch: StepBatch = { check: command.check, completed: false };
+      return withPhone(cloudPhoneCallerChat(args), async (phone, driver) => {
         const track = recordingTracks.get(phone.phoneId);
         const ringKey = track && steps.some(isTapStep) ? track.key : null;
-        return ringKey || steps.some((step) => exactWaitStep(step))
-          ? actStepByStep(phone, driver, steps, ringKey)
-          : driver.act(phone, steps);
-      }, need, { slot, onlyRunning: true });
+        if (!ringKey && !steps.some((step) => exactWaitStep(step))) return driver.act(phone, steps, { check: command.check });
+        try {
+          return await actStepByStep(phone, driver, steps, ringKey, batch);
+        } catch (error) {
+          // withPhone can retry an untouched batch, never replay an earlier tap.
+          if (batch.completed && error instanceof CloudPhoneGoneError) throw new CloudPhoneError("The cloud iPhone ended during the action sequence.", "phone_ended");
+          throw error;
+        }
+      }, need, { slot, command, onlyRunning: true });
     },
 
     /**

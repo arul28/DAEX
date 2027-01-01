@@ -22,6 +22,7 @@ import {
   readVerifiedStoreKitFile,
   sleep,
   textAnswer,
+  type CloudPhoneCallGuard,
   type CloudPhoneDriver,
   type CloudPhoneDriverContext,
   type CloudPhoneHeld,
@@ -32,8 +33,8 @@ import { BRAND } from "../../../shared/brand";
 import { CONNECT_WAIT_MS, createRevylBuilds, parseJson, refusalOf, refusedError, SAFE_TO_REPEAT, SLOW_CALL_MS, type Raw } from "./cloudPhoneRevylBuilds";
 
 /** One command's calls: its first finding no live phone means the phone ended before it (`CloudPhoneGoneError`). */
-type Command = { first: boolean };
-const command = (): Command => ({ first: true });
+type Command = CloudPhoneCallGuard & { first: boolean };
+const command = (guard?: CloudPhoneCallGuard): Command => ({ first: true, ...guard });
 
 /** `wait` and `gone` read the screen this often, for at most this long. */
 const WAIT_POLL_MS = 700;
@@ -230,7 +231,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   ): Promise<Raw> {
     const first = options.cmd?.first === true;
     if (options.cmd) options.cmd.first = false;
-    const hardDeadline = options.deadlineMs;
+    const hardDeadline = options.deadlineMs ?? options.cmd?.deadlineMs;
     const waitLimitMs = options.maxWaitMs !== undefined ? Math.min(CONNECT_WAIT_MS, Math.max(0, options.maxWaitMs)) : CONNECT_WAIT_MS;
     const by = hardDeadline !== undefined ? Math.min(hardDeadline, Date.now() + waitLimitMs) : Date.now() + waitLimitMs;
     let retryAttempt = 0;
@@ -272,6 +273,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       }
       // `phoneId`: the held phone. A replacement (another chat stopped and started one) is refused
       // `phone_not_running`, so a command never goes on on a phone it didn't start on.
+      options.cmd?.check?.();
       const raw = await client.phoneCall({ action, phoneId: phone.phoneId, ...(phone.slot ? { slot: phone.slot } : {}), ...(body ? { body } : {}), ...(options.query ? { query: options.query } : {}) }, { timeoutMs: reqTimeout });
       const { code } = raw.status === 409 || raw.status >= 500 ? refusalOf(raw) : { code: "" };
       if (raw.status === 409 && code === "phone_not_running") {
@@ -698,13 +700,14 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     phone: CloudPhoneHeld,
     built: { version: string; seconds: number | null; reusedFingerprint?: boolean },
     input: { env?: string; launch: boolean; prebuilt?: boolean },
+    guard?: CloudPhoneCallGuard,
   ): Promise<{ answer: CloudPhoneToolAnswer; bundleId: string | null }> {
     const done = built.seconds == null
       ? "Used the last build that worked (the source hasn't changed since)"
       : built.reusedFingerprint
         ? `Reused a matching native build in ${built.seconds} s`
         : `Built in ${built.seconds} s`;
-    const installed = await installVersion(phone, built.version, command());
+    const installed = await installVersion(phone, built.version, command(guard));
     if (installed.failure) {
       return { answer: textAnswer(input.prebuilt ? `Installing the app failed: ${installed.failure}.` : `${done}, but installing it failed: ${installed.failure}.`, true), bundleId: installed.bundleId };
     }
@@ -737,18 +740,18 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       return "alive";
     },
 
-    async look(phone, input) {
-      const screen = await readScreen(phone, command(), input.full === true);
+    async look(phone, input, guard) {
+      const screen = await readScreen(phone, command(guard), input.full === true);
       const answer = textAnswer(screenText(screen, input.find));
       if (input.screenshot) answer.images.push({ mimeType: "image/png", data: (await screenshotPng(phone)).bytes.toString("base64") });
       return answer;
     },
 
-    async act(phone, steps) {
+    async act(phone, steps, guard) {
       const started = Date.now();
       const lines: string[] = [];
       let failedAt: number | null = null;
-      const cmd = command();
+      const cmd = command(guard);
       for (let index = 0; index < steps.length; index += 1) {
         const why = await step(phone, steps[index]!, cmd);
         if (why) {
@@ -795,7 +798,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       if (!built.ok) return { answer: built.answer, bundleId: null };
       // A call stopped meanwhile (an Expo preview closed) installs nothing.
       input.app.stillWanted?.();
-      return installBuilt(phone, built, { launch: false, prebuilt: true });
+      return installBuilt(phone, built, { launch: false, prebuilt: true }, { check: input.app.stillWanted });
     },
 
     buildOnRunner,
@@ -805,7 +808,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     unsignedIpaOnRunner: builds.unsignedIpaOnRunner,
     installBuilt,
 
-    async control(phone, input) {
+    async control(phone, input, guard) {
       const { action, value, app } = input;
       // Saved states are NoMac's: this phone keeps nothing for the next one.
       if (action === "save_state" || action === "restore_state" || action === "list_states" || action === "delete_state") {
@@ -818,7 +821,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           const id = needApp();
           if (!id) return textAnswer("launch needs the app's bundle id (--app).", true);
           // Its launch arguments and env values are for this launch only: the app restarts with them.
-          const failure = await act(phone, "launch", { bundle_id: id, ...launchValues(input) }, command());
+          const failure = await act(phone, "launch", { bundle_id: id, ...launchValues(input) }, command(guard));
           if (failure) return done(failure, `Launching ${id}`);
           if (input.skipSettle) return textAnswer(`Launched ${id}.`);
           return textAnswer(`Launched ${id}.\n\n${await settledScreen(phone)}`);
@@ -830,7 +833,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         }
         case "open_url": {
           if (!value) return textAnswer("open_url needs the URL.", true);
-          return done(await act(phone, "open_url", { url: value }, command()), `Opened ${value}`);
+          return done(await act(phone, "open_url", { url: value }, command(guard)), `Opened ${value}`);
         }
         case "location": {
           const [lat, lon] = (value ?? "").split(/[,\s]+/).map(Number);
