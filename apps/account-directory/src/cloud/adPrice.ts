@@ -962,9 +962,9 @@ function backedSql(userId: string, column: TargetColumn, id: string, now: number
   return { sql: `${last.sql} >= ?`, binds: [...last.binds, now - CARD_BACKS_MS] };
 }
 
-/** Rule 2: a proof that covers, counted on this target in the last `MESSAGE_COVER_MS`. Sidebar proofs open only their own window and never cover later messages. */
+/** Rule 2: a proof that covers, counted on this target in the last `MESSAGE_COVER_MS`. Sidebar and notice-only proofs open only their own window and never cover later messages. */
 const coveredSql = (userId: string, column: TargetColumn, id: string, now: number): Sql => ({
-  sql: `exists (select 1 from cloud_ad_proofs where user_id = ? and ${column} = ? and at >= ? and ${COVERS_ROW} and ${NOT_SIDEBAR})`,
+  sql: `exists (select 1 from cloud_ad_proofs where user_id = ? and ${column} = ? and at >= ? and ${COVERS_ROW} and ${NOT_SIDEBAR} and ${NOT_NOTICE})`,
   binds: [userId, id, now - MESSAGE_COVER_MS],
 });
 
@@ -1714,6 +1714,8 @@ export async function noteActivityReport(env: GravityEnv, computer: ComputerRow,
     const keep = work.length > 0 && (await v3Reaches(env, computer.user_id));
     const turnBegan = report.runningAgents > 0;
     const turnEnded = !turnBegan && work.length === 0;
+    // Clamp client-reported time to server `now` so a skewed future clock can never clear an outside-agent full-price hold early.
+    const reportedAt = Math.min(report.reportedAt, now);
     const statements = [
       keep
         ? env.DB.prepare(`
@@ -1724,9 +1726,9 @@ export async function noteActivityReport(env: GravityEnv, computer: ComputerRow,
         : env.DB.prepare("update cloud_ad_targets set full_work = '[]', full_work_at = ?, updated_at = ? where target = ? and coalesce(full_work, '[]') <> '[]'")
           .bind(now, now, computer.instance_id),
       ...(turnBegan
-        ? [env.DB.prepare("update cloud_ad_targets set outside_busy_at = ? where target = ? and outside_at <= ? and outside_busy_at is null").bind(now, computer.instance_id, report.reportedAt)]
+        ? [env.DB.prepare("update cloud_ad_targets set outside_busy_at = ? where target = ? and outside_at <= ? and outside_busy_at is null").bind(now, computer.instance_id, reportedAt)]
         : turnEnded
-          ? [env.DB.prepare("update cloud_ad_targets set outside_at = null, outside_busy_at = null, updated_at = ? where target = ? and outside_at <= ? and outside_busy_at is not null").bind(now, computer.instance_id, report.reportedAt)]
+          ? [env.DB.prepare("update cloud_ad_targets set outside_at = null, outside_busy_at = null, updated_at = ? where target = ? and outside_at <= ? and outside_busy_at is not null").bind(now, computer.instance_id, reportedAt)]
           : []),
     ];
     const [worked, turned] = await env.DB.batch(statements);

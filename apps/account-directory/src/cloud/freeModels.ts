@@ -1028,6 +1028,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   const relayed = relayPlain(await upstream.text(), upstream.status, headers);
   if (relayed.usage) await record(relayed.usage, relayed.model);
+  else await charge({ prompt_tokens: estInputTokens });
   return relayed.response;
 }
 
