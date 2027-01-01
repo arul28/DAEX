@@ -117,6 +117,15 @@ export async function ipPrefixHashOf(
   return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
 }
 
+export async function ipPrefix48HashOf(
+  env: Pick<CloudEnv, "CLOUD_CHAT_MASTER_KEY">,
+  rawIp: string | null | undefined,
+): Promise<string | null> {
+  if (!rawIp || !env.CLOUD_CHAT_MASTER_KEY?.trim()) return null;
+  const prefix48 = normalizeIpPrefix48String(rawIp);
+  return prefix48 ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix48) : null;
+}
+
 export async function clientPrefixHash(env: CloudEnv, request: Request) {
   const prefix = normalizeClientIpPrefix(request, env);
   return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
@@ -162,7 +171,9 @@ export async function unverifiedLimit(
   if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
   if (!(await isUnverifiedFreeAccount(env, account))) return none;
   const datacenter = options?.datacenter ?? isDatacenterAsn(request);
+  const vpsSlash48 = isVpsSlash48Asn(request);
   const exactHash = await clientPrefixHash(env, request);
+  const vps48Hash = vpsSlash48 ? await clientPrefix48Hash(env, request) : null;
   let hash = await effectiveClientPrefixHash(env, request, datacenter);
   if (!hash) {
     logCloud("cloud.unverified_ip_missing", { operation: kind });
@@ -173,6 +184,17 @@ export async function unverifiedLimit(
   // counts use fixed UTC hours and include rejected attempts.
   const hour = Math.floor(now / HOUR);
   const gone = await deletedAccountKey(account.user_id);
+  const domainBlockStmt = exactHash && vps48Hash && vps48Hash !== exactHash
+    ? env.DB.prepare(`
+        select 1 as one from cloud_blocks
+        where created_at > ?3 and (
+          (ip_prefix_hash = ?1 and reason like 'blocked_email_domain:%')
+          or (ip_prefix_hash = ?2 and reason like 'blocked_email_domain_v6_48:%')
+        ) limit 1
+      `).bind(exactHash, vps48Hash, now - 7 * DAY)
+    : exactHash
+      ? env.DB.prepare("select 1 as one from cloud_blocks where ip_prefix_hash = ? and reason like 'blocked_email_domain:%' and created_at > ? limit 1").bind(exactHash, now - 7 * DAY)
+      : env.DB.prepare("select 0 as one where 0");
   const [, , , counts, window, domainBlockedNet] = await env.DB.batch<Record<string, number>>([
     env.DB.prepare(`insert into cloud_unverified_ip_accounts (ip_prefix_hash, user_id, created_at)
       select ?3, case when ${DELETION_RECORDED_SQL} then ?2 else ?1 end, ?4 where true
@@ -185,9 +207,7 @@ export async function unverifiedLimit(
     env.DB.prepare(`select count(*) as week, sum(created_at >= ?) as day from cloud_unverified_ip_accounts
       where ip_prefix_hash = ? and created_at >= ?`).bind(now - DAY, hash, now - 7 * DAY),
     env.DB.prepare("select count from cloud_unverified_ip_windows where ip_prefix_hash = ? and window_hour = ? and kind = ?").bind(hash, hour, kind),
-    exactHash
-      ? env.DB.prepare("select 1 as one from cloud_blocks where ip_prefix_hash = ? and reason like 'blocked_email_domain:%' and created_at > ? limit 1").bind(exactHash, now - 7 * DAY)
-      : env.DB.prepare("select 0 as one where 0"),
+    domainBlockStmt,
   ]);
   const { week, day } = counts.results[0] as { week: number; day: number };
   const dailyAccountCap = datacenter ? DATACENTER_UNVERIFIED_DAILY_ACCOUNTS : UNVERIFIED_DAILY_ACCOUNTS;
@@ -215,15 +235,26 @@ export async function isUnverifiedNetworkFull(
 ): Promise<boolean> {
   if (!(await isUnverifiedFreeAccount(env, account))) return false;
   const datacenter = isDatacenterAsn(request);
+  const vpsSlash48 = isVpsSlash48Asn(request);
   const exactHash = await clientPrefixHash(env, request);
+  const vps48Hash = vpsSlash48 ? await clientPrefix48Hash(env, request) : null;
   const hash = (await effectiveClientPrefixHash(env, request, datacenter)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
   const hour = Math.floor(now / HOUR);
+  const domainBlockStmt = exactHash && vps48Hash && vps48Hash !== exactHash
+    ? env.DB.prepare(`
+        select 1 as one from cloud_blocks
+        where created_at > ?3 and (
+          (ip_prefix_hash = ?1 and reason like 'blocked_email_domain:%')
+          or (ip_prefix_hash = ?2 and reason like 'blocked_email_domain_v6_48:%')
+        ) limit 1
+      `).bind(exactHash, vps48Hash, now - 7 * DAY)
+    : exactHash
+      ? env.DB.prepare("select 1 as one from cloud_blocks where ip_prefix_hash = ? and reason like 'blocked_email_domain:%' and created_at > ? limit 1").bind(exactHash, now - 7 * DAY)
+      : env.DB.prepare("select 0 as one where 0");
   const [counts, window, domainBlockedNet] = await env.DB.batch<Record<string, number>>([
     env.DB.prepare("select count(*) as day from cloud_unverified_ip_accounts where ip_prefix_hash = ? and created_at >= ?").bind(hash, now - DAY),
     env.DB.prepare("select count from cloud_unverified_ip_windows where ip_prefix_hash = ? and window_hour = ? and kind = 'free_model_turn'").bind(hash, hour),
-    exactHash
-      ? env.DB.prepare("select 1 as one from cloud_blocks where ip_prefix_hash = ? and reason like 'blocked_email_domain:%' and created_at > ? limit 1").bind(exactHash, now - 7 * DAY)
-      : env.DB.prepare("select 0 as one where 0"),
+    domainBlockStmt,
   ]);
   const day = Number(counts.results[0]?.day ?? 0);
   const hourly = Number(window.results[0]?.count ?? 0);

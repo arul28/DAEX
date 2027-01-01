@@ -40,7 +40,7 @@ import { signOutRelayMachine, type RelayAccountPurgeEnv } from "./activityRelay"
 import { alertSignupBurst, holdSuspiciousEmailAliasAccount, recordSignupIp, signupClientIp, signupUserAgent, suspiciousUnverifiedEmailAliasReason } from "./cloud/abuseSignals";
 import { cancelAccountSubscription } from "./cloud/billing";
 import { emailDomainOf, forgetNotBlocked, isCloudBlocked, isDomainBlocked, readBlockedEmailDomains } from "./cloud/blocks";
-import { ipPrefixHashOf } from "./cloud/unverifiedBackstop";
+import { ipPrefix48HashOf, ipPrefixHashOf } from "./cloud/unverifiedBackstop";
 import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
 import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
@@ -319,6 +319,17 @@ const DELETIONS_KNOWN_MS = 23 * 3_600_000;
  */
 async function accountIsGone(env: SignupAnalyticsEnv & { DB: D1Database }, userId: string, eventAt: number): Promise<boolean> {
   if (await deletionRecorded(env, userId)) return true;
+  // Birth-blocked spam accounts fast-erased on `user.deleted` are re-keyed under `deleted:<hash>`
+  // in `cloud_blocks` without scheduling 24h `account_erasures` cron repeats.
+  try {
+    const fastErased = await env.DB.prepare(
+      "select 1 as one from cloud_blocks where user_id = ? and reason like 'blocked_email_domain:%' limit 1",
+    ).bind(await deletedAccountKey(userId)).first<{ one: number }>();
+    if (fastErased?.one === 1) return true;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "unknown";
+    if (!/no such table/i.test(msg)) throw error;
+  }
   if (Date.now() - eventAt <= DELETIONS_KNOWN_MS) return false;
   const { kind } = await lookupClerkUser(env, userId);
   if (kind !== "found" && kind !== "missing") throw new Error(`Clerk lookup: ${kind}`);
@@ -459,13 +470,14 @@ export async function handleSignupAnalyticsRequest(
               }
             }
             // Leave `email_hash` and `ip_prefix_hash` null on `user.updated`: domain blocks are
-            // enforced locally without Clerk API calls, and `user.updated` may carry a Clerk
-            // Dashboard admin's IP rather than the end user's.
+            // enforced locally without Clerk API calls, `user.updated` may carry a Clerk Dashboard
+            // admin's IP rather than the end user's, and the distinct `blocked_email_domain_update:`
+            // prefix ensures later deletions of older accounts always run full GDPR erasure.
             await env.DB.prepare(`
               insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at)
               select ?1, ?2, null, null, ?3
               where not exists (select 1 from cloud_blocks where user_id = ?1)
-            `).bind(listedAs, `blocked_email_domain:${domain}`, now).run();
+            `).bind(listedAs, `blocked_email_domain_update:${domain}`, now).run();
             forgetNotBlocked(updatedUserId);
             logCloud("cloud.blocked_email_domain_update", { userId: updatedUserId, domain });
             captureCloudSafety(env, waitUntil, updatedUserId, "blocked_email_domain", "update", now, { operation: "signup" });
@@ -509,7 +521,7 @@ export async function handleSignupAnalyticsRequest(
           and not exists (select 1 from cloud_accounts where user_id = ?1)
           and not exists (select 1 from machines where user_id = ?1)
           and not exists (select 1 from account_projects where user_id = ?1)
-          and not exists (select 1 from lane_shares where owner_user_id = ?1)
+          and not exists (select 1 from lane_shares where giver_user_id = ?1 or receiver_user_id = ?1)
           and not exists (select 1 from github_app_grants where user_id = ?1)
           and not exists (select 1 from daex_hosted_repos where user_id = ?1)
         limit 1
@@ -574,20 +586,27 @@ export async function handleSignupAnalyticsRequest(
           blockedDomain = emailDomainOf(matched);
           const now = Date.now();
           const signupIpPrefix = await ipPrefixHashOf(env, rawSignupIp);
+          const signupIpPrefix48 = await ipPrefix48HashOf(env, rawSignupIp);
           // Leave `email_hash` null so automatic domain blocks never force per-request Clerk
-          // lookups in `identityBlocked`; record `ip_prefix_hash` so unverified accounts switching
-          // to Gmail/Outlook from the same host are soft-held in `unverifiedBackstop.ts` for 7 days
-          // without hard-blocking paid or verified users sharing a NAT/VPN IP.
+          // lookups in `identityBlocked`; record `ip_prefix_hash` (and a companion IPv6 `/48`
+          // row for budget VPS rotation) so unverified accounts switching to Gmail/Outlook from
+          // the same host are soft-held in `unverifiedBackstop.ts` for 7 days without hard-blocking
+          // paid or verified users sharing a NAT/VPN IP.
           await env.DB.batch([
             env.DB.prepare(`
               insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at)
               select ?1, ?2, null, ?3, ?4
-              where not exists (select 1 from cloud_blocks where user_id = ?1)
+              where not exists (select 1 from cloud_blocks where user_id = ?1 and reason like 'blocked_email_domain:%')
             `).bind(signedUpAs, `blocked_email_domain:${blockedDomain}`, signupIpPrefix, now),
             ...(signupIpPrefix ? [env.DB.prepare(`
               update cloud_blocks set ip_prefix_hash = coalesce(ip_prefix_hash, ?1)
-              where user_id = ?2 and ip_prefix_hash is null
+              where user_id = ?2 and reason like 'blocked_email_domain:%' and ip_prefix_hash is null
             `).bind(signupIpPrefix, signedUpAs)] : []),
+            ...(signupIpPrefix48 && signupIpPrefix48 !== signupIpPrefix ? [env.DB.prepare(`
+              insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at)
+              select ?1, ?2, null, ?3, ?4
+              where not exists (select 1 from cloud_blocks where user_id = ?1 and reason like 'blocked_email_domain_v6_48:%')
+            `).bind(signedUpAs, `blocked_email_domain_v6_48:${blockedDomain}`, signupIpPrefix48, now)] : []),
           ]);
           forgetNotBlocked(userId);
           logCloud("cloud.blocked_email_domain_signup", { userId, domain: blockedDomain, ipBlocked: Boolean(signupIpPrefix) });
