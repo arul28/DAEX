@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { resolveHeadlessChromiumBinary } from "../../../../desktop/src/main/services/scenes/headlessScenePreviewRenderer";
+import { CdpTimeoutError } from "../../../../desktop/src/main/services/shared/cdpClient";
 import { DesktopBridgeUnavailableError } from "./desktopBridgeClient";
 import { createLinuxBrowserTabs, supportsHeadlessBrowser } from "./linuxBrowserTabs";
 import { launchLinuxChromium, type LinuxChromium, SUPERVISE } from "./linuxChromium";
@@ -362,6 +363,95 @@ signal.pause()
     } finally {
       forwarder.dispose();
       server.close();
+    }
+  });
+
+  it.skipIf(!realBrowser).each(["reject", "pending"])("keeps the DOM and tab when an optional accessibility lookup times out (%s)", async (mode) => {
+    let lookupTimedOut = false;
+    const tabs = createLinuxBrowserTabs({
+      projectRoot: fixture("/tmp"), logger, cloud: true,
+      async launch(args) {
+        const browser = await launchLinuxChromium(args);
+        const session = browser.client.session.bind(browser.client);
+        browser.client.session = (id) => {
+          const page = session(id);
+          const send = page.send;
+          page.send = (method, params) => {
+            if (method !== "Accessibility.getPartialAXTree") return send(method, params);
+            lookupTimedOut = true;
+            if (mode === "pending") return new Promise<never>(() => {});
+            return Promise.reject(new CdpTimeoutError("AX lookup timed out"));
+          };
+          return page;
+        };
+        return browser;
+      },
+    });
+    const server = http.createServer((_req, res) => res.end('<button id="icon"><img alt="Search" src="data:,"></button>'));
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const url = "http://127.0.0.1:" + (server.address() as { port: number }).port + "/";
+      await tabs.dispatch("navigate", { ...caller, url });
+      const observation = await tabs.dispatch("observe", { ...caller, includeScreenshot: false });
+      expect(lookupTimedOut).toBe(true);
+      expect(observation).toMatchObject({ dom: { elements: expect.arrayContaining([expect.objectContaining({ tagName: "button" })]) } });
+      await tabs.dispatch("click", { ...caller, selector: "#icon" });
+      await tabs.dispatch("closeTab", caller);
+    } finally {
+      tabs.dispose();
+      server.close();
+    }
+  });
+
+  it.skipIf(!realBrowser)("keeps a remote tab selected after an earlier headless command completes", async () => {
+    const headless = createLinuxBrowserTabs({ projectRoot: fixture("/tmp"), logger, cloud: true });
+    let finishRemoteWait!: () => void;
+    const forwarder = createRemoteBrowserForwarder({
+      headless, logger, resolveOrigin: () => ({ clientId: "studio", local: false }),
+      emitEvent({ event }) {
+        const { requestId, method } = event as { requestId: string; method: string };
+        const reply = () => forwarder.replyRemoteCall({
+          requestId, clientId: "studio", phase: "done", ok: true, desktopLabel: "Studio",
+          result: method === "navigate" ? { targetTabId: "remote" } : { from: "remote" },
+        });
+        if (method === "wait") finishRemoteWait = reply;
+        else reply();
+      },
+    });
+    const run = async (method: string, input: Record<string, unknown> = {}) =>
+      await forwarder.route({ ...caller, ...input }, unavailable, method) as Record<string, unknown>;
+    try {
+      await run("navigate", { url: "https://example.test" });
+      const { targetTabId: tabId } = await run("createTab", { here: true });
+      const pending = run("wait", { tabId, selector: "body" });
+      await run("switchTab", { tabId: "remote" });
+      await pending;
+      expect(headless.has(caller)).toBe(false);
+      expect(await run("observe")).toMatchObject({ from: "remote" });
+      const remoteWait = run("wait", { tabId: "remote", selector: "body" });
+      await run("switchTab", { tabId });
+      finishRemoteWait();
+      await remoteWait;
+      expect(headless.has(caller)).toBe(true);
+      expect(await run("readText")).toMatchObject({ tabId });
+      await run("navigate", { tabId: "remote", url: "https://example.test/next" });
+      expect(headless.has(caller)).toBe(false);
+      expect(await run("observe")).toMatchObject({ from: "remote" });
+      let rejectBridge!: () => void;
+      const bridge = new Promise<never>((_, reject) => {
+        rejectBridge = () => reject(new DesktopBridgeUnavailableError("socket", "offline"));
+      });
+      const opening = forwarder.route({ ...caller, here: true }, () => bridge, "createTab");
+      await run("switchTab", { tabId: "remote" });
+      rejectBridge();
+      const opened = await opening as { targetTabId: string };
+      expect(headless.has(caller)).toBe(false);
+      expect(await run("observe")).toMatchObject({ from: "remote" });
+      await run("closeTab", { tabId: opened.targetTabId });
+      await run("closeTab", { tabId });
+    } finally {
+      forwarder.dispose();
     }
   });
 

@@ -16,7 +16,7 @@ import { readTextSource, recordBrowserNetworkEvent } from "../../../../desktop/s
 import { CDP_NETWORK_FLOOD_MAX_PER_WINDOW, DiagnosticFloodGate } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserDiagnosticsGuard";
 import { isAllowedNavigationUrl, normalizeBrowserUrl } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserNavigation";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
-import { withDeadline } from "../../../../desktop/src/main/services/shared/withTimeout";
+import { withDeadline, withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { createUserBrowserAttachService, type UserBrowserAttachService } from "../../../../desktop/src/main/services/userBrowser/userBrowserAttachService";
 import { launchLinuxChromium, type LinuxChromium } from "./linuxChromium";
 
@@ -37,21 +37,16 @@ async function withAccessibleNames(page: Connection["page"], result: Input) {
   const unnamed = elements.filter((el) => isRecord(el) && !el.label && !el.text && el.selector
     && !el.framePath && !el.shadowPath && (el.tagName === "button" || el.tagName === "a")).slice(0, 12);
   if (!unnamed.length) return result;
-  try {
-    const { root } = await page.send<{ root: { nodeId: number } }>("DOM.getDocument", { depth: 0 });
-    await Promise.all(unnamed.map(async (el) => {
-      const { nodeIds } = await page.send<{ nodeIds: number[] }>("DOM.querySelectorAll", { nodeId: root.nodeId, selector: el.selector });
-      if (nodeIds.length !== 1) return;
-      const { nodes } = await page.send<{ nodes: { name?: { value?: string } }[] }>("Accessibility.getPartialAXTree", {
-        nodeId: nodeIds[0], fetchRelatives: false,
-      });
-      const label = stringOrNull(nodes[0]?.name?.value)?.slice(0, 300);
-      if (label) elements[elements.indexOf(el)] = { ...el, label };
-    }));
-  } catch (error) {
-    // The DOM may already have changed. The original observation still stands.
-    if (error instanceof CdpTimeoutError) throw error;
-  }
+  const { root } = await page.send<{ root: { nodeId: number } }>("DOM.getDocument", { depth: 0 });
+  await Promise.all(unnamed.map(async (el) => {
+    const { nodeIds } = await page.send<{ nodeIds: number[] }>("DOM.querySelectorAll", { nodeId: root.nodeId, selector: el.selector });
+    if (nodeIds.length !== 1) return;
+    const { nodes } = await page.send<{ nodes: { name?: { value?: string } }[] }>("Accessibility.getPartialAXTree", {
+      nodeId: nodeIds[0], fetchRelatives: false,
+    });
+    const label = stringOrNull(nodes[0]?.name?.value)?.slice(0, 300);
+    if (label) elements[elements.indexOf(el)] = { ...el, label };
+  }));
   return { ...result, dom: { ...dom, elements } };
 }
 
@@ -148,7 +143,6 @@ type Owner = {
   tabs: Map<string, Tab>;
   sessions: Map<string, Tab>;
   active: string | null;
-  selectionGeneration: number;
   queue: Promise<void>;
 };
 
@@ -181,6 +175,7 @@ export function createLinuxBrowserTabs(deps: {
   launch?: typeof launchLinuxChromium;
 }) {
   const owners = new Map<string, Owner>();
+  const selections = new Map<string, { issued: number; selected: number; pending: number }>();
   let disposed = false;
   const keyFor = (input: Input) => JSON.stringify([stringOrNull(input.chatSessionId), stringOrNull(input.laneId)]);
   const forgetEmptyOwner = (owner: Owner, queue: Promise<void>) => {
@@ -236,7 +231,7 @@ export function createLinuxBrowserTabs(deps: {
     }
   };
 
-  async function run(owner: Owner, method: string, input: Input, generation: number): Promise<unknown> {
+  async function run(owner: Owner, method: string, input: Input, claim: () => boolean): Promise<unknown> {
     owner.abort.signal.throwIfAborted();
     if ((owner.chat || owner.lane) && input.openPanel === true) {
       throw new Error("Showing the browser panel requires DAEX Desktop.");
@@ -274,7 +269,7 @@ export function createLinuxBrowserTabs(deps: {
     }
     target.connection.touch();
     if (method === "switchTab") {
-      if (owner.selectionGeneration === generation) owner.active = target.id;
+      if (claim()) owner.active = target.id;
       return status(owner);
     }
     if (method === "startSession") {
@@ -292,18 +287,22 @@ export function createLinuxBrowserTabs(deps: {
     target.page.setDialog(input.dialogResponse);
     try {
       const action = opening ? "navigate" : method;
-      const result = await withDeadline(method === "readText" ? target.page.readText(input)
+      let result = await withDeadline(method === "readText" ? target.page.readText(input)
         : target.service.dispatch(action, opening ? { chatSessionId: owner.chat ?? "terminal", url }
           : { ...input, chatSessionId: owner.chat ?? "terminal" }),
       method === "wait" ? 125_000 : 35_000, () => new CdpTimeoutError("Chromium command timed out."));
+      if (method === "observe" && isRecord(result)) {
+        // The DOM observation is already usable. Bound optional label lookups
+        // separately so a slow or stale AX query cannot discard the tab.
+        result = await withTimeout(withAccessibleNames(target.connection.page, result), 1_500) ?? result;
+      }
       owner.abort.signal.throwIfAborted();
-      if (!owner.tabs.has(target.id)) throw new Error("Chromium disconnected.");
-      if (owner.selectionGeneration === generation) owner.active = target.id;
+      if (!owner.tabs.has(target.id) || target.browser.client.isClosed()) throw new Error("Chromium disconnected.");
+      if (claim()) owner.active = target.id;
       if (isRecord(result)) {
         target.url = stringOrNull(result.url) ?? target.url;
         target.title = stringOrNull(result.title) ?? target.title;
         if (method === "captureScreenshot") return { ...result, headlessLinux: true };
-        if (method === "observe") return await withAccessibleNames(target.connection.page, result);
       }
       return opening ? { ...status(owner), targetTabId: target.id, targetTabCreated: created, url: target.url, title: target.title } : result;
     } catch (error) {
@@ -315,12 +314,28 @@ export function createLinuxBrowserTabs(deps: {
   }
 
   return {
+    // Order overlapping commands when they enter routing, before a bridge
+    // lookup or fallback. Only success supersedes an earlier command.
+    beginSelection(input: Input) {
+      const key = keyFor(input);
+      const state = selections.get(key) ?? { issued: 0, selected: 0, pending: 0 };
+      selections.set(key, state);
+      state.pending++;
+      const order = ++state.issued;
+      return {
+        claim() {
+          if (order < state.selected) return false;
+          state.selected = order;
+          return true;
+        },
+        release() {
+          if (--state.pending === 0) selections.delete(key);
+        },
+      };
+    },
     deselect(input: Input) {
       const owner = owners.get(keyFor(input));
-      if (!owner) return;
-      // A GUI selection wins over any earlier queued or pending CDP wait.
-      owner.selectionGeneration++;
-      owner.active = null;
+      if (owner) owner.active = null;
     },
     hasTabs(input: Input) { return Boolean(owners.get(keyFor(input))?.tabs.size); },
     has(input: Input) {
@@ -330,17 +345,16 @@ export function createLinuxBrowserTabs(deps: {
       const session = stringOrNull(input.sessionId);
       return id ? owner.tabs.has(id) : session ? owner.sessions.has(session) : Boolean(owner.active);
     },
-    async dispatch(method: string, input: Input) {
+    async dispatch(method: string, input: Input, claim = () => true) {
       if (disposed) throw new Error("The browser runtime is shutting down.");
       const key = keyFor(input);
       const owner: Owner = owners.get(key) ?? {
         key,
         chat: stringOrNull(input.chatSessionId), lane: stringOrNull(input.laneId), abort: new AbortController(),
-        tabs: new Map(), sessions: new Map(), active: null, selectionGeneration: 0, queue: Promise.resolve(),
+        tabs: new Map(), sessions: new Map(), active: null, queue: Promise.resolve(),
       };
       owners.set(key, owner);
-      const generation = owner.selectionGeneration;
-      const result = owner.queue.then(() => run(owner, method, input, generation));
+      const result = owner.queue.then(() => run(owner, method, input, claim));
       const done = result.then(() => {}, () => {});
       owner.queue = done;
       try {

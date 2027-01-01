@@ -519,6 +519,7 @@ export function createRemoteBrowserForwarder(args: {
 
   /** Where one routed command came from and where it may go. */
   type RouteContext = {
+    selection?: ReturnType<LinuxBrowserTabs["beginSelection"]>;
     record: Record<string, unknown>;
     chatSessionId: string | null;
     /** The desktop the user talks from, when that is not this machine's. */
@@ -593,12 +594,27 @@ export function createRemoteBrowserForwarder(args: {
       : null;
   }
 
-  function finish(ctx: RouteContext, host: BrowserHost, result: unknown): unknown {
+  function selectDesktop(ctx: RouteContext) {
+    if (ctx.selection && !ctx.selection.claim()) return false;
+    args.headless?.deselect(ctx.record);
+    return true;
+  }
+
+  function finish(ctx: RouteContext, host: BrowserHost, result: unknown, headless = false): unknown {
     tabHosts.noteResult(result, host);
-    tabHosts.noteChatTab(ctx.chatSessionId, ctx.record.tabId, result);
-    rememberHost(ctx.chatSessionId, host.kind === "here" ? "here" : "user-desktop");
+    // A late result still describes a valid tab, but cannot take selection
+    // back from a newer successful command on another browser.
+    if (!ctx.selection || (headless ? ctx.selection.claim() : selectDesktop(ctx))) {
+      tabHosts.noteChatTab(ctx.chatSessionId, ctx.record.tabId, result);
+      rememberHost(ctx.chatSessionId, host.kind === "here" ? "here" : "user-desktop");
+    }
     const note = hostNote(ctx, host);
     return note ? withHostNote(result, note) : result;
+  }
+
+  async function runHeadless(ctx: RouteContext, method: string) {
+    const result = await args.headless!.dispatch(method, ctx.record, ctx.selection?.claim);
+    return finish(ctx, HERE, result, true);
   }
 
   /** Run on this machine's desktop. */
@@ -609,7 +625,6 @@ export function createRemoteBrowserForwarder(args: {
   ): Promise<unknown> {
     try {
       const result = await call(input);
-      if (ctx.record.tabId || ctx.record.sessionId) args.headless?.deselect(ctx.record);
       return finish(ctx, HERE, result);
     } catch (error) {
       throw onMachine(error, HERE, ctx);
@@ -775,7 +790,7 @@ export function createRemoteBrowserForwarder(args: {
   const pendingOpens = new Set<RouteContext>();
   const openHeadless = async (ctx: RouteContext, method: string) => {
     if (!pendingOpens.has(ctx)) throw new Error("This browser open was cancelled.");
-    return finish(ctx, HERE, await args.headless!.dispatch(method, ctx.record));
+    return runHeadless(ctx, method);
   };
 
   /** "Put this URL on a screen": `navigate`, `createTab`, `showPanel`. */
@@ -801,7 +816,10 @@ export function createRemoteBrowserForwarder(args: {
       // The tab keeps the sign-in it opened with, so naming it is enough.
       const forwarded = await forward(input, clientId, outcome.requestCarriesSignIn === true);
       if (forwarded.acknowledged) {
-        rememberHost(ctx.chatSessionId, "user-desktop");
+        if (selectDesktop(ctx)) {
+          if (args.headless) tabHosts.noteChatTab(ctx.chatSessionId, record.tabId, forwarded);
+          rememberHost(ctx.chatSessionId, "user-desktop");
+        }
         return forwarded;
       }
       throw onMachine(new Error(forwarded.reason ?? "Its Browser pane did not take the page."), host, ctx);
@@ -834,7 +852,6 @@ export function createRemoteBrowserForwarder(args: {
         const outcome = await callDesktop(method, record, remoteTargetId);
         const host: BrowserHost = { kind: "desktop", clientId: remoteTargetId, label: outcome.taken ? outcome.desktopLabel : UNNAMED_USER_DESKTOP };
         if (outcome.taken && outcome.ok) {
-          args.headless?.deselect(record);
           return finish(ctx, host, outcome.result);
         }
         if (outcome.taken && !outcome.needsPane) throw onMachine(new Error(outcome.error), host, ctx);
@@ -854,8 +871,7 @@ export function createRemoteBrowserForwarder(args: {
           ? await forwardToUser(requestInput, remoteTargetId)
           : await forward(targetInput, remoteTargetId, isolated);
         if (forwarded.acknowledged) {
-          args.headless?.deselect(record);
-          rememberHost(ctx.chatSessionId, "user-desktop");
+          if (selectDesktop(ctx)) rememberHost(ctx.chatSessionId, "user-desktop");
           return forwarded;
         }
       }
@@ -901,7 +917,7 @@ export function createRemoteBrowserForwarder(args: {
         notTaken = await forward(requestInput, null);
       }
       if (notTaken.acknowledged) {
-        args.headless?.deselect(record);
+        selectDesktop(ctx);
         return notTaken;
       }
       if (headless) return openHeadless(ctx, method);
@@ -915,7 +931,6 @@ export function createRemoteBrowserForwarder(args: {
       }
       return await openOnOwnScreenInstead(notTaken, record);
     }
-    args.headless?.deselect(record);
     if (showToUser && !forwarded && !isolated && !here && (remoteTargetId || !ctx.userKnown)) {
       // Also put it on the other screen: the one the user is talking from,
       // or every connected one when nobody can tell.
@@ -1143,30 +1158,37 @@ export function createRemoteBrowserForwarder(args: {
       const browsingChat = stringOrNull((input as { chatSessionId?: unknown } | null)?.chatSessionId);
       if (browsingChat) rememberBrowsingChat(browsingChat);
       if (!isBuiltInBrowserDesktopBridgeMethod(method)) return await call(ctx.localBase);
-      if (args.headless && !ctx.record.agentCaller && args.headless.has(ctx.record)
-        && ctx.targetHost?.kind !== "desktop"
-        && (ctx.record.tabId || ctx.record.sessionId || BUILT_IN_BROWSER_METHOD_ROUTES[method] !== "open")
-        && method !== "getDevServers" && method !== "requestOriginAccess"
-        && !(method === "getStatus" && ctx.record.allMachines && !ctx.record.tabId && !ctx.record.sessionId)) {
-        return finish(ctx, HERE, await args.headless.dispatch(method, ctx.record));
+      if (args.headless && (method !== "getStatus" || ctx.record.tabId || ctx.record.sessionId)) {
+        ctx.selection = args.headless.beginSelection(ctx.record);
       }
-      if (method === "getStatus") return await routeStatus(ctx, call);
-      const route = BUILT_IN_BROWSER_METHOD_ROUTES[method];
-      switch (route) {
-        case "open":
-          if (!args.headless) return await routeOpen(ctx, method, input, call);
-          pendingOpens.add(ctx);
-          try {
-            return await routeOpen(ctx, method, input, call);
-          } finally {
-            pendingOpens.delete(ctx);
-          }
-        case "user-desktop":
-          return await routeTabCommand(ctx, method as BuiltInBrowserRemoteCallMethod, call);
-        case "local-file":
-          return await routeLocalFileCommand(ctx, method as BuiltInBrowserLocalFileMethod, call);
-        case "agent-machine":
-          return await call(ctx.localBase);
+      try {
+        if (args.headless && !ctx.record.agentCaller && args.headless.has(ctx.record)
+          && ctx.targetHost?.kind !== "desktop"
+          && (ctx.record.tabId || ctx.record.sessionId || BUILT_IN_BROWSER_METHOD_ROUTES[method] !== "open")
+          && method !== "getDevServers" && method !== "requestOriginAccess"
+          && !(method === "getStatus" && ctx.record.allMachines && !ctx.record.tabId && !ctx.record.sessionId)) {
+          return await runHeadless(ctx, method);
+        }
+        if (method === "getStatus") return await routeStatus(ctx, call);
+        const route = BUILT_IN_BROWSER_METHOD_ROUTES[method];
+        switch (route) {
+          case "open":
+            if (!args.headless) return await routeOpen(ctx, method, input, call);
+            pendingOpens.add(ctx);
+            try {
+              return await routeOpen(ctx, method, input, call);
+            } finally {
+              pendingOpens.delete(ctx);
+            }
+          case "user-desktop":
+            return await routeTabCommand(ctx, method as BuiltInBrowserRemoteCallMethod, call);
+          case "local-file":
+            return await routeLocalFileCommand(ctx, method as BuiltInBrowserLocalFileMethod, call);
+          case "agent-machine":
+            return await call(ctx.localBase);
+        }
+      } finally {
+        ctx.selection?.release();
       }
     },
     acknowledgeRemoteRequest: (input) => {
