@@ -955,7 +955,6 @@ export async function cancelAccountSubscription(
   if (others.length) reportCloudFailure("cloud.subscription_left_on_customer", { userId: account.user_id, reason, subscriptionIds: others.join(",") });
   // Live on the deleted person's customer and naming nobody: maybe theirs, so the owner looks.
   if (unnamed.length) await alertDeletedAccountBilled(env, account, "unnamed", unnamed.join(", "));
-  if (!ids.size && !recorded) return 0;
   for (const id of ids) {
     try {
       await stripeRequest(env, "DELETE", `/subscriptions/${encodeURIComponent(id)}`, { prorate: "false", invoice_now: "false" });
@@ -963,8 +962,16 @@ export async function cancelAccountSubscription(
       if (!(error instanceof StripeRequestError && error.status === 404)) throw error;
     }
   }
-  await env.DB.prepare("update cloud_accounts set plan = 'free', stripe_subscription_id = null, stripe_status = null, extra_enabled = 0, extra_owed_milli = 0, cancel_at_period_end = 0, comp_plan = null, comp_until = null, comp_note = null, comp_granted_at = null, updated_at = ? where user_id = ?")
-    .bind(now, account.user_id).run();
+  // Always clear plan and comp fields (including gifted/comped accounts with no Stripe subscription).
+  const cleared = await env.DB.prepare(`
+    update cloud_accounts
+    set plan = 'free', stripe_subscription_id = null, stripe_status = null, extra_enabled = 0, extra_owed_milli = 0,
+        cancel_at_period_end = 0, comp_plan = null, comp_until = null, comp_note = null, comp_granted_at = null, updated_at = ?
+    where user_id = ?
+      and (plan <> 'free' or stripe_subscription_id is not null or stripe_status is not null
+        or extra_enabled <> 0 or extra_owed_milli <> 0 or cancel_at_period_end <> 0 or comp_plan is not null)
+  `).bind(now, account.user_id).run();
+  if (!ids.size && !recorded && (cleared.meta?.changes ?? 0) === 0) return 0;
   logCloud(reason === "blocked_account" ? "cloud.subscription_cancelled_for_blocked_account" : "cloud.subscription_cancelled_for_deleted_account", { userId: account.user_id, cancelled: ids.size });
   return ids.size;
 }
@@ -1389,7 +1396,7 @@ export async function applyCheckout(env: CloudEnv, userId: string, subscription:
   let account = await loadAccount(env, userId, now);
   const cancelDuplicate = async (): Promise<void> => {
     // Two Checkouts finished: keep the first plan and don't leave the person paying twice.
-    await stripeRequest(env, "DELETE", `/subscriptions/${encodeURIComponent(subscription.id)}`);
+    await stripeRequest(env, "DELETE", `/subscriptions/${encodeURIComponent(subscription.id)}`, { prorate: "false", invoice_now: "false" });
     reportCloudFailure("cloud.duplicate_subscription_cancelled", { userId, subscriptionId });
     await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud double purchase to refund", text: `Subscription ${subscription.id} duplicated an existing plan and was cancelled. Refund its first invoice.` });
   };

@@ -7,6 +7,8 @@
 // `deviceAuthorization.ts`; this route only starts one from an app.
 
 import type { CallerAuthenticationResult } from "./callerToken";
+import { BlockLookupUnavailable, isCloudBlockedForRequest } from "./cloud/blocks";
+import { reportCloudFailure, type CloudEnv } from "./cloud/store";
 import { reportOperationalFailure } from "./operationalFailures";
 import { refuseSignedOutMachine } from "./machineGrants";
 import {
@@ -122,6 +124,17 @@ export async function handleDeviceAppApprovalRequest(
   }
   const signedOut = await refuseSignedOutMachine(request, caller.userId, env, { tokenIssuedAtMs: caller.tokenIssuedAtMs });
   if (signedOut) return signedOut;
+  try {
+    if (await isCloudBlockedForRequest(env as DeviceAuthorizationEnv & CloudEnv, caller.userId, request)) {
+      return json({ error: "account_blocked" }, { status: 403 });
+    }
+  } catch (error) {
+    if (error instanceof BlockLookupUnavailable) {
+      reportCloudFailure("device_app_approval.block_lookup_unavailable", { surface: "worker", component: "device-app-approval" });
+      return json({ error: "unavailable" }, { status: 503 });
+    }
+    throw error;
+  }
   const resolved = resolveDeviceRequestOptions(options);
   return request.method === "GET"
     ? readAppApproval(request, caller.userId, env, resolved)
