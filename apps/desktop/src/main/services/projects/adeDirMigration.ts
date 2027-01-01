@@ -5,13 +5,14 @@ import {
   chooseMachineHomeDirName,
   dataFolderNames,
   forgetResolvedAdeDirs,
+  isAtOwnPlace,
   isRealDirectory,
   linkLeadsTo,
   lstatOrNull,
   machineAdeHomeHoldsState,
   projectAdeDirHoldsState,
 } from "../../../shared/adeDirNames";
-import { isPathInside } from "../shared/pathCompare";
+import { isPathInside, pathsEqual } from "../shared/pathCompare";
 import { isWindowsUncLikePath } from "../shared/utils";
 import { runGit } from "../git/git";
 import { forgetResolvedAdeLayouts } from "../../../shared/adeLayout";
@@ -224,6 +225,15 @@ function resolveCommonGitDir(dotGit: string, stat = lstatOrNull(dotGit)): string
   return gitDir;
 }
 
+function sameGitDirectory(previous: string, current: string | null): boolean {
+  if (previous === current) return true;
+  if (!current || !pathsEqual(previous, current)) return false;
+  // Case alone cannot authorize a write on a case-sensitive volume.
+  const a = fs.statSync(previous, { bigint: true });
+  const b = fs.statSync(current, { bigint: true });
+  return a.isDirectory() && b.isDirectory() && a.ino !== 0n && a.ino === b.ino && a.dev === b.dev;
+}
+
 /** `candidate` relative to `base` when it is inside it (by the platform's case rules), else null. */
 function relativeInside(base: string, candidate: string): string | null {
   if (!isPathInside(candidate, base)) return null;
@@ -299,7 +309,7 @@ function repointMovedWorktrees(args: {
   let verifyRepository = args.gitStat !== undefined;
   const write = (file: string, content: string, what: string) => {
     if (verifyRepository) {
-      if (resolveCommonGitDir(dotGit) !== commonDir) throw new Error("Git directory changed during worktree repair");
+      if (!sameGitDirectory(commonDir, resolveCommonGitDir(dotGit))) throw new Error("Git directory changed during worktree repair");
       verifyRepository = false;
     }
     try {
@@ -433,7 +443,7 @@ export async function migrateAdeDir(args: AdeDirMigrationArgs, attempt = 0): Pro
       if (!linked) logger?.warn?.("daex_dir.legacy_link_elsewhere", { path: legacyPath });
       return { action: "current", linked };
     }
-    if (legacyStat.isDirectory() && isEmptyDirectory(currentPath)) {
+    if (legacyStat.isDirectory() && isEmptyDirectory(currentPath) && isAtOwnPlace(args.parentDir, currentPath)) {
       // An empty new folder (made by hand, or by a build that crashed before
       // writing anything) beside the real data: `rmdir` removes only an empty
       // folder, then the move proceeds as if it was never there.
