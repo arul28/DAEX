@@ -438,6 +438,10 @@ them in PostHog and update this list in the same branch.
   deploy by design. Baseline before it: about 5% of real site visitors
   pressed the download CTA (4 of about 85 real non-`/open` viewers on
   2026-11-30). Read conversion on the "Homepage cloud CTA" card.
+- **Home page sections, unnamed link clicks, live demo use and active time**
+  are counted from the first site deploy after 2027-01-01
+  (`marketingEngagement.ts`). Before it, scroll depth can only be guessed from
+  heatmap positions.
 - **`ade_signed_up` has `signup_surface`, `signup_source` and
   `signup_entry`** from the first account-directory deploy after 2026-11-30;
   earlier sign-ups, and reconcile backfills, have none or `unknown`. Desktop

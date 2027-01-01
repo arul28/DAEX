@@ -946,6 +946,66 @@
       ]
     },
     {
+      "name": "ade_marketing_section_viewed",
+      "platforms": [
+        "marketing"
+      ],
+      "owner": "apps/web/src/lib/marketingEngagement.ts",
+      "source": "marketing",
+      "purpose": "A home page section was across the middle of the window for two checks in a row, about one to two seconds (marketingEngagement.ts). Once per section per page view. From the first site deploy after 2027-01-01.",
+      "properties": [
+        "action",
+        "section",
+        "screen"
+      ]
+    },
+    {
+      "name": "ade_marketing_link_clicked",
+      "platforms": [
+        "marketing"
+      ],
+      "owner": "apps/web/src/lib/marketingAnalytics.ts",
+      "source": "marketing",
+      "purpose": "A link or button with no name of its own was clicked. destination is a closed word: a site page's screen, same_page, web_app, github, docs, external, or button; never the address or text. section is the home page section it sits in, when there is one. Named buttons stay ade_marketing_cta_clicked and ade_marketing_feature_used. Not sent from /open, /pair or /invite.",
+      "properties": [
+        "action",
+        "destination",
+        "screen",
+        "section"
+      ]
+    },
+    {
+      "name": "ade_marketing_demo_used",
+      "platforms": [
+        "marketing"
+      ],
+      "owner": "apps/web/src/lib/marketingEngagement.ts",
+      "source": "marketing",
+      "purpose": "The visitor pressed something in the live demo; demo_tab is the demo's open tab. Once per tab per page view.",
+      "properties": [
+        "action",
+        "demo_tab",
+        "screen"
+      ]
+    },
+    {
+      "name": "ade_marketing_page_left",
+      "platforms": [
+        "marketing"
+      ],
+      "owner": "apps/web/src/lib/marketingEngagement.ts",
+      "source": "marketing",
+      "purpose": "The page was hidden or left: active_seconds (input within the last 30 seconds), scroll_percent (furthest point reached), demo_clicks. Sent again if the visitor comes back and does more, so take the maximum per page_view, a random id for one page view. Not sent from /open, /pair or /invite.",
+      "properties": [
+        "action",
+        "screen",
+        "page_view",
+        "active_seconds",
+        "scroll_percent",
+        "demo_clicks"
+      ]
+    },
+    {
       "name": "ade_marketing_error",
       "platforms": [
         "marketing"

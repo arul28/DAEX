@@ -9,7 +9,11 @@ import {
   MARKETING_ERROR_KINDS,
   normalizeMarketingReplaySessionId,
   type MarketingErrorKind,
+  type MarketingDemoTab,
   type MarketingFeature,
+  type MarketingLinkDestination,
+  type MarketingPageEngagement,
+  type MarketingSection,
   type MarketingCtaLabel,
   type MarketingCtaPosition,
   type MarketingScreen,
@@ -597,6 +601,26 @@ export function captureMarketingCta(
 ): void {
   analytics?.captureCta(ctaLabel, screen, position);
   if (isXDownloadCta(ctaLabel)) sendXDownload();
+}
+
+export function captureMarketingSection(section: MarketingSection, screen: MarketingScreen): void {
+  analytics?.captureSection(section, screen);
+}
+
+export function captureMarketingLink(
+  destination: MarketingLinkDestination,
+  screen: MarketingScreen,
+  section: MarketingSection | null,
+): void {
+  analytics?.captureLink(destination, screen, section);
+}
+
+export function captureMarketingDemo(demoTab: MarketingDemoTab, screen: MarketingScreen): void {
+  analytics?.captureDemo(demoTab, screen);
+}
+
+export function captureMarketingPageLeft(screen: MarketingScreen, engagement: MarketingPageEngagement): void {
+  analytics?.capturePageLeft(screen, engagement);
 }
 
 export function captureMarketingError(errorKind: MarketingErrorKind): void {

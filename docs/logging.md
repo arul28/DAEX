@@ -1092,8 +1092,13 @@ privacy surface.
 mounted by `MarketingAnalyticsBridge.tsx`. Default-on with a browser-local
 opt-out on `/privacy`. One saved on ade-app.dev moves to daex.dev only when a
 page still loads there (a signed-in `/`); ade-app.dev pages otherwise 301 to
-daex.dev, which cannot read it. Separate `ade_marketing_*` namespace, 40 events per
-browser per UTC day. The browser sends events directly to PostHog through the
+daex.dev, which cannot read it. Separate `ade_marketing_*` namespace, 111 events per
+browser per UTC day (the sum of the per-event caps in
+`MARKETING_ANALYTICS_LIMITS`, so page reading never crowds out a click).
+`marketingEngagement.ts` adds the home page sections a visitor stops at, active
+seconds, scroll depth and live-demo use; unnamed links report only a closed
+destination word, never an address or text. The link pages (`/open`, `/pair`,
+`/invite`) send none of these. The browser sends events directly to PostHog through the
 first-party `/_t/` path. The website Worker streams requests to the US ingestion
 and asset hosts, drops cookies and authorization, and never creates analytics
 events. Invocation logging is off to keep device codes and share URLs out of logs.
@@ -1372,7 +1377,7 @@ Clients:
 - `apps/ios/ADE/Services/ProductAnalytics.swift`, `CrashReporting.swift`,
   `SessionReplay.swift`.
 - `apps/web/src/lib/marketingAnalytics.ts`, `marketingAnalyticsBrowser.ts`,
-  `marketingReplay.ts`, `components/MarketingAnalyticsBridge.tsx`.
+  `marketingEngagement.ts`, `marketingReplay.ts`, `components/MarketingAnalyticsBridge.tsx`.
 
 Servers and operations:
 

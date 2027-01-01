@@ -354,7 +354,7 @@ function PlatformMarks() {
  */
 export function MachinesSheet() {
   return (
-    <Sheet tone="paper" id="machines" className="relative z-10 md:-mt-[22vh]">
+    <Sheet tone="paper" id="machines" section="machines" className="relative z-10 md:-mt-[22vh]">
       <div aria-hidden className="dx-sheet-bg">
         <div className="absolute inset-x-0 top-0 h-[560px] [background-image:radial-gradient(rgba(109,74,255,0.16)_1px,transparent_1.4px)] [background-size:22px_22px] [mask-image:radial-gradient(60%_80%_at_85%_0%,black,transparent)]" />
         <div className="absolute -right-[10%] -top-[18%] h-[520px] w-[60%] rounded-full bg-[radial-gradient(closest-side,rgba(124,92,255,0.16),transparent)]" />

@@ -214,7 +214,7 @@ export function FeatureWall({ lead }: { lead?: ReactNode }) {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
   return (
-    <Sheet tone="char" id="features">
+    <Sheet tone="char" id="features" section="features">
       {lead}
       <Container className={cn("pb-[clamp(44px,4.8vw,68px)]", lead ? "pt-6 md:pt-8" : "pt-[clamp(72px,9vw,120px)]")}>
         {lead && <div aria-hidden className="mb-8 h-px w-full bg-white/[0.08]" />}

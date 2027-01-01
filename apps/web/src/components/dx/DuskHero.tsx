@@ -102,7 +102,7 @@ export function DuskHero() {
   }, [still]);
 
   return (
-    <section id="top" ref={ref} className="dx-rise dx-dark relative bg-[#07061a] text-white md:h-[215vh]">
+    <section id="top" data-ade-analytics-section="hero" ref={ref} className="dx-rise dx-dark relative bg-[#07061a] text-white md:h-[215vh]">
       <div className="relative overflow-clip md:sticky md:top-0 md:h-[100svh]">
         <div data-layer="sky" aria-hidden className="absolute inset-0 will-change-transform">
           <HeroAtmosphere />

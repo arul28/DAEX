@@ -75,6 +75,10 @@ export const EVENTS = Object.freeze({
   MARKETING_SCREEN_VIEWED: "ade_marketing_screen_viewed",
   MARKETING_CTA_CLICKED: "ade_marketing_cta_clicked",
   MARKETING_FEATURE_USED: "ade_marketing_feature_used",
+  MARKETING_SECTION_VIEWED: "ade_marketing_section_viewed",
+  MARKETING_LINK_CLICKED: "ade_marketing_link_clicked",
+  MARKETING_DEMO_USED: "ade_marketing_demo_used",
+  MARKETING_PAGE_LEFT: "ade_marketing_page_left",
   MARKETING_ERROR: "ade_marketing_error",
   MARKETING_ANALYTICS_BUDGET: "ade_marketing_analytics_budget",
   MOBILE_APP_OPENED: "ade_mobile_app_opened",
@@ -115,6 +119,11 @@ export const PROPERTIES = Object.freeze({
   // A server-side flow's step (`ade_github_app_connect`: started | returned | connected).
   STEP: "step",
   SCREEN: "screen",
+  // The marketing site: a home page section, the live demo's tab, where a link goes, and active time on a page.
+  SECTION: "section",
+  DEMO_TAB: "demo_tab",
+  DESTINATION: "destination",
+  ACTIVE_SECONDS: "active_seconds",
   FEATURE: "feature",
   ACTION: "action",
   OUTCOME: "outcome",
@@ -456,7 +465,8 @@ const NOT_LINK_PAGE = eventProperty(PROPERTIES.PATHNAME, ["/open", "/open/", "/p
  */
 const NON_APP_EVENTS = Object.freeze([
   EVENTS.MARKETING_APP_OPENED, EVENTS.MARKETING_SCREEN_VIEWED, EVENTS.MARKETING_CTA_CLICKED,
-  EVENTS.MARKETING_FEATURE_USED, EVENTS.MARKETING_ERROR, EVENTS.MARKETING_ANALYTICS_BUDGET,
+  EVENTS.MARKETING_FEATURE_USED, EVENTS.MARKETING_SECTION_VIEWED, EVENTS.MARKETING_LINK_CLICKED,
+  EVENTS.MARKETING_DEMO_USED, EVENTS.MARKETING_PAGE_LEFT, EVENTS.MARKETING_ERROR, EVENTS.MARKETING_ANALYTICS_BUDGET,
   EVENTS.SIGNED_UP, EVENTS.ACCOUNT_DELETED, EVENTS.WELCOME_EMAIL_SENT, EVENTS.LIFECYCLE_EMAIL_SENT,
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_PROMO_CODE, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
@@ -1316,6 +1326,54 @@ export const dashboardSpec = Object.freeze({
               }),
               eventNode(EVENTS.SIGNED_UP, "Sign-ups"),
             ],
+          }),
+        ),
+        insight(
+          "homepage-sections-reached",
+          "Homepage: how far people get",
+          "Visitors who stopped at each home page section in the last 30 days. Compare each bar with the hero. Counted from the first site deploy after 2027-01-01.",
+          trends({
+            series: [eventNode(EVENTS.MARKETING_SECTION_VIEWED, "Visitors", { math: "dau", properties: [eventProperty(PROPERTIES.SCREEN, "home")] })],
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+            breakdown: PROPERTIES.SECTION,
+          }),
+        ),
+        insight(
+          "marketing-demo-tabs",
+          "Live demo: people who used it, by tab",
+          "Visitors who pressed something in the live demo in the last 30 days, by the demo tab they were on.",
+          trends({
+            series: [eventNode(EVENTS.MARKETING_DEMO_USED, "Visitors", { math: "dau" })],
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+            breakdown: PROPERTIES.DEMO_TAB,
+          }),
+        ),
+        insight(
+          "marketing-link-destinations",
+          "Where unnamed links send people",
+          "Visitors who clicked a link or button that is not a tracked call to action, by the kind of place it goes, in the last 30 days.",
+          trends({
+            series: [eventNode(EVENTS.MARKETING_LINK_CLICKED, "Visitors", { math: "dau" })],
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+            breakdown: PROPERTIES.DESTINATION,
+          }),
+        ),
+        insight(
+          "marketing-active-time",
+          "Typical active seconds by page",
+          "Median active seconds (the visitor moved, scrolled or typed in the last 30 seconds) each time a page was hidden or left, over 30 days. A visitor who comes back to the tab reports again, so read it as a guide.",
+          trends({
+            series: [eventNode(EVENTS.MARKETING_PAGE_LEFT, "Active seconds", { math: "median", mathProperty: PROPERTIES.ACTIVE_SECONDS })],
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+            breakdown: PROPERTIES.SCREEN,
           }),
         ),
         insight(
