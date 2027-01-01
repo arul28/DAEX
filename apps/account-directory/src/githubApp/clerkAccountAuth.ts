@@ -1,5 +1,7 @@
 import { decodeGravityAttribution } from "../../../desktop/src/shared/gravityAttribution";
+import { isEmailListBlocked } from "../cloud/blocks";
 import { CLERK_USERS_URL } from "../cloud/email";
+import type { CloudEnv } from "../cloud/store";
 import { logGithubApp } from "../logging";
 import type { GithubAppEnv } from "./grants";
 import type { GithubAppSignupMeta } from "./contract";
@@ -276,6 +278,13 @@ export async function resolveOrCreateClerkUserForGithub(
   const secretKey = env.CLERK_SECRET_KEY?.trim();
   if (!secretKey) return { ok: false, kind: "not_configured" };
 
+  // Refuse any GitHub account explicitly placed on the DAEX block list before
+  // matching, linking, or creating a Clerk account.
+  const githubBlocked = await db.prepare(
+    "select 1 as one from cloud_blocks where github_user_id = ? limit 1",
+  ).bind(githubUser.id).first<{ one: number }>();
+  if (githubBlocked) return { ok: false, kind: "account_locked" };
+
   // 1. Existing DAEX account holding a GitHub App grant for this GitHub user id.
   // Never treat repository access alone as account sign-in permission (the Connect
   // flow lets a user link a different GitHub account for repos): require the matched
@@ -305,6 +314,11 @@ export async function resolveOrCreateClerkUserForGithub(
   // 3. Create a brand-new Clerk account using the primary verified GitHub email.
   const primaryEmail = verifiedEmails[0];
   if (!primaryEmail) return { ok: false, kind: "no_verified_email" };
+
+  // Refuse creating brand-new Clerk accounts for blocked domains or blocked email hashes.
+  if (await isEmailListBlocked({ ...(env as GithubAppEnv & CloudEnv), DB: db }, verifiedEmails)) {
+    return { ok: false, kind: "account_locked" };
+  }
 
   const { firstName, lastName } = splitName(githubUser.name);
   const unsafeMetadata = clerkUnsafeMetadata(signupMeta);
