@@ -65,7 +65,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // streamEvents is a poll with its own 120 s answer; the 150 s IPC timer wins
   // only while that inner timer sits in its late-timer grace (2026-11-23).
   /^IPC handler for 'ade\.remoteRuntime\.(?:callAction|streamEvents)' timed out after/,
-  /push relay \w+ failed: (account owner changed|HTTP 5\d\d)/,
+  new RegExp(String.raw`push relay \w+ failed: (account owner changed|HTTP 5\d\d|This computer was removed from your (?:${PRODUCT_NAME_PATTERN} )?account and signed out\.)`),
   // Git states the user is told about and resolves themselves.
   /\bDIRTY_WORKTREE:/,
   /nothing to commit, working tree clean/,

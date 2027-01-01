@@ -170,7 +170,13 @@ function stableName(name: string): boolean {
 }
 
 /** node:sqlite's native statement and database methods, as the profiler names them (no script). */
-const SQLITE_NATIVE_METHODS = new Set(["prepare", "all", "get", "run", "exec", "iterate"]);
+const SQLITE_NATIVE_METHODS = new Set(["prepare", "all", "get", "run", "exec", "iterate", "loadExtension"]);
+
+function isInspectorFrame(frame: CallFrame): boolean {
+  return frame.url === "node:inspector"
+    || frame.url.startsWith("node:inspector/")
+    || nodeModuleOf(frame.url) === "inspector";
+}
 
 /** `fs` for `node:fs`, `child_process` for `node:internal/child_process`, `crypto` for `node:internal/crypto/hash`. */
 function nodeModuleOf(url: string): string | null {
@@ -278,6 +284,35 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
   const parentOf = new Map<number, number>();
   for (const node of profile.nodes) for (const child of node.children ?? []) parentOf.set(child, node.id);
 
+  // Samples taken while `node:inspector` (`Profiler.stop` / `Session.post`) is
+  // running on the stack are profiler overhead, not an application freeze.
+  const inspectorNodeCache = new Map<number, boolean>();
+  const isProfilerSelfNode = (nodeId: number): boolean => {
+    const cached = inspectorNodeCache.get(nodeId);
+    if (cached !== undefined) return cached;
+    const visited = new Set<number>();
+    let cur: number | undefined = nodeId;
+    let found = false;
+    while (cur != null) {
+      const ancestorCached = inspectorNodeCache.get(cur);
+      if (ancestorCached !== undefined) {
+        found = ancestorCached;
+        break;
+      }
+      if (visited.has(cur)) break;
+      visited.add(cur);
+      const node = byId.get(cur);
+      if (!node || node.callFrame.functionName === "(root)") break;
+      if (isInspectorFrame(node.callFrame)) {
+        found = true;
+        break;
+      }
+      cur = parentOf.get(cur);
+    }
+    inspectorNodeCache.set(nodeId, found);
+    return found;
+  };
+
   // Long runs of busy samples, as [start, end) sample indexes.
   // Each sample `i` in [start, end - 1) owns the internal interval `deltas[i + 1]`
   // to the next busy sample, so `runNonPauseUs + runOsPauseUs === runUs` and the
@@ -310,8 +345,9 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
     runUs = 0;
   };
   for (let index = 0; index < samples.length; index += 1) {
-    const node = byId.get(samples[index]!);
-    const idle = !node || node.callFrame.functionName === IDLE;
+    const id = samples[index]!;
+    const node = byId.get(id);
+    const idle = !node || node.callFrame.functionName === IDLE || isProfilerSelfNode(id);
     if (idle) {
       closeRun(index);
       continue;
@@ -511,6 +547,29 @@ function machinePressure(
 }
 
 /**
+ * True when an `ade-code` freeze summary whose heaviest leaf is a JS/ADE frame
+ * spans >= 3 s of wall time while the entire 60 s profile burned less than half
+ * that amount of CPU AND exhibits independent scheduler/preemption gap evidence
+ * (`osPauseMs > 0` or `maxSampleDeltaMs >= 500`) — characteristic of OS
+ * preemption / Defender / VM scheduling stalls on Windows where libuv's
+ * page-fault counters cannot diagnose pressure (`ADE-BRAIN-9K`). Requiring both
+ * `isAdeFrame(frames[0])` and gap evidence ensures short-slice synchronous waits
+ * such as repeated `Atomics.wait(..., 25)` lock contention remain reportable.
+ */
+export function isLowCpuOsPreemption(
+  summary: Pick<BrainStallProfileSummary, "cause" | "frozenMs" | "frames" | "osPauseMs" | "maxSampleDeltaMs">,
+  pressure: Pick<MachinePressure, "cpuMs"> | null,
+): boolean {
+  return summary.cause === "ade-code"
+    && summary.frames.length > 0
+    && isAdeFrame(summary.frames[0]!)
+    && (summary.osPauseMs > 0 || summary.maxSampleDeltaMs >= 500)
+    && pressure != null
+    && summary.frozenMs >= 3_000
+    && pressure.cpuMs < summary.frozenMs * 0.5;
+}
+
+/**
  * `log` gets the summary as a log line (`brain.stall_profile`); the logger
  * mirrors it to Sentry Logs.
  */
@@ -567,7 +626,11 @@ export function createBrainStallProfiler(deps: {
 
   /** One Sentry issue for each cause the brain owns. */
   const report = (summary: BrainStallProfileSummary, pressure: MachinePressure | null) => {
-    if (pressure?.freezeCause === "memory" || summary.cause === "os-pause") return;
+    if (
+      pressure?.freezeCause === "memory"
+      || summary.cause === "os-pause"
+      || isLowCpuOsPreemption(summary, pressure)
+    ) return;
     const key = summary.fingerprint.join("|");
     if (reportedCauses.has(key)) return;
     reportedCauses.add(key);
@@ -623,24 +686,26 @@ export function createBrainStallProfiler(deps: {
         deps.log("brain.stall_profile", { caught: false, profiledMs: PROFILE_MS, stallsInProfile, ...pressure });
         return;
       }
+      const lowCpuPreemption = pressure?.freezeCause !== "memory" && isLowCpuOsPreemption(summary, pressure);
       deps.log("brain.stall_profile", {
         caught: true,
         profiledMs: PROFILE_MS,
         stallsInProfile,
         ...pressure,
+        ...(lowCpuPreemption ? { freezeCause: "os-pause" } : {}),
         frozenMs: summary.frozenMs,
         osPauseMs: summary.osPauseMs,
         runs: summary.runs,
         longestRunMs: summary.longestRunMs,
         maxSampleDeltaMs: summary.maxSampleDeltaMs,
         singleGap: summary.singleGap,
-        cause: summary.cause,
+        cause: lowCpuPreemption ? "os-pause" : summary.cause,
         culprit: summary.culprit,
         leaf: summary.leaf,
         stack: summary.stack.join(" < "),
         topFrames: summary.topFrames.map((entry) => `${entry.frame} ${entry.ms}ms`).join(" | "),
       });
-      if (!reportable(summary) || pressure?.freezeCause === "memory" || summary.cause === "os-pause" || disposed) return;
+      if (!reportable(summary) || pressure?.freezeCause === "memory" || summary.cause === "os-pause" || lowCpuPreemption || disposed) return;
       if (sawStall) {
         report(summary, pressure);
         return;
