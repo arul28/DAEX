@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { summarizeBrainStallProfile } from "./brainStallProfiler";
+import { isLowCpuOsPreemption, summarizeBrainStallProfile } from "./brainStallProfiler";
 import {
   BRAIN_LOOP_WATCHDOG_BREADCRUMB_FILE,
   BRAIN_LOOP_WATCHDOG_LAST_WEDGE_FILE,
@@ -898,5 +898,24 @@ describe("brainLoopWatchdog", () => {
     });
     expect(pausePlusProgram?.cause).toBe("unknown");
     expect(pausePlusProgram?.longestRunMs).toBeGreaterThanOrEqual(3_000);
+
+    // Repeated short-slice Atomics.wait(..., 25) lock contention attributed to a JS caller
+    // has low CPU but no >= 500 ms preemption gap, so it stays reportable (never os-pause).
+    const lockWait = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, ...Array.from({ length: 131 }, () => 5), 2],
+      timeDeltas: [2_000, ...Array.from({ length: 131 }, () => 25_000), 2_000],
+    });
+    expect(lockWait?.cause).toBe("ade-code");
+    expect(isLowCpuOsPreemption(lockWait!, { cpuMs: 69 })).toBe(false);
+
+    // Multi-slice 600 ms OS preemption gaps on a JS leaf with <50% CPU classify as os-pause.
+    const osPreempted = summarizeBrainStallProfile({
+      nodes: baseNodes,
+      samples: [2, ...Array.from({ length: 7 }, () => 3), 2],
+      timeDeltas: [2_000, ...Array.from({ length: 7 }, () => 600_000), 2_000],
+    });
+    expect(osPreempted?.cause).toBe("ade-code");
+    expect(isLowCpuOsPreemption(osPreempted!, { cpuMs: 500 })).toBe(true);
   });
 });

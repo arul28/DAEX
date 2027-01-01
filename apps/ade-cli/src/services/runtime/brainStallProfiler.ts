@@ -549,18 +549,21 @@ function machinePressure(
 /**
  * True when an `ade-code` freeze summary whose heaviest leaf is a JS/ADE frame
  * spans >= 3 s of wall time while the entire 60 s profile burned less than half
- * that amount of CPU — characteristic of OS preemption / Defender / VM scheduling
- * stalls on Windows where libuv's page-fault counters cannot diagnose pressure
- * (`ADE-BRAIN-9K`). Requiring `isAdeFrame(frames[0])` ensures real off-CPU native
- * stalls such as `Atomics.wait` lock contention are never suppressed.
+ * that amount of CPU AND exhibits independent scheduler/preemption gap evidence
+ * (`osPauseMs > 0` or `maxSampleDeltaMs >= 500`) — characteristic of OS
+ * preemption / Defender / VM scheduling stalls on Windows where libuv's
+ * page-fault counters cannot diagnose pressure (`ADE-BRAIN-9K`). Requiring both
+ * `isAdeFrame(frames[0])` and gap evidence ensures short-slice synchronous waits
+ * such as repeated `Atomics.wait(..., 25)` lock contention remain reportable.
  */
 export function isLowCpuOsPreemption(
-  summary: Pick<BrainStallProfileSummary, "cause" | "frozenMs" | "frames">,
+  summary: Pick<BrainStallProfileSummary, "cause" | "frozenMs" | "frames" | "osPauseMs" | "maxSampleDeltaMs">,
   pressure: Pick<MachinePressure, "cpuMs"> | null,
 ): boolean {
   return summary.cause === "ade-code"
     && summary.frames.length > 0
     && isAdeFrame(summary.frames[0]!)
+    && (summary.osPauseMs > 0 || summary.maxSampleDeltaMs >= 500)
     && pressure != null
     && summary.frozenMs >= 3_000
     && pressure.cpuMs < summary.frozenMs * 0.5;

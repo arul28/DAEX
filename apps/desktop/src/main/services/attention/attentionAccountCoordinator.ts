@@ -825,13 +825,13 @@ export class AttentionAccountCoordinator {
     }
     const accountOwnerId = this.requireCurrentAccountOwner(request.accountOwnerId);
     if (this.options.accountAttentionClient) {
-      this.observePreferences(
+      const updated = await this.options.accountAttentionClient.putAttentionPreferences(
         accountOwnerId,
-        await this.options.accountAttentionClient.putAttentionPreferences(
-          accountOwnerId,
-          request.preferences as AttentionPreferences,
-        ),
+        request.preferences as AttentionPreferences,
       );
+      if (this.presenceNoToken?.ownerId === accountOwnerId) this.presenceNoToken = null;
+      this.noteRelayAvailable();
+      this.observePreferences(accountOwnerId, updated);
       return;
     }
     if (!this.options.localRuntimeConnectionPool) {
