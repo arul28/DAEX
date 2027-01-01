@@ -99,7 +99,7 @@ import {
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput } from "./provider";
 import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
-import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, statusGuard, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
+import { SAVED_DELETE_CLAIM_STALE_MS, earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, statusGuard, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
 import { channelOfComputer, followAccountTrack } from "./updates";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 
@@ -129,9 +129,9 @@ function macQueueSecondsLeft(row: ComputerRow, now: number): number {
  * A start's claim (`mac_start_token`, `<ms>.<uuid>`) keeps a held start's retries off this long: past what one start
  * takes (NoMac's calls end at 20 s), under the tick's minute, so one whose Worker was cut is tried at the next tick.
  */
-const MAC_START_CLAIM_MS = 45_000;
+export const MAC_START_CLAIM_MS = 45_000;
 /** The token of a start DAEX holds: no start under way, so the next retry may take it at once. */
-const MAC_START_HELD = "held";
+export const MAC_START_HELD = "held";
 /** The tick extends a session whose time limit is this close. */
 const MAC_EXTEND_WITHIN_MS = 20 * 60_000;
 /** The most held starts one tick tries again. */
@@ -535,8 +535,8 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
     }
   }
   const token = `${now}.${crypto.randomUUID()}`;
-  const claimed = await env.DB.prepare(`update cloud_computers set mac_start_token = ? where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null${retry ? " and mac_state = 'queued' and mac_session_id is null and coalesce(cast(mac_start_token as integer), 0) <= ?" : ""}`)
-    .bind(token, row.instance_id, ...(retry ? [now - MAC_START_CLAIM_MS] : [])).run();
+  const claimed = await env.DB.prepare(`update cloud_computers set mac_start_token = ? where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null and (idle_deleting_at is null or idle_deleting_at < ?)${retry ? " and mac_state = 'queued' and mac_session_id is null and coalesce(cast(mac_start_token as integer), 0) <= ?" : ""}`)
+    .bind(token, row.instance_id, now - SAVED_DELETE_CLAIM_STALE_MS, ...(retry ? [now - MAC_START_CLAIM_MS] : [])).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return retry ? "stopped" : macStatusOf((row.mac_state as CloudMacStateName | null) ?? "stopped");
   row.mac_start_token = token;
   const [creditMinutes, template] = await Promise.all([

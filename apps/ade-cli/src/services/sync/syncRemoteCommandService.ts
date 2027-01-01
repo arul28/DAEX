@@ -3779,6 +3779,7 @@ function parseAgentChatSubagentTranscriptArgs(value: Record<string, unknown>): A
   if (laneId) parsed.laneId = laneId;
   if (limit !== undefined) parsed.limit = limit;
   if (offset !== undefined) parsed.offset = offset;
+  if (typeof value.liveOnly === "boolean") parsed.liveOnly = value.liveOnly;
   return parsed;
 }
 

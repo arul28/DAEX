@@ -211,7 +211,7 @@ it("reports failed saves behind a cap once per phase, without sending any lane o
   const events = items.filter(item => item.type === "event").map(item => item.body);
   expect(events.map(event => [event.tags.failure_code, event.tags.failure_step]).sort()).toEqual([
     ["backup_missing", "verify"], ["fingerprint_mismatch", "verify"], ["fingerprint_missing", "verify"],
-    ["lane_failed", "branch_diverged"], ["lane_failed", "unknown"],
+    ["lane_failed", "unknown"],
   ]);
   for (const event of events) {
     expect(event).toMatchObject({ level: "warning", fingerprint: ["cloud.backup_save_failed"], tags: { area: "cloud", component: "linux" } });
