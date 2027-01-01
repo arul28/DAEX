@@ -279,8 +279,10 @@ export default Sentry.withSentry(sentryOptions, {
     }
   },
 
-  async scheduled(event: ScheduledEvent, rawEnv: WorkerEnv, ctx: ExecutionContext): Promise<void> {
-    const env: WorkerEnv = { ...rawEnv, DB: retryD1Reads(rawEnv.DB) };
+  async scheduled(event: ScheduledEvent, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
+    // Minute crons run every 60s and handle transient bursts via `scheduledTaskFailed`, so keep
+    // `env.DB` unretried here (avoiding 3× amplification and wall-time stretch during D1 outages)
+    // while bounding concurrent task fan-out to 6 below.
     // Each cleanup settles on its own: one table that throws logs a line and
     // leaves the other sweeps to finish, instead of failing the whole tick.
     const settle = (task: string, run: () => Promise<unknown>): Promise<void> =>
