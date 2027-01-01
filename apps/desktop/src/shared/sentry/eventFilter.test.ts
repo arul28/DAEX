@@ -682,6 +682,26 @@ describe("createSentryEventHooks", () => {
     expect(mirrored).toEqual([]);
   });
 
+  it("keeps only fixed snapshot categories on isolated account publisher stalls", () => {
+    const send = (stage: string, kind: string, category: string) => createSentryEventHooks().beforeSend({
+      fingerprint: ["brain", stage, kind], extra: { detail: "private-extra" },
+      exception: { values: [{ type: "AdeProblem", value: "DAEX operation failed", mechanism: { type: "ade", handled: true } }] },
+      tags: { daex_isolated: "brain_failure", area: "brain", stage, failure_kind: kind, snapshot_failure: category },
+    });
+    for (const category of ["sqlite_busy", "sqlite_other", "permission", "io", "other"]) {
+      expect(send("account_publish", "snapshot_stalled", category)?.tags.snapshot_failure).toBe(category);
+    }
+    for (const event of [
+      send("account_publish", "snapshot_stalled", "io private-path"),
+      send("account_publish", "machine_key_stalled", "permission"),
+      send("serve", "sqlite", "sqlite_busy"),
+    ]) {
+      expect(event?.tags.daex_isolated).toBe("brain_failure");
+      expect(event?.tags).not.toHaveProperty("snapshot_failure");
+      expect(JSON.stringify(event)).not.toContain("private-");
+    }
+  });
+
   it("keeps only the closed account failure diagnostics, and only on the account stages", () => {
     const send = (stage: string, kind: string, tags: Record<string, string>) => createSentryEventHooks().beforeSend({
       fingerprint: ["desktop", stage, kind],
