@@ -154,9 +154,14 @@ async function rulesOn(env: CloudEnv): Promise<"on" | "off" | "broken"> {
   return "broken";
 }
 
+/** Statement checking whether the account has claimed a GitHub account for its free plan (`hasClaim` and batched callers). */
+export function githubClaimStatement(env: CloudEnv, userId: string): D1PreparedStatement {
+  return env.DB.prepare("select 1 as one from cloud_free_github_claims where user_id = ?").bind(userId);
+}
+
 /** Whether the account has claimed a GitHub account for its free plan. */
 async function hasClaim(env: CloudEnv, userId: string): Promise<boolean> {
-  return (await env.DB.prepare("select 1 as one from cloud_free_github_claims where user_id = ?").bind(userId).first<{ one: number }>()) != null;
+  return (await githubClaimStatement(env, userId).first<{ one: number }>()) != null;
 }
 
 /**
@@ -518,6 +523,11 @@ async function handleBlockedGithub(
 /** On the free plan with neither a card nor the owner's exemption: only a GitHub claim verifies it. */
 const verifiedByClaimOnly = (account: AccountRow): boolean =>
   accountRules(account) === "free" && !cardOnFile(account) && account.free_github_exempt === 0;
+
+/** Evaluates `isUnverifiedFreeAccount` using a pre-fetched `cloud_free_github_claims` lookup. */
+export function isUnverifiedFreeWithClaim(account: AccountRow, claimed: boolean): boolean {
+  return verifiedByClaimOnly(account) && !claimed;
+}
 
 /**
  * Also true for a deleted account whose GitHub claim is under its hash by then. Every caller refuses or limits by it, so

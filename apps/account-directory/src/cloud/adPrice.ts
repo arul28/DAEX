@@ -1899,8 +1899,9 @@ export async function pricingAccountState(
   available: boolean,
   knowsV3: boolean,
   now: number,
+  preloadedSettings?: CloudSettings,
 ): Promise<{ state: CloudPricingState; catalog: V3CatalogTerms } | undefined> {
-  const settings = await readCloudSettings(env);
+  const settings = preloadedSettings ?? await readCloudSettings(env);
   if ((await pricingV3Mode(env, settings)) === "off") return undefined;
   const { ctx, consent } = await adContextFor(env, account, await pricingSwitches(env, settings));
   if (!ctx.v3) return undefined;

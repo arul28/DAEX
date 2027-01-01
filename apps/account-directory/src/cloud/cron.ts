@@ -463,6 +463,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
   let inJobsPromise: Promise<Set<string>> | null = null;
   const readInJobs = (): Promise<Set<string>> => (inJobsPromise ??= computersInJobs(env));
   const isUnverifiedFree = unverifiedFreeAccountCheck(env, accounts.map((row) => row.user_id));
+  const unverifiedSpendCharges: D1PreparedStatement[] = [];
   await runWithConcurrency(accounts, 6, async (row) => {
     // Most accounts roll at once on the 1st: a tick does its share and leaves the rest due.
     if (row.deleted_at == null && row.period_end <= now && ++rolls > PERIOD_ROLLS_PER_TICK) return;
@@ -485,7 +486,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
         const charges = owned.flatMap((c) => c.awake_since == null || c.awake_since >= now ? [] :
           spendStatements(env, account.user_id, "compute", computeCostMicrosFor(now - c.awake_since,
             { type: c.type, cpu: c.cpu, memoryGb: c.memory_gb }), now, c.instance_id + ":" + c.awake_since, statusGuard(c)));
-        if (charges.length) await env.DB.batch(charges);
+        if (charges.length) unverifiedSpendCharges.push(...charges);
       }
       let phoneMilli = account === row ? phones.get(account.user_id) ?? 0 : 0;
       let used = liveUsedMilli(account, owned, now) + phoneMilli;
@@ -523,6 +524,19 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       reportCloudFailure("cloud.tick_account_failed", { userId: row.user_id, message: error instanceof Error ? error.message : "unknown" });
     }
   });
+  // Flush all unverified-account compute spend statements sequentially in bounded batches (avoiding
+  // N+1 contention on `(bucket_hour, 'compute')` across accounts; `statusGuard` keeps stopped VMs idempotent).
+  for (let i = 0; i < unverifiedSpendCharges.length; i += 60) {
+    try {
+      await env.DB.batch(unverifiedSpendCharges.slice(i, i + 60));
+    } catch (error) {
+      reportCloudFailure("cloud.unverified_spend_batch_failed", {
+        batchStart: i,
+        statements: Math.min(60, unverifiedSpendCharges.length - i),
+        message: error instanceof Error ? error.message : "unknown",
+      });
+    }
+  }
   // One query however many accounts are blocked. Scheduled work is refused while wakes are: a timed
   // wake reaches only a sleeping computer, and these are stopped.
   // The person hears once a period that their timed wake-ups were cancelled (`accountNotices.ts`).

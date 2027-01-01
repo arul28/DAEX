@@ -1,4 +1,11 @@
-import { evaluateUnverifiedSpendBackstop, freeAccountLimits, spendStatements } from "./unverifiedBackstop";
+import {
+  evaluateUnverifiedSpendBackstop,
+  freeAccountLimits,
+  freeAccountLimitsStatement,
+  parseFreeAccountLimitsRow,
+  spendStatements,
+  type FreeAccountLimitsRow,
+} from "./unverifiedBackstop";
 import { ALL, type GravityEnv } from "./gravity";
 import { captureFreeModelsBar, type CloudWaitUntil } from "./analytics";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudFreeModelsUsage } from "./contract";
@@ -56,14 +63,18 @@ export const usdMicros = (usd: string): number => Math.round(Number(usd) * 1_000
 const barMicrosOf = (tight: boolean, paid: boolean, settings: CloudSettings): number =>
   tight ? TIGHT_BAR_MICROS : usdMicros(paid ? settings.free_models_paid_account_daily_usd : settings.free_models_fallback_account_daily_usd);
 
-/** The account's bar now. */
+/** The account's bar now, in a single D1 batch (spend + limits). */
 export async function readFreeModelsBar(env: GravityEnv, userId: string, settings: CloudSettings, now: number): Promise<FreeModelsBar> {
   const day = utcDay(now);
-  const row = await env.DB.prepare(`
-    select coalesce((select micros + gravity_micros from cloud_free_model_spend where day = ?1 and user_id = ?2), 0)
-      + coalesce((select sum(micros) from cloud_free_model_holds where day = ?1 and user_id = ?2 and created_at < ?3), 0) as used
-  `).bind(day, userId, now - HOLD_STALE_MS).first<{ used: number }>();
-  const { tight, paid } = await freeAccountLimits(env, userId, now);
+  const [spendRes, limitsRes] = await env.DB.batch([
+    env.DB.prepare(`
+      select coalesce((select micros + gravity_micros from cloud_free_model_spend where day = ?1 and user_id = ?2), 0)
+        + coalesce((select sum(micros) from cloud_free_model_holds where day = ?1 and user_id = ?2 and created_at < ?3), 0) as used
+    `).bind(day, userId, now - HOLD_STALE_MS),
+    await freeAccountLimitsStatement(env, userId, now),
+  ]);
+  const row = spendRes?.results?.[0] as { used: number } | undefined;
+  const { tight, paid } = parseFreeAccountLimitsRow(limitsRes?.results?.[0] as FreeAccountLimitsRow | undefined);
   return { day, usedMicros: row?.used ?? 0, limitMicros: barMicrosOf(tight, paid, settings) };
 }
 
@@ -222,25 +233,62 @@ const GRAVITY_PRICES: Record<string, { prompt: number; cached: number; completio
   "glm-5.3-flash": { prompt: 0.074, cached: 0.02, completion: 0.24 },
 };
 
-/** A call Gravity answered: the set share of what its tokens would have cost comes off the bar. */
-export async function chargeGravityCall(env: GravityEnv, userId: string, alias: string, usage: Record<string, unknown>, settings: CloudSettings, now: number, waitUntil: CloudWaitUntil): Promise<void> {
+export type GravityCallChargePlan = {
+  day: string;
+  micros: number;
+  statements: D1PreparedStatement[];
+};
+
+/** Builds the D1 write statements for a Gravity call's bar charge so callers can batch them with usage writes. */
+export function chargeGravityCallPlan(
+  env: GravityEnv,
+  userId: string,
+  alias: string,
+  usage: Record<string, unknown>,
+  settings: CloudSettings,
+  now: number,
+): GravityCallChargePlan | null {
   const prices = GRAVITY_PRICES[alias];
   const share = Number(settings.free_models_gravity_weight_pct) / 100;
-  if (!prices || share <= 0) return;
+  if (!prices || share <= 0) return null;
   const details = (usage.prompt_tokens_details ?? usage.input_tokens_details) as Record<string, unknown> | undefined;
   const input = tokenCount(usage.prompt_tokens ?? usage.input_tokens);
   const cached = Math.min(input, tokenCount(details?.cached_tokens ?? usage.cached_tokens));
   const output = tokenCount(usage.completion_tokens ?? usage.output_tokens);
   const micros = Math.ceil(share * ((input - cached) * prices.prompt + cached * prices.cached + output * prices.completion));
-  if (micros <= 0) return;
+  if (micros <= 0) return null;
   const day = utcDay(now);
-  const [mine] = await env.DB.batch<SpendRow>([
-    spendStatement(env, day, userId, 0, micros, 0),
-    spendStatement(env, day, ALL, 0, micros, 0),
-    modelStatement(env, day, userId, alias, micros),
-    modelStatement(env, day, ALL, alias, micros),
-  ]);
-  noteBarSteps(env, userId, day, mine?.results?.[0], micros, settings, now, waitUntil);
+  return {
+    day,
+    micros,
+    statements: [
+      spendStatement(env, day, userId, 0, micros, 0),
+      spendStatement(env, day, ALL, 0, micros, 0),
+      modelStatement(env, day, userId, alias, micros),
+      modelStatement(env, day, ALL, alias, micros),
+    ],
+  };
+}
+
+/** Records bar-threshold analytics after a `chargeGravityCallPlan` batch completes (`after` is the first statement's returned row). */
+export function finishGravityBarCharge(
+  env: GravityEnv,
+  userId: string,
+  plan: GravityCallChargePlan,
+  after: SpendRow | undefined,
+  settings: CloudSettings,
+  now: number,
+  waitUntil: CloudWaitUntil,
+): void {
+  noteBarSteps(env, userId, plan.day, after, plan.micros, settings, now, waitUntil);
+}
+
+/** A call Gravity answered: the set share of what its tokens would have cost comes off the bar. */
+export async function chargeGravityCall(env: GravityEnv, userId: string, alias: string, usage: Record<string, unknown>, settings: CloudSettings, now: number, waitUntil: CloudWaitUntil): Promise<void> {
+  const plan = chargeGravityCallPlan(env, userId, alias, usage, settings, now);
+  if (!plan) return;
+  const [mine] = await env.DB.batch<SpendRow>(plan.statements);
+  finishGravityBarCharge(env, userId, plan, mine?.results?.[0], settings, now, waitUntil);
 }
 
 /** The account's day after a charge crossed 50%, 80% or 100% of the bar: counted once a day each, with one analytics event, also when the limit changes that day. */

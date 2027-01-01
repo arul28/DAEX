@@ -108,9 +108,13 @@ export type FreeModelMeter = {
   updated_at: number;
 };
 
-export async function readFreeModelMeter(env: CloudDb, userId: string): Promise<FreeModelMeter | null> {
+export function freeModelMeterStatement(env: CloudDb, userId: string): D1PreparedStatement {
   return env.DB.prepare("select card_at, calls, input_tokens, own_key_micros, no_fill_streak, slowed_at, paused_at, updated_at from cloud_free_model_meters where user_id = ?")
-    .bind(userId).first<FreeModelMeter>();
+    .bind(userId);
+}
+
+export async function readFreeModelMeter(env: CloudDb, userId: string): Promise<FreeModelMeter | null> {
+  return freeModelMeterStatement(env, userId).first<FreeModelMeter>();
 }
 
 /** Where the meter puts the account now, or null while it runs normally. */
