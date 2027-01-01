@@ -102,7 +102,7 @@ import {
   stringOrNull,
 } from "./appControlObservations";
 import type { Logger } from "../logging/logger";
-import { nowIso } from "../shared/utils";
+import { nowIso, secureMkdirWithinRoot, secureWriteFileWithinRoot, readFileWithinRootSecure } from "../shared/utils";
 import type { DemoTrackEventKind } from "../../../shared/demoVideo/demoContract";
 import {
   demoElementLabel,
@@ -112,7 +112,7 @@ import {
 } from "../demoVideo/demoTrackTargets";
 import { demoTypingPlan, typeDemoText } from "../demoVideo/demoPacing";
 import { appControlRecordingKey } from "./appControlRecording";
-import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { isAtOwnPlace, resolveProjectAdeDir } from "../../../shared/adeDirNames";
 import {
   keyMayBuy,
   purchaseProbeExpression,
@@ -184,6 +184,7 @@ export type AppControlAgentActionDeps<TClient extends AppControlAgentCdpClient =
    * Control's own; the user-browser attachment keeps its observations apart.
    */
   observationCacheDir?: string;
+  secureObservationRoot?: string;
 };
 
 /** One capture; a page in mid-change never answers it. */
@@ -454,11 +455,24 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     const keepCount = normalizeObservationKeepCount(input.keepCount);
     const id = `obs-${Date.now()}-${randomBytes(9).toString("base64url")}`;
     const dir = observationDirectory(rootPath, session.id);
+    if (deps.secureObservationRoot && (!input.ephemeral || elementMapScreenshot)) {
+      // Validate before pruning as well as writing. A redirected cache
+      // must never turn retention cleanup into deletion of unrelated files.
+      const root = deps.secureObservationRoot;
+      const actual = secureMkdirWithinRoot(root, dir);
+      if (!isAtOwnPlace(root, dir) || actual !== fs.realpathSync.native(dir)) {
+        throw new Error("The browser observation cache cannot use a symbolic link.");
+      }
+    }
     const filePath = screenshot && !input.ephemeral ? path.join(dir, `${id}.png`) : null;
     const elementMapPath = path.join(dir, `${id}.map.png`);
     const jsonPath = path.join(dir, `${id}.json`);
     const image = screenshot && decodeObservationDataUrl(screenshot.dataUrl);
     const writeFileEnsuringDir = async (targetPath: string, data: Buffer | string): Promise<void> => {
+      if (deps.secureObservationRoot) {
+        secureWriteFileWithinRoot(deps.secureObservationRoot, targetPath, data, { mode: 0o600 });
+        return;
+      }
       if (!knownObservationDirs.has(dir)) {
         await fs.promises.mkdir(dir, { recursive: true });
         knownObservationDirs.add(dir);
@@ -490,9 +504,17 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     }
     let cleanup: AppControlObservation["cleanup"] = { keepCount, keptCount: 0, deletedCount: 0 };
     if (!input.ephemeral) {
-      const pruned = await pruneObservationDirectory(dir, Math.max(0, keepCount - 1));
-      cleanup = { keepCount, keptCount: pruned.keptCount + 1, deletedCount: pruned.deletedCount };
-      void pruneObservationCacheRoot(rootPath, APP_CONTROL_OBSERVATION_MAX_AGE_MS).catch(() => {});
+      // Ordinary attachments can use an existing cache. Never follow a
+      // redirected session or cache directory when deleting old observations.
+      if (isAtOwnPlace(projectRoot, dir)) {
+        const pruned = await pruneObservationDirectory(dir, Math.max(0, keepCount - 1));
+        cleanup = { keepCount, keptCount: pruned.keptCount + 1, deletedCount: pruned.deletedCount };
+      } else {
+        cleanup.keptCount = 1;
+      }
+      if (isAtOwnPlace(projectRoot, rootPath)) {
+        void pruneObservationCacheRoot(rootPath, APP_CONTROL_OBSERVATION_MAX_AGE_MS).catch(() => {});
+      }
     }
     const observation: AppControlObservation = {
       ...geometry,
@@ -634,7 +656,9 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         `${sanitizeObservationPathSegment(parsed.observationId)}.json`,
       );
       try {
-        parsedObservation = JSON.parse(await fs.promises.readFile(jsonPath, "utf8"));
+        parsedObservation = JSON.parse(deps.secureObservationRoot
+          ? readFileWithinRootSecure(deps.secureObservationRoot, jsonPath).toString("utf8")
+          : await fs.promises.readFile(jsonPath, "utf8"));
       } catch {
         throw new Error("App Control element handle expired or was pruned from scratch observations.");
       }

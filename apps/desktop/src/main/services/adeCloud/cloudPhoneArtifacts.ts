@@ -85,7 +85,7 @@ export function createPhoneArtifacts(ctx: Pick<CloudPhoneDriverContext, "client"
   async function install(phone: CloudPhoneHeld, artifact: CloudPhoneArtifact, check: () => void): Promise<{ bundleId: string | null }> {
     const by = Date.now() + INSTALL_WAIT_MS;
     /** No call goes on past the install's own time. */
-    const target = () => ({ phoneId: phone.phoneId, slot: phone.slot, timeoutMs: Math.max(1_000, Math.min(SLOW_CALL_MS, by - Date.now())) });
+    const target = () => ({ phoneId: phone.phoneId, slot: phone.slot, check, timeoutMs: Math.max(1_000, Math.min(SLOW_CALL_MS, by - Date.now())) });
     const failed = (install: CloudPhoneAppInstall): CloudPhoneError =>
       new CloudPhoneError(withoutPhoneProviderNames(install.error ?? "") || "The cloud iPhone could not install the app.", "app_install_failed");
     const refused = (raw: Raw): CloudPhoneError => {
