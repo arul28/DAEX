@@ -487,8 +487,7 @@ describe("createSentryEventHooks", () => {
   });
 
   it("keeps only the closed account failure diagnostics, and only on the account stages", () => {
-    const hooks = createSentryEventHooks();
-    const send = (stage: string, kind: string, tags: Record<string, string>) => hooks.beforeSend({
+    const send = (stage: string, kind: string, tags: Record<string, string>) => createSentryEventHooks().beforeSend({
       fingerprint: ["desktop", stage, kind],
       exception: { values: [{ type: "AdeProblem", value: "DAEX operation failed", mechanism: { type: "ade", handled: true } }] },
       tags: { daex_isolated: "desktop_failure", area: "desktop", stage, failure_kind: kind, ...tags },
@@ -501,6 +500,20 @@ describe("createSentryEventHooks", () => {
     expect(other?.fingerprint).toEqual(["desktop", "account_settings", "get"]);
     expect(other?.tags).not.toHaveProperty("runtime_mode");
     expect(other?.tags).not.toHaveProperty("cause");
+    for (const cause of ["vault_scope_refused", "policy_denied", "runtime_fault"]) {
+      expect(send("account_vault", "get", { route: "machine", cause })?.tags).toMatchObject({ cause });
+      for (const event of [
+        send("account_vault", "get", { route: "project", cause }),
+        send("account_vault", "get", { cause }),
+        send("account_vault", "get", { route: "machine", cause: cause + " private-data" }),
+        send("account_vault", "list", { route: "machine", cause }),
+        send("account_settings", "get", { route: "machine", cause }),
+      ]) {
+        expect(event?.tags.daex_isolated).toBe("desktop_failure");
+        expect(event?.tags).not.toHaveProperty("cause");
+        expect(JSON.stringify(event)).not.toContain("private-data");
+      }
+    }
     const elsewhere = send("project_publish", "outcome_unknown", closed);
     expect(elsewhere?.tags).toBeDefined();
     expect(elsewhere?.tags).not.toHaveProperty("runtime_mode");
