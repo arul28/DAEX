@@ -617,7 +617,7 @@ describe("productAnalyticsService", () => {
     }
   });
 
-  it.each(["before", "during", "after", "never", "mismatch"])("retries only for the original account across a claim (identification timing: %s)", async (timing) => {
+  it.each(["before", "during", "after", "never", "mismatch", "signout"])("retries only for the original account across a claim (identification timing: %s)", async (timing) => {
     const now = Date.now();
     const { root, service } = makeHarness({ now: () => now });
     const lock = path.join(root, "analytics.json.lock");
@@ -630,6 +630,11 @@ describe("productAnalyticsService", () => {
         if (timing === "before") fs.rmdirSync(lock);
         if (timing === "during") identified = service.identifyAccount("a").accepted;
         if (timing === "never") fs.mkdirSync(lock);
+        if (timing === "signout") {
+          fs.mkdirSync(lock);
+          userId = null;
+          expect(service.resetAccountIdentity()).toBe(false);
+        }
         return null;
       }
       return { status: "granted" as const, hours: 1 };
@@ -667,7 +672,7 @@ describe("productAnalyticsService", () => {
         .toMatchObject({ accepted: true, reward: { status: "unavailable" } });
       if (timing === "during") expect(identified).toBe(true);
       if (timing === "after") expect(service.identifyAccount("a").accepted).toBe(true);
-      if (timing === "never") {
+      if (timing === "never" || timing === "signout") {
         expect(service.getDistinctId()).toBeNull();
         await launch().getEligibleSurvey();
         fs.rmdirSync(lock);

@@ -387,16 +387,23 @@ export function createSurveyService(args: {
 
   // A signed-in account can still have an anonymous analytics ID. The
   // recorded showing identifies the owner independently of that ID.
-  const ownsReward = (state: SurveyState, surveyId: string, distinctId: string): boolean => {
+  const matchesShowingOwner = (state: SurveyState, surveyId: string, distinctId: string, owner: string | null): boolean => {
     const shownAt = state.shown[surveyId];
     if (typeof shownAt !== "number") return false;
+    if (state.accountShown[surveyId] == null) {
+      return owner === null && !distinctId.startsWith("ade_user_");
+    }
+    return state.accountShown[surveyId] === shownAt
+      && owner !== null && state.accountHash === owner
+      && (!distinctId.startsWith("ade_user_") || distinctId === state.accountHash);
+  };
+
+  const ownsReward = (state: SurveyState, surveyId: string, distinctId: string): boolean => {
     const status = account?.status();
     if (state.accountShown[surveyId] == null) {
-      return status?.signedIn === false && !distinctId.startsWith("ade_user_");
+      return status?.signedIn === false && matchesShowingOwner(state, surveyId, distinctId, null);
     }
-    return state.accountShown[surveyId] === shownAt && status?.signedIn === true
-      && state.accountHash !== null && state.accountHash === currentAccountHash(status)
-      && (!distinctId.startsWith("ade_user_") || distinctId === state.accountHash);
+    return status?.signedIn === true && matchesShowingOwner(state, surveyId, distinctId, currentAccountHash(status));
   };
 
   const retryPendingReward = async (): Promise<void> => {
@@ -600,7 +607,7 @@ export function createSurveyService(args: {
       update((current) => {
         if (remoteOffer !== (current.accountShown[survey.id] != null)) return;
         if (remoteOffer && (!owner || current.accountHash !== owner || current.accountShown[survey.id] !== remoteShownAt)) return;
-        if (!ownsReward(current, survey.id, identity.distinctId)) return;
+        if (!matchesShowingOwner(current, survey.id, identity.distinctId, owner)) return;
         current.pendingReward = { distinctId: identity.distinctId, createdAtMs: now(), input: rewardInput };
       });
     };
