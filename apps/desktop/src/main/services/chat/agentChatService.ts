@@ -8054,6 +8054,12 @@ type ManagedChatSession = {
    */
   turnOpenWork?: Set<string>;
   headEndRequest?: symbol;
+  /** The lane id that `laneWorktreePath` was resolved for; guards against stale worktrees after an identity lane rebind. */
+  laneWorktreeLaneId?: string;
+  /** True only for a freshly created session, never a hydrated reopen. */
+  createdFresh?: boolean;
+  /** True once this instance has opened a turn (distinguishes reopened-idle vs reopened-active). */
+  hasOpenedTurn?: boolean;
   /** Keep the turn identity until its summary lands, even after consuming the baseline. */
   turnDiff?: {
     baseline?: {
@@ -28010,6 +28016,13 @@ export function createAgentChatService(args: {
    * session through every caller, which is a change this pass did not make; the
    * two callers that hold a `managed` take the directory from it instead.
    */
+  const computeHeadShaForCwd = async (cwd: string): Promise<string | null> => {
+    const res = await runGit(["rev-parse", "HEAD"], { cwd, timeoutMs: 8_000 });
+    if (res.exitCode !== 0) return null;
+    const sha = res.stdout.trim();
+    return sha.length ? sha : null;
+  };
+
   const computeHeadShaBestEffort = async (laneId: string): Promise<string | null> => {
     let cwd: string;
     try {
@@ -28021,10 +28034,7 @@ export function createAgentChatService(args: {
       });
       return null;
     }
-    const res = await runGit(["rev-parse", "HEAD"], { cwd, timeoutMs: 8_000 });
-    if (res.exitCode !== 0) return null;
-    const sha = res.stdout.trim();
-    return sha.length ? sha : null;
+    return computeHeadShaForCwd(cwd);
   };
 
   /**
@@ -28170,7 +28180,12 @@ export function createAgentChatService(args: {
     const laneId = resolveManagedExecutionLaneId(managed);
     const request = Symbol();
     managed.headEndRequest = request;
-    const sha = await computeHeadShaBestEffort(laneId).catch(() => null);
+    const personalHostCwd = resolvePersonalHostCwd(managed.session);
+    const sha = personalHostCwd
+      ? await computeHeadShaForCwd(personalHostCwd).catch(() => null)
+      : managed.laneWorktreePath && managed.laneWorktreeLaneId === laneId
+        ? await computeHeadShaForCwd(managed.laneWorktreePath).catch(() => null)
+        : await computeHeadShaBestEffort(laneId).catch(() => null);
     const isCurrent = () => !managed.deleted && managed.headEndRequest === request && resolveManagedExecutionLaneId(managed) === laneId;
     const sessionId = managed.session.id;
     if (!sha || !isCurrent() || managedSessions.get(sessionId) !== managed) return;
@@ -28182,6 +28197,8 @@ export function createAgentChatService(args: {
   };
 
   const captureTurnBeforeSha = (managed: ManagedChatSession): void => {
+    delete managed.headEndRequest;
+    managed.hasOpenedTurn = true;
     const laneId = resolveManagedExecutionLaneId(managed);
     const cwd = managed.laneWorktreePath;
     managed.turnDiff = {
@@ -28199,7 +28216,13 @@ export function createAgentChatService(args: {
    * ended. The line lands after `done`, so the cloud busy list counts them
    * (`listBusyFacts`): a stop's chat save waits for it.
    */
-  const turnDiffSummariesInFlight = new Map<string, { count: number; owner: ManagedChatSession }>();
+  const turnDiffSummariesInFlight = new Map<string, { count: number; owner: ManagedChatSession; waiters: Array<() => void> }>();
+  const clearTurnDiffSummariesInFlight = (sessionId: string): void => {
+    const existing = turnDiffSummariesInFlight.get(sessionId);
+    if (!existing) return;
+    turnDiffSummariesInFlight.delete(sessionId);
+    for (const resolve of existing.waiters.splice(0)) resolve();
+  };
 
   /**
    * `onlyPaths`: the files this turn's agent is known to have written (a
@@ -28217,7 +28240,21 @@ export function createAgentChatService(args: {
     const turn = managed.turnDiff;
     const baseline = turn?.baseline;
     if (turn) delete turn.baseline;
-    const pending = turnDiffSummariesInFlight.get(sessionId) ?? { count: 0, owner: managed };
+    const current = managedSessions.get(sessionId);
+    const reopenedOwner = current && current !== managed && !current.createdFresh
+      && managed.closed && !managed.deleted && !current.deleted
+      && resolveManagedExecutionLaneId(current) === resolveManagedExecutionLaneId(managed)
+      ? current
+      : null;
+    const owner = reopenedOwner ?? managed;
+    if (managed.deleted || owner.deleted || (current && current !== owner)) return;
+    const existing = turnDiffSummariesInFlight.get(sessionId);
+    if (existing && existing.owner !== owner && !(reopenedOwner && existing.owner === managed)) return;
+    if (reopenedOwner && turn && !reopenedOwner.hasOpenedTurn && !reopenedOwner.turnDiff) {
+      reopenedOwner.turnDiff = turn;
+    }
+    const pending = existing ?? { count: 0, owner, waiters: [] };
+    if (reopenedOwner && pending.owner === managed) pending.owner = reopenedOwner;
     pending.count++;
     turnDiffSummariesInFlight.set(sessionId, pending);
     try {
@@ -28286,7 +28323,7 @@ export function createAgentChatService(args: {
     } finally {
       pending.count--;
       if (!pending.count && turnDiffSummariesInFlight.get(sessionId) === pending) {
-        turnDiffSummariesInFlight.delete(sessionId);
+        clearTurnDiffSummariesInFlight(sessionId);
       }
     }
   };
@@ -28337,6 +28374,7 @@ export function createAgentChatService(args: {
     });
     const laneWorktreeChanged = managed.laneWorktreePath !== launchContext.laneWorktreePath;
     managed.laneWorktreePath = launchContext.laneWorktreePath;
+    managed.laneWorktreeLaneId = launchContext.laneId;
     if (
       laneWorktreeChanged
       && (managed.runtime?.kind === "claude"
@@ -36132,6 +36170,7 @@ export function createAgentChatService(args: {
             : !activeTurnId && !managed.turnStartContinuations)
         );
         if (isNewOpening) {
+          managed.hasOpenedTurn = true;
           if (!managed.turnDiff?.baseline) delete managed.turnDiff;
           if (managed.quietReport && (!msgTurnId || managed.quietReport.turnId !== msgTurnId)) {
             delete managed.quietReport;
@@ -36153,6 +36192,7 @@ export function createAgentChatService(args: {
       }
     } else if (event.type === "status" && !options.historicalReceipt) {
       if (event.turnStatus === "started") {
+        managed.hasOpenedTurn = true;
         if (!managed.turnDiff?.baseline) delete managed.turnDiff;
         const startedTurnId = event.turnId?.trim();
         if (startedTurnId) {
@@ -42364,6 +42404,7 @@ export function createAgentChatService(args: {
       transcriptBytesWritten: dedicatedTranscriptBytesOrZero(sessionId),
       metadataPath: metadataPathFor(sessionId),
       laneWorktreePath: rehydratedPersonalHostCwd ?? lane.worktreePath,
+      laneWorktreeLaneId: row.laneId,
       runtime: null,
       preview: row.lastOutputPreview ?? null,
       closed: row.status !== "running",
@@ -42575,8 +42616,12 @@ export function createAgentChatService(args: {
     }
     const pendingDiffs = turnDiffSummariesInFlight.get(sessionId);
     if (pendingDiffs) {
-      if (!pendingDiffs.owner.turnDiff?.baseline) managed.turnDiff = pendingDiffs.owner.turnDiff;
-      pendingDiffs.owner = managed;
+      if (!pendingDiffs.owner.deleted && resolveManagedExecutionLaneId(pendingDiffs.owner) === resolveManagedExecutionLaneId(managed)) {
+        if (!pendingDiffs.owner.turnDiff?.baseline) managed.turnDiff = pendingDiffs.owner.turnDiff;
+        pendingDiffs.owner = managed;
+      } else {
+        clearTurnDiffSummariesInFlight(sessionId);
+      }
     }
     managedSessions.set(sessionId, managed);
     restoreSavedQueueAtLoad(managed, persisted, transcriptHydration.transcriptEvents);
@@ -44555,13 +44600,6 @@ export function createAgentChatService(args: {
       ...(state.queuedTurnCount != null ? { queuedTurnCount: state.queuedTurnCount } : {}),
       ...(terminalReason ? { terminalReason, terminalReasonSource: "sdk" as const } : {}),
     });
-    void saveHeadShaEnd(managed).catch(() => {});
-    persistChatState(managed);
-    maybeClearClaudeCompactionUnavailable(runtime, turnId, status);
-    const compactionIssued = await maybeIssueClaudeBoundaryCompaction(managed, runtime, {
-      recoverFromOverflow,
-      turnId,
-    });
     state.turnId = null;
     state.currentStreamMessageId = null;
     state.streamedTextByContentIndex.clear();
@@ -44570,7 +44608,23 @@ export function createAgentChatService(args: {
     // The reader outlives the turn. The next idle turn must not report this
     // one's usage, cost, or served model if it ends without a result of its own.
     resetClaudeIdleTurnUsage(state);
-    if (!compactionIssued && runtime.pendingSteers.length && managed.runtime === runtime) {
+    await saveHeadShaEnd(managed);
+    persistChatState(managed);
+    maybeClearClaudeCompactionUnavailable(runtime, turnId, status);
+    if (managed.closed || managed.deleted || managed.runtime !== runtime || runtime.busy || runtime.activeTurnId) return;
+    const compactionIssued = await maybeIssueClaudeBoundaryCompaction(managed, runtime, {
+      recoverFromOverflow,
+      turnId,
+    });
+    if (
+      !compactionIssued
+      && runtime.pendingSteers.length
+      && !managed.closed
+      && !managed.deleted
+      && managed.runtime === runtime
+      && !runtime.busy
+      && !runtime.activeTurnId
+    ) {
       runtime.idleReaderPromise = null;
       const delivered = await deliverNextQueuedSteer(managed, runtime);
       if (!delivered) startClaudeIdleReader(managed, runtime, "turn_completed");
@@ -48774,7 +48828,8 @@ export function createAgentChatService(args: {
       // It reads the row: a throw here would cancel the queue of a turn that ended well.
       if (runtimeStillCurrent) storageOwed.run(() => maybeAdoptClaudeSdkSessionTitle(managed, runtime));
 
-      if (ownsTurn()) void saveHeadShaEnd(managed).catch(() => {});
+      if (ownsTurn()) await saveHeadShaEnd(managed);
+      if (!ownsTurn()) return;
 
       persistChatState(managed);
       if (runtimeStillCurrent) {
@@ -73613,6 +73668,7 @@ export function createAgentChatService(args: {
       transcriptBytesWritten: dedicatedTranscriptBytesOrZero(sessionId),
       metadataPath,
       laneWorktreePath: personalHostCwd ?? launchContext.laneWorktreePath,
+      laneWorktreeLaneId: laneId,
       runtime: null,
       preview: null,
       closed: false,
@@ -73668,6 +73724,7 @@ export function createAgentChatService(args: {
       ...(typeof preservedImportedActivityAt === "string" && preservedImportedActivityAt.trim().length
         ? { preservedImportedActivityAt: preservedImportedActivityAt.trim() }
         : {}),
+      createdFresh: true,
       claudeBackgroundJobShort: null,
       claudeBackgroundResumeSessionId: null,
       claudeBackgroundLogText: "",
@@ -73712,7 +73769,7 @@ export function createAgentChatService(args: {
     managed.announcedModelKey = sessionModelKey(managed.session);
     if (confirmedConnection.connectionKeyVersion) managed.openingKeyVersion = confirmedConnection.connectionKeyVersion;
     pendingHeadStarts.delete(sessionId);
-    turnDiffSummariesInFlight.delete(sessionId);
+    clearTurnDiffSummariesInFlight(sessionId);
     managedSessions.set(sessionId, managed);
     if (managed.runtime?.kind === "claude" && managed.runtime.warmQuery) {
       // The warmup finished while it was a draft, so its notice was held.
@@ -104845,7 +104902,7 @@ export function createAgentChatService(args: {
     // recreating files. We do NOT set endedNotified here — dispose() still
     // needs to run finishSession so sessionService.end fires.
     pendingHeadStarts.delete(trimmedSessionId);
-    turnDiffSummariesInFlight.delete(trimmedSessionId);
+    clearTurnDiffSummariesInFlight(trimmedSessionId);
     if (tombstoned) {
       // Its last progress, for a kept copy: a deleted chat saves nothing more.
       progressSaves.flush(tombstoned);
@@ -110575,30 +110632,62 @@ export function createAgentChatService(args: {
    * working elsewhere, plus any loaded chat from another lane running in the
    * same directory (a personal chat whose `requestedCwd` is this repository).
    */
-  const listWorktreePeerChats = (managed: ManagedChatSession): Array<{ id: string; title: string | null; active: boolean }> => {
+  const listWorktreePeerChats = async (
+    managed: ManagedChatSession,
+  ): Promise<Array<{ id: string; title: string | null; active: boolean }>> => {
+    const canonicalPath = async (value: string): Promise<string> => (await safeRealpathAsync(value).catch(() => null)) || value;
+    let managedCanonical: string | null = null;
+    const matchesManagedWorktree = async (peerPath: string): Promise<boolean> => {
+      if (pathsEqual(peerPath, managed.laneWorktreePath)) return true;
+      managedCanonical ??= await canonicalPath(managed.laneWorktreePath);
+      return pathsEqual(await canonicalPath(peerPath), managedCanonical);
+    };
     const peers = new Map<string, { id: string; title: string | null; active: boolean }>();
     const laneId = managed.session.laneId?.trim();
     if (laneId) {
       for (const row of sessionService.list({ laneId, limit: null })) {
         if (row.id === managed.session.id || !isChatToolType(row.toolType)) continue;
         const peer = managedSessions.get(row.id);
-        if (peer && !pathsEqual(peer.laneWorktreePath, managed.laneWorktreePath)) continue;
+        if (peer && !(await matchesManagedWorktree(peer.laneWorktreePath))) continue;
         peers.set(row.id, { id: row.id, title: row.title ?? null, active: peer?.session.status === "active" });
       }
     }
     for (const [id, peer] of managedSessions) {
-      if (id === managed.session.id || peers.has(id) || !pathsEqual(peer.laneWorktreePath, managed.laneWorktreePath)) continue;
+      if (id === managed.session.id || peers.has(id) || !(await matchesManagedWorktree(peer.laneWorktreePath))) continue;
       peers.set(id, { id, title: sessionService.get(id)?.title ?? null, active: peer.session.status === "active" });
     }
     return [...peers.values()];
   };
 
+  /** Wait briefly for this chat's own in-flight diff summaries and buffered writes before rewinding. */
+  const settleOwnTurnDiffSummariesForRewind = async (sessionId: string): Promise<boolean> => {
+    const deadlineMs = Date.now() + 5_000;
+    while (turnDiffSummariesInFlight.has(sessionId)) {
+      const pending = turnDiffSummariesInFlight.get(sessionId);
+      if (!pending) break;
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) return false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        new Promise<void>((resolve) => { pending.waiters.push(resolve); }),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, remaining); }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    const transcriptFile = path.join(chatTranscriptsDir, `${sessionId}.jsonl`);
+    await flushQueuedTranscriptWrite(transcriptFile);
+    return !turnDiffSummariesInFlight.has(sessionId) && transcriptWritesSettled(transcriptFile);
+  };
+
   /** DAEX's own file rewind, for an agent whose rewind leaves files (Codex, Grok). */
-  const buildGitFileRewindPlan = (managed: ManagedChatSession, messageId: string): GitFileRewindPlan =>
-    planGitFileRewind({
+  const buildGitFileRewindPlan = async (managed: ManagedChatSession, messageId: string): Promise<GitFileRewindPlan> => {
+    const ownSettled = await settleOwnTurnDiffSummariesForRewind(managed.session.id);
+    const worktreePeers = await listWorktreePeerChats(managed);
+    const ownTitle = sessionService.get(managed.session.id)?.title?.trim() || "This chat";
+    const plan = planGitFileRewind({
       envelopes: readFullTranscriptEnvelopesForSessionId(managed.session.id),
       messageId,
-      peers: () => listWorktreePeerChats(managed).map((peer) => ({
+      peers: () => worktreePeers.map((peer) => ({
         title: peer.title,
         // The synchronous reader below cannot see a pending or buffered summary.
         active: peer.active || turnDiffSummariesInFlight.has(peer.id)
@@ -110606,6 +110695,11 @@ export function createAgentChatService(args: {
         envelopes: () => readFullTranscriptEnvelopesForSessionId(peer.id),
       })),
     });
+    if (!ownSettled && plan.targetFound && !plan.busyPeerTitle) {
+      return { ...plan, busyPeerTitle: ownTitle };
+    }
+    return plan;
+  };
 
   const restoreRewindFilesFromGit = async (
     managed: ManagedChatSession,
@@ -110775,7 +110869,7 @@ export function createAgentChatService(args: {
   }> => {
     const vendorFiles = [...new Set(vendorPaths.map((file) => laneRelativeRewindPath(managed, file)).filter(Boolean))];
     const covered = new Set(vendorFiles);
-    const plan = buildGitFileRewindPlan(managed, messageId);
+    const plan = await buildGitFileRewindPlan(managed, messageId);
     let restoreFiles = plan.restoreFiles.filter((file) => !covered.has(file.path));
     const skippedFiles: AgentChatRewindSkippedFile[] = plan.skippedFiles.filter((file) => !covered.has(file.path));
     if (plan.busyPeerTitle && restoreFiles.length) {
@@ -111348,12 +111442,12 @@ export function createAgentChatService(args: {
     // shell command changed included, which the agent's own snapshots miss),
     // under the same safety rules. Only with no such record does the dialog
     // fall back to the agent's own count, and say those files stay.
-    const daexPlan = restoresFiles ? null : buildGitFileRewindPlan(managed, messageId);
+    const daexPlan = restoresFiles ? null : await buildGitFileRewindPlan(managed, messageId);
     const daexFiles = daexPlan != null && (daexPlan.restoreFiles.length > 0 || daexPlan.skippedFiles.length > 0)
       ? daexPlan
       : null;
-    if (daexFiles?.busyPeerTitle) {
-      return refuse(`"${daexFiles.busyPeerTitle}" is working in this worktree. Wait for it to finish before rewinding files.`);
+    if (daexPlan?.busyPeerTitle) {
+      return refuse(`"${daexPlan.busyPeerTitle}" is working in this worktree. Wait for it to finish before rewinding files.`);
     }
     const skipped = daexFiles?.skippedFiles.length ? { skippedFiles: daexFiles.skippedFiles } : {};
     // The agent's own count only where its numbers are the ones shown.
@@ -111529,7 +111623,7 @@ export function createAgentChatService(args: {
     if (!isMuseRewindActionable(match.candidate)) return refuse(museRewindBlockedText(match.candidate));
     if (!sourceInstanceId) return refuse("Muse did not say which session to rewind.");
 
-    const daexPlan = buildGitFileRewindPlan(managed, messageId);
+    const daexPlan = await buildGitFileRewindPlan(managed, messageId);
     if (daexPlan.busyPeerTitle) {
       return refuse(`"${daexPlan.busyPeerTitle}" is working in this worktree. Wait for it to finish before rewinding files.`);
     }
@@ -111696,7 +111790,7 @@ export function createAgentChatService(args: {
     if (!dryRun && (managed.session.status === "active" || Boolean(runtime && "busy" in runtime && runtime.busy))) {
       throw turnInFlightError(`Wait for the current ${agentName} turn to finish before undoing file changes.`);
     }
-    const plan = buildGitFileRewindPlan(managed, messageId);
+    const plan = await buildGitFileRewindPlan(managed, messageId);
     if (!plan.targetFound) return refuse(`Could not find that message in the ${agentName} chat.`);
     if (plan.busyPeerTitle) {
       return refuse(`"${plan.busyPeerTitle}" is working in this worktree. Wait for it to finish before undoing file changes.`);
@@ -111779,7 +111873,7 @@ export function createAgentChatService(args: {
       return refuse("Pi's prompt at that point does not match this message, so nothing was rewound.");
     }
 
-    const plan = buildGitFileRewindPlan(managed, messageId);
+    const plan = await buildGitFileRewindPlan(managed, messageId);
     if (plan.busyPeerTitle) {
       return refuse(`"${plan.busyPeerTitle}" is working in this worktree. Wait for it to finish before rewinding files.`);
     }
@@ -111867,7 +111961,7 @@ export function createAgentChatService(args: {
     if (!sourceThreadId) {
       throw new Error("This Codex chat does not have any history to rewind yet.");
     }
-    const plan = buildGitFileRewindPlan(managed, messageId);
+    const plan = await buildGitFileRewindPlan(managed, messageId);
     if (!plan.targetFound) return rewindRefused("Could not find that user message in the Codex transcript.", dryRun);
     // An earlier message is reached by its turn id (`thread/revert`, or a
     // fork before the turn, 0.145+); only the old turn-count rollback was
