@@ -330,7 +330,7 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
   const throttle = rawThrottle && !zeroFillActive ? rawThrottle : null;
   const needNoBar = available && !outsideInference && fallbackMode(env, settings) !== "only" && Number(settings.free_models_gravity_weight_pct) === 0;
   const needGravityRoom = needNoBar || (available && !locked && sustainedZeroFill(meter));
-  const checkNetworkFull = available && !locked && Boolean(request) && !(zeroFillActive && rawThrottle === "paused") && !(outsideInference && noAdsHere(meter));
+  const checkNetworkFull = available && !locked && Boolean(request) && !(zeroFillActive && rawThrottle === "paused");
   const unverified = freePlan && await isUnverifiedFreeAccount(env, account);
   const datacenterZeroFill = Boolean(request) && unverified && isDatacenterAsn(request!) && (meter?.no_fill_streak ?? 0) >= DATACENTER_UNVERIFIED_ZERO_FILL_STREAK;
   const [gravityHasRoom, background, format, networkFull] = await Promise.all([

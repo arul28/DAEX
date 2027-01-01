@@ -522,27 +522,32 @@ describe("Free Models & Gravity Ads hardening", () => {
 
     // 3. Datacenter ASN tightens unverified Free IP cap from 20/day down to 2/day (allowing 1 solo
     // dev on a cloud workstation, requiring GitHub/card at account #2; never affecting verified users),
-    // and matches numeric pure-hosting ASNs (e.g. Linode AS63949 / Peg Tech AS54600) regardless of org name.
+    // collapses adjacent datacenter IPv4 hosts into one `/24` bucket, and matches numeric pure-hosting
+    // ASNs (e.g. Linode AS63949 / Datacamp AS212238) regardless of org name.
+    const { effectiveClientPrefixHash, isUnverifiedNetworkFull } = await import("../src/cloud/unverifiedBackstop");
+    const dcSeedReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
+    Object.defineProperty(dcSeedReq, "cf", { value: { asOrganization: "DigitalOcean, LLC" } });
+    const dcPrefix24Hash = (await effectiveClientPrefixHash(harness.env, dcSeedReq, true))!;
     for (let i = 0; i < 2; i += 1) {
       harness.insert("cloud_unverified_ip_accounts", {
-        ip_prefix_hash: await (async () => {
-          const { clientPrefixHash } = await import("../src/cloud/unverifiedBackstop");
-          return (await clientPrefixHash(harness.env, new Request("https://directory.test", { headers: { "cf-connecting-ip": "198.51.100.222" } })))!;
-        })(),
+        ip_prefix_hash: dcPrefix24Hash,
         user_id: `user_dc_${i}`,
         created_at: clock,
       });
     }
     const dcReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
     Object.defineProperty(dcReq, "cf", { value: { asOrganization: "DigitalOcean, LLC" } });
-    const linodeAsnReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
+    // Different IP in the exact same datacenter `/24` (.225 vs .222) shares the `/24` bucket.
+    const linodeAsnReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.225" } });
     Object.defineProperty(linodeAsnReq, "cf", { value: { asn: 63949, asOrganization: "Akamai Technologies, Inc." } });
+    const datacampReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.229" } });
+    Object.defineProperty(datacampReq, "cf", { value: { asn: 212238, asOrganization: "Datacamp Limited" } });
     const homeReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
     Object.defineProperty(homeReq, "cf", { value: { asOrganization: "Comcast Cable Communications, LLC" } });
-    const { isUnverifiedNetworkFull } = await import("../src/cloud/unverifiedBackstop");
     const ownerAcct = harness.row("select * from cloud_accounts where user_id = ?", OWNER) as never;
     expect(await isUnverifiedNetworkFull(harness.env, dcReq, ownerAcct, clock)).toBe(true);
     expect(await isUnverifiedNetworkFull(harness.env, linodeAsnReq, ownerAcct, clock)).toBe(true);
+    expect(await isUnverifiedNetworkFull(harness.env, datacampReq, ownerAcct, clock)).toBe(true);
     expect(await isUnverifiedNetworkFull(harness.env, homeReq, ownerAcct, clock)).toBe(false);
 
     // 4. Slow-drip 6 sign-ups in 24h (spaced 2 hours apart, evading 3/15m and 5/60m) still durably auto-hold unverified accounts.
@@ -690,5 +695,26 @@ describe("Free Models & Gravity Ads hardening", () => {
     inferenceReply = () => Response.json({ error: { code: "gravity_turn_uncovered", message: "uncovered" } }, { status: 403 });
     await chat();
     expect(harness.row("select no_fill_streak from cloud_free_model_meters where user_id = ?", OWNER)).toEqual({ no_fill_streak: 1 });
+
+    // A real ad on a non-Free-Models cloud chat does NOT clear the Free Models `no_fill_streak`,
+    // whereas a real ad on a Free Models chat resets `no_fill_streak` to 0 immediately.
+    Object.assign(harness.env, { GRAVITY_ADS: "all", PRICING_V3: "all" });
+    setting("gravity_ads", "all");
+    setting("pricing_v3", "all");
+    seedComputer(harness, { status: "running", awake_since: clock });
+    harness.insert("cloud_sponsored_consent", {
+      user_id: OWNER, consent: "granted", email_hash: "e".repeat(64), decided_at: clock, source: "answer", country: "US", gpc: 0, notice_seen_at: clock,
+    });
+    harness.insert("cloud_chat_copies", {
+      user_id: OWNER, machine_key: "mk-1", chat_id: "chat-non-fm", instance_id: INSTANCE, r2_key: "chats/non-fm", updated_at: clock,
+    });
+    harness.exec("update cloud_free_model_meters set no_fill_streak = 6, card_at = ? where user_id = ?", clock, OWNER);
+    adsMode = "fill";
+    const nonFmFill = await (await askAd("turn-non-fm-fill", { chatId: "chat-non-fm", instanceId: INSTANCE })).json() as { ad: Row | null };
+    expect(nonFmFill.ad).toMatchObject({ brand: "Neon" });
+    expect(harness.row("select no_fill_streak from cloud_free_model_meters where user_id = ?", OWNER)).toEqual({ no_fill_streak: 6 });
+    const fmFill = await (await askAd("turn-fm-fill", { chatId: "chat-1", instanceId: null })).json() as { ad: Row | null };
+    expect(fmFill.ad).toMatchObject({ brand: "Neon" });
+    expect(harness.row("select no_fill_streak from cloud_free_model_meters where user_id = ?", OWNER)).toEqual({ no_fill_streak: 0 });
   });
 });

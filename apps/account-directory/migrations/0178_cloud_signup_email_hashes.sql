@@ -8,3 +8,7 @@ create table if not exists cloud_signup_email_hashes (
   primary key (email_hash, user_id)
 );
 create index if not exists idx_cloud_signup_email_hashes_user on cloud_signup_email_hashes (user_id);
+
+-- Distinguish independently detected holds ('burst', 'alias', 'gmail_dup') from inherited
+-- same-IP peer holds ('ip_peer') so inherited holds never perpetuate an IP taint indefinitely.
+alter table cloud_signup_burst_holds add column reason text not null default 'burst';

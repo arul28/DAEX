@@ -619,29 +619,29 @@ export async function handleSignupAnalyticsRequest(
         return json(502, { error: "blocked_domain_write_failed" });
       }
     }
-    if (!gone && !blockedDomain) {
-      // Soft GitHub-verification hold for non-OAuth disposable-Gmail / `+`-alias sign-ups
-      // (Emailnator `googlemail.com`, 3+ dot Gmail, bulk `+` aliases). Legitimate users can still
-      // unlock cleanly by connecting a 30+ day GitHub account or a card.
-      if (Array.isArray(payload.data?.email_addresses)) {
-        const emails = payload.data.email_addresses
-          .map((entry) => (typeof entry?.email_address === "string" ? entry.email_address.trim() : ""))
-          .filter(Boolean);
-        if (!madeHere && signupMethod(payload.data) === "email") {
-          const aliasReason = emails
-            .map((email) => suspiciousUnverifiedEmailAliasReason(email))
-            .find((reason): reason is NonNullable<typeof reason> => reason !== null);
-          if (aliasReason) {
-            await holdSuspiciousEmailAliasAccount({ ...env, DB: env.DB }, userId, aliasReason, Date.now(), waitUntil);
-          }
-        }
-        // Record keyed canonical Gmail hash across ALL signup methods so any 2nd account sharing
-        // the same Gmail inbox (1-dot/2-dot Emailnator aliases or delete-and-recreate cycling)
-        // automatically receives a soft GitHub-verification hold.
-        if (emails.length > 0) {
-          await recordCanonicalGmailSignup({ ...env, DB: env.DB }, userId, emails, createdAtMs, Date.now(), waitUntil);
+    if (!blockedDomain && Array.isArray(payload.data?.email_addresses)) {
+      const emails = payload.data.email_addresses
+        .map((entry) => (typeof entry?.email_address === "string" ? entry.email_address.trim() : ""))
+        .filter(Boolean);
+      // Record keyed canonical Gmail hash across ALL signup methods (including delayed webhooks
+      // arriving after deletion, under `signedUpAs` = `deleted:<hash>`) so any 2nd account sharing
+      // the same Gmail inbox automatically receives a soft GitHub-verification hold.
+      if (emails.length > 0) {
+        await recordCanonicalGmailSignup({ ...env, DB: env.DB }, signedUpAs, emails, createdAtMs, Date.now(), waitUntil);
+      }
+      if (!gone && !madeHere && signupMethod(payload.data) === "email") {
+        // Soft GitHub-verification hold for non-OAuth disposable-Gmail / `+`-alias sign-ups
+        // (Emailnator `googlemail.com`, 3+ dot Gmail, bulk `+` aliases). Legitimate users can still
+        // unlock cleanly by connecting a 30+ day GitHub account or a card.
+        const aliasReason = emails
+          .map((email) => suspiciousUnverifiedEmailAliasReason(email))
+          .find((reason): reason is NonNullable<typeof reason> => reason !== null);
+        if (aliasReason) {
+          await holdSuspiciousEmailAliasAccount({ ...env, DB: env.DB }, userId, aliasReason, Date.now(), waitUntil);
         }
       }
+    }
+    if (!gone && !blockedDomain) {
       const account = parseClerkUserData(payload.data);
       if (account) await upsertClerkAccountCache(env.DB, userId, account, eventAt);
       // The day-2 getting-started email (`welcomeEmail.ts`). Nothing else makes

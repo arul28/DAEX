@@ -175,6 +175,7 @@ async function hasBlockedSignupFromIp(env: CloudDb, ipHash: string, anchorAt: nu
       from cloud_signup_ips s
       join cloud_signup_burst_holds h on h.user_id = s.user_id
       where s.ip_hash = ?1 and s.signed_up_at >= ?2 and s.signed_up_at <= ?3
+        and h.reason <> 'ip_peer'
     `).bind(ipHash, dayCutoff, dayCeiling),
   ]);
   const blocked = (blockedRes?.results?.[0] as { one?: number } | undefined)?.one === 1;
@@ -206,6 +207,8 @@ export async function isSignupBurstAccount(env: CloudDb, userId: string): Promis
     || qualifyingBurstMembers(list, mine.signed_up_at, DAY_MS, SIGNUP_BURST_DAY_HOLD_COUNT).length > 0;
 }
 
+type BurstHoldReason = "burst" | "alias" | "gmail_dup" | "ip_peer";
+
 /**
  * Durably flags all live accounts in `accounts` in `cloud_signup_burst_holds` and strips unverified
  * admission (`free_github_hold = 'no_github'`, `included_milli = 0`) from every unverified Free
@@ -216,16 +219,19 @@ async function holdBurstUnverifiedAccounts(
   env: CloudDb,
   accounts: readonly string[],
   now: number,
-  options: { emitSafety?: boolean } = {},
+  options: { emitSafety?: boolean; reason?: BurstHoldReason } = {},
 ): Promise<{ inserted: number; held: number }> {
   const liveIds = [...new Set(accounts.filter((id) => !id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)))];
   if (liveIds.length === 0) return { inserted: 0, held: 0 };
   const idsJson = JSON.stringify(liveIds);
+  const reason: BurstHoldReason = options.reason ?? "burst";
   const [insertedRes, updated] = await env.DB.batch([
     env.DB.prepare(`
-      insert or ignore into cloud_signup_burst_holds (user_id, held_at)
-      select value, ?1 from json_each(?2)
-    `).bind(now, idsJson),
+      insert into cloud_signup_burst_holds (user_id, held_at, reason)
+      select value, ?1, ?3 from json_each(?2) where true
+      on conflict (user_id) do update set reason = excluded.reason
+      where cloud_signup_burst_holds.reason = 'ip_peer' and excluded.reason <> 'ip_peer'
+    `).bind(now, idsJson, reason),
     env.DB.prepare(`
       update cloud_accounts
       set unverified_admitted_at = null,
@@ -315,7 +321,7 @@ export async function holdSuspiciousEmailAliasAccount(
   waitUntil?: CloudWaitUntil,
 ): Promise<void> {
   try {
-    const { inserted } = await holdBurstUnverifiedAccounts(env, [userId], now, { emitSafety: false });
+    const { inserted } = await holdBurstUnverifiedAccounts(env, [userId], now, { emitSafety: false, reason: "alias" });
     if (inserted > 0) {
       logCloud("cloud.suspicious_email_alias_held", { userId, reason });
       captureCloudSafety(env, waitUntil, userId, "burst_hold", `email_alias:${reason}`, now, { operation: "signup" });
@@ -347,27 +353,31 @@ export async function recordCanonicalGmailSignup(
   if (canonicals.length === 0) return false;
   try {
     const hashes = await Promise.all(canonicals.map((canonical) => workerKeyedHash(env, SIGNUP_GMAIL_KEY_LABEL, canonical)));
-    const gone = await deletedAccountKey(userId);
+    const alreadyDeleted = userId.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX);
+    const gone = alreadyDeleted ? userId : await deletedAccountKey(userId);
     let collided = false;
     const matchedLiveUsers = new Set<string>();
     for (const hash of hashes) {
       const [, peers] = await env.DB.batch([
-        env.DB.prepare(`
-          insert or ignore into cloud_signup_email_hashes (email_hash, user_id, signed_up_at)
-          select ?3, case when ${DELETION_RECORDED_SQL} then ?2 else ?1 end, ?4
-          where not exists (select 1 from cloud_signup_email_hashes where email_hash = ?3 and user_id in (?1, ?2))
-        `).bind(userId, gone, hash, signedUpAt),
+        alreadyDeleted
+          ? env.DB.prepare("insert or ignore into cloud_signup_email_hashes (email_hash, user_id, signed_up_at) values (?, ?, ?)")
+              .bind(hash, gone, signedUpAt)
+          : env.DB.prepare(`
+              insert or ignore into cloud_signup_email_hashes (email_hash, user_id, signed_up_at)
+              select ?3, case when ${DELETION_RECORDED_SQL} then ?2 else ?1 end, ?4
+              where not exists (select 1 from cloud_signup_email_hashes where email_hash = ?3 and user_id in (?1, ?2))
+            `).bind(userId, gone, hash, signedUpAt),
         env.DB.prepare("select user_id from cloud_signup_email_hashes where email_hash = ? order by signed_up_at desc limit 25").bind(hash),
       ]);
       const rows = (peers?.results ?? []) as Array<{ user_id: string }>;
       if (rows.length >= 2) {
         collided = true;
-        matchedLiveUsers.add(userId);
+        if (!alreadyDeleted) matchedLiveUsers.add(userId);
         for (const row of rows) matchedLiveUsers.add(row.user_id);
       }
     }
     if (!collided) return false;
-    const { inserted } = await holdBurstUnverifiedAccounts(env, [...matchedLiveUsers], now, { emitSafety: false });
+    const { inserted } = await holdBurstUnverifiedAccounts(env, [...matchedLiveUsers], now, { emitSafety: false, reason: "gmail_dup" });
     if (inserted > 0) {
       logCloud("cloud.duplicate_canonical_gmail_held", { userId, matches: matchedLiveUsers.size });
       captureCloudSafety(env, waitUntil, userId, "burst_hold", "duplicate_canonical_gmail", now, { operation: "signup" });
@@ -407,11 +417,13 @@ export async function alertSignupBurst(
     const rapidAccounts = qualifyingBurstMembers(list, signedUpAt, SIGNUP_BURST_HOLD_WINDOW_MS, SIGNUP_BURST_HOLD_COUNT);
     const hourAccounts = qualifyingBurstMembers(list, signedUpAt, SIGNUP_BURST_WINDOW_MS, SIGNUP_BURST_PER_IP_HOUR);
     const dayAccounts = qualifyingBurstMembers(list, signedUpAt, DAY_MS, SIGNUP_BURST_DAY_HOLD_COUNT);
-    const blockedPeer = await hasBlockedSignupFromIp(env, ipHash, signedUpAt);
-    const heldAccounts = [...new Set([...rapidAccounts, ...hourAccounts, ...dayAccounts, ...(blockedPeer ? [userId] : [])])]
+    const windowAccounts = [...new Set([...rapidAccounts, ...hourAccounts, ...dayAccounts])]
       .filter((id) => !options.skipSelfHold || id !== userId);
-    if (heldAccounts.length === 0) return;
-    await holdBurstUnverifiedAccounts(env, heldAccounts, now);
+    const blockedPeer = await hasBlockedSignupFromIp(env, ipHash, signedUpAt);
+    const peerOnlySelf = blockedPeer && !options.skipSelfHold && !windowAccounts.includes(userId);
+    if (windowAccounts.length === 0 && !peerOnlySelf) return;
+    if (windowAccounts.length > 0) await holdBurstUnverifiedAccounts(env, windowAccounts, now, { reason: "burst" });
+    if (peerOnlySelf) await holdBurstUnverifiedAccounts(env, [userId], now, { reason: "ip_peer" });
     if (hourAccounts.length < SIGNUP_BURST_PER_IP_HOUR) return;
     const prefix = `signup_burst:${ipHash}:`;
     if (await alertedSince(env, prefix, now - SIGNUP_BURST_WINDOW_MS)) return;
