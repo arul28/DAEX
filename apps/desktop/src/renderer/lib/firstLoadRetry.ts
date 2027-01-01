@@ -4,6 +4,7 @@ import { BRAND } from "../../shared/brand";
 import { parseCodedErrorMessage, STORAGE_FAULT_ERRNO_CODES, UNKNOWN_SYSTEM_ERRNO_PATTERN } from "../../shared/codedError";
 import { expectedErrorKind } from "../../shared/expectedError";
 import { isLocalRuntimeNotReady } from "../../shared/localRuntimeRootRefusal";
+import { isRuntimeTransportTimeoutError } from "../../shared/runtimeErrors";
 import type { LocalRuntimeStatus, RemoteRuntimeConnectionStatus } from "../../shared/types";
 
 /**
@@ -31,6 +32,22 @@ const REPORT_DETERMINISTIC_AFTER_ATTEMPTS = 2;
 const ANALYTICS_DEDUPE_MS = 60 * 60 * 1_000;
 
 export type FirstLoadSurface = "sessions" | "lanes";
+
+export type SessionListTimeoutSource = "renderer_deadline" | "transport_timeout" | "other";
+
+/** Dedicated error for the Work session list renderer read deadline. */
+export class SessionListReadDeadlineError extends Error {
+  constructor(message: string = "The session list read timed out.") {
+    super(message);
+    this.name = "SessionListReadDeadlineError";
+  }
+}
+
+function classifySessionListTimeoutSource(error: unknown): SessionListTimeoutSource {
+  if (error instanceof SessionListReadDeadlineError) return "renderer_deadline";
+  if (isRuntimeTransportTimeoutError(error)) return "transport_timeout";
+  return "other";
+}
 
 export type FirstLoadErrorClass =
   | "update_in_progress"
@@ -312,18 +329,21 @@ export function runFirstLoadWithRetry(args: {
       targetId ? Promise.resolve(null) : readLocalRuntimeStatus(),
     ]);
     const localRepairActive = !targetId && isLocalBrainRepairActive(localRuntime);
+    const errorSnapshot = lastError;
+    const errorClass = classifyFirstLoadError(errorSnapshot);
     return {
       connection,
       localRuntime,
       localRepairActive,
+      errorSnapshot,
       fields: {
         surface,
         bindingKind,
         attempts: attempt,
         failingMs: firstFailedAtMs == null ? 0 : Date.now() - firstFailedAtMs,
         windowUptimeMs: Math.round(performance.now()),
-        errorCode: firstLoadErrorCode(lastError),
-        errorClass: classifyFirstLoadError(lastError),
+        errorCode: firstLoadErrorCode(errorSnapshot),
+        errorClass,
         connectionState: connection?.state ?? localRuntime?.connectionState ?? null,
         // The same id as this machine's `remote.connect_failed` for that dial.
         correlationId: connection?.lastErrorInfo?.correlationId ?? connection?.route?.correlationId ?? null,
@@ -341,7 +361,7 @@ export function runFirstLoadWithRetry(args: {
   };
 
   const reportStillFailing = async () => {
-    const { connection, localRepairActive, fields } = await details();
+    const { connection, localRepairActive, errorSnapshot, fields } = await details();
     // It loaded, or its window went away, while the details were read.
     if (cancelled || loaded) return;
     if (!waitingReported) captureFirstLoadOutcome("failed");
@@ -370,6 +390,9 @@ export function runFirstLoadWithRetry(args: {
       return;
     }
     issueReported = true;
+    const extra = surface === "sessions" && bindingKind === "local" && fields.errorClass === "timeout"
+      ? { ...fields, sessionListTimeoutSource: classifySessionListTimeoutSource(errorSnapshot) }
+      : fields;
     captureProblem(`Work ${surface} list could not load`, {
       fingerprint: ["work", "first_load_failed", surface, bindingKind, fields.errorClass],
       tags: {
@@ -377,7 +400,7 @@ export function runFirstLoadWithRetry(args: {
         "binding.kind": bindingKind,
         "first_load.error_class": fields.errorClass,
       },
-      extra: fields,
+      extra,
       handled: true,
     });
   };

@@ -63,7 +63,7 @@ import {
   WORK_SESSION_LIST_QUERY,
 } from "../../lib/sessionListCache";
 import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
-import { runFirstLoadWithRetry, type FirstLoadFailureStatus } from "../../lib/firstLoadRetry";
+import { runFirstLoadWithRetry, SessionListReadDeadlineError, type FirstLoadFailureStatus } from "../../lib/firstLoadRetry";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
 import { isEffectiveLeadSession, useOptimisticLeadMembershipVersion } from "../leads/leadApi";
 import { ensureRootFullAccessFor } from "../chat/rootFullAccessPrompt";
@@ -2770,7 +2770,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         new Promise<never>((_, reject) => {
           readTimer = setTimeout(() => {
             listReadTimedOutRef.current = true;
-            reject(new Error("The session list read timed out."));
+            reject(new SessionListReadDeadlineError("The session list read timed out."));
           }, SESSION_LIST_READ_TIMEOUT_MS);
         }),
       ]).finally(() => {
