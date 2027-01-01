@@ -26,6 +26,7 @@ import { runInCapturedIpcCall, type CloudLaneProgress, type SyncReadProgress } f
 import { failureReason } from "./desktopFailure";
 import { readBrainFrames } from "../../shared/runtimeActionReplyError";
 import { readUsageStatsPhase } from "../../shared/usageStatsTimeout";
+import { readVaultSyncOutcome } from "./vaultSyncOutcome";
 import { IpcHandlerTimeoutError, ipcTimerFiredWhilePaused } from "./ipcHandlerTimeout";
 
 const SLOW_CALL_BREADCRUMB_MS = 250;
@@ -369,6 +370,8 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
           const message = error instanceof Error ? error.message : String(error);
           const personAction = expectedOutcome && isPersonInitiatedAction(channel, label);
           if (!isExpectedRepeat(label, message, Date.now())) {
+            const vaultSyncOutcome = channel === IPC.apiCredentialsListAccount
+              ? readVaultSyncOutcome(error) : undefined;
             forwardLogToSentry("warn", `ipc.expected.${label}`, {
               ...laneTags,
               message,
@@ -376,7 +379,7 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
               // Logs search `initiated:person` lists what people were refused.
               ...(personAction ? { initiated: "person" } : {}),
               ...(timeout ? { lateMs: timeout.lateMs, cpuMs: timeout.cpuMs } : {}),
-            });
+            }, vaultSyncOutcome);
           }
           if (personAction) reportRepeatedPersonFailure(channel, label, error);
           throw error;

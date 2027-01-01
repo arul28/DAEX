@@ -120,7 +120,14 @@ export function forwardSignalToSentry(
   addSentryBreadcrumb("log", event, attributes, level === "warn" ? "warning" : "info");
 }
 
-export function forwardLogToSentry(level: Level, event: string, meta?: Record<string, unknown>): void {
+export type VaultSyncOutcome = "bridge_failure" | "unavailable" | "failed" | "unknown";
+
+export function forwardLogToSentry(
+  level: Level,
+  event: string,
+  meta?: Record<string, unknown>,
+  vaultSyncOutcome?: VaultSyncOutcome,
+): void {
   if (level === "info" && RELEASE_HEALTH_EVENTS.has(event)) {
     if (isSentryActive() && logLimiter.admit(event)) sendSentryLog("info", event, scrubRecord(meta) ?? {});
     return;
@@ -131,7 +138,12 @@ export function forwardLogToSentry(level: Level, event: string, meta?: Record<st
   const attributes = scrubRecord(meta) ?? {};
   const logOnly = LOG_ONLY_EVENTS.has(event);
   const sentLevel = logOnly ? "warn" : level;
-  if (logLimiter.admit(event)) sendSentryLog(sentLevel, event, attributes);
+  if (logLimiter.admit(event)) {
+    // Keep this call's outcome off breadcrumbs attached to unrelated issues.
+    sendSentryLog(sentLevel, event, vaultSyncOutcome
+      ? { ...attributes, ...scrubRecord({ vaultSyncOutcome }) }
+      : attributes);
+  }
   addSentryBreadcrumb("log", event, attributes, sentLevel === "warn" ? "warning" : "error");
   if (level !== "error" || logOnly) return;
   const error = errorFromMeta(meta);
