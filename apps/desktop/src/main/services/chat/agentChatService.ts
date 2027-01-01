@@ -25167,7 +25167,7 @@ export function createAgentChatService(args: {
     };
     if (isManagedChatPermanentlyClosed(managed)) return { kind: "closed", message: "This chat is no longer available for handoff." };
     if (managed.session.status === "active") return turnActive;
-    if (managed.awaitingInputAtLoad) return awaitingInput;
+    if (managed.session.provider !== "cursor" && managed.awaitingInputAtLoad) return awaitingInput;
     if (!managed.runtime) {
       return deriveTranscriptTurnActive(transcript ?? readTranscriptEnvelopes(managed)) ? turnActive : null;
     }
@@ -42343,7 +42343,7 @@ export function createAgentChatService(args: {
     // Reading a closed chat must never register it, repair its queue, start
     // fallback work or reopen a detached turn as a side effect of a fork.
     if (options?.handoffSnapshot) {
-      managed.awaitingInputAtLoad = persisted?.awaitingInput === true;
+      managed.awaitingInputAtLoad = managed.session.provider !== "cursor" && persisted?.awaitingInput === true;
       return managed;
     }
     const transcriptHydration = readTranscriptHydrationState(managed, options?.preloaded);
@@ -42474,7 +42474,7 @@ export function createAgentChatService(args: {
     // same as "no runtime". A second brain on the same ADE home sees every
     // sibling-owned chat that way, and recovering one closes the sibling's
     // in-flight turn as interrupted. Only the owner (or nobody) may recover.
-    if (persisted?.awaitingInput === true) {
+    if (managed.session.provider !== "cursor" && persisted?.awaitingInput === true) {
       if (transcriptHydration.transcriptReadOk) {
         const loadedCount = populateLoadedWaitIdsFromEvents(managed, transcriptHydration.transcriptEvents);
         managed.awaitingInputAtLoad = loadedCount > 0;
