@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireSyncHostSingleton,
   acquireSyncHostSingletonAsync,
@@ -14,6 +14,7 @@ import {
   holdsSyncHostSingleton,
   isSameChannelSyncHostOwner,
   onSyncHostSingletonAuthorityChanged,
+  syncHostSingletonLockPath,
   type SyncHostSingletonOwner,
   WINDOWS_OWN_START_TIME_TIMEOUT_MS,
 } from "./syncHostSingleton";
@@ -82,6 +83,18 @@ function writeLock(lockPath: string, lockOwner: SyncHostSingletonOwner): void {
 }
 
 describe("sync host singleton", () => {
+  it.runIf(process.platform === "win32")("keeps the Windows sync lock name without querying the account", () => {
+    const lookup = vi.spyOn(os, "userInfo").mockImplementation(() => {
+      throw new Error("Profile unavailable");
+    });
+    try {
+      expect(syncHostSingletonLockPath()).toBe(path.join(os.tmpdir(), "ade-sync-host--1.json"));
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it("reports an active lock conflict with the command to stop the existing brain", () => {
     const lockPath = tempLockPath();
     const lockOwner = owner();
