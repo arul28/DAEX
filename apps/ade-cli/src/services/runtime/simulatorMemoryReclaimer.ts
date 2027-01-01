@@ -29,6 +29,7 @@ import {
 import { bareSimulatorPowerOff } from "../../../../desktop/src/main/services/ios/simulatorPower";
 import { TRACKED_AGENT_CLI_TOOL_TYPES } from "../../../../desktop/src/shared/cliChildSession";
 import type { TrackedAgentCliToolType } from "../../../../desktop/src/shared/types/sessions";
+import { withScopeSnapshot } from "../projects/scopeSnapshot";
 import { thisMachineDisplayName } from "../sync/deviceRegistryService";
 
 /*
@@ -133,7 +134,7 @@ export function createSimulatorMemoryReclaimer(deps: {
   run?: RunCommand;
   /** The simulators' memory now (the `ios_simulator` process group), or null. */
   readSimulatorMb: () => Promise<number | null>;
-  listScopes: () => SimulatorReclaimScope[];
+  listScopes: (until: AbortSignal) => SimulatorReclaimScope[];
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   deviceDataRoot?: string;
@@ -201,9 +202,9 @@ export function createSimulatorMemoryReclaimer(deps: {
     }
   };
 
-  const laneDevicesByUdid = (): Map<string, LaneDeviceEntry> => {
+  const laneDevicesByUdid = (until: AbortSignal): Map<string, LaneDeviceEntry> => {
     const byUdid = new Map<string, LaneDeviceEntry>();
-    for (const scope of deps.listScopes()) {
+    for (const scope of deps.listScopes(until)) {
       let devices: SimulatorReclaimLaneDevice[] = [];
       try {
         devices = scope.simulator?.memoryReclaimLaneDevices?.() ?? [];
@@ -229,8 +230,9 @@ export function createSimulatorMemoryReclaimer(deps: {
   const warn = async (
     sample: SimulatorReclaimSample,
     booted: readonly BootedSimulator[],
+    until: AbortSignal,
   ): Promise<SimulatorReclaimEpisodeNote> => {
-    const lanes = laneDevicesByUdid();
+    const lanes = laneDevicesByUdid(until);
     const machineName = (await thisMachineDisplayName()) ?? "";
     let devices = 0;
     let terminals = 0;
@@ -282,12 +284,12 @@ export function createSimulatorMemoryReclaimer(deps: {
   };
 
   /** What a shutdown decision reads: the process list, the shown device and the lanes. */
-  const readReclaimFacts = async () => {
+  const readReclaimFacts = async (until: AbortSignal) => {
     const psOutput = await run("ps", ["-axo", "pid=,ppid=,command="], { timeoutMs: 10_000 })
       .then((result) => result.stdout)
       .catch(() => null);
     const shownUdid = psOutput !== null && simulatorAppRunning(psOutput) ? await simulatorAppDeviceUdid() : null;
-    return { readAtMs: Date.now(), psOutput, shownUdid, lanes: laneDevicesByUdid() };
+    return { readAtMs: Date.now(), psOutput, shownUdid, lanes: laneDevicesByUdid(until) };
   };
 
   /** Shut one device down: through a lane's own service when one holds it, else directly. Its record, or null when it was already off. */
@@ -311,6 +313,7 @@ export function createSimulatorMemoryReclaimer(deps: {
     sample: SimulatorReclaimSample,
     booted: readonly BootedSimulator[],
     facts: SimulatorReclaimFacts,
+    until: AbortSignal,
   ): Promise<{ note: SimulatorReclaimEpisodeNote; shutDown: number; powerOffDisabled?: true }> => {
     const nowMs = sample.nowMs;
     const at = new Date(nowMs).toISOString();
@@ -328,7 +331,7 @@ export function createSimulatorMemoryReclaimer(deps: {
         powerOffDisabled: true,
       };
     }
-    let current = await readReclaimFacts();
+    let current = await readReclaimFacts(until);
     let attemptsSinceRead = 0;
     let shutDown = 0;
     let failed = 0;
@@ -339,7 +342,7 @@ export function createSimulatorMemoryReclaimer(deps: {
     for (const listed of booted) {
       // Each shutdown after the first, and any decision on old facts, reads them again.
       if (attemptsSinceRead > 0 || Date.now() - current.readAtMs > RECLAIM_FACTS_MAX_AGE_MS) {
-        current = await readReclaimFacts();
+        current = await readReclaimFacts(until);
         attemptsSinceRead = 0;
       }
       const entry = current.lanes.get(listed.udid);
@@ -421,13 +424,14 @@ export function createSimulatorMemoryReclaimer(deps: {
         if (decision.step === "warn") {
           // Nobody to warn: the state stays, so the warning still comes first.
           if (booted.length === 0) return null;
-          const note = await warn(sample, booted);
+          const note = await withScopeSnapshot((until) => warn(sample, booted, until));
           state = decision.state;
           return note;
         }
         state = decision.state;
         if (booted.length === 0) return null;
-        const pass = await reclaim(sample, booted, { swapUsedMb: sample.memory?.swapUsedMb ?? null, simulatorMb });
+        const facts = { swapUsedMb: sample.memory?.swapUsedMb ?? null, simulatorMb };
+        const pass = await withScopeSnapshot((until) => reclaim(sample, booted, facts, until));
         // The cooldown starts only after a pass that shut something down.
         state = afterSimulatorReclaimPass(state, {
           nowMs: sample.nowMs,
