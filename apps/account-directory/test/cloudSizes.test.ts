@@ -263,9 +263,9 @@ describe("DAEX Cloud big disks, asleep", () => {
     if (warnings.length > 0) expect(new Set(warnings.map((entry) => entry.key)).size).toBeLessThanOrEqual(2);
   });
 
-  it("a previously held unsaved Free computer (Linux or Mac) drains and hard-deletes once its deadline elapses without waiting on Resend or saves", async () => {
+  it("a previously held unsaved Free computer gets one fresh warning lead and then hard-deletes without waiting on Resend or saves", async () => {
     seedAccount(harness, OWNER);
-    // Simulate Resend quota exhausted: email fails, yet Free hard-delete still completes cleanly.
+    // Simulate Resend quota exhausted: email fails, yet in-app re-warning + Free hard-delete still complete cleanly.
     const network = harness.net.fetchStub;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
@@ -284,9 +284,15 @@ describe("DAEX Cloud big disks, asleep", () => {
       idle_held_count: 2,
     });
 
+    // Tick 1 clears the legacy hold and issues a fresh 1-day warning under the Free hard-delete policy.
+    await run();
+    expect([deletes(), computer(harness).idle_held_at, computer(harness).idle_deletes_at]).toEqual([0, null, NOW + DAY]);
+
+    // After the 1-day warning lead elapses, hard-deletes even with Resend down and save incomplete.
+    clock = NOW + DAY;
     await run();
     expect(deletes()).toBe(1);
-    expect(computer(harness).deleted_at).toBe(NOW);
+    expect(computer(harness).deleted_at).toBe(NOW + DAY);
     expect(harness.row("select step, detail from cloud_idle_cleanup_log where instance_id = ? and step = 'deleted'", INSTANCE))
       .toEqual({ step: "deleted", detail: "free_unsaved" });
   });

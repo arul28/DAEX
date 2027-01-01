@@ -1194,7 +1194,7 @@ describe("createCloudRestSave PR wakes", () => {
     }
   });
 
-  it("still marks allSaved on idle when an OpenCode chat spawned native subagents", async () => {
+  it("uploads OpenCode native subagents on idle when live (certifying allSaved) and fails closed when cold with uncopied subagents", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-opencode-sub-"));
     try {
       const transcripts = path.join(dir, "transcripts");
@@ -1203,7 +1203,12 @@ describe("createCloudRestSave PR wakes", () => {
         path.join(transcripts, "chat-oc.jsonl"),
         `${JSON.stringify({ event: { type: "subagent_started", agentId: "ses_child1", description: "sub" } })}\n`,
       );
-      const getSubagentTranscript = vi.fn(async () => []);
+      let liveServer = false;
+      const uploaded: string[] = [];
+      const getSubagentTranscript = vi.fn(async (args: { liveOnly?: boolean }) => {
+        expect(args.liveOnly).toBe(true);
+        return liveServer ? [{ uuid: "u1", type: "assistant", timestamp: "2027-01-01T00:00:00.000Z", text: "subagent work", message: { content: "subagent work" } }] : null;
+      });
       const reports: Array<{ allSaved?: boolean }> = [];
       const runtime = {
         projectId: "project-1",
@@ -1226,8 +1231,7 @@ describe("createCloudRestSave PR wakes", () => {
           return { state: "current" as const };
         },
       } as unknown as CloudApiClient;
-
-      await createCloudRestSave({
+      const saver = createCloudRestSave({
         adeHome: path.join(dir, "home"),
         instanceId: "instance-oc",
         logger: { info: () => {}, warn: () => {} },
@@ -1236,11 +1240,20 @@ describe("createCloudRestSave PR wakes", () => {
         accountUserId: () => "user-1",
         openRuntimes: async () => [{ projectId: "project-1", runtime }],
         flushChats: async () => ({ remaining: 0, timedOut: false }) as CloudChatUploadPendingResult,
-        uploadSubagentCopy: async () => true,
+        uploadSubagentCopy: async (_parent, copy) => { uploaded.push(copy.chatId); return true; },
         backupLanes: async () => ({ complete: true, lanes: [] }),
-      }).save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+      });
 
-      expect(getSubagentTranscript).not.toHaveBeenCalled();
+      // Cold server with uncopied subagent -> does NOT certify allSaved.
+      await saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+      expect(reports.some((entry) => entry.allSaved === true)).toBe(false);
+      expect(uploaded).toEqual([]);
+
+      // Live server on idle -> uploads subagent transcript with liveOnly: true and certifies allSaved.
+      liveServer = true;
+      reports.length = 0;
+      await saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+      expect(uploaded).toHaveLength(1);
       expect(reports.some((entry) => entry.allSaved === true)).toBe(true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

@@ -70,9 +70,13 @@ export function CloudIdleDeletingBanner({
 function IdleDeleteFacts({ entry, scout, after }: { entry: CloudIdleCleanupEntry; scout: boolean; after?: string }) {
   const kept = scout
     ? `Its memory, skills and routines, in your ${BRAND.NAME} account`
-    : entry.laneName !== undefined && entry.laneName !== null
-      ? "The lane, its chats, and its work that isn't on GitHub"
-      : "Its work that isn't on GitHub";
+    : entry.deleteEvenIfUnsaved
+      ? entry.laneName !== undefined && entry.laneName !== null
+        ? `The lane, its chats, and any work already saved in ${BRAND.CLOUD_NAME}`
+        : `Any work already saved in ${BRAND.CLOUD_NAME}`
+      : entry.laneName !== undefined && entry.laneName !== null
+        ? "The lane, its chats, and its work that isn't on GitHub"
+        : "Its work that isn't on GitHub";
   const gone = scout ? null : <IdleDeleteLosses entry={entry} />;
   return (
     <dl className="ade-idle-facts">
@@ -99,7 +103,7 @@ const ignoredFilesGo = (ignored: CloudIdleCleanupEntry["ignoredFiles"]): boolean
 /** Whether the delete may lose something: false only once every lane was read and none held an ignored file. */
 function idleDeleteLoses(entry: CloudIdleCleanupEntry): boolean {
   const ignored = entry.ignoredFiles;
-  return ignoredFilesGo(ignored) || (entry.laneName != null && entry.bigDiskGb != null);
+  return Boolean(entry.deleteEvenIfUnsaved) || ignoredFilesGo(ignored) || (entry.laneName != null && entry.bigDiskGb != null);
 }
 
 /** The files git ignores (which an older computer never saves), by name when the computer listed them, and what a big disk holds outside the lane's folder. */
@@ -108,6 +112,7 @@ function IdleDeleteLosses({ entry }: { entry: CloudIdleCleanupEntry }) {
   const named = ignored && !ignored.copied && (ignored.paths.length > 0 || ignored.more > 0);
   return (
     <>
+      {entry.deleteEvenIfUnsaved ? <span>Recent unpushed changes if an automatic save couldn't finish on the Free plan</span> : null}
       {named ? (
         <>
           {ignored.paths.map((path) => <code key={path} className="kit-tag">{path}</code>)}

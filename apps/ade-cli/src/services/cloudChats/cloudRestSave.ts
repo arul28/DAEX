@@ -1764,25 +1764,34 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
               if (!summary || !SUBAGENT_COPY_PROVIDERS.has(summary.provider)) return;
               const scanMark = summary.lastActivityAt ?? "";
               if (state.subagentScans![row.id] === scanMark) return;
-              // OpenCode's subagents are read through its server; the idle step never starts one.
-              // Return before reading the transcript so we avoid a wasted 4 MiB scan, and do not
-              // poison `copiesSaved` (matching Qwen/Copilot); a later `prepare_stop` still scans them.
-              if (summary.provider === "opencode" && options.reason === "idle") {
-                return;
-              }
               const spawned = readNativeSubagents(path.join(runtime.paths.chatTranscriptsDir, `${row.id}.jsonl`));
+              // On idle, query OpenCode only if its server is already live (`liveOnly: true`) so we never spawn a
+              // cold server during sleep, yet freshly-idle OpenCode turns still upload their subagent transcripts
+              // and certify `allSaved: true`. If the server is not live and an uncopied subagent remains, leave
+              // `copiesSaved = false` so Paid deletion never drops uncopied subagent transcripts.
+              const openCodeIdleLiveOnly = summary.provider === "opencode" && options.reason === "idle";
               let complete = true;
               for (const sub of spawned) {
                 if (!idle() || Date.now() >= deadline) {
                   complete = false;
                   break;
                 }
-                const messages = await chat.getSubagentTranscript({ sessionId: row.id, agentId: sub.agentId, ...(sub.taskId ? { taskId: sub.taskId } : {}) }).catch(() => {
+                const chatId = nativeSubagentCopyId(row.id, sub.agentId);
+                const messages = await chat.getSubagentTranscript({
+                  sessionId: row.id,
+                  agentId: sub.agentId,
+                  ...(sub.taskId ? { taskId: sub.taskId } : {}),
+                  ...(openCodeIdleLiveOnly ? { liveOnly: true } : {}),
+                }).catch(() => {
                   copiesSaved = false;
                   return null;
                 });
-                if (!messages?.length) continue;
-                const chatId = nativeSubagentCopyId(row.id, sub.agentId);
+                if (messages === null) {
+                  // Server unavailable without spawning on idle: fail closed unless already uploaded earlier.
+                  if (!state.subagents![chatId]) complete = false;
+                  continue;
+                }
+                if (!messages.length) continue;
                 const mark = `${messages.length}|${messages[messages.length - 1]?.uuid ?? ""}`;
                 if (state.subagents![chatId] === mark) continue;
                 const copy = subagentCopyText(chatId, messages);

@@ -109,12 +109,12 @@ it.each<[string, Record<string, unknown>, string?]>([
   const day = 86_400_000;
   let now = HARNESS_NOW;
   const h = buildCloudHarness({ getToken: () => undefined, getClock: () => now });
-  seedAccount(h, OWNER);
+  seedAccount(h, OWNER, { plan: "paid", paid_plan: "plus" });
   seedComputer(h, {
-    status: "sleeping", awake_since: null, last_awake_at: now - 4 * day, status_changed_at: now - 4 * day,
+    status: "sleeping", awake_since: null, last_awake_at: now - 11 * day, status_changed_at: now - 11 * day,
     machine_key: "key-a", lane_id: "lane_pricing", lane_name: "pricing-page", lane_project_origin: "github.com/acme/web", lane_branch: "ade/pricing-page",
-    backup_report_id: "b".repeat(32), backup_report_state: "current", backup_rest_at: now - 4 * day, backup_report_at: now - 4 * day,
-    idle_warned_at: now - day, idle_deletes_at: now, idle_emailed_at: now - 6 * 3_600_000, ...overrides,
+    backup_report_id: "b".repeat(32), backup_report_state: "current", backup_rest_at: now - 11 * day, backup_report_at: now - 4 * day,
+    idle_warned_at: now - 3 * day, idle_deletes_at: now, idle_emailed_at: now - day, ...overrides,
   });
   if (change) h.exec(change);
   provide(h, INSTANCE, "sleeping");

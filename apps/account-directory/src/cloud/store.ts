@@ -1558,12 +1558,20 @@ export const SAVED_DELETE_CLAIM_STALE_MS = 20 * 60_000;
  * path that starts a resting computer takes it first: a person's wake, an
  * event wake, a resize, a free's and a move's wake (`frees.ts`, `moves.ts`).
  */
+/** Short grace push applied to `idle_deletes_at` by `takeFromDeletes` so an in-flight wake cannot be raced by idle cleanup before the provider start lands, without restarting `last_awake_at` or leaving `idle_claimed_at` set. */
+const TAKE_FROM_DELETES_HOLD_MS = 2 * 60_000;
+
 export async function takeFromDeletes(env: CloudEnv, instanceId: string, now: number): Promise<boolean> {
+  // Clearing `idle_claimed_at` aborts any in-flight `claimSave` before `claimDelete`, and pushing an already-set
+  // `idle_deletes_at` forward by 2 minutes prevents a concurrent idle tick from claiming a Free hard-delete while
+  // the provider start is in flight — without mutating `last_awake_at` if the start fails.
+  const holdUntil = now + TAKE_FROM_DELETES_HOLD_MS;
   const taken = await env.DB.prepare(`
     update cloud_computers set backup_rest_at = null, backup_report_state = null, backup_report_id = null,
-      idle_claimed_at = null, last_awake_at = max(coalesce(last_awake_at, 0), ?)
+      idle_claimed_at = null,
+      idle_deletes_at = case when idle_deletes_at is not null then max(idle_deletes_at, ?) else null end
     where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null and (idle_deleting_at is null or idle_deleting_at < ?)
-  `).bind(now, instanceId, now - SAVED_DELETE_CLAIM_STALE_MS).run();
+  `).bind(holdUntil, instanceId, now - SAVED_DELETE_CLAIM_STALE_MS).run();
   return (taken.meta?.changes ?? 0) === 1;
 }
 

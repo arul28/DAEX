@@ -35,8 +35,11 @@
  *    idle warning deadline elapsed (3 days, or 2 days for >40 GB disks without
  *    event wakes), verified directly from D1 under this claim.
  *
- * One that never joined the account has no proof of its own: a command can have
- * written files on it, and DAEX can't look. Only the person's word deletes it.
+ * One that never joined the account has no save proof of its own: a command
+ * can have written files on it, and DAEX can't look. On Paid/Gifted plans only
+ * the person's word deletes it; on the Free plan `free_idle_expired` still
+ * deletes abandoned computers after their in-app warning deadline elapses so
+ * unjoined Free VMs never linger indefinitely.
  *
  * A save counts only when it says itself that it has the files git ignores; an
  * older DAEX never says so. When a delete does not happen, the gate ends the

@@ -267,20 +267,24 @@ export function idleStateOf(computer: IdleColumns, account: AccountRow, liveUsed
   const rule = idleRuleOf(account, computer);
   const since = idleSinceOf(computer, account);
   const ruleDue = since + rule.afterMs;
+  const isFree = rule.plan === "free";
   const warned = computer.idle_warned_at != null && computer.idle_warned_at >= since && computer.idle_deletes_at != null;
   const announcedAt = warned ? computer.idle_deletes_at! : 0;
   const deletesAt = Math.max(ruleDue, announcedAt);
-  const announced = warned && announcedAt >= ruleDue;
   const heldValid = computer.idle_held_at != null && computer.idle_held_at >= since;
   const heldCount = Math.max(1, computer.idle_held_count ?? 1);
   const held = heldValid
     ? { at: computer.idle_held_at!, reason: computer.idle_held_reason ?? "DAEX couldn't save its work.", retryAt: computer.idle_held_at! + backoffMs(HELD_RETRY_MS, HELD_RETRY_MAX_MS, heldCount), count: heldCount }
     : null;
+  // A Free computer previously held under the old "kept until saved" guarantee gets one fresh warning lead under the
+  // new hard-delete policy before deletion: treating it as unannounced lets `warn()` clear `idle_held_at` and set a
+  // fresh 24-hour `idle_deletes_at`.
+  const legacyFreeHold = isFree && held != null;
+  const announced = !legacyFreeHold && warned && announcedAt >= ruleDue;
   // A run that failed after the save waits before the next one.
   const failedUntil = computer.idle_failed_at != null && computer.idle_failed_at >= since
     ? computer.idle_failed_at + backoffMs(FAILED_RETRY_MS, FAILED_RETRY_MAX_MS, Math.max(1, computer.idle_failed_count ?? 1))
     : 0;
-  const isFree = rule.plan === "free";
   // The last warning email that went out; null until the first one did.
   const emailed = warned ? computer.idle_emailed_at ?? null : null;
   const lastTry = warned ? computer.idle_email_try ?? null : null;
@@ -341,6 +345,7 @@ export async function idleCleanupEntries(env: CloudEnv, account: AccountRow, com
       ...(computer.bot_launched ? { scout: { name: botNameOf(computer) } } : {}),
       ...(computer.runner_chat_id ? { borrowed: `the ${borrowedLabel(computer)}` } : {}),
       ignoredFiles: ignoredFilesOf(computer),
+      ...(state.rule.plan === "free" ? { deleteEvenIfUnsaved: true as const } : {}),
       held: state.held ? { at: state.held.at, reason: idleHeldReasonNow(state.held.reason), retryAt: state.deletesAt, kind: idleHeldKindOf(state.held.reason) } : null,
     }))
     .sort((a, b) => a.deletesAt - b.deletesAt);
@@ -545,7 +550,13 @@ export function idleHeldEmail(computer: ComputerRow, reason: string, retryAt: nu
   };
 }
 
-function idleDeletedEmail(computer: ComputerRow, branch: string | null, laneKept: boolean, idleMs: number, savedWork = true): { subject: string; text: string } {
+function idleDeletedEmail(
+  computer: ComputerRow,
+  branch: string | null,
+  laneKept: boolean,
+  idleMs: number,
+  saveStatus: "verified" | "backup_unverified" | "incomplete" = "verified",
+): { subject: string; text: string } {
   const label = labelOf(computer);
   if (computer.bot_id) {
     return {
@@ -567,11 +578,20 @@ function idleDeletedEmail(computer: ComputerRow, branch: string | null, laneKept
       ].join("\n"),
     };
   }
-  if (!savedWork) {
+  if (saveStatus === "backup_unverified") {
     return {
       subject: `${label} was deleted after ${daysText(idleMs)} unused`,
       text: [
-        `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use on the Free plan. DAEX couldn't finish saving its unpushed work before deletion, so any unpushed changes on that computer weren't kept.${branch ? ` The lane uses branch ${branch}.` : ""}`,
+        `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use on the Free plan. DAEX kept the lane's last saved backup (nothing was pushed), though it couldn't verify every change after the last sleep.${branch ? ` The lane uses branch ${branch}.` : ""}`,
+        laneKept ? "The lane stays, and your next message makes a new computer from the branch with that saved backup." : "",
+      ].filter(Boolean).join("\n"),
+    };
+  }
+  if (saveStatus === "incomplete") {
+    return {
+      subject: `${label} was deleted after ${daysText(idleMs)} unused`,
+      text: [
+        `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use on the Free plan. DAEX couldn't confirm a complete save before deletion, so recent unpushed changes or chats on that computer may not have been kept; any earlier saved lane backups stay available in DAEX.${branch ? ` The lane uses branch ${branch}.` : ""}`,
         laneKept ? "The lane stays, and your next message makes a fresh computer from the branch." : "",
       ].filter(Boolean).join("\n"),
     };
@@ -1104,20 +1124,33 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
       return;
     }
     const { lane, laneKept } = gone;
-    const unsavedFreeDelete = gone.proof === "free_idle_expired";
-    logCloud("cloud.idle_cleanup_deleted", { instanceId: computer.instance_id, keptLane: laneKept, ...(unsavedFreeDelete ? { freeHardDelete: true, saveRefusal: work.ok ? "rested_save_unverified" : work.code } : {}) });
-    await logStep(env, computer, "deleted", unsavedFreeDelete ? "free_unsaved" : laneKept ? "lane_kept" : null, now);
+    const fellBackToFreeProof = gone.proof === "free_idle_expired";
+    const hadCurrentLaneBackup = work.ok || (computer.backup_rest_at != null && computer.backup_report_state === "current");
+    const emailSaveStatus: "verified" | "backup_unverified" | "incomplete" = !fellBackToFreeProof
+      ? "verified"
+      : hadCurrentLaneBackup
+        ? "backup_unverified"
+        : "incomplete";
+    const stepDetail = !work.ok
+      ? "free_unsaved"
+      : fellBackToFreeProof
+        ? "free_unverified"
+        : laneKept
+          ? "lane_kept"
+          : null;
+    logCloud("cloud.idle_cleanup_deleted", { instanceId: computer.instance_id, keptLane: laneKept, ...(fellBackToFreeProof ? { freeHardDelete: true, saveRefusal: work.ok ? "rested_save_unverified" : work.code } : {}) });
+    await logStep(env, computer, "deleted", stepDetail, now);
     captureCloudIdleCleanup(env, waitUntil, account.user_id, {
       step: "deleted",
       plan,
       ...(comp ? { comp: true } : {}),
       disk: cloudDiskBucket(computer.disk_gb),
-      ...(unsavedFreeDelete ? { reason: "free_hard_delete_after_save_failed" } : {}),
+      ...(!work.ok ? { reason: "free_hard_delete_after_save_failed" } : {}),
     }, computer.instance_id, now);
     const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
     captureCloudAction(env, waitUntil, account.user_id, { action: "delete", plan, ...(comp ? { comp: true } : {}), origin: "system", tier: tierOf(size) }, computer.instance_id, now);
     await withBorrowerTitle(env, computer);
-    await sendStepEmail(env, waitUntil, account, computer, "deleted", idleDeletedEmail(computer, lane.branch, laneKept, now - fresh.state.since, !unsavedFreeDelete), now);
+    await sendStepEmail(env, waitUntil, account, computer, "deleted", idleDeletedEmail(computer, lane.branch, laneKept, now - fresh.state.since, emailSaveStatus), now);
   } catch (error) {
     reportCloudFailure("cloud.idle_cleanup_run_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
     if (!deleted) {

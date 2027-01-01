@@ -214,16 +214,15 @@ export async function runMacDriveUpkeep(env: CloudEnv, now: number): Promise<num
   await settleUpkeepSessions(env, now);
   // A Mac deleted by an older Worker (a deploy under way, a rollback) keeps its `cloud_macs` row: it goes here.
   await env.DB.prepare("delete from cloud_macs where computer_id in (select instance_id from cloud_computers where provider = 'nomac' and deleted_at is not null)").run();
-  // Skip upkeep only for Macs actively heading to idle deletion (Free warned Macs, or unheld Paid Macs whose
-  // deletion deadline is imminent). Keep upkeep for Paid held Macs and out-of-hours Paid Macs so NoMac's 30-day
-  // drive TTL never silently wipes saved/held user drives.
+  // Skip upkeep only for Macs actively heading to imminent idle deletion (`idle_deletes_at >= now - 2 days`
+  // and not a Paid hold). Keep upkeep for Paid held Macs and out-of-hours / retained Macs (Free or Paid) whose
+  // deadline has long passed so NoMac's 30-day drive TTL never wipes a retained drive.
   const due = await env.DB.prepare(`
     select c.instance_id, c.user_id, c.mac_label from cloud_computers c
     where c.provider = 'nomac' and c.deleted_at is null and c.mac_delete_after_save_at is null and c.instance_id not like 'pending:%' and c.mac_session_id is null
-      and not (c.idle_warned_at is not null and c.idle_deletes_at is not null and (
-        not ${paidIdleSql("c.user_id")}
-        or (c.idle_held_at is null and c.idle_deletes_at >= ?)
-      ))
+      and not (c.idle_warned_at is not null and c.idle_deletes_at is not null
+        and c.idle_deletes_at >= ?
+        and (not ${paidIdleSql("c.user_id")} or c.idle_held_at is null))
       and coalesce(c.mac_state, 'stopped') = 'stopped' and coalesce(c.mac_last_session_at, c.created_at) < ?
       and not exists (select 1 from cloud_blocks b where b.user_id = c.user_id)
       and not exists (select 1 from cloud_mac_sessions u where u.instance_id = c.instance_id and u.upkeep = 1 and u.ended_at is null
