@@ -208,6 +208,8 @@ export type GithubStatusCredentialProbeResult<Probe> =
       authFailure: GitHubAuthFailure;
       rateLimit: GitHubRateLimitState | null;
       value?: Probe;
+      /** Refused locally while waiting for a slot. Do not record another failure. */
+      alreadyCooling?: boolean;
     };
 
 export async function verifyGithubCredentialSource<
