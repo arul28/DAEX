@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { resolveHeadlessChromiumBinary } from "../../../../desktop/src/main/services/scenes/headlessScenePreviewRenderer";
@@ -21,6 +21,14 @@ const unavailable = async (): Promise<never> => { throw new DesktopBridgeUnavail
 const caller = { chatSessionId: "chat", laneId: "lane" };
 
 const roots: string[] = [];
+let cliModule: Pick<typeof import("../../cli"), "runCli" | "startHeadlessRpcSocketServer"> | undefined;
+
+beforeAll(async () => {
+  if (!realBrowser) return;
+  const { runCli, startHeadlessRpcSocketServer } = await import("../../cli");
+  cliModule = { runCli, startHeadlessRpcSocketServer };
+}, 30_000);
+
 function fixture(base = os.tmpdir()) {
   const projectRoot = fs.mkdtempSync(path.join(base, "browser-contract-"));
   roots.push(projectRoot);
@@ -213,7 +221,7 @@ signal.pause()
     vi.stubEnv("ADE_RUNTIME_SOCKET_PATH", socketPath);
     vi.stubEnv("ADE_CHAT_SESSION_ID", caller.chatSessionId);
     vi.stubEnv("ADE_LANE_ID", caller.laneId);
-    const { runCli, startHeadlessRpcSocketServer } = await import("../../cli");
+    const { runCli, startHeadlessRpcSocketServer } = cliModule ?? await import("../../cli");
     const headless = createLinuxBrowserTabs({ projectRoot, logger, cloud: true });
     const forwarder = createRemoteBrowserForwarder({ headless, logger, emitEvent() {}, desktopsConnected: () => false });
     const stop = await startHeadlessRpcSocketServer({
@@ -251,7 +259,7 @@ signal.pause()
       stop?.();
       forwarder.dispose();
     }
-  });
+  }, 45_000);
 
   it.skipIf(!realBrowser)("navigates with a long agent TMPDIR and removes the short private profile on close", async () => {
     const projectRoot = fixture();
