@@ -531,20 +531,41 @@ const NODE_WIRE_UA = /^(?:node|undici)(?:\/|\s|$)/i;
 /** Legitimate DAEX app / browser / iOS `device.ua` markers. */
 const REAL_APP_DEVICE_UA = /(?:Mozilla\/|Electron\/|(?:DAEX|ADE)(?:-iOS)?\/|CFNetwork|Darwin)/i;
 
+/** Bare truncated `Mozilla/5.0` wire UA with no platform/engine tokens (common script default). */
+const BARE_MOZILLA_UA = /^Mozilla\/[\d.]+$/i;
+/** Contradictory browser wire-UA platform markers per declared `device.os` (iPadOS Safari legitimately sends `Macintosh`). */
+const CONTRADICTORY_WIRE_UA_BY_OS: Readonly<Record<CloudSponsoredDevice["os"], RegExp | null>> = {
+  ios: /\b(?:Windows NT|X11;\s*Linux|Android)\b/i,
+  windows: /\b(?:Macintosh|iPhone|iPad|Android|X11;\s*Linux)\b/i,
+  macos: /\b(?:Windows NT|Android|X11;\s*Linux)\b/i,
+  android: /\b(?:Windows NT|Macintosh|iPhone|iPad)\b/i,
+  chromeos: /\b(?:Windows NT|Macintosh|iPhone|iPad)\b/i,
+  linux: /\b(?:Windows NT|Macintosh|iPhone|iPad)\b/i,
+  other: null,
+};
+/** Desktop browser markers that real native `DAEX-iOS/` clients never send on the wire. */
+const DESKTOP_BROWSER_WIRE_UA = /\b(?:Windows NT|X11;\s*Linux|Chrome\/|Firefox\/|Edg\/)\b/i;
+
 /**
  * Returns a short refusal tag when a human-UI ad/viewer/proof request looks like a raw script
- * scraper (`curl`, `python`, `axios/`, etc., plus bare `node`/`undici` without a real app
- * `device.ua` on routes that carry device metadata), or `null` for legitimate Desktop, Web, and
- * iOS clients. Proof routes (`/sent`, `/started`) omit `device` so Desktop Electron main stays
- * compatible until Desktop sends a custom `User-Agent`.
+ * scraper (`curl`, `python`, `axios/`, bare `Mozilla/5.0`, wire-UA vs declared `device.os`
+ * contradiction, spoofed native `DAEX-iOS/` from a desktop browser UA, plus bare `node`/`undici`
+ * without a real app `device.ua` on routes that carry device metadata), or `null` for legitimate
+ * Desktop, Web, and iOS clients. Proof routes (`/sent`, `/started`) omit `device` so Desktop
+ * Electron main stays compatible until Desktop sends a custom `User-Agent`.
  */
 export function isScriptedAdClient(request: Request, device?: CloudSponsoredDevice | null): string | null {
   const wireUa = request.headers.get("user-agent")?.trim() ?? "";
-  if (wireUa && SCRIPTED_WIRE_UA.test(wireUa)) return "script_wire_ua";
+  if (wireUa && (SCRIPTED_WIRE_UA.test(wireUa) || BARE_MOZILLA_UA.test(wireUa))) return "script_wire_ua";
   if (device) {
     const devUa = device.ua?.trim() ?? "";
-    if (devUa && (SCRIPTED_WIRE_UA.test(devUa) || NODE_WIRE_UA.test(devUa))) return "script_device_ua";
+    if (devUa && (SCRIPTED_WIRE_UA.test(devUa) || NODE_WIRE_UA.test(devUa) || BARE_MOZILLA_UA.test(devUa))) return "script_device_ua";
     if (wireUa && NODE_WIRE_UA.test(wireUa) && (!devUa || !REAL_APP_DEVICE_UA.test(devUa))) return "node_missing_device_ua";
+    if (wireUa && /Mozilla\//.test(wireUa)) {
+      const mismatch = CONTRADICTORY_WIRE_UA_BY_OS[device.os];
+      if (mismatch && mismatch.test(wireUa)) return "ua_os_mismatch";
+      if (IOS_APP_USER_AGENT.test(devUa) && DESKTOP_BROWSER_WIRE_UA.test(wireUa)) return "spoofed_ios_app_ua";
+    }
   }
   return null;
 }
@@ -2068,8 +2089,9 @@ async function askGravity(env: GravityEnv, request: Request, ask: GravityAsk, no
     else delete ad.gravity.favicon;
   }
   if (ad) await countLater(env, now, userId, askCounts(ask).fill, waitUntil);
-  // A real ad, for any chat and any kind of request: this account's network gets ads (`freeModelsMeter.ts`).
-  if (ad && live) {
+  // A real ad on a DAEX Free Models request ends the account's zero-fill streak (`freeModelsMeter.ts`).
+  // Scoped to `ask.freeModel` so a non-Free-Models card on another machine cannot clear a zero-fill Free Models scraper's streak.
+  if (ad && live && ask.freeModel) {
     const recovered = await noteFill(() => noteRealFill(env, userId));
     if (recovered) captureCloudSafety(env, waitUntil, userId, "zero_fill_recovered", "gravity", now, { operation: "gravity" });
   }
@@ -2115,9 +2137,10 @@ export async function askFreeModelCoverage(
   waitUntil?: CloudWaitUntil,
 ): Promise<boolean> {
   const { userId, chatId, watcher, live } = input;
+  let coverMeter: Awaited<ReturnType<typeof readFreeModelMeter>> = null;
   if (live) {
-    const meter = await readFreeModelMeter(env, userId);
-    if (noAdsHere(meter)) {
+    coverMeter = await readFreeModelMeter(env, userId);
+    if (noAdsHere(coverMeter)) {
       await countLater(env, now, userId, ["fm_ad_suppressed"], waitUntil);
       return false;
     }
@@ -2173,6 +2196,11 @@ export async function askFreeModelCoverage(
     }, now, waitUntil);
     // No targets kept with it: the reply that shows it backs what its own request verifies (`backCard`).
     if (claimed && answer?.ad) kept = await saveTurn(env, userId, chatId, PREFETCH_LATEST_TURN_ID, now, answer, { fromPrefetch: true }).catch(keepFailed);
+    // When a client has never asked for a card itself (`card_at == null`) and server coverage also gets `no_fill`,
+    // advance `no_fill_streak` so headless scripts skipping `/cloud/sponsored/ad` cannot farm coverage forever.
+    if (live && answer && !answer.ad && answer.reason === "no_fill" && coverMeter?.card_at == null) {
+      await noFillStatement(env, userId, now, { sql: "1", binds: [] }).run().catch(() => {});
+    }
     await countLater(env, now, userId, answer ? ["fm_cover_answered", ...(answer.ad ? ["fm_cover_fill"] : [])] : ["fm_cover_failed"], waitUntil);
     return answer !== null && answer.reason !== "consent";
   } finally {

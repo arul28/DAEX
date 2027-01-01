@@ -27,7 +27,11 @@ const HOURLY_CAP: Record<Operation, number> = { cloud_create: 10, hosted_create:
 const CROWDED_NETWORK_ACCOUNTS = 3;
 /** Max unverified accounts in 24h on a residential/shared IP vs a VPS/datacenter ASN. */
 const UNVERIFIED_DAILY_ACCOUNTS = 20;
-const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 4;
+/**
+ * On pure VPS/cloud/hosting ASNs, allow 1 solo unverified account (e.g. a dev testing from a
+ * personal cloud workstation or private VPN) and require GitHub/card starting at account #2.
+ */
+const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 2;
 
 /**
  * Pure VPS / cloud / hosting AS organizations (via Cloudflare's free `request.cf.asOrganization`).
@@ -36,7 +40,33 @@ const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 4;
  * users — only tightens unverified Free limits (`unverifiedLimit` / `isUnverifiedNetworkFull`,
  * grouping IPv6 by `/48`).
  */
-const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star)\b/i;
+const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star|oracle cloud|ionos|netcup|peg tech|velia\.net)\b/i;
+
+/**
+ * Pure VPS / cloud / hosting numeric ASNs (Cloudflare `request.cf.asn`) paired with
+ * `DATACENTER_AS_ORG` so org-name rebrands (e.g. Linode -> Akamai) never miss a pure host.
+ * Consumer VPN backbones (e.g. M247/Cloudflare WARP) and residential ISPs are intentionally omitted.
+ */
+const DATACENTER_ASNS = new Set<number>([
+  8560,   // IONOS SE
+  12876,  // Scaleway / Online S.A.S.
+  14061,  // DigitalOcean
+  16276,  // OVH
+  20473,  // Vultr / Choopa
+  24940,  // Hetzner
+  29066,  // velia.net
+  31898,  // Oracle Cloud
+  36352,  // ColoCrossing / RackNerd
+  44477,  // Stark Industries
+  47583,  // Hostinger
+  51167,  // Contabo
+  53667,  // FranTech / BuyVM
+  54600,  // Peg Tech
+  60781,  // LeaseWeb Netherlands
+  63949,  // Linode / Akamai Connected Cloud
+  197540, // netcup
+  210644, // Aeza
+]);
 
 /**
  * Budget single-tenant VPS hosts that routinely allocate an entire routed IPv6 `/48` (65,536 `/64`
@@ -51,8 +81,15 @@ function cfAsOrganization(request: Request): string {
   return typeof cf?.asOrganization === "string" ? cf.asOrganization.trim() : "";
 }
 
+function cfAsn(request: Request): number | null {
+  const cf = (request as Request & { cf?: { asn?: unknown } }).cf;
+  return typeof cf?.asn === "number" && Number.isInteger(cf.asn) && cf.asn > 0 ? cf.asn : null;
+}
+
 /** True when Cloudflare identifies the caller's ASN as a pure VPS/cloud/hosting datacenter. */
 export function isDatacenterAsn(request: Request): boolean {
+  const asn = cfAsn(request);
+  if (asn !== null && DATACENTER_ASNS.has(asn)) return true;
   const org = cfAsOrganization(request);
   return Boolean(org && DATACENTER_AS_ORG.test(org));
 }
@@ -165,7 +202,7 @@ export async function unverifiedLimit(
   kind: Operation,
   now: number,
   waitUntil?: CloudWaitUntil,
-  options?: { datacenter?: boolean; precomputedUnverified?: boolean },
+  options?: { datacenter?: boolean; vpsSlash48?: boolean; precomputedUnverified?: boolean },
 ) {
   const none = { refusal: null, soft: false };
   if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
@@ -174,7 +211,7 @@ export async function unverifiedLimit(
     : await isUnverifiedFreeAccount(env, account);
   if (!unverified) return none;
   const datacenter = options?.datacenter ?? isDatacenterAsn(request);
-  const vpsSlash48 = isVpsSlash48Asn(request);
+  const vpsSlash48 = options?.vpsSlash48 ?? isVpsSlash48Asn(request);
   const exactHash = await clientPrefixHash(env, request);
   const vps48Hash = vpsSlash48 ? await clientPrefix48Hash(env, request) : null;
   let hash = await effectiveClientPrefixHash(env, request, datacenter);
@@ -227,7 +264,7 @@ export async function unverifiedLimit(
 
 /**
  * Read-only check of whether this request's network has already hit the unverified hard limit
- * (20+ unverified accounts in 24h on residential IPs, 4+ on datacenter ASNs, or > hourly Free
+ * (20+ unverified accounts in 24h on residential IPs, 2+ on datacenter ASNs, or > hourly Free
  * Models cap on one IP/prefix). Writes nothing.
  */
 export async function isUnverifiedNetworkFull(

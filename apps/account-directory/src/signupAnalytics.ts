@@ -37,7 +37,7 @@
  */
 
 import { signOutRelayMachine, type RelayAccountPurgeEnv } from "./activityRelay";
-import { alertSignupBurst, holdSuspiciousEmailAliasAccount, recordSignupIp, signupClientIp, signupUserAgent, suspiciousUnverifiedEmailAliasReason } from "./cloud/abuseSignals";
+import { alertSignupBurst, holdSuspiciousEmailAliasAccount, recordCanonicalGmailSignup, recordSignupIp, signupClientIp, signupUserAgent, suspiciousUnverifiedEmailAliasReason } from "./cloud/abuseSignals";
 import { cancelAccountSubscription } from "./cloud/billing";
 import { emailDomainOf, forgetNotBlocked, isCloudBlocked, isDomainBlocked, readBlockedEmailDomains } from "./cloud/blocks";
 import { ipPrefix48HashOf, ipPrefixHashOf } from "./cloud/unverifiedBackstop";
@@ -530,6 +530,8 @@ export async function handleSignupAnalyticsRequest(
         await env.DB.batch([
           env.DB.prepare("update cloud_blocks set user_id = ? where user_id = ?").bind(goneKey, userId),
           env.DB.prepare("update or replace cloud_signup_ips set user_id = ? where user_id = ?").bind(goneKey, userId),
+          env.DB.prepare("update or ignore cloud_signup_email_hashes set user_id = ? where user_id = ?").bind(goneKey, userId),
+          env.DB.prepare("delete from cloud_signup_email_hashes where user_id = ?").bind(userId),
           env.DB.prepare("delete from cloud_signup_burst_holds where user_id = ?").bind(userId),
           env.DB.prepare("delete from welcome_emails where user_id = ?").bind(userId),
           env.DB.prepare("delete from lane_share_clerk_cache where user_id = ?").bind(userId),
@@ -621,12 +623,23 @@ export async function handleSignupAnalyticsRequest(
       // Soft GitHub-verification hold for non-OAuth disposable-Gmail / `+`-alias sign-ups
       // (Emailnator `googlemail.com`, 3+ dot Gmail, bulk `+` aliases). Legitimate users can still
       // unlock cleanly by connecting a 30+ day GitHub account or a card.
-      if (!madeHere && signupMethod(payload.data) === "email" && Array.isArray(payload.data?.email_addresses)) {
-        const aliasReason = payload.data.email_addresses
-          .map((entry) => (typeof entry?.email_address === "string" ? suspiciousUnverifiedEmailAliasReason(entry.email_address) : null))
-          .find((reason): reason is NonNullable<typeof reason> => reason !== null);
-        if (aliasReason) {
-          await holdSuspiciousEmailAliasAccount({ ...env, DB: env.DB }, userId, aliasReason, Date.now(), waitUntil);
+      if (Array.isArray(payload.data?.email_addresses)) {
+        const emails = payload.data.email_addresses
+          .map((entry) => (typeof entry?.email_address === "string" ? entry.email_address.trim() : ""))
+          .filter(Boolean);
+        if (!madeHere && signupMethod(payload.data) === "email") {
+          const aliasReason = emails
+            .map((email) => suspiciousUnverifiedEmailAliasReason(email))
+            .find((reason): reason is NonNullable<typeof reason> => reason !== null);
+          if (aliasReason) {
+            await holdSuspiciousEmailAliasAccount({ ...env, DB: env.DB }, userId, aliasReason, Date.now(), waitUntil);
+          }
+        }
+        // Record keyed canonical Gmail hash across ALL signup methods so any 2nd account sharing
+        // the same Gmail inbox (1-dot/2-dot Emailnator aliases or delete-and-recreate cycling)
+        // automatically receives a soft GitHub-verification hold.
+        if (emails.length > 0) {
+          await recordCanonicalGmailSignup({ ...env, DB: env.DB }, userId, emails, createdAtMs, Date.now(), waitUntil);
         }
       }
       const account = parseClerkUserData(payload.data);

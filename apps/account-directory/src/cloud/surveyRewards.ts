@@ -83,10 +83,10 @@ async function verifyActivePostHogSurvey(
   now: number,
 ): Promise<"valid" | "invalid" | "unavailable"> {
   const token = env.POSTHOG_PROJECT_TOKEN?.trim();
-  if (!token) return "valid";
+  if (!token) return isProduction(env) ? "unavailable" : "valid";
   const host = (env.POSTHOG_HOST?.trim() || "https://us.i.posthog.com").replace(/\/+$/, "");
   const cacheKey = `${host}|${token}`;
-  if (activeSurveyCache && activeSurveyCache.key === cacheKey && now - activeSurveyCache.fetchedAt < SURVEY_LIST_CACHE_MS) {
+  if (activeSurveyCache && activeSurveyCache.key === cacheKey && now >= activeSurveyCache.fetchedAt && now - activeSurveyCache.fetchedAt < SURVEY_LIST_CACHE_MS) {
     return activeSurveyCache.surveys.get(surveyId) === surveyKey ? "valid" : "invalid";
   }
   const controller = new AbortController();
@@ -98,7 +98,10 @@ async function verifyActivePostHogSurvey(
       redirect: "manual",
       signal: controller.signal,
     });
-    if (!response.ok) return "unavailable";
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return "unavailable";
+    }
     const payload = await response.json() as { surveys?: unknown };
     const rawList = Array.isArray(payload?.surveys) ? payload.surveys : [];
     const surveys = new Map<string, string>();

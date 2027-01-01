@@ -2,7 +2,7 @@ import { deletedAccountKey, DELETION_RECORDED_SQL } from "./deletedAccount";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudSustainedCpuReport } from "./contract";
 import { workerKeyedHash } from "./freePlan";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
-import { alertedSince, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
+import { alertedSince, canonicalGmailOf, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
 import { normalizeIpPrefixString } from "./unverifiedBackstop";
 import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
 
@@ -43,6 +43,9 @@ export const SIGNUP_BURST_DAY_HOLD_COUNT = 6;
 /** Hashed sign-up addresses are kept this long: enough for the daily report and a week of looking back. */
 export const SIGNUP_IP_KEEP_DAYS = 7;
 const SIGNUP_IP_KEY_LABEL = "ade-cloud-signup-ip-hmac-v1";
+const SIGNUP_GMAIL_KEY_LABEL = "ade-cloud-signup-gmail-v1";
+/** Alias/burst-held peers from one IP within 24h that automatically taint companion unverified sign-ups from that same IP. */
+const SIGNUP_HELD_PEER_TAINT_COUNT = 2;
 /** The longest a computer can claim to have run hot (a report is about one stretch since its last boot). */
 const CPU_REPORT_MAX_MINUTES = 31 * 24 * 60;
 const DAY_MS = 24 * 60 * 60_000;
@@ -149,17 +152,34 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
   }
 }
 
-/** True when another account that signed up from `ipHash` in the last `SIGNUP_IP_KEEP_DAYS` is currently blocked. */
+/**
+ * True when another account that signed up from `ipHash` in the last `SIGNUP_IP_KEEP_DAYS` is
+ * currently blocked, or when at least {@link SIGNUP_HELD_PEER_TAINT_COUNT} accounts from `ipHash`
+ * in the last 24h were already flagged in `cloud_signup_burst_holds` (e.g. Emailnator alias holds
+ * interleaved with 1-dot Gmail sign-ups on the same IP).
+ */
 async function hasBlockedSignupFromIp(env: CloudDb, ipHash: string, anchorAt: number): Promise<boolean> {
   const cutoff = anchorAt - SIGNUP_IP_KEEP_DAYS * DAY_MS;
-  const row = await env.DB.prepare(`
-    select 1 as one
-    from cloud_signup_ips s
-    join cloud_blocks b on b.user_id = s.user_id
-    where s.ip_hash = ?1 and s.signed_up_at >= ?2 and b.created_at >= ?2
-    limit 1
-  `).bind(ipHash, cutoff).first<{ one: number }>();
-  return row?.one === 1;
+  const dayCutoff = anchorAt - DAY_MS;
+  const dayCeiling = anchorAt + DAY_MS;
+  const [blockedRes, heldRes] = await env.DB.batch([
+    env.DB.prepare(`
+      select 1 as one
+      from cloud_signup_ips s
+      join cloud_blocks b on b.user_id = s.user_id
+      where s.ip_hash = ?1 and s.signed_up_at >= ?2 and b.created_at >= ?2
+      limit 1
+    `).bind(ipHash, cutoff),
+    env.DB.prepare(`
+      select count(distinct s.user_id) as n
+      from cloud_signup_ips s
+      join cloud_signup_burst_holds h on h.user_id = s.user_id
+      where s.ip_hash = ?1 and s.signed_up_at >= ?2 and s.signed_up_at <= ?3
+    `).bind(ipHash, dayCutoff, dayCeiling),
+  ]);
+  const blocked = (blockedRes?.results?.[0] as { one?: number } | undefined)?.one === 1;
+  const heldPeers = Number((heldRes?.results?.[0] as { n?: number } | undefined)?.n ?? 0);
+  return blocked || heldPeers >= SIGNUP_HELD_PEER_TAINT_COUNT;
 }
 
 /**
@@ -302,6 +322,63 @@ export async function holdSuspiciousEmailAliasAccount(
     }
   } catch (error) {
     reportCloudFailure("cloud.suspicious_email_alias_hold_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+  }
+}
+
+/**
+ * Records keyed HMAC hashes of canonical Gmail/Googlemail addresses at sign-up (zero raw PII).
+ * Because Google ignores local-part dots and `+tag` subaddresses and aliases `googlemail.com` to
+ * `gmail.com`, two distinct accounts matching the same canonical Gmail hash belong to the same
+ * inbox (e.g. Emailnator dot-rotated accounts or delete-and-recreate cycling). When 2+ distinct
+ * accounts (including deleted accounts re-keyed under `deleted:`) share one canonical Gmail hash,
+ * every unverified Free account among them receives a soft GitHub-verification hold (never a ban;
+ * paid, comp, GitHub-claimed, and card-unlocked accounts are untouched). Never throws.
+ */
+export async function recordCanonicalGmailSignup(
+  env: OwnerAlertEnv & Pick<CloudEnv, "CLOUD_CHAT_MASTER_KEY">,
+  userId: string,
+  emails: readonly string[],
+  signedUpAt: number,
+  now: number,
+  waitUntil?: CloudWaitUntil,
+): Promise<boolean> {
+  if (!env.CLOUD_CHAT_MASTER_KEY?.trim()) return false;
+  const canonicals = [...new Set(emails.map(canonicalGmailOf).filter((email): email is string => email !== null))];
+  if (canonicals.length === 0) return false;
+  try {
+    const hashes = await Promise.all(canonicals.map((canonical) => workerKeyedHash(env, SIGNUP_GMAIL_KEY_LABEL, canonical)));
+    const gone = await deletedAccountKey(userId);
+    let collided = false;
+    const matchedLiveUsers = new Set<string>();
+    for (const hash of hashes) {
+      const [, peers] = await env.DB.batch([
+        env.DB.prepare(`
+          insert or ignore into cloud_signup_email_hashes (email_hash, user_id, signed_up_at)
+          select ?3, case when ${DELETION_RECORDED_SQL} then ?2 else ?1 end, ?4
+          where not exists (select 1 from cloud_signup_email_hashes where email_hash = ?3 and user_id in (?1, ?2))
+        `).bind(userId, gone, hash, signedUpAt),
+        env.DB.prepare("select user_id from cloud_signup_email_hashes where email_hash = ? order by signed_up_at desc limit 25").bind(hash),
+      ]);
+      const rows = (peers?.results ?? []) as Array<{ user_id: string }>;
+      if (rows.length >= 2) {
+        collided = true;
+        matchedLiveUsers.add(userId);
+        for (const row of rows) matchedLiveUsers.add(row.user_id);
+      }
+    }
+    if (!collided) return false;
+    const { inserted } = await holdBurstUnverifiedAccounts(env, [...matchedLiveUsers], now, { emitSafety: false });
+    if (inserted > 0) {
+      logCloud("cloud.duplicate_canonical_gmail_held", { userId, matches: matchedLiveUsers.size });
+      captureCloudSafety(env, waitUntil, userId, "burst_hold", "duplicate_canonical_gmail", now, { operation: "signup" });
+    }
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "unknown";
+    if (!/no such table/i.test(message)) {
+      reportCloudFailure("cloud.canonical_gmail_signup_failed", { userId, message });
+    }
+    return false;
   }
 }
 

@@ -1,4 +1,4 @@
-import { isDatacenterAsn, isUnverifiedNetworkFull, unverifiedLimit } from "./unverifiedBackstop";
+import { isDatacenterAsn, isUnverifiedNetworkFull, isVpsSlash48Asn, unverifiedLimit } from "./unverifiedBackstop";
 import {
   ADE_FREE_MODELS,
   ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL,
@@ -63,7 +63,9 @@ import { gpcOptsOut, requestNetwork, sponsoredRequester, type SponsoredRequester
 import { inferenceReaches, inferenceSwitch, isTester, type InferenceSwitch } from "./sponsoredSwitch";
 import { freeModelsHoldOf, freeModelsLockOf, githubClaimStatement, isUnverifiedFreeAccount, isUnverifiedFreeWithClaim, settleForFreeModels } from "./freePlanGithub";
 import {
+  DATACENTER_UNVERIFIED_ZERO_FILL_STREAK,
   GRAVITY_ZERO_FILL_DAILY_CALLS,
+  GRAVITY_ZERO_FILL_UNVERIFIED_DAILY_CALLS,
   freeModelMeterStatement,
   markThrottle,
   meterCallStatement,
@@ -329,22 +331,26 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
   const needNoBar = available && !outsideInference && fallbackMode(env, settings) !== "only" && Number(settings.free_models_gravity_weight_pct) === 0;
   const needGravityRoom = needNoBar || (available && !locked && sustainedZeroFill(meter));
   const checkNetworkFull = available && !locked && Boolean(request) && !(zeroFillActive && rawThrottle === "paused") && !(outsideInference && noAdsHere(meter));
+  const unverified = freePlan && await isUnverifiedFreeAccount(env, account);
+  const datacenterZeroFill = Boolean(request) && unverified && isDatacenterAsn(request!) && (meter?.no_fill_streak ?? 0) >= DATACENTER_UNVERIFIED_ZERO_FILL_STREAK;
   const [gravityHasRoom, background, format, networkFull] = await Promise.all([
-    needGravityRoom ? hasGravityRoom(env, bar.day, userId, meter) : Promise.resolve(true),
+    needGravityRoom ? hasGravityRoom(env, bar.day, userId, meter, unverified) : Promise.resolve(true),
     available && !rawThrottle && hasBackgroundTurn(env, userId, now),
     sponsoredFormatOf(env, userId, settings, now, available),
-    checkNetworkFull && request ? isUnverifiedNetworkFull(env, request, account, now) : Promise.resolve(false),
+    checkNetworkFull && request ? (datacenterZeroFill ? Promise.resolve(true) : isUnverifiedNetworkFull(env, request, account, now)) : Promise.resolve(false),
   ]);
   const noBar = needNoBar && gravityHasRoom;
   const hold: CloudFreeModelsHold | undefined = !available || locked
     ? undefined
-    : (zeroFillActive && rawThrottle === "paused") || (sustainedZeroFill(meter) && !gravityHasRoom) || (outsideInference && noAdsHere(meter))
+    : (zeroFillActive && rawThrottle === "paused")
       ? { reason: "no_ads", sentence: NO_ADS_ALL_MODELS_MESSAGE }
       : networkFull
         ? { reason: "network", sentence: NETWORK_LIMIT_MESSAGE }
-        : zeroFillActive && rawThrottle === "slowed"
-          ? { reason: "no_ads_slowed", sentence: NO_ADS_SLOWED_MESSAGE }
-          : undefined;
+        : (sustainedZeroFill(meter) && !gravityHasRoom) || (outsideInference && noAdsHere(meter))
+          ? { reason: "no_ads", sentence: NO_ADS_ALL_MODELS_MESSAGE }
+          : zeroFillActive && rawThrottle === "slowed"
+            ? { reason: "no_ads_slowed", sentence: NO_ADS_SLOWED_MESSAGE }
+            : undefined;
   const noBarModelIds = noBar ? visibleForPlan.filter((model) => GRAVITY_MODELS[model.alias]).map((model) => model.id) : [];
   // Fallback-only countries require terms naming other providers (v2+).
   const shownConsent = outsideInference && available && consent?.consent === "granted" && !yesNamesOtherProviders(consent)
@@ -514,7 +520,7 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
     return json({ ok: false });
   }
   if (!freeYesHolds(env, await startFreeModels(env, userId, who, now), who)) return json({ ok: false });
-  const datacenter = isDatacenterAsn(request) ? 1 : 0;
+  const datacenter = isVpsSlash48Asn(request) ? 2 : isDatacenterAsn(request) ? 1 : 0;
   const ua = clientUa(request, device);
   // Refreshing an existing chat row is always unlimited and consumes no new-chat quota.
   const refreshed = await env.DB.prepare(`
@@ -698,7 +704,11 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   // Only the trusted viewer record identifies the network that opened the chat.
   const viewerRequest = new Request(request.url, { headers: { "cf-connecting-ip": viewer.ip } });
   // Every call counts there, and past the limit all unverified Free Models require GitHub or a card.
-  const networkFull = (await unverifiedLimit(env, viewerRequest, account, "free_model_turn", now, waitUntil, { datacenter: viewer.datacenter === 1, precomputedUnverified: unverified })).refusal != null;
+  const viewerDatacenter = viewer.datacenter >= 1;
+  const viewerVpsSlash48 = viewer.datacenter === 2;
+  const datacenterZeroFill = unverified && viewerDatacenter && (meter?.no_fill_streak ?? 0) >= DATACENTER_UNVERIFIED_ZERO_FILL_STREAK;
+  const networkFull = datacenterZeroFill
+    || (await unverifiedLimit(env, viewerRequest, account, "free_model_turn", now, waitUntil, { datacenter: viewerDatacenter, vpsSlash48: viewerVpsSlash48, precomputedUnverified: unverified })).refusal != null;
   // The person's country, from their device: the chat's machine may be anywhere.
   // Countries in `GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES`
   // are served strictly on DAEX's own key (never Gravity Inference) when fallback is on.
@@ -789,7 +799,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   // to another Free Model when every Free Model is also blocked.
   if (networkFull) return refuse("free_models_connect_github", NETWORK_LIMIT_MESSAGE, undefined, { scope: "network" });
   const zeroFillCapped = sustainedZeroFill(meter);
-  if (zeroFillCapped && !(await hasGravityRoom(env, day, userId, meter))) {
+  if (zeroFillCapped && !(await hasGravityRoom(env, day, userId, meter, unverified))) {
     if (await cardRequestOut(env, userId, chatId, now)) return retryAfter(refuse("free_models_no_ads", AD_CHECK_MESSAGE, 429), AD_CHECK_WAIT_SECONDS * 1000);
     await serveCards();
     captureCloudSafety(env, waitUntil, userId, "zero_fill_sustained_pause", "gravity_cap", now, { operation: "free_models" });
@@ -807,7 +817,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const gravityWeightPct = Number(settings.free_models_gravity_weight_pct);
   const forcedFallback = fallbackMode(env, settings) === "only";
   if (isBarEmpty && (fallbackOnly || gravityWeightPct > 0 || forcedFallback)) {
-    const canSwitch = !fallbackOnlyCountry && !forcedFallback && gravityWeightPct === 0 && await hasGravityRoom(env, day, userId, meter);
+    const canSwitch = !fallbackOnlyCountry && !forcedFallback && gravityWeightPct === 0 && await hasGravityRoom(env, day, userId, meter, unverified);
     return refuse("free_models_limit", canSwitch ? MODEL_DAY_USED_MESSAGE : DAY_USED_MESSAGE);
   }
 
@@ -838,9 +848,11 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       : refuse("free_models_limit", DAY_USED_MESSAGE);
   };
   /** Takes the call's place at Gravity: every account's minute there, and the account's own day there. A used-up day takes none of the minute. */
-  const gravityDailyLimit = zeroFillCapped ? GRAVITY_ZERO_FILL_DAILY_CALLS : GRAVITY_DAILY_REQUESTS;
+  const gravityDailyLimit = zeroFillCapped
+    ? (unverified ? GRAVITY_ZERO_FILL_UNVERIFIED_DAILY_CALLS : GRAVITY_ZERO_FILL_DAILY_CALLS)
+    : GRAVITY_DAILY_REQUESTS;
   const takeGravity = async (): Promise<"ok" | "minute" | "day"> => {
-    if (!(await hasGravityRoom(env, day, userId, meter))) return "day";
+    if (!(await hasGravityRoom(env, day, userId, meter, unverified))) return "day";
     if (!(await takeCappedRequest(env, ALL, "free_models_all", now))) return "minute";
     if (await countUnder(env, day, userId, "fm_gravity", gravityDailyLimit)) return "ok";
     await refundRequest(env, ALL, "free_models_all", now);
@@ -1146,7 +1158,7 @@ export async function noteFreeModelLaunch(env: GravityEnv, userId: string, reque
   // stand-in reads as that app with none, so no hashed email goes until the phone reports
   // the chat itself (`hashedEmailFor`).
   const iPhoneApp = /CFNetwork|Darwin/.test(ua ?? "");
-  const datacenter = isDatacenterAsn(request) ? 1 : 0;
+  const datacenter = isVpsSlash48Asn(request) ? 2 : isDatacenterAsn(request) ? 1 : 0;
   await env.DB.prepare(`
     insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, os, tracking, country, region, seen_at, datacenter)
     select ?, ?, ?, ?, ?, null, ?, ?, ?, ?
@@ -1198,8 +1210,16 @@ async function hasBackgroundTurn(env: GravityEnv, userId: string, now: number): 
   return row != null;
 }
 
-async function hasGravityRoom(env: GravityEnv, day: string, userId: string, meter?: Pick<FreeModelMeter, "no_fill_streak"> | null): Promise<boolean> {
-  const limit = meter && sustainedZeroFill(meter) ? GRAVITY_ZERO_FILL_DAILY_CALLS : GRAVITY_DAILY_REQUESTS;
+async function hasGravityRoom(
+  env: GravityEnv,
+  day: string,
+  userId: string,
+  meter?: Pick<FreeModelMeter, "no_fill_streak"> | null,
+  unverified = false,
+): Promise<boolean> {
+  const limit = meter && sustainedZeroFill(meter)
+    ? (unverified ? GRAVITY_ZERO_FILL_UNVERIFIED_DAILY_CALLS : GRAVITY_ZERO_FILL_DAILY_CALLS)
+    : GRAVITY_DAILY_REQUESTS;
   return (await countOf(env, day, userId, "fm_gravity")) < limit;
 }
 
