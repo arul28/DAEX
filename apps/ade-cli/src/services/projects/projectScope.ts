@@ -237,6 +237,8 @@ type SyncHostBoot = {
   owner: number;
   joined: boolean;
   cancelled?: SyncHostPhaseTimeoutError;
+  /** A close or removal already waiting for this exact cold boot. */
+  disposal?: InFlightDisposal;
   readers: number;
   onIdle?: () => void;
   creation: Promise<ProjectScope>;
@@ -899,6 +901,7 @@ export class ProjectScopeRegistry {
       // A later removal waits for the clean-up too, not only the teardown.
       return await (inFlight.upgrade ?? inFlight.done);
     }
+    const coldBoot = this.readyScopes.has(projectId) ? undefined : this.syncBoots.get(cached);
     this.scopes.delete(projectId);
     this.readyScopes.delete(projectId);
     const entry: InFlightDisposal = {
@@ -911,6 +914,7 @@ export class ProjectScopeRegistry {
       rootPath,
       devicesCleaned: false,
     };
+    if (coldBoot) coldBoot.disposal = entry;
     const disposal = this.disposeCached(projectId, cached, entry, notifyAtEviction).finally(() => {
       // A removal that joined keeps the entry until its clean-up is done too.
       if (this.disposals.get(projectId) === entry && !entry.upgrade) this.disposals.delete(projectId);
@@ -1406,9 +1410,11 @@ export class ProjectScopeRegistry {
 
   private async abandonTransitionScope(host: SyncHostOpen, error: SyncHostPhaseTimeoutError): Promise<void> {
     const boot = host.boot;
-    if (!boot || boot.owner !== host.id || this.scopes.get(boot.projectId) !== boot.pending) return;
+    if (!boot || boot.owner !== host.id) return;
+    const ownsCache = this.scopes.get(boot.projectId) === boot.pending;
+    if (!ownsCache && !boot.disposal) return;
 
-    const ready = this.readyScopes.get(boot.projectId);
+    const ready = ownsCache && this.readyScopes.get(boot.projectId);
     if (ready) {
       // A client may already be using the database. Only sync failed, so
       // keep the runtime and the initialization backoff for the next attempt.
@@ -1431,12 +1437,18 @@ export class ProjectScopeRegistry {
 
     // Reject all waiters before a retry can join this stalled boot. A late
     // completion owns no cache entries or listeners belonging to the retry.
-    this.scopes.delete(boot.projectId);
-    this.clearSyncHostPhaseBackoff(boot.projectId);
+    if (ownsCache) {
+      this.scopes.delete(boot.projectId);
+      this.clearSyncHostPhaseBackoff(boot.projectId);
+    }
     boot.cancelled = error;
     boot.reject(error);
+    // Removal may have evicted the promise and started waiting on it.
+    // If it already resolved, disposeCached owns the runtime. Otherwise
+    // removal can finish now and only this path will see a late runtime.
+    if (boot.disposal && await boot.pending.catch(() => null)) return;
     const late = await boot.creation.catch(() => null);
-    await late?.dispose("close");
+    await late?.dispose(boot.disposal?.reason ?? "close");
   }
 
   private async getCachedScopeWithinTimeout(projectId: ProjectId): Promise<ProjectScope | null> {

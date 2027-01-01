@@ -293,7 +293,7 @@ type SyncServiceArgs = {
    * Approve on a request push reaches the project the phone has open; a
    * request for another project's lane is answered there.
    */
-  otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
+  otherLaneShareServices?: (until: AbortSignal) => Promise<LaneShareHostService[]>;
   rosterProvider?: SyncRosterProvider;
   foreignChatProvider?: SyncForeignChatTranscriptResolver;
   remoteCommandExecutor?: SyncHostRemoteCommandExecutor;

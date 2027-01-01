@@ -540,7 +540,7 @@ describe("ProjectScopeRegistry", () => {
     }
   });
 
-  it("rejects waiting clients on cold timeout and disposes a late boot without deleting the retry", async () => {
+  it.each([false, true])("rejects cold waiters and disposes a late boot without deleting the retry (removed: %s)", async (removed) => {
     vi.useFakeTimers();
     try {
       const { registry, first, second } = createRegistry();
@@ -564,16 +564,16 @@ describe("ProjectScopeRegistry", () => {
       await vi.advanceTimersByTimeAsync(59_001);
       await rejection;
       expect(scopeRegistry.getIfBooted(second.projectId, "peek")).not.toBeNull();
+      const removal = removed ? [scopeRegistry.dispose(second.projectId), scopeRegistry.dispose(second.projectId, "unregister")] : [];
+      const queued = removed ? scopeRegistry.switchSyncHost(second.projectId) : null;
       await vi.advanceTimersByTimeAsync(1_000);
-      await Promise.all([takeover, client, peer]);
-
-      const retryScope = await scopeRegistry.switchSyncHost(second.projectId);
+      await Promise.all([takeover, client, peer, ...removal]);
+      const retryScope = await (queued ?? scopeRegistry.switchSyncHost(second.projectId));
       expect(retryScope?.runtime.syncService).toBe(retrySyncService);
       expect(scopeRegistry.getActiveSyncHostProjectId()).toBe(second.projectId);
-
       staleRuntime.resolve({ dispose: staleDispose, syncService: makeSyncService() });
       await vi.advanceTimersByTimeAsync(0);
-      expect(staleDispose).toHaveBeenCalledTimes(1);
+      expect(staleDispose.mock.calls).toEqual([[removed ? "unregister" : "close"]]);
       await expect(scopeRegistry.getIfBooted(second.projectId)).resolves.toBe(retryScope);
     } finally {
       vi.useRealTimers();
