@@ -595,6 +595,10 @@ async function handleWrite(
     }
     if (!scoutGuarded[index] || changesOf(outcomes[index]) > 0) continue;
     const stored = await readSettingRow(env, userId, write.scope, write.key);
+    // On a timestamp CAS UPDATE, a missing/deleted/moved row caused changes === 0,
+    // never the live-scout cap guard.
+    const isTimestampCas = write.ifRevision !== null && write.ifRevision !== SETTINGS_REVISION_ABSENT;
+    if (isTimestampCas && (!stored || stored.deleted || stored.updated_at !== write.ifRevision)) continue;
     const guardHolds = stored
       ? await env.DB.prepare(`select (${LIVE_SCOUT_GUARD_SQL}) as ok`).bind(...liveScoutGuardBinds(userId, write)).first<{ ok: number }>()
       : null;

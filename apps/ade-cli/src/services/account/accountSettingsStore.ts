@@ -281,6 +281,7 @@ export function createAccountSettingsStore(args: {
         last.baseAt ? args.getDeviceId?.() ?? null : null,
         { relayTimes: true },
       );
+      if (abandoned()) return null;
       const result = answer?.results?.[0];
       if (result?.status !== "stale") {
         if (answer?.updatedAt && result?.status !== "rejected") goOnFrom(value, times, { base: value, baseAt: answer.updatedAt });
@@ -355,6 +356,7 @@ export function createAccountSettingsStore(args: {
         }],
         args.getDeviceId?.() ?? null,
       );
+      if (abandoned()) return null;
       const result = answer?.results?.[0];
       if (result?.status !== "stale") {
         if (answer?.updatedAt && result?.status !== "rejected") goOnFrom(value, { base: value, baseAt: answer.updatedAt });

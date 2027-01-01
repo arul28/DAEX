@@ -513,6 +513,15 @@ describe("account settings store", () => {
       settings: [{ ...target, value: { v: 1, enabled: true, off: [] }, ifRevision: SETTINGS_REVISION_ABSENT }],
     });
     expect(resurrected.body).toMatchObject({ ok: true, written: 1, results: [{ status: "written" }] });
+
+    // 6. Timestamp CAS mismatch on a missing scout key reports `stale`, never `scouts_limit`.
+    const missingScoutCas = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      settings: [{ scope: "all", key: "bots.bot.bot_aaaaaaaaaaaaaaaaaaaaaaaaaa", value: { v: 1, name: "Ghost" }, ifRevision: frozen }],
+    });
+    expect(missingScoutCas.status).toBe(200);
+    expect(missingScoutCas.body).toMatchObject({ ok: true, written: 0, results: [{ status: "stale", current: null }] });
   });
 
   it("stays backwards-compatible with older clients omitting ifRevision while protecting concurrent CAS writers", async () => {

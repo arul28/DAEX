@@ -1007,5 +1007,22 @@ describe("account settings store", () => {
     relay.getAccountSettings.mockResolvedValueOnce({ settings: [], cursor: "2026-12-03T12:00:05.000Z", truncated: false });
     await expect(store.sync()).resolves.toBe("ready");
     expect(store.get("all", "providerLogins.cloud")).toMatchObject({ enabled: true, off: ["claude/other", "keep", "openai/work"] });
+
+    // Per-item server stamps are preserved across a batch so a newly inserted key at T0 does not inherit T1 and miss a concurrent T1 edit.
+    const t0 = "2026-12-03T12:01:00.000Z";
+    const t1 = "2026-12-03T12:01:00.001Z";
+    store.set("all", "appearance.theme", "dark");
+    store.set("all", "editor.font", "mono");
+    relay.putAccountSettings.mockResolvedValueOnce({
+      updatedAt: t1,
+      results: [{ status: "written", updatedAt: t1 }, { status: "written", updatedAt: t0 }],
+    });
+    relay.getAccountSettings.mockResolvedValueOnce({
+      settings: [record("all", "editor.font", "serif", t1)],
+      cursor: t1,
+      truncated: false,
+    });
+    await expect(store.sync()).resolves.toBe("ready");
+    expect(store.get("all", "editor.font")).toBe("serif");
   });
 });

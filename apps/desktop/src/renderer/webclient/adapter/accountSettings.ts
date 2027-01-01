@@ -48,10 +48,10 @@ type SessionLease = NonNullable<ReturnType<BrowserAccountClient["captureSessionL
 type ScopeCacheEntry = { lease: SessionLease; rows: AccountSettingRow[]; fetchedAtMs: number; order: number };
 type SharedAccountSettingsCache = {
   scopeCache: Map<string, ScopeCacheEntry>;
-  inFlightLists: Map<string, { generation: number; lease: SessionLease; joinFresh: boolean; promise: Promise<AccountSettingRow[] | null> }>;
+  inFlightLists: Map<string, { generation: number; lease: SessionLease; joinFresh: boolean; retryAfterWrite: boolean; promise: Promise<AccountSettingRow[] | null> }>;
   generation: number;
   readOrder: number;
-  writesInFlight: Set<{ lease: SessionLease }>;
+  writesInFlight: Set<{ lease: SessionLease; done: Promise<void> }>;
   failedKeys: Set<string>;
 };
 
@@ -196,13 +196,24 @@ export function createAccountSettingsNamespace(
   // All adapters share rows. A write on another adapter fences reads for
   // this session, but a previous account's pending write must not fence them.
   const beginWrite = (lease: SessionLease) => {
-    const write = { lease };
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    const write = { lease, done };
     cache.writesInFlight.add(write);
     cache.generation++;
     return () => {
       cache.writesInFlight.delete(write);
       if (accountClient?.isSessionLeaseCurrent(lease)) cache.generation++;
+      finish();
     };
+  };
+
+  const waitForWrites = async (lease: SessionLease): Promise<void> => {
+    while (accountClient?.isSessionLeaseCurrent(lease)) {
+      const active = Array.from(cache.writesInFlight).filter((write) => accountClient.isSessionLeaseCurrent(write.lease));
+      if (active.length === 0) return;
+      await Promise.all(active.map((write) => write.done));
+    }
   };
 
   const clearCache = () => {
@@ -278,75 +289,102 @@ export function createAccountSettingsNamespace(
       return null;
     }
     const cacheKey = scope ?? "";
-    const nowMs = Date.now();
-    const cached = scopeCache.get(cacheKey);
-    if (!fresh && isFresh(cached, nowMs)) return cached.rows;
-    if (!fresh && cacheKey) {
-      const allCached = scopeCache.get("");
-      if (isFresh(allCached, nowMs)) return allCached.rows.filter((row) => row.scope === scope);
-    }
-    const inFlight = inFlightLists.get(cacheKey);
-    if (inFlight && (!fresh || inFlight.joinFresh) && inFlight.generation === cache.generation && accountClient.isSessionLeaseCurrent(inFlight.lease)) {
-      return await inFlight.promise;
-    }
-
-    const genAtStart = cache.generation;
-    const order = ++cache.readOrder;
-    const startedDuringWrite = Array.from(cache.writesInFlight).some((write) => accountClient.isSessionLeaseCurrent(write.lease));
-    const request = async (): Promise<AccountSettingRow[] | null> => {
-      const rows: AccountSettingRow[] = [];
-      let cursor: string | null = null;
-      for (let page = 0; page < SETTINGS_MAX_PAGES; page += 1) {
-        const query = new URLSearchParams();
-        if (scope) query.set("scope", scope);
-        if (cursor) query.set("since", cursor);
-        const suffix = query.toString() ? `?${query.toString()}` : "";
-        const answer = await relay("GET", `/attention/account/settings${suffix}`, undefined, undefined, lease) as RelaySettingsPage | null;
+    const maxAttempts = fresh ? 3 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (fresh) {
+        await waitForWrites(lease);
         if (!accountClient.isSessionLeaseCurrent(lease)) return null;
-        if (!answer || !Array.isArray(answer.settings)) {
-          if (inFlightLists.get(cacheKey) === entry) cache.failedKeys.add(cacheKey);
-          return null;
+      }
+      const nowMs = Date.now();
+      const cached = scopeCache.get(cacheKey);
+      if (!fresh && isFresh(cached, nowMs)) return cached.rows;
+      if (!fresh && cacheKey) {
+        const allCached = scopeCache.get("");
+        if (isFresh(allCached, nowMs)) return allCached.rows.filter((row) => row.scope === scope);
+      }
+      const inFlight = inFlightLists.get(cacheKey);
+      if (inFlight && (!fresh || inFlight.joinFresh) && inFlight.generation === cache.generation && accountClient.isSessionLeaseCurrent(inFlight.lease)) {
+        const joined = await inFlight.promise;
+        if (joined !== null || !fresh || !inFlight.retryAfterWrite) return joined;
+        continue;
+      }
+
+      const genAtStart = cache.generation;
+      const order = ++cache.readOrder;
+      const startedDuringWrite = Array.from(cache.writesInFlight).some((write) => accountClient.isSessionLeaseCurrent(write.lease));
+      const request = async (): Promise<AccountSettingRow[] | null> => {
+        if (fresh) {
+          await waitForWrites(lease);
+          if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+          if (startedDuringWrite || cache.generation !== genAtStart) {
+            entry.retryAfterWrite = true;
+            return null;
+          }
         }
-        for (const value of answer.settings) {
-          const row = settingRowOf(value);
-          if (row) rows.push(row);
+        const rows: AccountSettingRow[] = [];
+        let cursor: string | null = null;
+        for (let page = 0; page < SETTINGS_MAX_PAGES; page += 1) {
+          const query = new URLSearchParams();
+          if (scope) query.set("scope", scope);
+          if (cursor) query.set("since", cursor);
+          const suffix = query.toString() ? `?${query.toString()}` : "";
+          const answer = await relay("GET", `/attention/account/settings${suffix}`, undefined, undefined, lease) as RelaySettingsPage | null;
+          if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+          if (!answer || !Array.isArray(answer.settings)) {
+            if (inFlightLists.get(cacheKey) === entry) cache.failedKeys.add(cacheKey);
+            return null;
+          }
+          for (const value of answer.settings) {
+            const row = settingRowOf(value);
+            if (row) rows.push(row);
+          }
+          if (!answer.truncated) break;
+          // A partial snapshot cannot establish that a setting or tombstone is absent.
+          if (!answer.cursor || answer.cursor === cursor || page + 1 === SETTINGS_MAX_PAGES) {
+            reportRelayFailure("GET", 200, new Error("Incomplete account settings page"));
+            return fresh ? null : rows;
+          }
+          cursor = answer.cursor;
         }
-        if (!answer.truncated) break;
-        // A partial snapshot cannot establish that a setting or tombstone is absent.
-        if (!answer.cursor || answer.cursor === cursor || page + 1 === SETTINGS_MAX_PAGES) {
-          reportRelayFailure("GET", 200, new Error("Incomplete account settings page"));
+        if (startedDuringWrite || cache.generation !== genAtStart) {
+          if (fresh) {
+            entry.retryAfterWrite = true;
+            return null;
+          }
+          return rows;
+        }
+        // A preflight superseded by another GET must not write from its old rows.
+        const latest = inFlightLists.get(cacheKey);
+        if (latest !== entry) {
+          if (latest && latest.generation === genAtStart && accountClient.isSessionLeaseCurrent(latest.lease)) return latest.promise;
+          const newer = scopeCache.get(cacheKey);
+          if (isFresh(newer, Date.now()) && newer.order > order) return newer.rows;
           return fresh ? null : rows;
         }
-        cursor = answer.cursor;
+        cache.failedKeys.delete(cacheKey);
+        return rememberRows(cacheKey, { lease, rows, order, fetchedAtMs: Date.now() });
+      };
+      // A bulk edit can share one fresh snapshot until the request starts.
+      const entry = {
+        generation: genAtStart,
+        lease,
+        joinFresh: fresh,
+        retryAfterWrite: false,
+        promise: Promise.resolve().then(() => {
+          entry.joinFresh = false;
+          return request();
+        }),
+      };
+      inFlightLists.set(cacheKey, entry);
+      let result: AccountSettingRow[] | null;
+      try {
+        result = await entry.promise;
+      } finally {
+        if (inFlightLists.get(cacheKey) === entry) inFlightLists.delete(cacheKey);
       }
-      if (startedDuringWrite || cache.generation !== genAtStart) return fresh ? null : rows;
-      // A preflight superseded by another GET must not write from its old rows.
-      const latest = inFlightLists.get(cacheKey);
-      if (latest !== entry) {
-        if (latest && latest.generation === genAtStart && accountClient.isSessionLeaseCurrent(latest.lease)) return latest.promise;
-        const newer = scopeCache.get(cacheKey);
-        if (isFresh(newer, Date.now()) && newer.order > order) return newer.rows;
-        return fresh ? null : rows;
-      }
-      cache.failedKeys.delete(cacheKey);
-      return rememberRows(cacheKey, { lease, rows, order, fetchedAtMs: Date.now() });
-    };
-    // A bulk edit can share one fresh snapshot until the request starts.
-    const entry = {
-      generation: genAtStart,
-      lease,
-      joinFresh: fresh,
-      promise: Promise.resolve().then(() => {
-        entry.joinFresh = false;
-        return request();
-      }),
-    };
-    inFlightLists.set(cacheKey, entry);
-    try {
-      return await entry.promise;
-    } finally {
-      if (inFlightLists.get(cacheKey) === entry) inFlightLists.delete(cacheKey);
+      if (result !== null || !entry.retryAfterWrite || !accountClient.isSessionLeaseCurrent(lease)) return result;
     }
+    return null;
   };
 
   const notify = () => {
@@ -432,12 +470,15 @@ export function createAccountSettingsNamespace(
         endWrite();
       }
 
+      if (!accountClient.isSessionLeaseCurrent(lease)) {
+        for (const item of chunk) for (const resolve of item.resolves) resolve(accountChanged);
+        continue;
+      }
+
       if (!answer) {
-        const outcome: WriteOutcome = !accountClient.isSessionLeaseCurrent(lease)
-          ? accountChanged
-          : !useItemResults && refusal.code === BOTS_LIMIT_CODE
-            ? { ok: false as const, rejected: true as const, message: BOTS_LIMIT_SENTENCE }
-            : unavailable;
+        const outcome: WriteOutcome = !useItemResults && refusal.code === BOTS_LIMIT_CODE
+          ? { ok: false as const, rejected: true as const, message: BOTS_LIMIT_SENTENCE }
+          : unavailable;
         for (const item of chunk) for (const resolve of item.resolves) resolve(outcome);
         continue;
       }
@@ -448,22 +489,22 @@ export function createAccountSettingsNamespace(
         const item = chunk[index]!;
         const itemResult = results?.[index];
         if (itemResult?.status === "stale") {
-          const current = settingRowOf(itemResult.current);
-          if (current) {
-            patchCachedRow(lease, current);
+          const currentRow = settingRowOf(itemResult.current);
+          const isAbsent = itemResult.current === null
+            || (Boolean(itemResult.current) && typeof itemResult.current === "object" && (itemResult.current as { deleted?: unknown }).deleted === true);
+          if (currentRow) {
+            patchCachedRow(lease, currentRow);
             anyCacheChanged = true;
-          } else if (
-            itemResult.current === null
-            || (itemResult.current && typeof itemResult.current === "object" && (itemResult.current as { deleted?: unknown }).deleted === true)
-          ) {
+          } else if (isAbsent) {
             deleteCachedRow(lease, item.scope, item.key);
             anyCacheChanged = true;
           }
+          const current = currentRow ?? (isAbsent ? null : undefined);
           const outcome: WriteOutcome = {
             ok: false as const,
             rejected: true as const,
             conflict: true as const,
-            current,
+            ...(current !== undefined ? { current } : {}),
             message: "This setting changed on another device. Try again.",
           };
           for (const resolve of item.resolves) resolve(outcome);

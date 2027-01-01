@@ -12,7 +12,7 @@ import { MCP_SERVERS_SETTING_KEY, MCP_TRANSPORT_LABEL, normalizeMcpRegistry, typ
 import { DAEX_CLOUD_WHERE_KEY, normalizeProjectsScope, normalizeWhereScope, whereAllowsMachine } from "../../../shared/whereScope";
 import { settingsRouteFor } from "../../../shared/settingsManifest";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { accountScope } from "../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { Banner } from "../ui/notice";
 import { describeCloudGithubSignIn } from "./cloudDashboard/CloudSignIns";
 import { mcpServerTargetLine } from "./mcp/mcpServerStatus";
@@ -34,11 +34,11 @@ type AccountRead<T> = { state: "loading" } | { state: "failed" } | { state: "rea
 
 const READ_FAILED = `${BRAND.NAME} couldn't read this from your account. Try again.`;
 
-function readAccountSetting(key: string, fresh = false): Promise<{ ok: true; value: unknown } | { ok: false }> {
+function readAccountSetting(key: string): Promise<{ ok: true; value: unknown } | { ok: false }> {
   const store = window.ade?.accountSettings;
   if (!store) return Promise.resolve({ ok: false });
   return store
-    .get({ scope: ACCOUNT_SCOPE_ALL, key, fresh })
+    .get({ scope: ACCOUNT_SCOPE_ALL, key })
     .then((answer) => (answer.ok ? { ok: true as const, value: answer.value } : { ok: false as const }))
     .catch((error: unknown) => {
       captureError(error, { level: "warning", handled: true, fingerprint: ["account-settings", "web-card-read", key] });
@@ -114,20 +114,23 @@ export function WebSignInSharingCard() {
   const setOn = async (next: boolean) => {
     const store = window.ade?.accountSettings;
     if (!store || read.state !== "ready") return;
+    const stamp = accountReadStamp();
+    if (stamp.scope === null) return;
     setPending(next);
     setError(null);
     // Read the latest row + server revision and write with atomic `ifRevision`
     // CAS, merging and retrying on conflict so a concurrent edit from another
     // device (e.g. excluding a sign-in or changing a pick) is never clobbered.
-    const expectedAccountUserId = accountScope() ?? undefined;
+    const expectedAccountUserId = stamp.scope ?? undefined;
     try {
       const saved = await saveCloudSignInSharingEnabled(store, next, expectedAccountUserId);
+      if (!isAccountReadCurrent(stamp)) return;
       if (saved.ok) replace(saved.value);
       else if (saved.reason === "read_failed") setError(READ_FAILED);
       else setError(`${BRAND.NAME} couldn't save that to your account. Try again.`);
     } catch (err: unknown) {
       captureError(err, { level: "warning", handled: true, fingerprint: ["account-settings", "web-card-write", PROVIDER_LOGINS_CLOUD_SETTING] });
-      setError(`${BRAND.NAME} couldn't save that to your account. Try again.`);
+      if (isAccountReadCurrent(stamp)) setError(`${BRAND.NAME} couldn't save that to your account. Try again.`);
     } finally {
       setPending(null);
     }

@@ -598,5 +598,41 @@ describe("webclient accountSettings adapter", () => {
     const second = await saveCloudSignInSharingEnabled(ns, true, "user_1");
     expect(second).toEqual({ ok: true, value: { ...initial, enabled: true } });
     expect(putCount).toBe(2);
+
+    // Overlapping write during a fresh read waits for the write instead of failing with `unavailable`.
+    let resolveWrite!: (res: Response) => void;
+    fetchMock.mockReset();
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveWrite = resolve; }))
+      .mockResolvedValueOnce(jsonResponse(200, {
+        ok: true,
+        settings: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: true }, updatedAt: "2026-12-03T12:00:03.000Z" }],
+        truncated: false,
+      }));
+    const overlappingWrite = ns.set({ scope: ACCOUNT_SCOPE_ALL, key: "bots.read.bot_1", value: { at: "2026-12-03T12:00:03.000Z" } });
+    const freshRead = ns.list({ scope: ACCOUNT_SCOPE_ALL, fresh: true });
+    await vi.waitFor(() => expect(resolveWrite).toBeTypeOf("function"));
+    resolveWrite(jsonResponse(200, { ok: true, updatedAt: "2026-12-03T12:00:03.000Z" }));
+    expect((await overlappingWrite).ok).toBe(true);
+    expect(await freshRead).toMatchObject({
+      ok: true,
+      value: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: true } }],
+    });
+
+    // A late PUT resolving after account switch must return rejected (accountChanged) and must not notify the new account.
+    const switchClient = makeAccountClient(1);
+    const nsA = createAccountSettingsNamespace(undefined, switchClient);
+    const onChanged = vi.fn();
+    const off = nsA.onChanged?.(onChanged);
+    let resolveLatePut!: (res: Response) => void;
+    fetchMock.mockReset();
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveLatePut = resolve; }));
+    const putA = nsA.set({ scope: ACCOUNT_SCOPE_ALL, key: "appearance.theme", value: "dark" });
+    await vi.waitFor(() => expect(resolveLatePut).toBeTypeOf("function"));
+    switchClient.advanceLease();
+    resolveLatePut(jsonResponse(200, { ok: true, updatedAt: "2026-12-03T12:00:04.000Z" }));
+    expect(await putA).toMatchObject({ ok: false, rejected: true });
+    expect(onChanged).not.toHaveBeenCalled();
+    off?.();
   });
 });
