@@ -491,8 +491,9 @@ function resultToast(
         : deleted.length === 1 ? deleted[0]!.pick.target.laneName : count(deleted.length, "lane"),
     ]),
   ];
-  // One copy can come back from here; more are in the list.
-  const copy = copies.length === 1 && (only || allGone) ? copies[0]! : null;
+  // One copy can come back from here; more are in the list. Restoring takes the
+  // row over, so it never stands beside the Lead's Undo.
+  const copy = copies.length === 1 && (only || (allGone && !allGone.undo)) ? copies[0]! : null;
   const copyPlace = copies[0]?.pick.target.place;
   const savedOn = copyPlace?.kind === "local" ? copyPlace.pin : null;
   const listOn = allGone?.listOn ?? null;

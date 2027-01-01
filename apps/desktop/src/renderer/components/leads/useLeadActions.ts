@@ -11,15 +11,21 @@ import { collectLeadManagedChildren, promoteSessionToLead, setSessionLead } from
 
 type LeadTarget = { session: TerminalSessionSummary; binding: OpenProjectBinding | null };
 
-/** Each project's mounted Work page, and a review that waits for a page that is not open (any more). */
+/** Each project's mounted Work page, and the reviews that wait for a page that is not open (any more), one window at a time. */
 const reviewPages = new Map<string, (target: LeadTarget) => void>();
-const waitingReviews = new Map<string, LeadTarget>();
+const waitingReviews = new Map<string, LeadTarget[]>();
+
+function nextWaitingReview(projectKey: string): LeadTarget | null {
+  const next = waitingReviews.get(projectKey)?.shift() ?? null;
+  if (!waitingReviews.get(projectKey)?.length) waitingReviews.delete(projectKey);
+  return next;
+}
 
 /** Opens Delete Lead again on the project's Work page, now or once it is there. */
 function reviewLeadDelete(projectKey: string, target: LeadTarget): void {
   const open = reviewPages.get(projectKey);
   if (open) open(target);
-  else waitingReviews.set(projectKey, target);
+  else waitingReviews.set(projectKey, [...(waitingReviews.get(projectKey) ?? []), target]);
 }
 
 /** What the Work tab's menus do to a Lead, and which of its three surfaces (customizer, delete dialog, scout sheet) is open. */
@@ -45,11 +51,8 @@ export function useLeadActions({
   const projectKey = projectBinding?.key ?? "";
   useEffect(() => {
     reviewPages.set(projectKey, setDeleteTarget);
-    const waiting = waitingReviews.get(projectKey);
-    if (waiting) {
-      waitingReviews.delete(projectKey);
-      setDeleteTarget(waiting);
-    }
+    const waiting = nextWaitingReview(projectKey);
+    if (waiting) setDeleteTarget(waiting);
     return () => {
       if (reviewPages.get(projectKey) === setDeleteTarget) reviewPages.delete(projectKey);
     };
@@ -120,7 +123,7 @@ export function useLeadActions({
     customizeTarget,
     closeCustomize: () => setCustomizeTarget(null),
     deleteTarget,
-    closeDelete: () => setDeleteTarget(null),
+    closeDelete: () => setDeleteTarget(nextWaitingReview(projectKey)),
     /** Delete Lead again, for a delete that left something: with nothing left to manage, there is still the window's own check. */
     reviewDelete: (session: TerminalSessionSummary, binding: OpenProjectBinding | null) => reviewLeadDelete(projectKey, { session, binding }),
     adoptAsScout,

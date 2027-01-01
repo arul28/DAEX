@@ -2638,6 +2638,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
 
       {leadActions.deleteTarget ? (
         <DeleteLeadDialog
+          // Its choices belong to one Lead: a review that follows another starts fresh.
+          key={leadActions.deleteTarget.session.id}
           session={work.sessionsById.get(leadActions.deleteTarget.session.id) ?? leadActions.deleteTarget.session}
           binding={leadActions.deleteTarget.binding}
           localSessions={work.listSessions}
