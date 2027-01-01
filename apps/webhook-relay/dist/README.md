@@ -1,1 +1,0 @@
-This folder contains the built output assets for the worker "ade-github-webhook-relay" generated at 2027-01-01T12:25:38.571Z.
