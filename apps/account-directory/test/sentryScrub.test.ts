@@ -635,10 +635,12 @@ it("isolates operational and provider warnings across hourly repeats without mut
 
 it("reports only the blocked wake class and shares the hourly limit across classes", async () => {
   const token = await mintToken({ sub: OWNER });
-  const start = Date.now() + 2 * HOUR;
+  // Stay ahead of the previous test's +25h clock so each case opens a fresh admitEvent hour window.
+  const start = Date.now() + 30 * HOUR;
   const cases: [Record<string, string>, string][] = [
     [{ cause: "machine_call", wakeReason: "user_message" }, "machine_call"],
     [{}, "unattributed_start"],
+    [{ origin: "mcp" }, "agent_work"],
     [{ wakeReason: "agent_work!" }, "other"],
     [{ wakeReason: " agent_work " }, "agent_work"],
     [{ wakeReason: "user_command" }, "user_command"],

@@ -2648,7 +2648,7 @@ async function handleStart(request: Request, env: CloudEnv, computer: ComputerRo
   const machineCall = body.cause === "machine_call";
   // Classify before sanitizing. Removing punctuation could turn an unknown reason into a known one.
   const wakeRequestClass = machineCall ? "machine_call"
-    : !wakeReason ? "unattributed_start"
+    : !wakeReason ? (body.origin === "mcp" ? "agent_work" : "unattributed_start")
     : wakeReason === "user_command" || wakeReason === "agent_work" ? wakeReason : "other";
   const wakeDetail = sanitizeWakeDetail({ surface: body.clientSurface, reason: wakeReason, action: body.wakeAction });
   const explicitHumanWake = adProof != null
