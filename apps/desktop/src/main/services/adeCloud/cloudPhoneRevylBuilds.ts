@@ -137,6 +137,7 @@ export function createAccountCalls(ctx: Pick<CloudPhoneDriverContext, "client">)
     const by = Date.now() + CONNECT_WAIT_MS;
     let retryAttempt = 0;
     for (;;) {
+      options.check?.();
       const client = await ctx.client();
       if (!client.phoneCall) throw new CloudPhoneError(`Update ${BRAND.NAME} to drive this cloud iPhone.`, "no_account");
       if ((client.account ?? null) !== account) throw new CloudPhoneError(`The ${BRAND.NAME} account changed while the cloud iPhone was in use. Try again.`, "no_account");

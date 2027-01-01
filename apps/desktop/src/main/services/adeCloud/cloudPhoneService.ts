@@ -672,11 +672,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   // has no phone yet. Preparation, approval and retries belong to that same command.
   const phoneCommand = (slot: string, attachBy?: number) => {
     const generation = slotStopGen.get(slot) ?? 0;
+    const stopped = () => closing || isSlotStopping(slot) || (slotStopGen.get(slot) ?? 0) !== generation;
     const expired = () => attachBy !== undefined && Date.now() >= attachBy;
-    const cancelled = () => closing || isSlotStopping(slot) || (slotStopGen.get(slot) ?? 0) !== generation || expired();
+    const cancelled = () => stopped() || expired();
     const check = () => {
+      if (stopped()) throw new CloudPhoneError("Stop cancelled this cloud iPhone command. Run it again to retry.", "phone_stopped");
       if (expired()) throw recoveryExpired();
-      if (cancelled()) throw new CloudPhoneError("Stop cancelled this cloud iPhone command. Run it again to retry.", "phone_stopped");
     };
     check();
     let controller: AbortController | null = null;
@@ -693,13 +694,16 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       slot,
       generation,
       attachBy,
+      stopped,
       cancelled,
       check,
       get signal(): AbortSignal {
         if (!controller) {
           controller = new AbortController();
-          if (cancelled()) {
+          if (stopped()) {
             controller.abort(new CloudPhoneError("Stop cancelled this cloud iPhone command. Run it again to retry.", "phone_stopped"));
+          } else if (expired()) {
+            controller.abort(recoveryExpired());
           } else {
             let set = slotAbortControllers.get(slot);
             if (!set) {
@@ -2327,7 +2331,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
               if (previous && previous !== currentRun && previous.account === phone.account) await settleEnd(previous, true);
               await waitUntilReady(phone, command.cancelled);
               if (command.cancelled()) {
-                clearHeldIfSame(phone);
+                // Deadline-only expiry fails this reconnect without evicting a reused shared phone or active tunnels.
+                if (command.stopped() || !start.reused) clearHeldIfSame(phone);
                 if (!start.reused) {
                   await client.phoneStop?.({ phoneId: phone.phoneId, ...slotOpt(slot) }).catch((error: unknown) => {
                     deps.logger?.warn?.("cloud_phone.cancelled_start_stop_failed", { phoneId: phone.phoneId, slot, error: error instanceof Error ? error.message : String(error) });
@@ -2478,7 +2483,18 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         seen = await driver.look(phone, {}, { check, deadlineMs: by });
       } catch (error) {
         check();
-        if (Date.now() >= by) break;
+        if (Date.now() >= by) {
+          const isTimeout = (error instanceof CloudPhoneError && (error.code === "tool_timeout" || error.code === "install_timeout"))
+            || (error instanceof CloudProviderError && error.code === "timeout")
+            || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"));
+          if (!isTimeout) {
+            deps.logger?.warn?.("cloud_phone.exact_wait_look_failed", {
+              provider: phone.provider,
+              code: error instanceof CloudPhoneError || error instanceof CloudProviderError ? error.code : (error instanceof Error ? error.name : "unknown"),
+            });
+          }
+          break;
+        }
         throw error;
       }
       check();
@@ -4121,8 +4137,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           throw error;
         }
       }, need, { slot, command, onlyRunning: true, retryBy: () => batch.waitBy }).catch((error: unknown) => {
+        command.check();
         const wait = exactWaitStep(steps[0]!);
-        if (wait && batch.waitBy !== undefined && Date.now() >= batch.waitBy && error instanceof CloudPhoneError && error.code === "tool_timeout") {
+        if (!batch.completed && wait && batch.waitBy !== undefined && Date.now() >= batch.waitBy && error instanceof CloudPhoneError && error.code === "tool_timeout") {
           return exactWaitTimeout(wait);
         }
         throw error;

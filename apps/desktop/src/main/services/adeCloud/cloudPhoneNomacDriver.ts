@@ -127,6 +127,7 @@ const TERMINAL_JOB_TEXT = /^(?:status:\s*)?(?:job\s+(?:already\s+)?(?:finished|c
 const FAILED_JOB_TEXT = /^(?:status:\s*)?(?:job\s+(?:already\s+)?(?:cancelled|canceled|failed|not found)|no such job)\b/i;
 const TERMINAL_JOB_STATES = new Set(["done", "completed", "finished", "succeeded", "failed", "error", "cancelled", "canceled"]);
 const FAILED_JOB_STATES = new Set(["failed", "error", "cancelled", "canceled"]);
+const CANCELLED_JOB_STATES = new Set(["cancelled", "canceled", "stopped"]);
 const RUNNING_JOB_STATES = new Set(["running", "queued", "pending", "starting", "in_progress"]);
 const statesOf = (...values: unknown[]) => values.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().toLowerCase());
 
@@ -535,7 +536,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   async function isGone(phone: CloudPhoneHeld, answer: NomacAnswer, guard?: CloudPhoneCallGuard): Promise<boolean> {
     let gone = PHONE_GONE.has(answer.status) || isPhoneStoppingAnswer(answer);
     if (!gone && answer.status === 409) {
-      const read = await readPhone(phone, guard).catch(() => null);
+      const read = await readPhone(phone, guard).catch((error: unknown) => {
+        if (error instanceof CloudPhoneError && error.code === "phone_stopped") throw error;
+        return null;
+      });
       gone = read?.state === "gone" || read?.state === "ended";
     }
     if (gone) ctx.logger?.info?.("cloud_phone.gone", { status: answer.status, code: errorCodeOf(answer) });
@@ -688,19 +692,29 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     if (isJobFinished(phone, job)) return true;
     try {
       const by = Date.now() + 60_000;
-      const first = await nomac(phone, "POST", "/tools/job_cancel", { job_id: job }, newKey());
+      const first = await nomac(phone, "POST", "/tools/job_cancel", { job_id: job }, newKey(), { by });
       const answer = await calledThrough(phone, first, "Stopping the job", by);
       // HTTP success alone can be a tool refusal or an unfinished cancellation.
       if (answer.status !== 200 || !answer.body?.result || answer.body.state === "running") return false;
+      const receipt = answer.body.result as { isError?: unknown; state?: unknown; status?: unknown };
+      const jobRecord = answer.body.job && typeof answer.body.job === "object" ? answer.body.job as Record<string, unknown> : undefined;
+      const allStates = statesOf(answer.body.state, answer.body.status, receipt.state, receipt.status, jobRecord?.state, jobRecord?.status);
+      if (receipt.isError === true || allStates.some((state) => state === "failed" || state === "error" || RUNNING_JOB_STATES.has(state))) return false;
       const result = answerOf(answer.body);
-      if (result.failed || isNomacJobStillRunning(answer, result, job)) return false;
-      const receipt = answer.body.result as { status?: unknown };
-      const confirmation = /^(?:job(?: ([\w-]+))? )?(?:cancelled|canceled|stopped)\b/i.exec(result.text.trim());
+      const hint = jobHintOf(result.text);
+      if (hint.again || hint.jobIds.includes(job)) return false;
+      const confirmation = /^(?:job(?: ([A-Za-z0-9_.:-]+))? )?(?:cancelled|canceled|stopped)\b/i.exec(result.text.trim());
       if (confirmation?.[1] && confirmation[1] !== job) return false;
-      if (receipt.status !== "ok" && !confirmation) return false;
+      const cancelledState = allStates.some((state) => CANCELLED_JOB_STATES.has(state));
+      const receiptOk = statesOf(receipt.status).includes("ok");
+      if (!receiptOk && !cancelledState && !confirmation) return false;
       markJobFinished(phone, job);
       return true;
-    } catch {
+    } catch (error) {
+      ctx.logger?.warn?.("cloud_phone.job_cancel_failed", {
+        code: error instanceof CloudPhoneError ? error.code : undefined,
+        error: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+      });
       return false;
     }
   }
@@ -708,7 +722,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   // A refused status call describes the request, not the job. Only the job's own end frees its slot.
   function jobEnded(body: Record<string, unknown>, result: CloudPhoneToolAnswer, job: string): boolean {
     // A tool error can supply synthetic text or mask a still-running job.
-    const record = body.job as Record<string, unknown> | undefined;
+    const record = body.job && typeof body.job === "object" ? body.job as Record<string, unknown> : undefined;
     const explicit = statesOf(record?.state, record?.status);
     if (explicit.some((state) => RUNNING_JOB_STATES.has(state))) return false;
     if (explicit.some((state) => TERMINAL_JOB_STATES.has(state))) return true;
@@ -716,16 +730,18 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     const states = statesOf(receipt.state, receipt.status);
     if (states.some((state) => RUNNING_JOB_STATES.has(state))) return false;
     const call = statesOf(body.state, body.status);
-    const refused = receipt.isError === true || states.includes("error") || call.includes("error");
+    const statusCallError = states.includes("error") || call.includes("error");
     // A terminal build failure supersedes stale polling instructions. A completed
     // status call alone ("done") says nothing about the job.
-    if (!refused && (states.some((state) => TERMINAL_JOB_STATES.has(state))
-      || call.some((state) => state !== "done" && TERMINAL_JOB_STATES.has(state)))) return true;
+    if (!statusCallError && (
+      states.some((state) => TERMINAL_JOB_STATES.has(state) && (receipt.isError !== true || state !== "done"))
+      || call.some((state) => state !== "done" && TERMINAL_JOB_STATES.has(state))
+    )) return true;
     const hint = jobHintOf(result.text);
     if (hint.again || hint.jobIds.includes(job)) return false;
     if (tailLinesOf(result.text).some((line) => TERMINAL_JOB_TEXT.test(line))) return true;
-    // Legacy jobs finish with just the tool's output and no further status hint.
-    return !result.failed && result.text.trim().length > 0;
+    // Legacy jobs finish with just the tool's output (including MCP isError build failures) and no status error or polling hint.
+    return !statusCallError && result.text.trim().length > 0;
   }
 
   /**
@@ -816,7 +832,7 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       answer = await calledThrough(phone, answer, doing, by, undefined, name === "ui_look" ? guard : undefined);
       // Once the initial POST /tools/<name> was accepted (200 or 202), ANY subsequent phone-loss or stopping response
       // (including `/calls/<id>` returning `phone_stopping`) must NOT trigger replay via CloudPhoneGoneError (#27).
-      if (commandAccepted && await isGone(phone, answer, guard)) {
+      if (commandAccepted && await isGone(phone, answer, name === "ui_look" ? guard : undefined)) {
         throw new CloudPhoneError(`${doing} was interrupted because the cloud iPhone stopped while the command was running.`, "phone_ended");
       }
       if (answer.status !== 200 || !answer.body?.result) throw failureOf(answer, doing);

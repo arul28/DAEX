@@ -236,6 +236,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
     const by = hardDeadline !== undefined ? Math.min(hardDeadline, Date.now() + waitLimitMs) : Date.now() + waitLimitMs;
     let retryAttempt = 0;
     for (;;) {
+      options.cmd?.check?.();
       if (hardDeadline !== undefined && Date.now() >= hardDeadline) {
         return { status: 504, type: "application/json", body: Buffer.from(JSON.stringify({ code: "install_timeout", message: "The cloud iPhone request timed out." })) };
       }
@@ -313,7 +314,8 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   async function screenSize(phone: CloudPhoneHeld, cmd?: Command): Promise<{ width: number; height: number } | null> {
     if (phone.panel === undefined) {
       const raw = await call(phone, "proxy.health", undefined, { cmd });
-      const body = raw.status < 400 ? parseJson(raw) : null;
+      if (raw.status >= 400) return null;
+      const body = parseJson(raw);
       const width = Number(body?.screen_width);
       const height = Number(body?.screen_height);
       phone.panel = width > 0 && height > 0 ? { width: Math.min(width, height), height: Math.max(width, height) } : null;
@@ -325,7 +327,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
   async function readScreen(phone: CloudPhoneHeld, cmd?: Command, full = false): Promise<Screen> {
     const size = await screenSize(phone, cmd).catch((error: unknown) => {
-      if (error instanceof CloudPhoneGoneError) throw error;
+      if (error instanceof CloudPhoneGoneError || (error instanceof CloudPhoneError && error.code === "phone_stopped")) throw error;
       return null;
     });
     const raw = await call(phone, "proxy.hierarchy", undefined, { cmd });
@@ -386,7 +388,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
   async function act(phone: CloudPhoneHeld, name: string, body: Record<string, unknown> = {}, cmd?: Command): Promise<string | null> {
     const aimed = "x" in body || "start_x" in body;
     const size = aimed && touchesOnPanel(phone) ? await screenSize(phone, cmd).catch((error: unknown) => {
-      if (error instanceof CloudPhoneGoneError) throw error;
+      if (error instanceof CloudPhoneGoneError || (error instanceof CloudPhoneError && error.code === "phone_stopped")) throw error;
       return null;
     }) : null;
     const turn: Turn | null = size && size.width > size.height ? { direction: landscapeOf(phone), screen: size } : null;
