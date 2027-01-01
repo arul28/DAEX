@@ -2013,7 +2013,12 @@ export type AdPriceProductReport = {
  * of the replies that asked for an ad. So the owner sets `ad_discount_pct`
  * from data.
  */
-export async function adPriceReport(env: GravityEnv, now: number, days: number) {
+export async function adPriceReport(
+  env: GravityEnv,
+  now: number,
+  days: number,
+  opts?: { prefetchedIncomeMicros?: number | null },
+) {
   const since = utcDay(now - (days - 1) * 24 * 60 * 60_000);
   const until = utcDay(now);
   const sinceMs = Date.parse(`${since}T00:00:00Z`);
@@ -2029,7 +2034,9 @@ export async function adPriceReport(env: GravityEnv, now: number, days: number) 
     readCloudSettings(env),
   ]);
   const count = new Map((counts.results ?? []).map((row) => [row.kind, row.total]));
-  const income = await gravityIncomeMicros(env, since, until);
+  const income = opts && "prefetchedIncomeMicros" in opts
+    ? (opts.prefetchedIncomeMicros ?? null)
+    : await gravityIncomeMicros(env, since, until);
   const hours = (ms: number) => Math.round((ms / 3_600_000) * 10) / 10;
   const products = ["linux", "phone", "free_model"];
   const replies = products.reduce((sum, product) => sum + (count.get(`proof:${product}`) ?? 0), 0);
@@ -2066,8 +2073,17 @@ async function gravityIncomeMicros(env: GravityEnv, from: string, to: string): P
 }
 
 /** The daily report's line: yesterday's ad price by product. Empty while Pricing v3 is off and nothing was counted. */
-export async function adPriceReportLines(env: GravityEnv, day: string): Promise<string[]> {
-  const report = await adPriceReport(env, Date.parse(`${day}T12:00:00Z`), 1);
+export async function adPriceReportLines(
+  env: GravityEnv,
+  day: string,
+  opts?: { prefetchedIncomeMicros?: number | null },
+): Promise<string[]> {
+  const report = await adPriceReport(env, Date.parse(`${day}T12:00:00Z`), 1, opts);
+  return formatAdPriceReportLines(report);
+}
+
+/** Formats an already-computed `adPriceReport` into its daily email line. */
+export function formatAdPriceReportLines(report: Awaited<ReturnType<typeof adPriceReport>>): string[] {
   const any = report.products.some((row) => row.replies + row.messages + row.starts + row.discountMilli > 0);
   if (report.mode === "off" && !any) return [];
   const money = (micros: number | null) => (micros == null ? "unknown" : `$${(micros / 1_000_000).toFixed(2)}`);
