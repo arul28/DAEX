@@ -82,7 +82,7 @@ function filterHunkBody(body: string[]): FilteredHunk {
     const additionMarkers: Array<string | null> = [];
     while (index < body.length) {
       const current = body[index]!;
-      if (current.startsWith("-")) {
+      if (current.startsWith("-") && additions.length === 0) {
         deletions.push(current);
         deletionMarkers.push(null);
       } else if (current.startsWith("+")) {
@@ -97,6 +97,23 @@ function filterHunkBody(body: string[]): FilteredHunk {
       index += 1;
     }
 
+    // Keep each contiguous non-whitespace change block in unified-diff order
+    // (all `-` lines followed by all `+` lines), flushing around any pair that
+    // collapses into a context line so deletions and additions never interleave
+    // and EOF markers stay attached to the end of their own side.
+    const pendingDeletions: string[] = [];
+    const pendingAdditions: string[] = [];
+    const flushPending = () => {
+      if (pendingDeletions.length > 0) {
+        out.push(...pendingDeletions);
+        pendingDeletions.length = 0;
+      }
+      if (pendingAdditions.length > 0) {
+        out.push(...pendingAdditions);
+        pendingAdditions.length = 0;
+      }
+    };
+
     const paired = Math.min(deletions.length, additions.length);
     for (let pair = 0; pair < paired; pair += 1) {
       const deletionText = deletions[pair]!.slice(1);
@@ -109,6 +126,7 @@ function filterHunkBody(body: string[]): FilteredHunk {
         normalizeLineForWhitespaceCompare(deletionText) === normalizeLineForWhitespaceCompare(additionText)
         && Boolean(deletionMarker) === Boolean(additionMarker)
       ) {
+        flushPending();
         // Whitespace-only: the line is unchanged, so show it as context in
         // place. The new-side text is what `git diff -w` prints; a shared
         // no-newline marker follows it so the hunk keeps its real EOF state.
@@ -116,22 +134,23 @@ function filterHunkBody(body: string[]): FilteredHunk {
         if (additionMarker) out.push(additionMarker);
         continue;
       }
-      out.push(deletions[pair]!);
-      if (deletionMarker) out.push(deletionMarker);
-      out.push(additions[pair]!);
-      if (additionMarker) out.push(additionMarker);
+      pendingDeletions.push(deletions[pair]!);
+      if (deletionMarker) pendingDeletions.push(deletionMarker);
+      pendingAdditions.push(additions[pair]!);
+      if (additionMarker) pendingAdditions.push(additionMarker);
       changes += 1;
     }
     for (let leftover = paired; leftover < deletions.length; leftover += 1) {
-      out.push(deletions[leftover]!);
-      if (deletionMarkers[leftover]) out.push(deletionMarkers[leftover]!);
+      pendingDeletions.push(deletions[leftover]!);
+      if (deletionMarkers[leftover]) pendingDeletions.push(deletionMarkers[leftover]!);
       changes += 1;
     }
     for (let leftover = paired; leftover < additions.length; leftover += 1) {
-      out.push(additions[leftover]!);
-      if (additionMarkers[leftover]) out.push(additionMarkers[leftover]!);
+      pendingAdditions.push(additions[leftover]!);
+      if (additionMarkers[leftover]) pendingAdditions.push(additionMarkers[leftover]!);
       changes += 1;
     }
+    flushPending();
   }
   return { lines: out, changes };
 }

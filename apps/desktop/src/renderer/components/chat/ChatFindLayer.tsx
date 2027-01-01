@@ -17,7 +17,7 @@ import { captureFindOpened } from "../../lib/findAnalytics";
 import { findCountLabel, foldFindCase, publishFindHighlights, scrollRangeIntoView, stepFindIndex } from "../../lib/findText";
 import { FindBar } from "../shared/FindBar";
 import { useFindSession } from "../shared/useFindSession";
-import { chatFindIndexOf, chatFindMatchAt } from "./chatFind";
+import { chatFindIndexOf, chatFindMatchAt, type ChatFindMatches } from "./chatFind";
 import {
   CHAT_ROW_SELECTOR,
   chatRowSelectorFor,
@@ -93,7 +93,7 @@ export const ChatFindLayer = memo(function ChatFindLayer({
     openedByShortcut: () => captureFindOpened("chat_shortcut"),
   });
   const { open, openRef, surfaceId, openBar, closeBar, schedulePaint } = session;
-  const { matches, matchesRef, partial, rowsStillFolding, recountNow } = useChatFindIndex({ source, open, queryRef });
+  const { matches, matchesRef, partial, rowsStillFolding, hasStaleRefolds, urgentRefoldPending, recountNow } = useChatFindIndex({ source, open, queryRef });
   /**
    * Opened for a palette hit that named its message: the chat jumps there on
    * its own (a window of history around it), so this opening does not page
@@ -255,44 +255,63 @@ export const ChatFindLayer = memo(function ChatFindLayer({
   }, [matches, open, query, schedulePaint, selection]);
 
   // ── Navigation ──
-  const step = useCallback((direction: 1 | -1) => {
-    if (!queryRef.current.trim()) return;
-    // Nothing counted: count again now, because a streaming reply can hold
-    // text that its paced fold has not read yet.
-    const current = matchesRef.current.total === 0 ? recountNow() : matchesRef.current;
-    if (current.total === 0) {
-      // Still folding older rows: act once the first count lands.
-      if (rowsStillFolding()) pendingStepRef.current = direction;
-      return;
-    }
+  const navigateStep = useCallback((current: ChatFindMatches, direction: 1 | -1) => {
     const selected = selectionRef.current;
     const at = selected ? chatFindIndexOf(current, selected) : null;
     if (at == null) {
-      selectStart();
+      selectStart(current);
       return;
     }
     const next = stepFindIndex(current.total, at, direction);
     select(next == null ? null : chatFindMatchAt(current, next));
-  }, [rowsStillFolding, matchesRef, recountNow, select, selectStart]);
-  handlers.current.step = step;
+  }, [select, selectStart]);
 
-  // A navigation asked for while the first count was still coming.
-  useEffect(() => {
-    const pendingStep = pendingStepRef.current;
-    if (pendingStep == null) return;
-    if (matches.total === 0) {
-      // Counting finished with nothing: a match streamed in later must not move the view.
-      if (!partial) pendingStepRef.current = null;
+  const step = useCallback((direction: 1 | -1) => {
+    if (!queryRef.current.trim()) return;
+    // Refresh stale streaming rows before navigating even when the previous
+    // count is nonzero, so Enter never jumps to retracted text or skips a new match.
+    const current = (matchesRef.current.total === 0 || hasStaleRefolds())
+      ? recountNow()
+      : matchesRef.current;
+    if (urgentRefoldPending()) {
+      pendingStepRef.current = direction;
+      return;
+    }
+    if (current.total === 0) {
+      // Still folding older rows: act once the first count lands. Keep an
+      // existing queued step intact while older history is still paging in (`partial`).
+      if (rowsStillFolding()) pendingStepRef.current = direction;
+      else if (!partial) pendingStepRef.current = null;
       return;
     }
     pendingStepRef.current = null;
-    if (pendingStep === "start") selectStart();
-    else step(pendingStep);
-  }, [matches, partial, selectStart, step]);
+    navigateStep(current, direction);
+  }, [hasStaleRefolds, matchesRef, navigateStep, partial, recountNow, rowsStillFolding, urgentRefoldPending]);
+  handlers.current.step = step;
+
+  // A navigation asked for while the first count or an urgent refold was still coming.
+  useEffect(() => {
+    const pendingStep = pendingStepRef.current;
+    if (pendingStep == null) return;
+    if (urgentRefoldPending()) return;
+    if (matches.total === 0) {
+      // Counting finished with nothing: a match streamed in later must not move the view.
+      // Check `rowsStillFolding()` as well as `partial` so an explicit recount
+      // fired before the first indexing slice cannot clear the queued step.
+      if (!partial && !rowsStillFolding()) pendingStepRef.current = null;
+      return;
+    }
+    pendingStepRef.current = null;
+    if (pendingStep === "start") selectStart(matches);
+    else navigateStep(matches, pendingStep);
+  }, [matches, navigateStep, partial, rowsStillFolding, selectStart, urgentRefoldPending]);
 
   // Keep the selection on the same words when matches move under it
   // (streaming, a retracted reply); drop it when its row lost every match.
   useEffect(() => {
+    // Do not wipe selection during an intermediate `excludeStale` render while
+    // a multi-slice urgent refold is still completing; the final flush re-runs this effect.
+    if (urgentRefoldPending()) return;
     const selected = selectionRef.current;
     if (!selected) return;
     const at = chatFindIndexOf(matches, selected);
@@ -307,7 +326,7 @@ export const ChatFindLayer = memo(function ChatFindLayer({
       if (pending?.selection === selected) pending.selection = resolved;
       setSelection(resolved);
     }
-  }, [matches, select]);
+  }, [matches, select, urgentRefoldPending]);
 
   const changeQuery = useCallback((next: string) => {
     queryRef.current = next;
@@ -318,6 +337,13 @@ export const ChatFindLayer = memo(function ChatFindLayer({
       pendingStepRef.current = null;
       return;
     }
+    // Wait for urgent refolding before picking the starting match so a stale
+    // row in view omitted from an intermediate slice does not force a wrap.
+    if (urgentRefoldPending()) {
+      select(null);
+      pendingStepRef.current = "start";
+      return;
+    }
     // A new query starts at the first match in or below the view.
     if (counted.total > 0) {
       pendingStepRef.current = null;
@@ -325,8 +351,9 @@ export const ChatFindLayer = memo(function ChatFindLayer({
     } else {
       select(null);
       if (rowsStillFolding()) pendingStepRef.current = "start";
+      else if (!partial) pendingStepRef.current = null;
     }
-  }, [rowsStillFolding, recountNow, select, selectStart]);
+  }, [partial, rowsStillFolding, recountNow, select, selectStart, urgentRefoldPending]);
 
   /**
    * Open with `nextQuery` filled in, from the palette. `then` is what happens

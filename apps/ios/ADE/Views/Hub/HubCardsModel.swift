@@ -511,7 +511,13 @@ final class HubCardsModel: PublishesOnlyChanges {
     let remote = sync.rosterProject(for: project)
     var entry = remote
     if sync.isActiveProject(project), activeRosterProjectId == project.id, let activeRoster {
-      entry = remote.map { hubMergedRoster(remote: $0, local: activeRoster) } ?? activeRoster
+      entry = remote.map {
+        hubMergedRoster(
+          remote: $0,
+          local: activeRoster,
+          preserveRemoteTurnLiveness: sync.preservesRemoteTurnLiveness(forProjectId: project.id)
+        )
+      } ?? activeRoster
     }
     // Chats still being launched into a new lane show under that lane before
     // the roster (or the lane) knows about them.

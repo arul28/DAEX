@@ -472,4 +472,103 @@ final class ProjectHostRecoveryTests: XCTestCase {
     XCTAssertEqual(projectHostSilentRetryStep(phase: .takeover, completedAttempts: 0), .stop)
     XCTAssertEqual(projectHostSilentRetryStep(phase: .ready, completedAttempts: 0), .stop)
   }
+
+  /// Reconnects that retain `rosterSeq` for `sinceSeq` delta resume must not let
+  /// stale SQLite `runtime_state = "running"` poison `.idle` before the delta lands,
+  /// while legacy hosts (`!rosterSupported`, `rosterSeq == nil`) must let
+  /// `refreshWorkSessions()` update `.running` -> `.idle` across pull-to-refresh.
+  @MainActor
+  func testLocalRosterMergePreservesReconnectBaselineAndUpdatesAfterLegacyRefresh() async throws {
+    func makeTempDir() -> URL {
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+      try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+      return url
+    }
+    let lane = LaneSummary(
+      id: "lane-1", name: "Main", description: nil, laneType: "worktree", baseRef: "main",
+      branchRef: "feature/lane-1", worktreePath: "/tmp/lane-1", attachedRootPath: nil,
+      isEditProtected: false,
+      status: LaneStatus(dirty: false, ahead: 0, behind: 0, remoteBehind: 0, rebaseInProgress: false),
+      color: nil, icon: nil, tags: [], folder: nil, linearIssue: nil, linearIssueLinks: nil,
+      createdAt: "", archivedAt: nil, devicesOpen: nil
+    )
+    var staleRunning = TerminalSessionSummary(
+      id: "chat-1", laneId: lane.id, laneName: lane.name, ptyId: nil, tracked: true, pinned: false,
+      manuallyNamed: nil, goal: nil, toolType: "codex-chat", title: "Chat", status: "running",
+      startedAt: "2026-07-22T00:00:00.000Z", endedAt: nil, archivedAt: nil, exitCode: nil,
+      transcriptPath: "", headShaStart: nil, headShaEnd: nil, lastOutputPreview: nil, summary: nil,
+      runtimeState: "running", resumeCommand: nil, resumeMetadata: nil, chatIdleSinceAt: nil,
+      chatSessionId: nil, pendingInputItemId: nil
+    )
+    staleRunning.lastActivityAt = "2026-07-22T12:04:00.000Z"
+
+    // 1. Reconnect with retained `rosterSeq` preserves `.idle` against stale local SQLite.
+    let db = DatabaseService(baseURL: makeTempDir())
+    defer { db.close() }
+    try db.executeSqlForTesting("""
+      insert into projects (id, root_path, display_name, default_base_ref, created_at, last_opened_at)
+      values ('project-1', '/tmp/project-1', 'Project', 'main', '2026-07-22T00:00:00.000Z', '2026-07-22T00:00:00.000Z');
+    """)
+    let service = SyncService(database: db)
+    service.setActiveProjectForTesting(projectId: "project-1", rootPath: "/tmp/project-1")
+    try db.replaceLaneSnapshots([lane])
+    try db.replaceTerminalSessions([staleRunning])
+
+    var hostIdle = RemoteRosterChat(
+      id: "chat-1", laneId: lane.id, chatSessionId: nil, title: "Chat", provider: "codex",
+      model: nil, toolType: "codex-chat", status: .idle, awaitingInput: nil, pinned: nil,
+      archived: nil, lastActivityAt: "2026-07-22T12:04:00.000Z", preview: nil
+    )
+    hostIdle.lifecycleUpdatedAt = "2026-07-22T12:04:00.000Z"
+    let rosterProject = RemoteRosterProject(
+      projectId: "project-1", rootPath: "/tmp/project-1", displayName: "Project",
+      iconDataUrl: nil, lastOpenedAt: nil, booted: true, runningCount: 0, attentionCount: 0,
+      lanes: [RemoteRosterLane(id: lane.id, name: lane.name, color: nil, icon: nil, laneType: nil, branchRef: "feature/lane-1")],
+      chats: [hostIdle]
+    )
+    service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 10, projects: [rosterProject]))
+    service.teardownSocketForTesting()
+    XCTAssertFalse(service.rosterLiveOnConnection)
+    XCTAssertTrue(service.preservesRemoteTurnLiveness(forProjectId: "project-1"))
+    _ = service.buildActiveProjectLocalRoster()
+    XCTAssertEqual(service.rosterProjects.first?.chats.first?.status, .idle)
+
+    // 2. Legacy host (no roster feed): refreshWorkSessions updates SQLite to `idle` and unfreezes turn liveness.
+    let legacyDb = DatabaseService(baseURL: makeTempDir())
+    defer { legacyDb.close() }
+    try legacyDb.executeSqlForTesting("""
+      insert into projects (id, root_path, display_name, default_base_ref, created_at, last_opened_at)
+      values ('project-1', '/tmp/project-1', 'Project', 'main', '2026-07-22T00:00:00.000Z', '2026-07-22T00:00:00.000Z');
+    """)
+    let legacy = SyncService(database: legacyDb)
+    legacy.setActiveProjectForTesting(projectId: "project-1", rootPath: "/tmp/project-1")
+    try legacyDb.replaceLaneSnapshots([lane])
+    try legacyDb.replaceTerminalSessions([staleRunning])
+    _ = legacy.buildActiveProjectLocalRoster()
+    XCTAssertEqual(legacy.rosterProjects.first?.chats.first?.status, .running)
+
+    legacy.configureConnectedTransportForTesting()
+    legacy.beginOutboundEnvelopeCaptureForTesting()
+    defer {
+      legacy.endOutboundEnvelopeCaptureForTesting()
+      legacy.disconnect(clearCredentials: false)
+    }
+    var refreshedIdle = staleRunning
+    refreshedIdle.runtimeState = "idle"
+    let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode([refreshedIdle]))
+    let refreshTask = Task { try await legacy.refreshWorkSessions() }
+    var reqId: String?
+    for _ in 0..<40 where reqId == nil {
+      await Task.yield()
+      reqId = legacy.capturedOutboundRequestIdsForTesting(type: "command").first
+    }
+    legacy.completeCapturedRequestForTesting(
+      requestId: try XCTUnwrap(reqId),
+      result: ["sessions": encoded, "signature": "s1", "notModified": false] as [String: Any]
+    )
+    try await refreshTask.value
+    XCTAssertFalse(legacy.preservesRemoteTurnLiveness(forProjectId: "project-1"))
+    _ = legacy.buildActiveProjectLocalRoster()
+    XCTAssertEqual(legacy.rosterProjects.first?.chats.first?.status, .idle)
+  }
 }

@@ -17,10 +17,11 @@ import {
  * perfectly normal Windows install.
  *
  * This module is read-only: it lists directories, checks file existence, and
- * runs `reg query` against uninstall keys no user can write without elevation.
- * It never launches a GUI and never asks for permission. Every path is verified
- * to exist before it is returned, so a wrong guess yields "not installed", not
- * a false positive.
+ * runs `reg query` against the machine and per-user uninstall keys.
+ * It never launches a GUI and never asks for permission. Every path is required
+ * to be an absolute Windows path matching the target's expected executable
+ * names and verified to exist before it is returned, so a wrong guess yields
+ * "not installed", not a false positive or a CWD lookup.
  */
 
 export type WindowsRegistryApp = {
@@ -138,7 +139,54 @@ export type WindowsEditorInstallIo = {
 };
 
 function winJoin(...parts: string[]): string {
-  return parts.join("\\");
+  return parts
+    .map((part, index) => (
+      index === 0
+        ? part.replace(/[\\/]+$/, "")
+        : part.replace(/^[\\/]+|[\\/]+$/g, "")
+    ))
+    .join("\\");
+}
+
+function stripOuterQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function pathBasenameWindows(target: string): string {
+  const normalized = target.replace(/[\\/]+$/, "");
+  const sep = Math.max(normalized.lastIndexOf("\\"), normalized.lastIndexOf("/"));
+  return sep >= 0 ? normalized.slice(sep + 1) : normalized;
+}
+
+function isWindowsAbsolutePath(candidate: string): boolean {
+  return /^(?:[a-zA-Z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/.test(candidate);
+}
+
+function isExpectedExecutable(candidate: string, spec: WindowsEditorSpec): boolean {
+  const base = pathBasenameWindows(candidate).toLowerCase();
+  return spec.exeNames.some((exeName) => exeName.toLowerCase() === base);
+}
+
+/**
+ * Case-insensitive token match requiring non-letter/non-digit boundaries around
+ * `token`, so short names like `"zed"` match `"Zed 0.175"` or `"Zed (User)"`
+ * without hijacking unrelated apps such as `"Optimized Audio Driver"`.
+ */
+function matchesDisplayNameToken(displayName: string, token: string): boolean {
+  let offset = 0;
+  while (offset <= displayName.length - token.length) {
+    const idx = displayName.indexOf(token, offset);
+    if (idx < 0) return false;
+    const before = idx > 0 ? displayName[idx - 1]! : "";
+    const after = idx + token.length < displayName.length ? displayName[idx + token.length]! : "";
+    if (!/[\p{L}\p{N}]/u.test(before) && !/[\p{L}\p{N}]/u.test(after)) return true;
+    offset = idx + 1;
+  }
+  return false;
 }
 
 function firstExisting(candidates: readonly (string | null)[], io: WindowsEditorInstallIo): string | null {
@@ -249,61 +297,75 @@ function stripDisplayIcon(displayIcon: string): string {
   if (value.startsWith('"')) {
     const closing = value.indexOf('"', 1);
     value = closing > 0 ? value.slice(1, closing) : value.slice(1);
-  } else {
-    value = value.replace(/,\s*\d+\s*$/, "");
   }
-  return value.trim();
+  // Icon indices (e.g. `,0` or `,-1`) can sit either outside or inside outer quotes.
+  return value.replace(/,\s*-?\d+\s*$/, "").trim();
 }
 
 function findViaRegistry(
   spec: WindowsEditorSpec,
   io: WindowsEditorInstallIo,
 ): string | null {
-  const app = findRegistryAppForSpec(spec, io.registryApps);
-  if (!app) return null;
-  if (app.displayIcon) {
-    const icon = stripDisplayIcon(app.displayIcon);
-    if (icon && io.pathExists(icon)) return icon;
-  }
-  if (app.installLocation) {
-    const exe = findExecutableInDir(app.installLocation.trim(), spec, io);
-    if (exe) return exe;
+  for (const app of matchingRegistryAppsForSpec(spec, io.registryApps)) {
+    if (app.installLocation) {
+      const installDir = stripOuterQuotes(app.installLocation);
+      if (installDir && isWindowsAbsolutePath(installDir)) {
+        const exe = findExecutableInDir(installDir, spec, io);
+        if (exe) return exe;
+      }
+    }
+    if (app.displayIcon) {
+      const icon = stripDisplayIcon(app.displayIcon);
+      if (icon && isWindowsAbsolutePath(icon) && isExpectedExecutable(icon, spec) && io.pathExists(icon)) {
+        return icon;
+      }
+    }
   }
   return null;
+}
+
+function matchingRegistryAppsForSpec(
+  spec: WindowsEditorSpec,
+  apps: readonly WindowsRegistryApp[],
+): WindowsRegistryApp[] {
+  const ownNames = spec.displayNames.map((name) => name.toLowerCase());
+  const allNames = Object.values(WINDOWS_EDITOR_SPECS)
+    .flatMap((entry) => entry.displayNames.map((name) => name.toLowerCase()));
+  const exactMatches: WindowsRegistryApp[] = [];
+  const tokenMatches: Array<{ app: WindowsRegistryApp; nameLength: number }> = [];
+  for (const app of apps) {
+    const displayName = app.displayName.toLowerCase();
+    if (ownNames.includes(displayName)) {
+      exactMatches.push(app);
+      continue;
+    }
+    const matched = ownNames
+      .filter((name) => matchesDisplayNameToken(displayName, name))
+      .sort((a, b) => b.length - a.length)[0];
+    if (!matched) continue;
+    const claimedByMoreSpecific = allNames.some(
+      (name) => name.length > matched.length && matchesDisplayNameToken(displayName, name),
+    );
+    if (claimedByMoreSpecific) continue;
+    tokenMatches.push({ app, nameLength: matched.length });
+  }
+  tokenMatches.sort((a, b) => b.nameLength - a.nameLength);
+  return [...exactMatches, ...tokenMatches.map((entry) => entry.app)];
 }
 
 /**
  * Pick the uninstall entry that belongs to `spec`.
  *
- * An exact `DisplayName` wins. A `contains` fallback then ignores an entry that
- * a *more specific* spec names more fully — otherwise matching `"Visual Studio
- * Code"` inside `"Visual Studio Code - Insiders"` would report a phantom
+ * An exact `DisplayName` wins. A word-boundary fallback then ignores an entry
+ * that a *more specific* spec names more fully — otherwise matching `"Visual
+ * Studio Code"` inside `"Visual Studio Code - Insiders"` would report a phantom
  * `vscode` on an Insiders-only machine.
  */
 export function findRegistryAppForSpec(
   spec: WindowsEditorSpec,
   apps: readonly WindowsRegistryApp[],
 ): WindowsRegistryApp | null {
-  const ownNames = spec.displayNames.map((name) => name.toLowerCase());
-  const allNames = Object.values(WINDOWS_EDITOR_SPECS)
-    .flatMap((entry) => entry.displayNames.map((name) => name.toLowerCase()));
-  let containsMatch: { app: WindowsRegistryApp; name: string } | null = null;
-  for (const app of apps) {
-    const displayName = app.displayName.toLowerCase();
-    if (ownNames.includes(displayName)) return app;
-    const matched = ownNames
-      .filter((name) => displayName.includes(name))
-      .sort((a, b) => b.length - a.length)[0];
-    if (!matched) continue;
-    const claimedByMoreSpecific = allNames.some(
-      (name) => name.length > matched.length && displayName.includes(name),
-    );
-    if (claimedByMoreSpecific) continue;
-    if (!containsMatch || matched.length > containsMatch.name.length) {
-      containsMatch = { app, name: matched };
-    }
-  }
-  return containsMatch?.app ?? null;
+  return matchingRegistryAppsForSpec(spec, apps)[0] ?? null;
 }
 
 /**
@@ -369,27 +431,38 @@ export function trustedRegCommand(): string | null {
 /** Parse `reg query <key> /s` output into one row per uninstall entry. */
 export function parseRegistryUninstallOutput(output: string): WindowsRegistryApp[] {
   const apps: WindowsRegistryApp[] = [];
-  let current: WindowsRegistryApp | null = null;
+  let current: { displayName?: string; installLocation?: string; displayIcon?: string } | null = null;
+  const flush = () => {
+    if (!current?.displayName) return;
+    const app: WindowsRegistryApp = { displayName: current.displayName };
+    if (current.installLocation) app.installLocation = current.installLocation;
+    if (current.displayIcon) app.displayIcon = current.displayIcon;
+    apps.push(app);
+  };
   for (const rawLine of output.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
     if (/^HKEY_/i.test(line)) {
-      current = null;
+      flush();
+      current = {};
       continue;
     }
+    if (!current) continue;
     const match = /^(\S+)\s+REG_\w+\s+(.*)$/i.exec(line);
     if (!match) continue;
-    const [, name, value] = match;
-    if (name.toLowerCase() === "displayname") {
-      if (!value.trim()) continue;
-      current = { displayName: value.trim() };
-      apps.push(current);
-    } else if (current && name.toLowerCase() === "installlocation") {
-      current.installLocation = value.trim();
-    } else if (current && name.toLowerCase() === "displayicon") {
-      current.displayIcon = value.trim();
+    const [, name, rawValue] = match;
+    const value = rawValue.trim();
+    if (!value) continue;
+    const field = name.toLowerCase();
+    if (field === "displayname") {
+      current.displayName = value;
+    } else if (field === "installlocation") {
+      current.installLocation = value;
+    } else if (field === "displayicon") {
+      current.displayIcon = value;
     }
   }
+  flush();
   return apps;
 }
 
