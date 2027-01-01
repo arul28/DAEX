@@ -6118,6 +6118,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// True once the host has answered at least one roster push this launch, so
   /// the hub knows the feed is supported (older hosts never answer → fallback).
   @Published private(set) var rosterSupported = false
+  /// Active project whose SQLite `terminal_sessions` rows were refreshed by
+  /// `refreshWorkSessions()` on the current connection (so `runtime_state` is
+  /// fresh on legacy hosts without a live roster feed).
+  private var workSessionsRefreshedProjectIdOnConnection: String?
   /// Debounces persistence of the roster snapshot to the App Group cache.
   var rosterPersistTask: Task<Void, Never>?
   private var rosterPersistDirty = false
@@ -10062,7 +10066,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         restoredWorkSessionId = nil
       }
     }
-    if scopeChanged || openProjectComputer != nextComputer { resetCacheRefreshes() }
+    if scopeChanged || openProjectComputer != nextComputer {
+      resetCacheRefreshes()
+      workSessionsRefreshedProjectIdOnConnection = nil
+    }
     openProjectComputer = nextComputer
     activeProjectId = projectId
     activeProjectRootPath = nextRootPath
@@ -16092,6 +16099,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         )
       }
       try requireCurrentHydrationProjectScope(scope)
+      workSessionsRefreshedProjectIdOnConnection = scope.projectId
       // The write speaks up only for rows it changed, and these have no column.
       // What shows for the account (`accountSessionEdits`) ends with a read of
       // the rows once their computer is back, also when none of them changed.
@@ -34343,6 +34351,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // `reloadRosterForActiveHost` drops the seq when the machine changes.
     rosterSubscribed = false
     rosterLiveOnConnection = false
+    workSessionsRefreshedProjectIdOnConnection = nil
     // Pipelined hello answers belong to the socket that carried them.
     acceptedPipelinedHello = nil
     pipelinedHelloReplies.removeAll()
@@ -39868,6 +39877,7 @@ extension SyncService {
     rosterSupported = false
     rosterSubscribed = false
     rosterLiveOnConnection = false
+    workSessionsRefreshedProjectIdOnConnection = nil
     rosterProjectRevisions.removeAll()
     rosterRevision &+= 1
     markRosterProjectsChanged(Set(rosterProjects.map(\.projectId)))
@@ -40029,6 +40039,18 @@ extension SyncService {
     return roster
   }
 
+  /// True when `remote` roster entries must keep their `.running`/`.idle` turn
+  /// liveness instead of letting local SQLite `runtime_state` overwrite them.
+  /// Preserves live host rosters, in-flight `sinceSeq` reconnect baselines, and
+  /// offline disk caches, while still letting an explicit `refreshWorkSessions`
+  /// pull-to-refresh update turn liveness on legacy hosts without roster feeds.
+  func preservesRemoteTurnLiveness(forProjectId projectId: String) -> Bool {
+    rosterLiveOnConnection
+      || rosterSeq != nil
+      || rosterSupported
+      || workSessionsRefreshedProjectIdOnConnection != projectId
+  }
+
   private func upsertLocalRosterProject(_ local: RemoteRosterProject) {
     var next = rosterProjects
     let localRoot = normalizedProjectRoot(local.rootPath)
@@ -40039,7 +40061,11 @@ extension SyncService {
 
     let stored: RemoteRosterProject
     if let existingIndex {
-      stored = mergedRosterProject(remote: next[existingIndex], local: local)
+      stored = mergedRosterProject(
+        remote: next[existingIndex],
+        local: local,
+        preserveRemoteTurnLiveness: preservesRemoteTurnLiveness(forProjectId: local.projectId)
+      )
       guard next[existingIndex] != stored else { return }
       next[existingIndex] = stored
     } else {
@@ -40079,29 +40105,18 @@ extension SyncService {
     return true
   }
 
-  private func mergedRosterProject(remote: RemoteRosterProject, local: RemoteRosterProject) -> RemoteRosterProject {
-    var merged = remote
-
-    var laneIds = Set(merged.lanes.map(\.id))
-    for lane in local.lanes where laneIds.insert(lane.id).inserted {
-      merged.lanes.append(lane)
-    }
-
-    var chatIndexById = Dictionary(uniqueKeysWithValues: merged.chats.enumerated().map { ($0.element.id, $0.offset) })
-    for localChat in local.chats {
-      if let index = chatIndexById[localChat.id] {
-        merged.chats[index] = merged.chats[index].merging(local: localChat)
-      } else {
-        chatIndexById[localChat.id] = merged.chats.count
-        merged.chats.append(localChat)
-      }
-    }
-
-    merged.booted = remote.booted || local.booted
-    merged.runningCount = merged.chats.filter(\.countsTowardRunning).count
-    merged.attentionCount = merged.chats.filter(\.needsAttention).count
+  private func mergedRosterProject(
+    remote: RemoteRosterProject,
+    local: RemoteRosterProject,
+    preserveRemoteTurnLiveness: Bool
+  ) -> RemoteRosterProject {
+    var merged = hubMergedRoster(
+      remote: remote,
+      local: local,
+      preserveRemoteTurnLiveness: preserveRemoteTurnLiveness
+    )
     merged.chats.sort { ($0.lastActivityAt ?? "") > ($1.lastActivityAt ?? "") }
-    return merged.excludingIdentityChats()
+    return merged
   }
 
   private func isRosterTopLevelToolType(_ toolType: String?) -> Bool {

@@ -44,6 +44,9 @@ export type AdeCloudComputerFacts = {
   state: CloudMachine["state"];
   os?: "mac";
   macPhase?: CloudMacPhase;
+  /** Provider machine type & resources, for resolving the computer's live size after resizes. */
+  machineType?: CloudMachine["type"];
+  resources?: CloudMachine["resources"];
   unsupported?: CloudComputerAction[];
   unavailable?: true;
   signedOut?: true;
@@ -230,7 +233,7 @@ try {
 }
 
 function factsSignature(facts: AdeCloudComputerFacts): string {
-  return [facts.state, facts.os ?? "", facts.macPhase ?? "", facts.unsupported?.join(",") ?? "", facts.unavailable ? 1 : 0, facts.signedOut ? 1 : 0, facts.restart ?? "", facts.updateFailed ?? ""].join("\u0001");
+  return [facts.state, facts.os ?? "", facts.macPhase ?? "", facts.machineType ?? "", facts.resources?.cpu ?? "", facts.resources?.memoryGb ?? "", facts.unsupported?.join(",") ?? "", facts.unavailable ? 1 : 0, facts.signedOut ? 1 : 0, facts.restart ?? "", facts.updateFailed ?? ""].join("\u0001");
 }
 
 function signature(
@@ -252,6 +255,8 @@ function factsOf(machine: CloudMachine): AdeCloudComputerFacts {
     state: machine.state,
     ...(machine.os === "mac" ? { os: "mac" as const } : {}),
     ...(macPhase ? { macPhase } : {}),
+    ...(machine.type ? { machineType: machine.type } : {}),
+    ...(machine.resources ? { resources: machine.resources } : {}),
     ...(machine.unsupported?.length ? { unsupported: machine.unsupported } : {}),
     ...(machine.unavailable ? { unavailable: true as const } : {}),
     ...(machine.signedOut ? { signedOut: true as const } : {}),

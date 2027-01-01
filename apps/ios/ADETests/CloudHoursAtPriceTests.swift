@@ -97,4 +97,39 @@ final class CloudHoursAtPriceTests: XCTestCase {
       message: "DAEX Free Models need tracking allowed for DAEX on the iPhone watching this chat.", detail: "free_models_consent"
     ))
   }
+
+  /// A recent text wake heuristic must never obscure an explicit account refusal
+  /// or a deleted cloud computer, while still waking a resting non-deleted
+  /// `cloud-saved:<key>` scout when the account allows starting it.
+  @MainActor
+  func testScoutTextWakeRespectsAccountRefusalAndDeletedState() {
+    let sync = SyncService(database: DatabaseService(), keychain: KeychainService())
+    let store = AccountCloudStore()
+    let savedKey = sync.cloudSavedFleetKey(accountMachineKey: "acct-scout-1")
+    let now = Date()
+    sync.scoutTextWake = ScoutTextWake(botId: "bot-1", fleetKey: savedKey, textedAt: now, since: now)
+
+    let restingBox = CloudServerInstance(
+      id: "inst-scout-1",
+      name: "Scout",
+      status: "stopped",
+      pastDue: false,
+      metadata: ["ade_machine_key": "acct-scout-1"]
+    )
+    sync.cloudServerInstances = [restingBox]
+    XCTAssertEqual(cloudLaneState(fleetKey: savedKey, sync: sync, store: store), .waking)
+
+    store.seedPreview(
+      access: .init(enabled: false, readOnly: true, reason: "Account is out of credits."),
+      account: nil
+    )
+    XCTAssertEqual(
+      cloudLaneState(fleetKey: savedKey, sync: sync, store: store),
+      .refused("Account is out of credits.")
+    )
+
+    sync.cloudServerInstances = []
+    store.seedPreview(access: nil, account: nil)
+    XCTAssertEqual(cloudLaneState(fleetKey: savedKey, sync: sync, store: store), .deleted)
+  }
 }

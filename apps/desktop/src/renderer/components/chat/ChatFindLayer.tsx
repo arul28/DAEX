@@ -282,13 +282,15 @@ export const ChatFindLayer = memo(function ChatFindLayer({
     if (pendingStep == null) return;
     if (matches.total === 0) {
       // Counting finished with nothing: a match streamed in later must not move the view.
-      if (!partial) pendingStepRef.current = null;
+      // Check `rowsStillFolding()` as well as `partial` so an explicit recount
+      // fired before the first indexing slice cannot clear the queued step.
+      if (!partial && !rowsStillFolding()) pendingStepRef.current = null;
       return;
     }
     pendingStepRef.current = null;
     if (pendingStep === "start") selectStart();
     else step(pendingStep);
-  }, [matches, partial, selectStart, step]);
+  }, [matches, partial, rowsStillFolding, selectStart, step]);
 
   // Keep the selection on the same words when matches move under it
   // (streaming, a retracted reply); drop it when its row lost every match.

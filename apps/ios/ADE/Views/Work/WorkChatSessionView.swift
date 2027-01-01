@@ -4034,9 +4034,14 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   /// A text from the person's phone wakes the scout's computer: the working
-  /// line says so. A message sent from DAEX has its own words there.
+  /// line says so. A message sent from DAEX has its own words there. Never
+  /// spins when the cloud computer is refused, unavailable, lost, deleted, or signed out.
   var showsScoutTextWake: Bool {
-    ctoLive != nil && scoutTextedAt != nil && !isStreamingTurn && cloudHeld?.isWorking != true
+    ctoLive != nil
+      && scoutTextedAt != nil
+      && !isStreamingTurn
+      && cloudHeld?.isWorking != true
+      && (cloudLaneState == nil || cloudLaneState == .waking || cloudLaneState == .awake)
   }
 
   private var waitingForTerminalSignInProvider: String? {

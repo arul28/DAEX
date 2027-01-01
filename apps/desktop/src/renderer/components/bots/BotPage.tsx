@@ -26,7 +26,7 @@ import { BotAvatar } from "./avatar/BotAvatar";
 import { createBotAgentChatApi, createBotCtoBridge } from "./botAgentChatApi";
 import { createBotProofReader } from "./botProofReader";
 import { useBotHomeProjectPin, useBotsScopePin } from "./useBotHomeProjectPin";
-import { awakeHomeMachine, useBotHome, useBotSignedOutComputer, useJoinBusyCloudHome, useSlowWaitHint, type BotHomeView } from "./botHome";
+import { awakeHomeMachine, useBotHome, useBotSignedOutComputer, useBotTextWakeBlocked, useJoinBusyCloudHome, useSlowWaitHint, type BotHomeView } from "./botHome";
 import { BotMoveSheet } from "./BotComputerPanel";
 import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
 import { ScoutTextingAskContext, useScoutTextingAsk } from "./scoutTexts";
@@ -285,6 +285,7 @@ function BotPageBody({
   const botId = bot.id;
   const home = useBotHome(bot);
   const signedOutId = useBotSignedOutComputer(home);
+  const textWakeBlocked = useBotTextWakeBlocked(bot, home);
   const statusSessionId = bot.status?.sessionId ?? null;
 
   // Opening the scout reads its replies, and so does every reply while it is open.
@@ -480,6 +481,7 @@ function BotPageBody({
     chat: home.live ? liveSummary : null,
     chatFailed: error !== null,
     signedOut: Boolean(signedOutId),
+    wakeBlocked: textWakeBlocked,
     turnActive: live.turnActive,
   });
   const textWaking = textWake !== null && !home.live;

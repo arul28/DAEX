@@ -103,6 +103,39 @@ describe("resolveWindowsEditorExecutable", () => {
     expect(resolveWindowsEditorExecutable("vscodium", io)).toBe("C:\\Tools\\VSCodium\\VSCodium.exe");
   });
 
+  it("enforces word-boundary DisplayName matching, prefers InstallLocation, and rejects non-executable or relative registry paths", () => {
+    // Unbounded substring must not hijack unrelated apps (e.g. "Optimized Audio Driver" for Zed).
+    const unrelatedIo = fakeIo({
+      files: ["C:\\Audio\\audio.exe"],
+      registryApps: [{
+        displayName: "Optimized Audio Driver",
+        displayIcon: "C:\\Audio\\audio.exe,0",
+      }],
+    });
+    expect(resolveWindowsEditorExecutable("zed", unrelatedIo)).toBeNull();
+
+    // Non-executable DisplayIcon (.ico / uninstaller) and relative paths are rejected;
+    // InstallLocation (even quoted with trailing slash) wins and stale exact entries fall through.
+    const fallbackIo = fakeIo({
+      files: [
+        "C:\\Tools\\Zed\\zed.ico",
+        "C:\\Tools\\Zed\\unins000.exe",
+        "C:\\Tools\\Zed\\Zed.exe",
+        "Code.exe",
+        "C:\\Tools\\VSCodium\\VSCodium.exe",
+      ],
+      registryApps: [
+        { displayName: "Zed", installLocation: "C:\\Deleted\\Zed\\" },
+        { displayName: "Zed (User)", installLocation: "\"C:\\Tools\\Zed\\\"", displayIcon: "C:\\Tools\\Zed\\zed.ico" },
+        { displayName: "Visual Studio Code", displayIcon: "Code.exe,0", installLocation: "." },
+        { displayName: "VSCodium 1.99", displayIcon: "\"C:\\Tools\\VSCodium\\VSCodium.exe,-1\"" },
+      ],
+    });
+    expect(resolveWindowsEditorExecutable("zed", fallbackIo)).toBe("C:\\Tools\\Zed\\zed.exe");
+    expect(resolveWindowsEditorExecutable("vscode", fallbackIo)).toBeNull();
+    expect(resolveWindowsEditorExecutable("vscodium", fallbackIo)).toBe("C:\\Tools\\VSCodium\\VSCodium.exe");
+  });
+
   it("does not report an editor whose only candidate path is missing", () => {
     const io = fakeIo({
       files: [],
@@ -128,7 +161,12 @@ describe("parseRegistryUninstallOutput", () => {
       "    DisplayIcon    REG_SZ    C:\\Program Files\\Microsoft VS Code\\Code.exe,0",
       "",
       "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{b}",
+      "    InstallLocation    REG_SZ    C:\\Program Files\\Sublime Text\\",
+      "    DisplayIcon    REG_SZ    C:\\Program Files\\Sublime Text\\sublime_text.exe,0",
       "    DisplayName    REG_SZ    Sublime Text 4",
+      "",
+      "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{c}",
+      "    InstallLocation    REG_SZ    C:\\Ignored\\",
       "",
     ].join("\r\n");
     expect(parseRegistryUninstallOutput(output)).toEqual([
@@ -137,7 +175,11 @@ describe("parseRegistryUninstallOutput", () => {
         installLocation: "C:\\Program Files\\Microsoft VS Code\\",
         displayIcon: "C:\\Program Files\\Microsoft VS Code\\Code.exe,0",
       },
-      { displayName: "Sublime Text 4" },
+      {
+        displayName: "Sublime Text 4",
+        installLocation: "C:\\Program Files\\Sublime Text\\",
+        displayIcon: "C:\\Program Files\\Sublime Text\\sublime_text.exe,0",
+      },
     ]);
   });
 });

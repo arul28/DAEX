@@ -95,16 +95,23 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
     return .signedOut(signingIn: CloudComputerActions.shared.isSigningIn(box.id))
   }
   if let failure = sync.cloudWakeFailure(fleetKey: fleetKey) { return .wakeFailed(failure) }
-  if sync.wakingCloudMachineKeys.contains(fleetKey) || sync.scoutTextWakeMatches(fleetKey: fleetKey) { return .waking }
-  if fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) {
+  if sync.wakingCloudMachineKeys.contains(fleetKey) { return .waking }
+  let instance = sync.cloudServerInstance(fleetKey: fleetKey)
+  if fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix), instance == nil || instance?.isGone == true {
     // A message already made the lane's new computer: it is coming up (it
     // joins the account, then the chat moves to it), not deleted.
     return sync.cloudLaneReplacementInstance(fleetKey: fleetKey) == nil ? .deleted : .waking
   }
-  let instance = sync.cloudServerInstance(fleetKey: fleetKey)
   if instance?.isComingUp == true { return .waking }
   // A wake of a Small still runs at 0 credits under Pricing v3; a bigger size or a Mac does not.
   if let refusal = store.startRefusal(cloudStartSize(of: instance, account: store.account)) { return .refused(refusal) }
+  // A recent text wakes a resting scout computer through the account server —
+  // only when the account isn't refused and the computer isn't unavailable/lost.
+  if sync.scoutTextWakeMatches(fleetKey: fleetKey),
+     instance?.unavailable == nil,
+     instance?.macDriveLost != true {
+    return .waking
+  }
   // Up with no link from this phone (a send through the account woke it): not asleep.
   if instance?.isAwake == true { return .awake }
   return .asleep

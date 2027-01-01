@@ -51,17 +51,24 @@ const QUIET_AFTER_TURN_MS = 30_000;
  * the answer.
  */
 function useAgentBusy(agentWorking: boolean): boolean {
+  // Derive the quiet state before commit when a turn ends so `busy` never
+  // flickers to `false` for one commit + passive-effect flush (which would
+  // synchronously emit into `appBannerStore` and arm a 0 ms `ask` timer).
+  const [prevWorking, setPrevWorking] = useState(agentWorking);
   const [quiet, setQuiet] = useState(false);
+  if (prevWorking !== agentWorking) {
+    setPrevWorking(agentWorking);
+    setQuiet(prevWorking && !agentWorking);
+  }
   const wasWorkingRef = useRef(agentWorking);
   useEffect(() => {
     const turnEnded = wasWorkingRef.current && !agentWorking;
     wasWorkingRef.current = agentWorking;
-    if (!turnEnded) return undefined;
-    if (!isWindowFocused()) noteTipMoment("finished-while-away");
-    setQuiet(true);
+    if (turnEnded && !isWindowFocused()) noteTipMoment("finished-while-away");
+    if (!quiet) return undefined;
     const timer = window.setTimeout(() => setQuiet(false), QUIET_AFTER_TURN_MS);
     return () => window.clearTimeout(timer);
-  }, [agentWorking]);
+  }, [agentWorking, quiet]);
   return agentWorking || quiet;
 }
 

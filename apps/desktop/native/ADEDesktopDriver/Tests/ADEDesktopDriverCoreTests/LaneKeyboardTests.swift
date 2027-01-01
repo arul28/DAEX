@@ -693,6 +693,12 @@ final class LaneKeyboardTests: XCTestCase {
         XCTAssertTrue(finds("Unnamed", .zero))
         XCTAssertTrue(finds(nil, frame))
         XCTAssertFalse(finds("Unnamed", frame, sheetOf: 1), "its window ended, and it is no window itself")
+        // Filtering out an identified same-title sibling must not make an unrelated
+        // unidentified window appear uniquely matched by title when its frame differs.
+        ofA.title = "Shared"
+        unnamed.setAccessibilityTitle("Shared")
+        XCTAssertFalse(finds("Shared", .zero), "an identified sibling shares this title")
+        XCTAssertTrue(finds("Shared", frame), "exact frame fallback still resolves the unidentified window")
         frame.size.height += 9
         XCTAssertFalse(finds(nil, frame))
     }

@@ -47,6 +47,7 @@ const SESSION_HOVER_CARD_LIFT = 6;
  * space, the detail pane, or a row whose card never opened always starts fresh.
  */
 let activeHoverCard: {
+  owner: symbol;
   rowId: string | null;
   trigger: HTMLElement;
   dismiss: () => void;
@@ -62,6 +63,7 @@ let activeHoverCard: {
  */
 let waitForPointerMove = false;
 let pointerMoveListener: ((event: PointerEvent) => void) | null = null;
+let pointerHoldOrigin: { x: number; y: number } | null = null;
 /** Movement that counts as the person moving the pointer, in CSS pixels. */
 const POINTER_MOVE_THRESHOLD_PX = 3;
 /**
@@ -115,19 +117,21 @@ function setHoveredRow(next: { element: HTMLElement; reopen: () => void } | null
  */
 function holdCardsUntilPointerMoves(from: { x: number; y: number } | null): void {
   waitForPointerMove = true;
+  // Every new key press or click resets the hold origin so movement is always
+  // measured from the latest action rather than an earlier pre-action position.
+  pointerHoldOrigin = from;
   if (pointerMoveListener || typeof window === "undefined") return;
-  let origin = from;
   pointerMoveListener = (event: PointerEvent) => {
-    if (!origin) {
+    if (!pointerHoldOrigin) {
       // A key press has no press position to measure from, but this event's
       // own delta still says how far the pointer came to reach it — so a
       // single move that crossed onto a row counts, instead of only seeding
       // the origin and leaving every card shut until a second move.
       const dx = Number.isFinite(event.movementX) ? event.movementX : 0;
       const dy = Number.isFinite(event.movementY) ? event.movementY : 0;
-      origin = { x: event.clientX - dx, y: event.clientY - dy };
+      pointerHoldOrigin = { x: event.clientX - dx, y: event.clientY - dy };
     }
-    const moved = Math.abs(event.clientX - origin.x) + Math.abs(event.clientY - origin.y);
+    const moved = Math.abs(event.clientX - pointerHoldOrigin.x) + Math.abs(event.clientY - pointerHoldOrigin.y);
     if (moved < POINTER_MOVE_THRESHOLD_PX) return;
     releasePointerHold();
   };
@@ -136,6 +140,7 @@ function holdCardsUntilPointerMoves(from: { x: number; y: number } | null): void
 
 function releasePointerHold(): void {
   waitForPointerMove = false;
+  pointerHoldOrigin = null;
   if (pointerMoveListener) window.removeEventListener("pointermove", pointerMoveListener, true);
   pointerMoveListener = null;
   const resting = hoveredRow;
@@ -195,6 +200,9 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
   const [pendingOpen, setPendingOpen] = React.useState(false);
   const openTimerRef = React.useRef<number | null>(null);
   const closeTimerRef = React.useRef<number | null>(null);
+  const ownerTokenRef = React.useRef<symbol | null>(null);
+  if (ownerTokenRef.current === null) ownerTokenRef.current = Symbol("session-hover-card");
+  const ownerToken = ownerTokenRef.current;
   // The element measured when the timer FIRES, not when the pointer arrived:
   // one second is long enough for the list to have moved underneath.
   const triggerElementRef = React.useRef<HTMLElement | null>(null);
@@ -241,8 +249,8 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
   const close = React.useCallback(() => {
     clearTimers();
     setAnchor(null);
-    if (activeHoverCard?.rowId === rowId) activeHoverCard = null;
-  }, [clearTimers, rowId]);
+    if (activeHoverCard?.owner === ownerToken) activeHoverCard = null;
+  }, [clearTimers, ownerToken]);
 
   const scheduleOpen = React.useCallback(
     (element: HTMLElement, directHandoff: boolean) => {
@@ -268,7 +276,7 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
            attribute on a file another owner maintains. The card therefore
            lands over the content area, never over the list it describes. */
         setAnchor({ x: rect.right + SESSION_HOVER_CARD_GAP, y: rect.top - SESSION_HOVER_CARD_LIFT });
-        activeHoverCard = { rowId, trigger: target, dismiss: close };
+        activeHoverCard = { owner: ownerToken, rowId, trigger: target, dismiss: close };
       };
 
       if (directHandoff) {
@@ -281,7 +289,7 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
         open();
       }, SESSION_HOVER_CARD_DELAY_MS);
     },
-    [clearTimers, close, resolveTriggerElement, rowId],
+    [clearTimers, close, ownerToken, resolveTriggerElement, rowId],
   );
 
   const onMouseEnter = React.useCallback(
@@ -394,13 +402,19 @@ export function useSessionHoverCard(options?: { disabled?: boolean; rowId?: stri
     };
   }, [anchor, close, pendingOpen, resolveTriggerElement]);
 
+  React.useEffect(() => {
+    if (!disabled) return;
+    if (hoveredRow?.element === triggerElementRef.current) setHoveredRow(null);
+    close();
+  }, [close, disabled]);
+
   React.useEffect(() => () => {
     clearTimers();
     if (hoveredRow?.element === triggerElementRef.current) setHoveredRow(null);
-    if (activeHoverCard && (activeHoverCard.rowId === rowId || activeHoverCard.trigger === triggerElementRef.current)) {
+    if (activeHoverCard?.owner === ownerToken) {
       activeHoverCard = null;
     }
-  }, [clearTimers, rowId]);
+  }, [clearTimers, ownerToken]);
 
   return {
     anchor,

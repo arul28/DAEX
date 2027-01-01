@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { cloudCatalogOf } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
+import { cloudLaneStartBlock } from "../../../shared/cloudLaneLaunch";
+import { cloudAllSizes, cloudTierOfMachine } from "../../../shared/cloudTiers";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
@@ -9,8 +12,11 @@ import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/type
 import { isDegradedSyncSnapshot, peekLocalSyncStatus, readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { connectMachine } from "../../lib/machineConnect";
 import { useAdeCloudFactsForMachine, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { adeCloudDoBlock, useAdeCloudAccess } from "../../state/cloudAccess";
+import { useCloudAccount } from "../../state/cloudAccountStore";
 import { connectionOnline } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
+import { scoutCloudSizeOf } from "./ScoutCloudSize";
 
 /**
  * Where a scout lives, as a screen needs it, and the one place a scout's
@@ -131,6 +137,38 @@ export function useBotSignedOutComputer(home: BotHomeView): string | null {
   if (home.live) return null;
   return cloudComputers.find((computer) => computer.signedOut
     && (computer.instanceId === home.target?.cloudInstanceId || sameMachineKey(computer.machineKey, home.machineKey)))?.instanceId ?? null;
+}
+
+/**
+ * True when a resting scout's DAEX Cloud computer cannot wake for a text right
+ * now (blocked/signed-out account, unavailable, lost Mac drive, or the account
+ * refuses starting the computer's current size).
+ */
+export function useBotTextWakeBlocked(bot: BotSummary, home: BotHomeView): boolean {
+  const restingCloud = !home.live && home.kind === "cloud";
+  const { cloudComputers } = useAdeCloudLaneComputers();
+  const account = useCloudAccount(restingCloud);
+  const cloudAccess = useAdeCloudAccess(restingCloud);
+  if (!restingCloud) return false;
+  const instanceId = home.target?.cloudInstanceId ?? (bot.home?.kind === "cloud" ? bot.home.instanceId : null);
+  const computer = cloudComputers.find((entry) => (
+    (instanceId && entry.instanceId === instanceId) || sameMachineKey(entry.machineKey, home.machineKey)
+  ));
+  if (computer?.facts?.unavailable === true || computer?.facts?.macPhase === "drive_lost") return true;
+  if (computer?.facts?.state === "starting" || computer?.facts?.state === "running") return false;
+  if (adeCloudDoBlock(cloudAccess) !== null) return true;
+  const liveSizeId = computer?.facts?.machineType && computer.facts.resources
+    ? cloudTierOfMachine(
+        { type: computer.facts.machineType, resources: computer.facts.resources },
+        cloudAllSizes(cloudCatalogOf(account)),
+      )?.id
+    : null;
+  return cloudLaneStartBlock(account, {
+    newLane: false,
+    sizeId: liveSizeId ?? scoutCloudSizeOf(bot.home),
+    os: computer?.facts?.os ?? null,
+    personMessage: true,
+  }) !== null;
 }
 
 /** Waits between tries to join a cloud home on its way up; the last one repeats while the scout is at work. */

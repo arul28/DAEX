@@ -740,6 +740,21 @@ final class WindowControl {
         return map.parents
     }
 
+    /// Resolves sheet → parent window mappings from scanned windows, excluding
+    /// any entry that is itself a sheet (either listed as a child sheet or
+    /// carrying `AXSheet` role).
+    private static func sheetParents(
+        from below: [(window: CGWindowID, sheets: [CGWindowID])],
+        nonSheetWindows: Set<CGWindowID>
+    ) -> [CGWindowID: CGWindowID] {
+        let sheets = Set(below.flatMap(\.sheets))
+        return below.filter { entry in
+            !sheets.contains(entry.window) && nonSheetWindows.contains(entry.window)
+        }.reduce(into: [CGWindowID: CGWindowID]()) { parents, entry in
+            for sheet in entry.sheets { parents[sheet] = entry.window }
+        }
+    }
+
     /// Asks an app for its sheets. A sheet (`AXSheet`) is a child of its window in
     /// the Accessibility tree, not one of the app's `AXWindows`, though the window
     /// server lists it as a window of its own.
@@ -758,18 +773,39 @@ final class WindowControl {
         let windows = elements.compactMap { element in AXWindowBridge.windowId(of: element).map { (element, $0) } }
         var windowIds: Set<CGWindowID> = []
         var below: [(window: CGWindowID, sheets: [CGWindowID])] = []
-        for (window, windowId) in windows {
-            guard let sheets = sheets(below: window, pid: pid) else { return known }
+        for (index, (window, windowId)) in windows.enumerated() {
+            guard let sheets = sheets(below: window, pid: pid) else {
+                // Preserve valid sheet mappings already discovered from earlier
+                // windows in this pass without caching the incomplete scan.
+                // Exclude windows already known to be sheets and any scanned
+                // window positioned as a sheet of an unscanned window so an
+                // `AXWindow`-role sheet scanned before its timed-out parent
+                // cannot claim a nested sheet (and bypass the stall guard).
+                let unscannedFrames = windows[index...].compactMap { shown[$0.1] }
+                let safeParents = windowIds.subtracting(known.keys).filter { id in
+                    shown[id].map {
+                        !WindowLayerPolicy.couldBeSheet(frame: $0, otherWindowFrames: unscannedFrames)
+                    } ?? true
+                }
+                let partial = Self.sheetParents(
+                    from: below,
+                    nonSheetWindows: safeParents
+                )
+                return known.merging(partial) { _, fresh in fresh }
+            }
             below.append((windowId, sheets.map(\.id).filter { $0 != windowId }))
             // An app can list a new sheet before the window of it does.
-            if Self.stringAttribute(window, kAXRoleAttribute) != kAXSheetRole { windowIds.insert(windowId) }
+            AXUIElementSetMessagingTimeout(window, AXTimeouts.walkRead)
+            var roleValue: CFTypeRef?
+            let roleStatus = AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &roleValue)
+            if AXCallResult.classify(rawError: roleStatus.rawValue) != .timedOut,
+               (roleValue as? String) != kAXSheetRole {
+                windowIds.insert(windowId)
+            }
         }
         // Some apps list a sheet among their windows too. It is no parent: what hangs from
         // it hangs from its window as well.
-        let sheets = Set(below.flatMap(\.sheets))
-        let parents = below.filter { !sheets.contains($0.window) }.reduce(into: [CGWindowID: CGWindowID]()) { parents, entry in
-            for sheet in entry.sheets { parents[sheet] = entry.window }
-        }
+        let parents = Self.sheetParents(from: below, nonSheetWindows: windowIds)
         lock.lock()
         defer { lock.unlock() }
         sheetMaps[pid] = SheetMap(shown: shown, parents: parents, windows: windowIds, since: last.flatMap { $0.shown == shown ? $0.since : nil } ?? Date())
@@ -1066,11 +1102,24 @@ final class WindowControl {
         // one app are genuinely ambiguous here, and that is reported by picking
         // nothing rather than picking wrong. An element that names a window is that
         // one and no other: a new window has no element yet, and a park of it moved
-        // the user's window with the same title.
+        // the user's window with the same title. When one unidentified window
+        // matches the title, also verify no identified sibling shares that title
+        // so filtering out identified windows cannot make an unrelated window look unique.
         let unnamed = named.filter { $0.id == nil }.map(\.element)
+        guard !unnamed.isEmpty else { return nil }
         if let title = window.title, !title.isEmpty {
-            let titled = unnamed.filter { Self.stringAttribute($0, kAXTitleAttribute) == title }
-            if titled.count == 1 { return titled[0] }
+            let titled = unnamed.filter { element in
+                AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
+                return Self.stringAttribute(element, kAXTitleAttribute) == title
+            }
+            if titled.count == 1 {
+                let identifiedSharesTitle = named.contains { entry in
+                    guard entry.id != nil else { return false }
+                    AXUIElementSetMessagingTimeout(entry.element, AXTimeouts.walkRead)
+                    return Self.stringAttribute(entry.element, kAXTitleAttribute) == title
+                }
+                if !identifiedSharesTitle { return titled[0] }
+            }
         }
         let matching = unnamed.filter { element in
             guard let frame = Self.frame(of: element) else { return false }

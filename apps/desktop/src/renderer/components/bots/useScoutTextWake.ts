@@ -40,7 +40,7 @@ function newTextAt(before: CloudScoutTexts | null, next: CloudScoutTexts, botId:
  * resting scout reads when it was last texted. Answers the chat's line meanwhile,
  * or null when no text is on its way in.
  */
-export function useScoutTextWake({ botId, home, chatShown, chat, chatFailed, signedOut, turnActive }: {
+export function useScoutTextWake({ botId, home, chatShown, chat, chatFailed, signedOut, wakeBlocked = false, turnActive }: {
   botId: BotId;
   home: BotHomeView;
   /** Its chat is on screen, not its settings or a folded window. */
@@ -50,12 +50,14 @@ export function useScoutTextWake({ botId, home, chatShown, chat, chatFailed, sig
   chatFailed: boolean;
   /** Its computer lost its sign-in: no text wakes it. */
   signedOut: boolean;
+  /** Its computer cannot start/wake right now (refused, unavailable, or lost Mac drive). */
+  wakeBlocked?: boolean;
   /** A turn runs in the scout's live chat: its own line takes over. */
   turnActive: boolean;
 }): ScoutStart | null {
   const pageShown = useProjectPageShown();
   const visible = useDocumentVisible();
-  const reads = pageShown && visible && chatShown && home.resting && home.machineKey !== null && !signedOut;
+  const reads = pageShown && visible && chatShown && home.resting && home.machineKey !== null && !signedOut && !wakeBlocked;
   const [wake, setWake] = useState<TextWake | null>(null);
   useEffect(() => {
     if (!reads) return undefined;
@@ -85,7 +87,7 @@ export function useScoutTextWake({ botId, home, chatShown, chat, chatFailed, sig
 
   // It can have answered before its chat opened here.
   const answered = wake !== null && chat !== null && chat.status !== "active" && Date.parse(chat.lastActivityAt) > wake.sinceMs;
-  const over = turnActive || answered || signedOut;
+  const over = turnActive || answered || signedOut || wakeBlocked;
   const opened = chat !== null || chatFailed;
   useEffect(() => {
     if (!wake) return undefined;
