@@ -281,8 +281,17 @@ function pinnedBinary(): { path: string; args: string[] } | null {
   return { path: resolved.path, args: resolved.args ?? [] };
 }
 
+type QuotaReadPhase = "sign_in" | "account_lookup" | "usage_prepare" | "usage_command" | "credits_prepare" | "credits_command";
+type QuotaReadProgress = { phase: QuotaReadPhase };
+
 /** One headless slash command (`/usage`, `/credits`); its stdout, or null when agy failed. */
-async function runSlashCommand(binary: { path: string; args: string[] }, command: string, deadline: number): Promise<string | null> {
+async function runSlashCommand(
+  binary: { path: string; args: string[] },
+  command: "/usage" | "/credits",
+  deadline: number,
+  progress: QuotaReadProgress,
+): Promise<string | null> {
+  progress.phase = command === "/usage" ? "usage_prepare" : "credits_prepare";
   const budget = deadline - Date.now();
   if (budget <= 0 || !await withTimeout(canProbeAntigravityLogin(), budget)) return null;
   const state = await withTimeout(inspectAntigravityCredentials(), Math.max(0, deadline - Date.now()));
@@ -296,6 +305,8 @@ async function runSlashCommand(binary: { path: string; args: string[] }, command
   };
   // Killed with its whole tree on a timeout (taskkill on Windows, the process
   // group elsewhere), so a stuck agy never outlives the read.
+  // Includes spawn and cleanup. Reaching this phase does not prove agy started.
+  progress.phase = command === "/usage" ? "usage_command" : "credits_command";
   const result = await runReapedCommand(binary.path, [...binary.args, "-p", command, "--output-format", "json"], {
     cwd: os.tmpdir(),
     env,
@@ -367,10 +378,11 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
   };
 
   /** A failure the reading shows as "no reading"; reported so it is not silent. */
-  const reportFailure = (step: string, error: unknown): null => {
+  const reportFailure = (step: string, error: unknown, phase?: QuotaReadPhase): null => {
     captureError(error, {
       fingerprint: ["usage", "antigravity_live_quota", step],
       tags: { area: "antigravity_live_quota", step },
+      ...(phase ? { extra: { antigravityQuotaPhase: phase } } : {}),
       handled: true,
       level: "warning",
     });
@@ -378,17 +390,18 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
   };
 
   const read = async (readGen: number): Promise<void> => {
+    const progress: QuotaReadProgress = { phase: "sign_in" };
     const warning = setTimeout(() => {
-      if (generation === readGen) reportFailure("timeout", new Error("Antigravity quota exceeded its 12s budget."));
+      if (generation === readGen) reportFailure("timeout", new Error("Antigravity quota exceeded its 12s budget."), progress.phase);
     }, READ_TIMEOUT_MS);
     try {
-      await readQuota(readGen);
+      await readQuota(readGen, progress);
     } finally {
       clearTimeout(warning);
     }
   };
 
-  const readQuota = async (readGen: number): Promise<void> => {
+  const readQuota = async (readGen: number, progress: QuotaReadProgress): Promise<void> => {
     const deadline = Date.now() + READ_TIMEOUT_MS;
     const state = await withTimeout(
       inspectAntigravityCredentials().catch((error: unknown) => reportFailure("sign_in", error)),
@@ -406,6 +419,7 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
     }
     if (latest && latest.signInKey !== key) latest = null;
     // Before agy runs, so the address and the numbers describe the same sign-in.
+    progress.phase = "account_lookup";
     const email = await withTimeout(
       resolveAntigravityAccountEmail({ ...defaultEmailSources, method: () => key })
         .catch((error: unknown) => reportFailure("email", error)),
@@ -417,7 +431,7 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
       failedAtMs = Date.now();
       return;
     }
-    const usage = await runSlashCommand(binary, "/usage", deadline).catch((error: unknown) => reportFailure("usage_spawn", error));
+    const usage = await runSlashCommand(binary, "/usage", deadline, progress).catch((error: unknown) => reportFailure("usage_spawn", error));
     if (readGen !== generation) return;
     const groups = usage == null ? null : parseAntigravityUsage(usage);
     if (usage != null && !groups) {
@@ -429,7 +443,7 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
       return;
     }
     // Same cadence as the quota: read only alongside it, never on its own.
-    const creditsOut = await runSlashCommand(binary, "/credits", deadline).catch((error: unknown) => reportFailure("credits_spawn", error));
+    const creditsOut = await runSlashCommand(binary, "/credits", deadline, progress).catch((error: unknown) => reportFailure("credits_spawn", error));
     if (readGen !== generation) return;
     const credits = creditsOut == null ? null : parseAntigravityCredits(creditsOut);
     if (creditsOut != null && credits == null) {

@@ -134,18 +134,29 @@ describe("Antigravity peer read request", () => {
     expect(reader.requestRead(Date.now() + 5 * 60_000 + 1)).toBe(true);
   });
 
-  it("reports a stalled quota read once at the shared deadline", async () => {
+  it.each([
+    { command: "/usage", phase: "usage_command" },
+    { command: "/credits", phase: "credits_command" },
+  ])("reports a stalled $command once at the shared quota deadline", async ({ command, phase }) => {
     vi.useFakeTimers();
     try {
       writeToken({ id_token_email: "a@example.com" });
-      runReapedCommand.mockImplementationOnce((_cmd, _args, options) => new Promise(resolve => {
-        setTimeout(() => resolve({ exitCode: null, timedOut: true }), options.timeoutMs);
-      }));
+      captureError.mockClear();
+      runReapedCommand.mockImplementation(async (_cmd, args: string[], options) => {
+        if (!args.includes(command)) return { exitCode: 0, stdout: args.includes("/usage") ? USAGE_STDOUT : "", stderr: "" };
+        return new Promise(resolve => {
+          setTimeout(() => resolve({ exitCode: null, timedOut: true }), options.timeoutMs);
+        });
+      });
       const reading = createAntigravityQuotaReader().poll({ reason: "user" });
       await vi.advanceTimersByTimeAsync(12_000);
       await reading;
+      expect(captureError).toHaveBeenCalledTimes(1);
       expect(captureError).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({
-        level: "warning", tags: expect.objectContaining({ step: "timeout" }),
+        level: "warning",
+        tags: { area: "antigravity_live_quota", step: "timeout" },
+        fingerprint: ["usage", "antigravity_live_quota", "timeout"],
+        extra: { antigravityQuotaPhase: phase },
       }));
     } finally {
       vi.useRealTimers();
