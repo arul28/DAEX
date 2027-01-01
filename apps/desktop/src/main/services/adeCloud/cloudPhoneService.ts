@@ -145,7 +145,7 @@ import { demoProofSentence } from "../../../shared/demoVideo/demoProofText";
 import type { DemoArtifactMetadata } from "../../../shared/demoVideo/demoContract";
 import { createRevylDriver } from "./cloudPhoneRevylDriver";
 import { isPathInside } from "../shared/pathCompare";
-import { withDeadline } from "../shared/withTimeout";
+import { withDeadline, withTimeout } from "../shared/withTimeout";
 import { iosBuildSetting, iphoneApplicationTargets, parseXcodeProject } from "../apple/xcodeProjectFile";
 import { BRAND } from "../../../shared/brand";
 
@@ -2398,7 +2398,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       maybeAutoExtend(phone, result);
       return result;
     } catch (error) {
-      if (!(error instanceof CloudPhoneGoneError)) throw await stoppedDuringCall(phone, error);
+      if (!(error instanceof CloudPhoneGoneError)) throw await stoppedDuringCall(phone, error, build.retryBy?.());
       // Gone because it was stopped here: never started again behind the stop.
       if (stoppedHere.has(phone.phoneId)) throw new CloudPhoneError("The cloud iPhone was stopped while this ran, so it didn't finish.", "phone_stopped");
       clearHeldIfSame(phone);
@@ -2427,7 +2427,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         maybeAutoExtend(fresh, result);
         return result;
       } catch (freshError) {
-        throw await stoppedDuringCall(fresh, freshError);
+        throw await stoppedDuringCall(fresh, freshError, build.retryBy?.());
       }
     }
   }
@@ -2574,11 +2574,14 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * `phone_stopped`. Any other failure, and one whose phone can't be read,
    * goes on unchanged. An idle stop mid-call is not a stop anyone asked for.
    */
-  async function stoppedDuringCall(phone: Held, error: unknown): Promise<unknown> {
+  async function stoppedDuringCall(phone: Held, error: unknown, by?: number): Promise<unknown> {
     if (!(error instanceof CloudPhoneError) || error.code === "phone_stopped") return error;
     const recoded = (): CloudPhoneError => new CloudPhoneError(error.message, "phone_stopped");
     if (stoppedHere.has(phone.phoneId)) return recoded();
-    const read = await driverOf(phone).read(phone).catch(() => null);
+    // A diagnostic read must not extend an exact wait or replace its original failure on timeout.
+    if (by !== undefined && Date.now() >= by) return error;
+    const pending = driverOf(phone).read(phone);
+    const read = by === undefined ? await pending.catch(() => null) : await withTimeout(pending, by - Date.now());
     if (read?.state !== "ended" || !STOPPED_REASONS.has(read.end.why ?? "")) return error;
     clearHeldIfSame(phone);
     const run = liveRunFor(slotOf(phone));

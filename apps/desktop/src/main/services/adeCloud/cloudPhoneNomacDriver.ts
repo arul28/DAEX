@@ -128,6 +128,7 @@ const FAILED_JOB_TEXT = /^(?:status:\s*)?(?:job\s+(?:already\s+)?(?:cancelled|ca
 const TERMINAL_JOB_STATES = new Set(["done", "completed", "finished", "succeeded", "failed", "error", "cancelled", "canceled"]);
 const FAILED_JOB_STATES = new Set(["failed", "error", "cancelled", "canceled"]);
 const RUNNING_JOB_STATES = new Set(["running", "queued", "pending", "starting", "in_progress"]);
+const statesOf = (...values: unknown[]) => values.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().toLowerCase());
 
 /** The last lines of an answer, where NoMac writes about its job: a build log above them can name a job too. */
 const tailLinesOf = (rawText: string): string[] => rawText.split("\n").map((line) => line.trim()).filter(Boolean).slice(-6);
@@ -160,7 +161,6 @@ function classifyNomacJobBody(
   const result = body?.result as { isError?: unknown; status?: unknown; state?: unknown } | undefined;
   const jobRecord = body?.job && typeof body.job === "object" ? body.job as Record<string, unknown> : undefined;
   // Normalize both `status` and `state` at every supported level (`body`, `result`, `job`) (#28).
-  const statesOf = (...values: unknown[]) => values.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim().toLowerCase());
   const callStates = statesOf(body?.state, body?.status);
   const jobStates = statesOf(result?.state, result?.status, jobRecord?.state, jobRecord?.status);
   const failedState = [...callStates, ...jobStates].find((s) => FAILED_JOB_STATES.has(s));
@@ -707,13 +707,25 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
 
   // A refused status call describes the request, not the job. Only the job's own end frees its slot.
   function jobEnded(body: Record<string, unknown>, result: CloudPhoneToolAnswer, job: string): boolean {
-    const receipt = body.result as { isError?: unknown; status?: unknown; state?: unknown };
-    const refused = receipt.isError === true || receipt.status === "error" || receipt.state === "error";
-    const jobState = classifyNomacJobBody({ result: refused ? undefined : receipt, job: body.job }, result.text, true, job);
-    if (jobState.running) return false;
-    if (jobState.terminalState || tailLinesOf(result.text).some((line) => TERMINAL_JOB_TEXT.test(line))) return true;
+    // A tool error can supply synthetic text or mask a still-running job.
+    const record = body.job as Record<string, unknown> | undefined;
+    const explicit = statesOf(record?.state, record?.status);
+    if (explicit.some((state) => RUNNING_JOB_STATES.has(state))) return false;
+    if (explicit.some((state) => TERMINAL_JOB_STATES.has(state))) return true;
+    const receipt = body.result as { isError?: unknown; state?: unknown; status?: unknown };
+    const states = statesOf(receipt.state, receipt.status);
+    if (states.some((state) => RUNNING_JOB_STATES.has(state))) return false;
+    const call = statesOf(body.state, body.status);
+    const refused = receipt.isError === true || states.includes("error") || call.includes("error");
+    // A terminal build failure supersedes stale polling instructions. A completed
+    // status call alone ("done") says nothing about the job.
+    if (!refused && (states.some((state) => TERMINAL_JOB_STATES.has(state))
+      || call.some((state) => state !== "done" && TERMINAL_JOB_STATES.has(state)))) return true;
+    const hint = jobHintOf(result.text);
+    if (hint.again || hint.jobIds.includes(job)) return false;
+    if (tailLinesOf(result.text).some((line) => TERMINAL_JOB_TEXT.test(line))) return true;
     // Legacy jobs finish with just the tool's output and no further status hint.
-    return !refused && result.text.trim().length > 0;
+    return !result.failed && result.text.trim().length > 0;
   }
 
   /**
