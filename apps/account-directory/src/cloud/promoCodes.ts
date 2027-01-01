@@ -88,7 +88,9 @@ export async function computerPaidAnother(env: CloudEnv, userId: string): Promis
 export function keepPaidPromoComputer(env: CloudEnv, userId: string, computerHash: string, now: number): D1PreparedStatement {
   return env.DB.prepare(`
     insert into cloud_promo_computers (computer_hash, user_id, claimed_at)
-    select ?, user_id, ? from cloud_promo_redemptions where user_id = ? and state = 'paid'
+    select ?1, user_id, ?2 from cloud_promo_redemptions
+    where user_id = ?3 and state = 'paid'
+      and exists (select 1 from cloud_account_computers where user_id = ?3 and computer_hash = ?1)
     on conflict (computer_hash) do nothing
   `).bind(computerHash, now, userId);
 }
