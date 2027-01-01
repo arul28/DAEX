@@ -476,6 +476,25 @@ final class CloudProviderAccessTests: XCTestCase {
       "xai/grok-4.7"
     )
     XCTAssertNil(workRetiredCursorGrokTargetModelId(from: ["claude-sonnet-4-6", "openai/gpt-5.4"]))
+
+    // Failed or unavailable catalog read must not be misreported as missing Grok Build login.
+    let readError = NSError(domain: "ADE", code: 24, userInfo: [NSLocalizedDescriptionKey: "Disconnected"])
+    XCTAssertEqual(
+      WorkRetiredCursorGrokTargetResolution.resolve(.failure(readError)),
+      .catalogUnavailable
+    )
+    XCTAssertEqual(
+      WorkRetiredCursorGrokTargetResolution.resolve(.success(nil)),
+      .catalogUnavailable
+    )
+    XCTAssertEqual(
+      WorkRetiredCursorGrokTargetResolution.resolve(.success(["claude-sonnet-4-6"])),
+      .connectRequired
+    )
+    XCTAssertEqual(
+      WorkRetiredCursorGrokTargetResolution.resolve(.success(["claude-sonnet-4-6", "xai/grok-4.7", "xai/grok-4-6"])),
+      .target("xai/grok-4-6")
+    )
   }
 
   /// AccountProviderApiKeySheet target place matches the answering host (Cloud vs personal computer).

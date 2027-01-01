@@ -34,6 +34,29 @@ func workRetiredCursorGrokTargetModelId(from availableModelIds: [String]) -> Str
   return availableModelIds.first(where: { $0.hasPrefix("xai/") })
 }
 
+/// Distinguishes a successfully loaded catalog with no Grok Build models
+/// (`.connectRequired`) from a failed or unavailable catalog read
+/// (`.catalogUnavailable`) so archived Cursor continuation never misreports
+/// a transient read error as a missing Grok Build login.
+enum WorkRetiredCursorGrokTargetResolution: Equatable {
+  case target(String)
+  case connectRequired
+  case catalogUnavailable
+
+  static func resolve(_ result: Result<[String]?, Error>) -> Self {
+    switch result {
+    case .failure:
+      return .catalogUnavailable
+    case .success(let availableModelIds):
+      guard let availableModelIds else { return .catalogUnavailable }
+      if let target = workRetiredCursorGrokTargetModelId(from: availableModelIds) {
+        return .target(target)
+      }
+      return .connectRequired
+    }
+  }
+}
+
 func workChatCanSendMessages(
   isLive: Bool,
   hostReachable: Bool,
@@ -5072,19 +5095,54 @@ struct WorkSessionDestinationContent: View {
       let retired = isRetiredCursorChat
       let modelId: String
       if retired {
-        let choices: [String]?
-        if let loader = modelUpgradeCandidatesLoader {
-          choices = await loader()
+        let catalogResult: Result<[String]?, Error>
+        if restingCloudModelCatalog != nil || providerSignInIsAdeCloud {
+          catalogResult = .success(await modelUpgradeCandidatesLoader?())
+        } else if personalChat {
+          do {
+            let catalog = try await syncService.getPersonalChatModelCatalog(mode: "cached", machineKey: personalChatMachineKey)
+            catalogResult = .success(workAvailableCatalogModelIds(catalog))
+          } catch {
+            catalogResult = .failure(error)
+          }
+        } else if !isRemoteMachineChat, registeredRemoteMachineKey == nil,
+                  !syncService.isRemoteMachineChat(sessionId: sessionId) {
+          do {
+            let catalog = try await syncService.getChatModelCatalog(mode: "cached")
+            catalogResult = .success(workAvailableCatalogModelIds(catalog))
+          } catch {
+            catalogResult = .failure(error)
+          }
         } else if let host = providerSignInHost {
-          choices = (try? await workReadModelCatalog(on: host, mode: "cached")).map { workAvailableCatalogModelIds($0) }
+          do {
+            let catalog = try await workReadModelCatalog(on: host, mode: "cached")
+            catalogResult = .success(catalog.map { workAvailableCatalogModelIds($0) })
+          } catch {
+            catalogResult = .failure(error)
+          }
         } else {
-          choices = nil
+          catalogResult = .success(nil)
         }
-        guard let target = workRetiredCursorGrokTargetModelId(from: choices ?? []) else {
+        if case .failure(let error) = catalogResult {
+          CrashReporting.breadcrumb(
+            "retired-cursor-fork",
+            message: "catalog read failed",
+            data: ["error": CrashReporting.redactedErrorDescription(error)]
+          )
+          if !workModelPickerShouldStopRefresh(error, taskCancelled: Task.isCancelled) {
+            CrashReporting.capture(error, context: ["area": "retired_cursor.fork_catalog"], withText: false)
+          }
+        }
+        switch WorkRetiredCursorGrokTargetResolution.resolve(catalogResult) {
+        case .target(let target):
+          modelId = target
+        case .connectRequired:
           errorMessage = "Connect Grok Build on this computer before continuing."
           return
+        case .catalogUnavailable:
+          errorMessage = "Couldn’t check models on this computer. Try again."
+          return
         }
-        modelId = target
       } else {
         modelId = (composerChatSummary?.modelId ?? composerChatSummary?.model ?? "")
           .trimmingCharacters(in: .whitespacesAndNewlines)

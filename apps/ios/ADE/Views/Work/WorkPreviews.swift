@@ -2631,6 +2631,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case grokApiKeySheet = "grok-api-key-sheet"
   case grokSignInCard = "grok-signin-card"
   case grokModelRecovery = "grok-model-recovery"
+  case grokArchivedCursor = "grok-archived-cursor"
   case grokNewChat = "grok-new-chat"
   case grokModelPicker = "grok-model-picker"
   case grokSessionSettings = "grok-session-settings"
@@ -3174,6 +3175,8 @@ struct ADEPreviewScreenHost: View {
       GrokBuildSignInCardPreviewHost()
     case .grokModelRecovery:
       GrokBuildModelRecoveryPreviewHost()
+    case .grokArchivedCursor:
+      GrokBuildArchivedCursorPreviewHost()
     case .grokNewChat:
       WorkNewChatPreviewHost(grokFixture: true)
     case .grokModelPicker:
@@ -8079,6 +8082,7 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
   private func syncCachedSummary(provider: String, modelId: String, effort: String) {
     var summary = WorkPreviewData.chatSummary
     summary.sessionId = WorkPreviewData.terminalSession.id
+    summary.surface = "work"
     summary.title = "Find unused API routes"
     summary.provider = provider
     summary.model = modelId
@@ -8099,6 +8103,7 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
             providerSignInHost: host,
             providerSignInMachineName: "Mac Studio",
             editSummary: { summary in
+              summary.surface = "work"
               summary.title = "Find unused API routes"
               summary.provider = currentProvider
               summary.model = currentModelId
@@ -8142,6 +8147,58 @@ private struct GrokBuildModelRecoveryPreviewHost: View {
       syncCachedSummary(provider: currentProvider, modelId: currentModelId, effort: currentEffort)
       seeded = true
     }
+  }
+}
+
+private struct GrokBuildArchivedCursorPreviewHost: View {
+  @State private var host = GrokBuildPreviewHost(savedKey: true)
+  @State private var forkedTargetModelId: String? = nil
+
+  private static let archivedTranscript: [WorkChatEnvelope] = parseWorkChatTranscript("""
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-30T14:00:00.000Z","sequence":1,"event":{"type":"user_message","text":"Audit the webhook retry backoff timing","turnId":"turn-1"}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-30T14:00:05.000Z","sequence":2,"event":{"type":"text","text":"Checked `apps/webhook-relay/src/relay.ts`: retries cap at 60s with exponential backoff.","turnId":"turn-1"}}
+  {"sessionId":"preview-chat-session","timestamp":"2026-12-30T14:00:05.000Z","sequence":3,"event":{"type":"done","turnId":"turn-1","status":"completed","provider":"cursor","model":"cursor/composer-1"}}
+  """)
+
+  var body: some View {
+    NavigationStack {
+      let currentProvider = forkedTargetModelId == nil ? "cursor" : "grok"
+      let currentModel = forkedTargetModelId ?? "cursor/composer-1"
+      var chatView = workPreviewChatSessionView(
+        transcript: Self.archivedTranscript,
+        provider: currentProvider,
+        providerSignInHost: host,
+        providerSignInMachineName: "Mac Studio",
+        editSummary: { summary in
+          summary.surface = "work"
+          summary.title = "Webhook retry backoff audit"
+          summary.provider = currentProvider
+          summary.model = currentModel
+          summary.modelId = currentModel
+          summary.status = "idle"
+        },
+        artifacts: []
+      )
+      let _ = {
+        chatView.onForkChatInLane = {
+          let result: Result<[String]?, Error>
+          do {
+            let catalog = try await workReadModelCatalog(on: host, mode: "cached")
+            result = .success(catalog.map { workAvailableCatalogModelIds($0) })
+          } catch {
+            result = .failure(error)
+          }
+          if case .target(let target) = WorkRetiredCursorGrokTargetResolution.resolve(result) {
+            forkedTargetModelId = target
+          }
+        }
+      }()
+      chatView
+        .navigationTitle(forkedTargetModelId == nil ? "Archived Cursor Chat" : "Continued in Grok Build")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+    .environmentObject(WorkPreviewData.syncService)
+    .environmentObject(WorkPreviewData.dictationController)
   }
 }
 
