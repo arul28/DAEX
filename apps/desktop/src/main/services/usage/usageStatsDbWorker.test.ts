@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { encodeActiveDayBits } from "../lanes/laneUsageTombstone";
 import type { AdeDb } from "../state/kvDb";
-import { hasActiveUsageStatsWorker } from "./usageStatsDbWorker";
+import { hasActiveUsageStatsWorker, runUsageStatsReads, type UsageStatsRead } from "./usageStatsDbWorker";
 import { collectAdeDatabaseUsageStats, collectAdeDatabaseUsageStatsAsync } from "./usageStatsStore";
 import { createUsageTrackingService } from "./usageTrackingService";
 
@@ -89,6 +89,34 @@ describe("project usage on disk", () => {
             values ('after', 'p', 'desktop', 'chat.send', 'chat', ?)`, [at(8)]);
     expect(db.all<{ journal_mode: string }>("PRAGMA journal_mode = WAL")[0]?.journal_mode).toBe("wal");
     expect((await read())?.summary.totalInteractions).toBe(1);
+  });
+
+  it.each(["init", "read", "close"])("retains the observed %s phase through a usage timeout and worker exit", async (phase) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let first: unknown;
+      const deadline = () => vi.advanceTimersByTime(15_000);
+      const pending = runUsageStatsReads(
+        { dbPath, projectId: "p", signal: new AbortController().signal },
+        function* (): Generator<UsageStatsRead, void, unknown> {
+          const query: UsageStatsRead = { mode: "get", sql: "SELECT 1 AS n", params: [] };
+          first = yield query;
+          // Fire after posting the next query or close, before the worker's next reply.
+          queueMicrotask(deadline);
+          if (phase === "read") yield query;
+          yield { mode: "close" };
+        },
+      );
+      if (phase === "init") deadline();
+      const failure = await pending.catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure).toMatchObject({ message: "Usage statistics read timed out." });
+      expect(Object.getOwnPropertyDescriptor(failure, "usageStatsPhase")).toMatchObject({ value: phase, enumerable: false });
+      expect(first).toEqual(phase === "init" ? undefined : { n: 1 });
+      expect(hasActiveUsageStatsWorker(dbPath)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("cancels reads before startup and during worker startup", async () => {
