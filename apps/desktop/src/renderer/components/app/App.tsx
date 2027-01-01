@@ -164,10 +164,16 @@ import {
 
 // Vite fires preloadError before the import rejects. A speculative download
 // must not reload the page while someone is working on a different screen.
-function warmRouteChunk<T>(load: () => Promise<T>): Promise<T> {
+function warmRouteChunk<T>(load: () => Promise<T>, hasLoadJoined?: () => boolean): Promise<T> {
   if (!isWebClientMode()) return load();
   return withOptionalChunkImport(load).catch((error) => {
-    captureError(error, { handled: true, level: "warning", tags: { area: "route_preload" } });
+    // A hidden surface can also request the pending module. This only describes the loader at capture time.
+    captureError(error, {
+      handled: true,
+      level: "warning",
+      tags: { area: "route_preload" },
+      ...(hasLoadJoined ? { extra: { routeLoadState: hasLoadJoined() ? "load_joined" : "preload_only" } } : {}),
+    });
     throw error;
   });
 }
