@@ -508,6 +508,72 @@ describe("Windows sync-host listener scan", () => {
     else process.env.ADE_SYNC_HOST_LEGACY_SCAN = beforeEachEnv;
   });
 
+  it.each([true, false])("takes an uncontended Windows lease without a synchronous lock read (skip scan %s)", async (skipListenerScan) => {
+    const lockPath = tempLockPath();
+    const birth = "2026-06-09T00:00:00.000Z";
+    const reads = vi.spyOn(fs, "readFileSync");
+    let lease: ReturnType<typeof acquireSyncHostSingleton> | undefined;
+    try {
+      lease = await acquireSyncHostSingletonAsync({}, { platform: "win32", lockPath, skipListenerScan }, {
+        runProbe: async (_, args) => ({ stdout: args.join(" ").includes("Get-NetTCPConnection") ? "[]" : birth, failed: false }),
+      });
+      expect(reads.mock.calls.some(([file]) => file === lockPath)).toBe(false);
+      expect(holdsSyncHostSingleton()).toBe(true);
+      expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).owner).toMatchObject({ id: lease.owner.id, processStartedAt: birth });
+    } finally {
+      reads.mockRestore();
+      lease?.dispose();
+    }
+    expect(holdsSyncHostSingleton()).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it("keeps a replacement Windows owner when the probe rules out the previous one", async () => {
+    const lockPath = tempLockPath();
+    const pid = process.pid + 1;
+    writeLock(lockPath, owner({ pid }));
+    const replacement = owner({ pid, id: "replacement" });
+    await expect(acquireSyncHostSingletonAsync({}, {
+      platform: "win32", lockPath, skipListenerScan: true, pidAlive: () => true,
+      processMatchesOwner: (candidate) => candidate.id === replacement.id,
+    }, {
+      runProbe: async () => {
+        writeLock(lockPath, replacement);
+        return { stdout: JSON.stringify({ startedAt: "2026-06-10T12:00:00.000Z" }), failed: false };
+      },
+    })).rejects.toMatchObject({ conflict: { reason: "lock", owner: { id: replacement.id } } });
+    expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).owner).toEqual(replacement);
+    expect(holdsSyncHostSingleton()).toBe(false);
+  });
+
+  it("respects a Windows listener found before a scan timed out even with no lock", async () => {
+    const lockPath = tempLockPath();
+    const pid = process.pid + 1;
+    const listener = { pid, port: 8790, command: String.raw`"C:\Program Files\ADE\ade.exe" "C:\ADE\cli.cjs" "serve"` };
+    await expect(acquireSyncHostSingletonAsync({}, { platform: "win32", lockPath, pidAlive: () => true }, {
+      runProbe: async () => ({ stdout: JSON.stringify([listener]), failed: true }),
+    })).rejects.toMatchObject({ conflict: { reason: "listener", owner: { pid } } });
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(holdsSyncHostSingleton()).toBe(false);
+  });
+
+  it.each(["read", "probe"])("does not take Windows sync authority if cancelled during the %s", async (stage) => {
+    const lockPath = tempLockPath();
+    const controller = new AbortController();
+    const runProbe = vi.fn(async () => {
+      controller.abort();
+      return { stdout: "", failed: true };
+    });
+    const pending = acquireSyncHostSingletonAsync({}, { platform: "win32", lockPath, skipListenerScan: true }, {
+      signal: controller.signal, runProbe,
+    });
+    if (stage === "read") controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(runProbe).toHaveBeenCalledTimes(stage === "read" ? 0 : 1);
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(holdsSyncHostSingleton()).toBe(false);
+  });
+
   it("recognises ADE brains in Windows-quoted command lines", () => {
     expect(looksLikeAdeWindowsSyncHostProcess(
       String.raw`"C:\Program Files\ADE\ade.exe" "C:\Program Files\ADE\resources\ade-cli\cli.cjs" "serve"`,
