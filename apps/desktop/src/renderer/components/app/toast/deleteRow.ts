@@ -55,7 +55,7 @@ export function deleteRowProgress(row: DeleteRow): number | null {
 }
 
 /** "3 chats and 2 lanes": what went. */
-export function deletePartsSummary(parts: readonly Pick<DeletePart, "kind">[]): string | null {
+function deletePartsSummary(parts: readonly Pick<DeletePart, "kind">[]): string | null {
   const said = (["chat", "terminal", "lane"] as const).flatMap((kind) => {
     const size = parts.filter((part) => part.kind === kind).length;
     return size ? [`${size} ${kind}${size === 1 ? "" : "s"}`] : [];
@@ -79,8 +79,10 @@ export type DeleteRowHandle = {
   readonly id: string;
   /** A lane (and what it takes along) starts. */
   start: (key: string) => void;
-  /** It ended: gone, or still there. */
-  end: (key: string, deleted: boolean) => void;
+  /** It ended: gone, or still there. `chatsLeft`: it went, but not all its chats are known to have. */
+  end: (key: string, deleted: boolean, chatsLeft?: boolean) => void;
+  /** "3 chats and 2 lanes": all of it but what is known to stay. */
+  summary: () => string | null;
   /** Says what runs now; null says only how much is done. */
   step: (text: string | null) => void;
   /** The computer's own steps of a running lane. */
@@ -125,10 +127,12 @@ export function showDeleteRow(input: {
   return {
     id,
     start: (key) => changeParts(takes(key), { state: "running" }),
-    end: (key, deleted) => {
-      changeParts(takes(key), { state: deleted ? "done" : "stays" });
+    end: (key, deleted, chatsLeft) => {
+      if (deleted && chatsLeft) changeParts((part) => part.within === key, { state: "stays" });
+      changeParts(deleted && chatsLeft ? (part) => part.key === key : takes(key), { state: deleted ? "done" : "stays" });
       if (row.step) change({ step: null });
     },
+    summary: () => deletePartsSummary(row.parts.filter((part) => part.state !== "stays")),
     step: (step) => { if (step !== row.step) change({ step }); },
     follow: (key, progress) => {
       if (progress.overallStatus !== "running" || !progress.steps.length) return;
@@ -148,7 +152,7 @@ export function showDeleteRow(input: {
         ...row,
         step: null,
         ended,
-        parts: row.parts.map((part) => (part.state === "done" ? part : { ...part, state: ended === "done" ? "done" : "stays" })),
+        parts: row.parts.map((part) => (part.state === "done" || part.state === "stays" ? part : { ...part, state: ended })),
       };
       showToast({ ...result, id, deletion: row });
     },

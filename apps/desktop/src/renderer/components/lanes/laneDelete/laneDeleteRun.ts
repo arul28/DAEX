@@ -39,6 +39,8 @@ export type LaneDeleteOutcome = {
   /** The copy on the lane's own computer, which can be restored from the result. */
   saved?: DeletedLaneSnapshot | null;
   keptChats?: string | null;
+  /** The lane went, but some of the chats that should go with it may still be there. */
+  chatsLeft?: boolean;
 };
 
 /**
@@ -363,6 +365,7 @@ async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep:
   const stays: string[] = [];
   let copied = false;
   let keptChats: string | null = null;
+  let chatsLeft = false;
   const row = place.kind === "cloud" && place.pin ? markRow(store, place.pin, target.laneId) : null;
   try {
     if (choices.keepChats && target.releaseChats) {
@@ -383,7 +386,10 @@ async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep:
     if (place.kind === "gone") {
       if (beforeDelete) await beforeDelete();
       const left = await place.remove();
-      if (left.stays) stays.push(left.stays);
+      if (left.stays) {
+        stays.push(left.stays);
+        chatsLeft = true;
+      }
       copied = work.copyKept && laneDeleteLoss(target, work, choices).length > 0;
     } else if (place.kind === "cloud") {
       const done = await removeCloudLane({
@@ -406,6 +412,7 @@ async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep:
         else stays.push(`${BRAND.NAME} couldn't confirm that its chats were kept. Check Work.`);
       }
       if (done.chatsKept && !choices.keepChats && !place.onlyChats) {
+        chatsLeft = true;
         stays.push(`${BRAND.NAME} couldn't delete all its chats. Remove the rest in Work.`);
       }
     }
@@ -419,7 +426,7 @@ async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep:
     const why = await deleteGithubBranchOf(pick);
     if (why) stays.push(why);
   }
-  return { pick, deleted: true, stays, copied, keptChats };
+  return { pick, deleted: true, stays, copied, keptChats, chatsLeft };
 }
 
 /** What is deleted after the lanes, once all of them went: a Lead's own chat. */
@@ -604,7 +611,7 @@ export async function runLaneDeletes(
 
   const settle = (outcome: LaneDeleteOutcome) => {
     outcomes.set(outcome.pick, outcome);
-    row.end(outcome.pick.target.key, outcome.deleted);
+    row.end(outcome.pick.target.key, outcome.deleted, outcome.chatsLeft);
   };
   row.step(null);
   const here = effectivePicks.filter((pick) => pick.target.place.kind === "local");

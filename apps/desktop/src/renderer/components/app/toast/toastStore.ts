@@ -234,7 +234,11 @@ export function showToast(input: ToastInput): string {
     next[existingIndex] = toast;
     toasts = next;
   } else {
-    const next = [...toasts, toast];
+    toasts = [...toasts, toast];
+  }
+  // A replacement counts too: a delete's row can become a card of its own ("Restore lane").
+  if (cardCount(toasts) > MAX_TOASTS) {
+    const next = toasts.slice();
     while (cardCount(next) > MAX_TOASTS) {
       const [dropped] = next.splice(oldestEvictableIndex(next, id), 1);
       clearTimer(dropped.id);

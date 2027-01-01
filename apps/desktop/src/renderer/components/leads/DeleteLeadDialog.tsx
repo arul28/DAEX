@@ -6,7 +6,7 @@ import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "..
 import { primarySessionLabel } from "../../lib/sessions";
 import { rootAppStoreApi, useAppStoreApi, type AppStoreApi } from "../../state/appStore";
 import { cancelCrossMachineOptimisticChatSession } from "../../state/crossMachineLanes";
-import { deletePartsSummary, showDeleteRow, type DeletePart } from "../app/toast/deleteRow";
+import { showDeleteRow, type DeletePart } from "../app/toast/deleteRow";
 import type { ToastCardAction } from "../app/toast/toastStore";
 import { borrowedRunnersWarningForLead, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
 import { useLaneDeleteRun } from "../lanes/laneDelete/LaneDeleteDialog";
@@ -158,12 +158,11 @@ async function runDeleteLeadInBackground(input: {
     return leadSources(tab, local.lanes, local.sessions, rootAppStoreApi.getState().crossMachineLanesByMachineId);
   };
 
-  const parts = leadDeleteParts(rows, picks, selected, session);
   const row = showDeleteRow({
     id: `lead-delete:${session.id}`,
     title: `Deleting ${title}`,
     row: { kind: "lead", name: title, lead: session.lead ?? null },
-    parts,
+    parts: leadDeleteParts(rows, picks, selected, session),
     step: "Checking for unsaved work",
   });
   const leadKeys = new Set(rows.filter((entry) => entry.own).map((entry) => chatKey(entry, session.id)));
@@ -235,7 +234,7 @@ async function runDeleteLeadInBackground(input: {
           return ownLane;
         },
         gone: () => ({
-          summary: deletePartsSummary(parts),
+          summary: row.summary(),
           undo,
           // A sleeping or deleted computer has no list of its own to open.
           listOn: sources.some((source) => source.pin.key === pin.key && source.state === "live") ? pin : null,
