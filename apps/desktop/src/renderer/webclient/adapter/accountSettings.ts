@@ -42,7 +42,7 @@ const SETTINGS_CACHE_TTL_MS = 15_000;
 const WEB_SETTINGS_DEVICE_ID = "ade-web";
 
 type RelaySettingsPage = { ok?: boolean; settings?: unknown; truncated?: boolean; cursor?: string | null };
-type RelayBatchItemResult = { status?: unknown; reason?: unknown; row?: unknown };
+type RelayBatchItemResult = { status?: unknown; reason?: unknown; row?: unknown; current?: unknown; updatedAt?: unknown };
 type RelayWriteResponse = { ok?: boolean; updatedAt?: unknown; results?: unknown };
 type SessionLease = NonNullable<ReturnType<BrowserAccountClient["captureSessionLease"]>>;
 type ScopeCacheEntry = { lease: SessionLease; rows: AccountSettingRow[]; fetchedAtMs: number; order: number };
@@ -185,6 +185,7 @@ export function createAccountSettingsNamespace(
     key: string;
     value: unknown;
     changedAt: string;
+    ifRevision?: string;
     lease: SessionLease;
     resolves: Array<(result: WriteOutcome) => void>;
   };
@@ -370,29 +371,35 @@ export function createAccountSettingsNamespace(
     pendingWrites = [];
     if (drained.length === 0) return;
 
-    // Deduplicate same (lease, scope, key) in one microtask, keeping the last value
-    // without ever merging writes across different account sessions.
+    // Deduplicate unconditional writes to the same (lease, scope, key) in one
+    // microtask, keeping the last value without merging across account sessions.
+    // Conditional (`ifRevision`) writes are never coalesced so each caller's
+    // precondition is checked atomically against the server.
     const byTarget = new Map<string, QueuedWrite>();
+    const items: QueuedWrite[] = [];
     for (const item of drained) {
+      if (!accountClient?.isSessionLeaseCurrent(item.lease)) {
+        for (const resolve of item.resolves) resolve(accountChanged);
+        continue;
+      }
       const targetKey = `${item.lease.generation}\u0000${item.lease.userId}\u0000${item.scope}\u0000${item.key}`;
+      if (item.ifRevision !== undefined) {
+        byTarget.delete(targetKey);
+        items.push({ ...item, resolves: [...item.resolves] });
+        continue;
+      }
       const existing = byTarget.get(targetKey);
       if (existing) {
         existing.value = item.value;
         existing.changedAt = item.changedAt;
         existing.resolves.push(...item.resolves);
       } else {
-        byTarget.set(targetKey, { ...item, resolves: [...item.resolves] });
+        const queued = { ...item, resolves: [...item.resolves] };
+        byTarget.set(targetKey, queued);
+        items.push(queued);
       }
     }
-    const items: QueuedWrite[] = [];
-    for (const item of byTarget.values()) {
-      if (!accountClient?.isSessionLeaseCurrent(item.lease)) {
-        for (const resolve of item.resolves) resolve(accountChanged);
-      } else {
-        items.push(item);
-      }
-    }
-    let anyWritten = false;
+    let anyCacheChanged = false;
 
     for (let offset = 0; offset < items.length; offset += SETTINGS_MAX_BATCH) {
       const chunk = items.slice(offset, offset + SETTINGS_MAX_BATCH);
@@ -404,7 +411,7 @@ export function createAccountSettingsNamespace(
       const endWrite = beginWrite(lease);
       const sentAt = new Date().toISOString();
       const refusal: { code: string | null } = { code: null };
-      const useItemResults = chunk.length > 1;
+      const useItemResults = chunk.length > 1 || chunk.some((item) => item.ifRevision !== undefined);
       let answer: RelayWriteResponse | null = null;
       try {
         answer = await relay("PUT", "/attention/account/settings", {
@@ -416,6 +423,7 @@ export function createAccountSettingsNamespace(
             key: item.key,
             value: item.value,
             changedAt: item.changedAt,
+            ...(item.ifRevision !== undefined ? { ifRevision: item.ifRevision } : {}),
           })),
         }, (code) => {
           refusal.code = code;
@@ -439,6 +447,28 @@ export function createAccountSettingsNamespace(
       for (let index = 0; index < chunk.length; index += 1) {
         const item = chunk[index]!;
         const itemResult = results?.[index];
+        if (itemResult?.status === "stale") {
+          const current = settingRowOf(itemResult.current);
+          if (current) {
+            patchCachedRow(lease, current);
+            anyCacheChanged = true;
+          } else if (
+            itemResult.current === null
+            || (itemResult.current && typeof itemResult.current === "object" && (itemResult.current as { deleted?: unknown }).deleted === true)
+          ) {
+            deleteCachedRow(lease, item.scope, item.key);
+            anyCacheChanged = true;
+          }
+          const outcome: WriteOutcome = {
+            ok: false as const,
+            rejected: true as const,
+            conflict: true as const,
+            current,
+            message: "This setting changed on another device. Try again.",
+          };
+          for (const resolve of item.resolves) resolve(outcome);
+          continue;
+        }
         if (itemResult?.status === "rejected") {
           // A malformed client write cannot converge by retrying it. Scope
           // this to known contract errors, excluding size and plan limits.
@@ -452,21 +482,24 @@ export function createAccountSettingsNamespace(
           for (const resolve of item.resolves) resolve(outcome);
           continue;
         }
+        const rowUpdatedAt = typeof itemResult?.updatedAt === "string" && itemResult.updatedAt
+          ? itemResult.updatedAt
+          : updatedAt;
         const storedRow = settingRowOf(itemResult?.row) ?? {
           scope: item.scope,
           key: item.key,
           value: item.value,
-          updatedAt,
+          updatedAt: rowUpdatedAt,
           changedAt: item.changedAt,
           writerDeviceId: WEB_SETTINGS_DEVICE_ID,
         };
         patchCachedRow(lease, storedRow);
-        anyWritten = true;
+        anyCacheChanged = true;
         for (const resolve of item.resolves) resolve({ ok: true as const, value: null });
       }
     }
 
-    if (anyWritten) notify();
+    if (anyCacheChanged) notify();
   };
 
   /**
@@ -628,6 +661,7 @@ export function createAccountSettingsNamespace(
           key: args.key,
           value: args.value,
           changedAt: new Date().toISOString(),
+          ...(args.ifRevision !== undefined ? { ifRevision: args.ifRevision } : {}),
           lease: captured.lease,
           resolves: [resolve],
         });

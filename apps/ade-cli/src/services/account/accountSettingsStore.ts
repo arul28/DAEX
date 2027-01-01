@@ -25,7 +25,15 @@ import type {
   AccountStaleDelete,
   AccountWriteResult,
 } from "../push/accountRelayRows";
-import type { AccountSettingsWriteOptions } from "../../../../desktop/src/shared/types/accountSettings";
+import { ACCOUNT_SCOPE_ALL } from "../../../../desktop/src/shared/accountSettingsScope";
+import {
+  PROVIDER_LOGINS_CLOUD_SETTING,
+  mergeCloudSetting,
+} from "../../../../desktop/src/shared/providerLoginsCloudSetting";
+import {
+  ACCOUNT_SETTINGS_REVISION_ABSENT,
+  type AccountSettingsWriteOptions,
+} from "../../../../desktop/src/shared/types/accountSettings";
 
 /**
  * The machine's copy of the account settings store.
@@ -65,6 +73,8 @@ export const ACCOUNT_SCOUTS_LIMIT_REASON = "scouts_limit";
 const KEY_SEPARATOR = "\u0000";
 /** Internal sentinel used to abort `cache.mutate` before persistence on a CAS mismatch. */
 const EXPECTED_VALUE_MISMATCH = new Error("account_settings_expected_value_mismatch");
+const isCloudSharingSetting = (scope: string, key: string): boolean =>
+  scope === ACCOUNT_SCOPE_ALL && key === PROVIDER_LOGINS_CLOUD_SETTING;
 
 export type AccountSettingsLogger = AccountCacheLogger;
 
@@ -290,6 +300,84 @@ export function createAccountSettingsStore(args: {
     throw new Error("Another computer keeps changing these lane templates.");
   };
 
+  /**
+   * Sends `providerLogins.cloud` with exact-revision CAS (`ifRevision`). When
+   * another device saved a newer revision (even in the same millisecond),
+   * three-way merge the fields (`enabled`, `off`, `inUse`, `claudePassMachines`,
+   * `turnedOn`, unknown fields) onto the server's row and retry. Older relays
+   * ignore `ifRevision` and accept the write as before.
+   */
+  const putCloudSharingSetting = async (
+    entry: PendingWrite,
+    joined: () => void,
+    abandoned: () => boolean,
+  ): Promise<AccountPutAnswer<AccountSettingRecord> | null> => {
+    const owner = cache.readCache().accountUserId;
+    let { value, changedAt } = entry;
+    let last: LastOnAccount = { base: entry.base, baseAt: entry.baseAt };
+    const goOnFrom = (next: unknown, on: LastOnAccount): void => {
+      const live = cache.readCache();
+      const queued = live.pending.find((other) => !other.deleted && other.scope === entry.scope && other.key === entry.key);
+      const row = live.rows[cacheKey(entry.scope, entry.key)];
+      if (live.accountUserId === owner && queued && row) {
+        if (!isDeepStrictEqual(next, value)) {
+          if (queued.seq === entry.seq) Object.assign(queued, { value: next, changedAt });
+          else queued.value = mergeCloudSetting(value, queued.value, next);
+          row.value = queued.value;
+          joined();
+        }
+        if (on.baseAt) {
+          queued.base = on.base;
+          queued.baseAt = on.baseAt;
+        } else {
+          delete queued.base;
+          delete queued.baseAt;
+        }
+      }
+      value = next;
+      last = on;
+    };
+    for (let round = 0; round < MAX_JOINS_PER_UPLOAD; round += 1) {
+      if (abandoned()) return null;
+      if (accountSettingSize(value) > MAX_ACCOUNT_SETTING_CHARS) {
+        return { updatedAt: null, results: [{ status: "rejected", reason: "too_large" }] };
+      }
+      if (!cache.persist()) throw new Error("Cloud sign-in settings couldn't be saved on this computer.");
+      const writtenAt = round === 0 ? (entry.queuedAt ?? entry.changedAt) : new Date(now()).toISOString();
+      const answer = await args.relay!.putAccountSettings(
+        [{
+          scope: entry.scope,
+          key: entry.key,
+          value,
+          changedAt,
+          writtenAt,
+          ifRevision: last.baseAt ?? ACCOUNT_SETTINGS_REVISION_ABSENT,
+        }],
+        args.getDeviceId?.() ?? null,
+      );
+      const result = answer?.results?.[0];
+      if (result?.status !== "stale") {
+        if (answer?.updatedAt && result?.status !== "rejected") goOnFrom(value, { base: value, baseAt: answer.updatedAt });
+        return answer;
+      }
+      const theirs = result.current;
+      const remoteValue = theirs && !theirs.deleted ? theirs.value : undefined;
+      const merged = mergeCloudSetting(last.base, value, remoteValue);
+      const nextLast: LastOnAccount = theirs && !theirs.deleted
+        ? { base: theirs.value, baseAt: theirs.updatedAt }
+        : {};
+      if (theirs) {
+        const theirsAt = theirs.changedAt ?? theirs.updatedAt;
+        if (Date.parse(theirsAt) >= Date.parse(changedAt)) changedAt = theirsAt;
+      }
+      goOnFrom(merged, nextLast);
+      if (theirs && !theirs.deleted && isDeepStrictEqual(value, theirs.value)) {
+        return { updatedAt: theirs.updatedAt, results: [{ status: "written" }] };
+      }
+    }
+    throw new Error("Another computer keeps changing Cloud sign-in settings.");
+  };
+
   const cache = createAccountCacheStore<CachedSetting, PendingWrite, AccountSettingRecord>({
     adeDir: args.adeDir,
     cacheFileName: CACHE_FILE,
@@ -317,7 +405,7 @@ export function createAccountSettingsStore(args: {
     isFinalRejection: (reason) => reason === ACCOUNT_SCOUTS_LIMIT_REASON,
     hasRelay: () => args.relay !== null,
     relayId: () => args.relay?.baseUrl ?? null,
-    joinsNewerRow: (entry) => entry.key === LANE_TEMPLATES_KEY,
+    joinsNewerRow: (entry) => entry.key === LANE_TEMPLATES_KEY || isCloudSharingSetting(entry.scope, entry.key),
     pendingMatches: (existing, write) =>
       existing.scope === write.scope && existing.key === write.key,
     pendingKey: (entry) => cacheKey(entry.scope, entry.key),
@@ -328,7 +416,7 @@ export function createAccountSettingsStore(args: {
       const relay = args.relay!;
       const completedSeqs: number[] = [];
       const writes = pending.filter((entry) => {
-        if (entry.deleted || entry.key === LANE_TEMPLATES_KEY) return false;
+        if (entry.deleted || entry.key === LANE_TEMPLATES_KEY || isCloudSharingSetting(entry.scope, entry.key)) return false;
         if (accountSettingSize(entry.value) <= MAX_ACCOUNT_SETTING_CHARS) return true;
         // Retrying it can never succeed, and while it waits in the batch every
         // other setting this machine changes stays off the account too. It
@@ -340,21 +428,29 @@ export function createAccountSettingsStore(args: {
       // One setting the Worker will not take is set aside on its own, never
       // held against the rest of the batch.
       let rowsChanged = false;
+      const mergedWrites = pending.filter(
+        (entry) => !entry.deleted && (entry.key === LANE_TEMPLATES_KEY || isCloudSharingSetting(entry.scope, entry.key)),
+      );
       const result = await uploadAccountItems<PendingWrite, AccountSettingRecord>({
-        groups: [writes, ...pending.filter((entry) => !entry.deleted && entry.key === LANE_TEMPLATES_KEY).map((entry) => [entry])],
+        groups: [writes, ...mergedWrites.map((entry) => [entry])],
         deletes: pending.filter((entry) => entry.deleted),
         maxBatch: MAX_SETTINGS_PER_PUT,
         completedSeqs,
-        put: (batch) => batch[0]!.key === LANE_TEMPLATES_KEY ? putLaneTemplates(batch[0]!, () => { rowsChanged = true; }, abandoned) : relay.putAccountSettings(
-          batch.map((entry) => ({
-            scope: entry.scope,
-            key: entry.key,
-            value: entry.value,
-            changedAt: entry.changedAt,
-            writtenAt: entry.queuedAt ?? entry.changedAt,
-          })),
-          args.getDeviceId?.() ?? null,
-        ),
+        put: (batch) => {
+          const single = batch[0]!;
+          if (single.key === LANE_TEMPLATES_KEY) return putLaneTemplates(single, () => { rowsChanged = true; }, abandoned);
+          if (isCloudSharingSetting(single.scope, single.key)) return putCloudSharingSetting(single, () => { rowsChanged = true; }, abandoned);
+          return relay.putAccountSettings(
+            batch.map((entry) => ({
+              scope: entry.scope,
+              key: entry.key,
+              value: entry.value,
+              changedAt: entry.changedAt,
+              writtenAt: entry.queuedAt ?? entry.changedAt,
+            })),
+            args.getDeviceId?.() ?? null,
+          );
+        },
         del: (entry) => relay.deleteAccountSetting(entry.scope, entry.key, {
           writtenAt: entry.queuedAt ?? entry.changedAt,
           deviceId: args.getDeviceId?.() ?? null,
@@ -508,7 +604,9 @@ export function createAccountSettingsStore(args: {
               ...lastOnAccount(current, scope, key),
               times: editedLaneTemplateTimes(value, before, changedAt),
             }
-          : {};
+          : isCloudSharingSetting(scope, key)
+            ? lastOnAccount(current, scope, key)
+            : {};
         current.rows[composite] = {
           value,
           // Provisional until the relay stamps it. Marked with the local clock so

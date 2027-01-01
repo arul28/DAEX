@@ -59,6 +59,13 @@ export type AccountSettingWrite = {
   changedAt?: string;
   /** When this machine made the write, on its clock; see `AccountWriteResult`. */
   writtenAt?: string;
+  /**
+   * The server revision (`updatedAt`, or `"absent"` when no live row existed)
+   * this write replaces atomically. A relay that supports conditional settings
+   * writes answers `stale` with the current row on mismatch; an older relay
+   * ignores it and writes as before.
+   */
+  ifRevision?: string;
 };
 
 /**

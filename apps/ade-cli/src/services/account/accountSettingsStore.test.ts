@@ -960,4 +960,52 @@ describe("account settings store", () => {
     expect(store.get("all", "appearance.theme")).toBeUndefined();
     expect(store.list("all")).toEqual([]);
   });
+
+  it("merges concurrent providerLogins.cloud edits via ifRevision CAS and degrades gracefully on older relays", async () => {
+    const store = makeStore();
+    const rev0 = "2026-12-03T12:00:00.000Z";
+    const rev1 = "2026-12-03T12:00:00.001Z";
+    const rev2 = "2026-12-03T12:00:00.002Z";
+    relay.getAccountSettings.mockResolvedValueOnce({
+      settings: [record("all", "providerLogins.cloud", { v: 1, enabled: true, inUse: { claude: "k1" }, off: ["keep"] }, rev0)],
+      cursor: rev0,
+      truncated: false,
+    });
+    await store.sync();
+
+    // Desktop excludes "openai/work" while another device concurrently flips `enabled: false` and excludes "claude/other".
+    store.set("all", "providerLogins.cloud", { v: 1, enabled: true, inUse: { claude: "k1" }, off: ["keep", "openai/work"] });
+    const remoteAtRev1 = record("all", "providerLogins.cloud", { v: 1, enabled: false, inUse: { claude: "k1" }, off: ["claude/other", "keep"] }, rev1);
+    relay.putAccountSettings
+      .mockResolvedValueOnce({ updatedAt: null, results: [{ status: "stale", current: remoteAtRev1 }] })
+      .mockResolvedValueOnce({ updatedAt: rev2, results: [{ status: "written" }] });
+    relay.getAccountSettings.mockResolvedValueOnce({ settings: [], cursor: rev2, truncated: false });
+
+    await expect(store.sync()).resolves.toBe("ready");
+    expect(relay.putAccountSettings).toHaveBeenCalledTimes(2);
+    expect(relay.putAccountSettings.mock.calls[0]?.[0]?.[0]).toMatchObject({
+      scope: "all",
+      key: "providerLogins.cloud",
+      ifRevision: rev0,
+    });
+    expect(relay.putAccountSettings.mock.calls[1]?.[0]?.[0]).toMatchObject({
+      scope: "all",
+      key: "providerLogins.cloud",
+      ifRevision: rev1,
+      value: { v: 1, enabled: false, inUse: { claude: "k1" }, off: ["claude/other", "keep", "openai/work"] },
+    });
+    expect(store.get("all", "providerLogins.cloud")).toEqual({
+      v: 1,
+      enabled: false,
+      inUse: { claude: "k1" },
+      off: ["claude/other", "keep", "openai/work"],
+    });
+
+    // Older relay ignoring `ifRevision` and returning no `results` still succeeds cleanly.
+    store.set("all", "providerLogins.cloud", { v: 1, enabled: true, inUse: { claude: "k1" }, off: ["claude/other", "keep", "openai/work"] });
+    relay.putAccountSettings.mockResolvedValueOnce({ updatedAt: "2026-12-03T12:00:05.000Z" });
+    relay.getAccountSettings.mockResolvedValueOnce({ settings: [], cursor: "2026-12-03T12:00:05.000Z", truncated: false });
+    await expect(store.sync()).resolves.toBe("ready");
+    expect(store.get("all", "providerLogins.cloud")).toMatchObject({ enabled: true, off: ["claude/other", "keep", "openai/work"] });
+  });
 });

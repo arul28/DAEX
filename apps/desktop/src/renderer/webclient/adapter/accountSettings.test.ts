@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { PROVIDER_LOGINS_CLOUD_SETTING, saveCloudSignInSharingEnabled } from "../../../shared/providerLoginsCloudSetting";
 import { CloudApiError } from "../../../shared/cloudApiClient";
 import { BOTS_LIMIT_CODE, BOTS_LIMIT_SENTENCE } from "../../../main/services/bots/botRegistryWrites";
 import type { BrowserAccountClient } from "../account/client";
@@ -487,5 +488,115 @@ describe("webclient accountSettings adapter", () => {
     const afterLateDelete = await nsB.get({ scope: ACCOUNT_SCOPE_ALL, key: "appearance.theme" });
     expect(afterLateDelete).toEqual({ ok: true, value: "light" });
     offB?.();
+  });
+
+  it("merges concurrent same-millisecond Cloud sharing writes via ifRevision CAS without clobbering exclusions", async () => {
+    vi.useFakeTimers();
+    try {
+      const frozen = "2026-12-03T12:00:00.000Z";
+      vi.setSystemTime(new Date(frozen));
+      const client = makeAccountClient(1);
+      const ns = createAccountSettingsNamespace(undefined, client);
+
+      // Stateful relay enforcing exact ifRevision CAS + monotonic +1ms stamps in the same millisecond.
+      let stored = {
+        scope: ACCOUNT_SCOPE_ALL,
+        key: PROVIDER_LOGINS_CLOUD_SETTING,
+        value: { v: 1, enabled: true, inUse: { claude: "claude/main" }, off: [] as string[] },
+        updatedAt: frozen,
+        changedAt: frozen,
+        writerDeviceId: "device-desktop",
+      };
+      let nextMs = 1;
+      const advanceStamp = () => `2026-12-03T12:00:00.${String(nextMs++).padStart(3, "0")}Z`;
+      let injectedConcurrentEdit = false;
+
+      fetchMock.mockImplementation(async (_input, init) => {
+        if (init?.method === "GET") {
+          const snapshot = { ...stored, value: structuredClone(stored.value) };
+          if (!injectedConcurrentEdit) {
+            // Simulate another device saving an exclusion at the EXACT same millisecond after our pre-write GET.
+            injectedConcurrentEdit = true;
+            stored = {
+              ...stored,
+              value: { v: 1, enabled: true, inUse: { claude: "claude/main" }, off: ["claude/work"] },
+              updatedAt: advanceStamp(),
+              writerDeviceId: "device-other",
+            };
+          }
+          return jsonResponse(200, { ok: true, settings: [snapshot], truncated: false });
+        }
+        const body = JSON.parse(String(init?.body)) as {
+          itemResults?: boolean;
+          settings: Array<{ scope: string; key: string; value: typeof stored.value; ifRevision?: string }>;
+        };
+        expect(body.itemResults).toBe(true);
+        const results = body.settings.map((item) => {
+          if (item.ifRevision !== undefined && item.ifRevision !== stored.updatedAt) {
+            return { status: "stale", current: { ...stored, value: structuredClone(stored.value) } };
+          }
+          const stamp = advanceStamp();
+          stored = { ...stored, value: structuredClone(item.value), updatedAt: stamp, writerDeviceId: "ade-web" };
+          return { status: "written", updatedAt: stamp };
+        });
+        const written = results.filter((r) => r.status === "written").length;
+        return jsonResponse(200, { ok: true, written, updatedAt: written > 0 ? stored.updatedAt : null, results });
+      });
+
+      const saved = await saveCloudSignInSharingEnabled(ns, false, "user_1");
+      expect(saved).toEqual({
+        ok: true,
+        value: { v: 1, enabled: false, inUse: { claude: "claude/main" }, off: ["claude/work"] },
+      });
+      // Both our toggle AND the concurrent exclusion survived on server and in cache.
+      expect(stored.value).toEqual({ v: 1, enabled: false, inUse: { claude: "claude/main" }, off: ["claude/work"] });
+      expect(await ns.get({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING })).toEqual({
+        ok: true,
+        value: { v: 1, enabled: false, inUse: { claude: "claude/main" }, off: ["claude/work"] },
+      });
+
+      // Two same-microtask conditional writes must NOT be coalesced; the second receives conflict + current.
+      const revBefore = stored.updatedAt;
+      const [win, lose] = await Promise.all([
+        ns.set({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...stored.value, enabled: true }, ifRevision: revBefore }),
+        ns.set({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...stored.value, enabled: false }, ifRevision: revBefore }),
+      ]);
+      expect(win.ok).toBe(true);
+      expect(lose.ok).toBe(false);
+      expect("rejected" in lose && lose.rejected && lose.conflict).toBe(true);
+      expect("current" in lose ? lose.current?.value : null).toEqual({ ...stored.value, enabled: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("degrades gracefully when saveCloudSignInSharingEnabled talks to an older relay that ignores ifRevision", async () => {
+    const client = makeAccountClient(1);
+    const ns = createAccountSettingsNamespace(undefined, client);
+    const initial = { v: 1, enabled: true, inUse: { openai: "openai/work" }, off: ["claude/personal"] };
+    let putCount = 0;
+
+    fetchMock.mockImplementation(async (_input, init) => {
+      if (init?.method === "GET") {
+        return jsonResponse(200, {
+          ok: true,
+          settings: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: initial, updatedAt: "2026-12-03T12:00:00.000Z" }],
+          truncated: false,
+        });
+      }
+      putCount += 1;
+      const body = JSON.parse(String(init?.body)) as { settings: Array<{ ifRevision?: string }> };
+      expect(body.settings[0]?.ifRevision).toBe("2026-12-03T12:00:00.000Z");
+      // First call: older relay with itemResults ignoring ifRevision; second call: even older relay omitting results.
+      return putCount === 1
+        ? jsonResponse(200, { ok: true, written: 1, updatedAt: "2026-12-03T12:00:01.000Z", results: [{ status: "written" }] })
+        : jsonResponse(200, { ok: true, written: 1, updatedAt: "2026-12-03T12:00:02.000Z" });
+    });
+
+    const first = await saveCloudSignInSharingEnabled(ns, false, "user_1");
+    expect(first).toEqual({ ok: true, value: { ...initial, enabled: false } });
+    const second = await saveCloudSignInSharingEnabled(ns, true, "user_1");
+    expect(second).toEqual({ ok: true, value: { ...initial, enabled: true } });
+    expect(putCount).toBe(2);
   });
 });
