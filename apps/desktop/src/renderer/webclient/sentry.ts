@@ -66,6 +66,7 @@ export function createWebClientSentryHooks() {
 }
 
 export function initWebClientSentry(): void {
+  if (getClient()) return;
   const devOptIn = new URLSearchParams(window.location.search).get("ade_sentry_dev") === "1";
   if (!import.meta.env.PROD && !devOptIn) return;
   if (navigator.doNotTrack === "1" || navigator.webdriver) return;

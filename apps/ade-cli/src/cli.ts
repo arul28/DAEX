@@ -38225,6 +38225,8 @@ async function runServe(
             signal: AbortSignal.timeout(15_000),
           });
           if (!response.ok) throw new Error(`the account server answered ${response.status}`);
+          const data = await response.json().catch(() => null) as { capped?: unknown } | null;
+          return data?.capped === true ? { capped: true } : undefined;
         },
         logger: headlessProjectLogger,
       })

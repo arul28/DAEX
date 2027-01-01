@@ -1961,6 +1961,7 @@ import {
   isSettledSteerDeliveryState,
   isParentVisibleTranscriptEnvelope,
   parseAgentChatTranscript,
+  parseAgentChatTranscriptAsync,
   readSteerQueueStanding,
   retractedMessageIds,
   steerReachedModel,
@@ -21671,12 +21672,14 @@ export function createAgentChatService(args: {
     };
   };
 
-  const buildTranscriptHistoryCacheEntry = (args: {
+  const finalizeTranscriptHistoryCacheEntry = (args: {
     sessionId: string;
     transcriptPath: string;
     stat: Pick<fs.Stats, "size" | "mtimeMs">;
     maxBytes: number;
     tail: { raw: string; truncated: boolean; startOffset: number; endOffset: number };
+    parsedEnvelopes: AgentChatEventEnvelope[];
+    envelopeStartOffsets: number[];
   }): TranscriptHistoryCacheEntry => {
     const {
       sessionId,
@@ -21684,15 +21687,11 @@ export function createAgentChatService(args: {
       stat,
       maxBytes,
       tail: { raw, truncated, startOffset, endOffset },
+      parsedEnvelopes,
+      envelopeStartOffsets,
     } = args;
     const hasCapNotice = raw.includes(CHAT_TRANSCRIPT_LIMIT_NOTICE.trim());
-    const envelopeStartOffsets: number[] = [];
-    const envelopes = parseAgentChatTranscript(raw, {
-      sessionIdFilter: sessionId,
-      startOffset,
-      outStartOffsets: envelopeStartOffsets,
-      byteLength: (line) => Buffer.byteLength(line, "utf8"),
-    }).filter((entry) =>
+    const envelopes = parsedEnvelopes.filter((entry) =>
       entry.sessionId === sessionId
       && entry.event
       && typeof entry.event === "object");
@@ -21723,6 +21722,57 @@ export function createAgentChatService(args: {
     };
     rememberTranscriptHistoryCache(sessionId, entry);
     return entry;
+  };
+
+  const buildTranscriptHistoryCacheEntry = (args: {
+    sessionId: string;
+    transcriptPath: string;
+    stat: Pick<fs.Stats, "size" | "mtimeMs">;
+    maxBytes: number;
+    tail: { raw: string; truncated: boolean; startOffset: number; endOffset: number };
+  }): TranscriptHistoryCacheEntry => {
+    const envelopeStartOffsets: number[] = [];
+    const parsedEnvelopes = parseAgentChatTranscript(args.tail.raw, {
+      sessionIdFilter: args.sessionId,
+      startOffset: args.tail.startOffset,
+      outStartOffsets: envelopeStartOffsets,
+      byteLength: (line) => Buffer.byteLength(line, "utf8"),
+    });
+    return finalizeTranscriptHistoryCacheEntry({
+      ...args,
+      parsedEnvelopes,
+      envelopeStartOffsets,
+    });
+  };
+
+  const TRANSCRIPT_HISTORY_ASYNC_PARSE_THRESHOLD_CHARS = 256 * 1024;
+
+  const buildTranscriptHistoryCacheEntryAsync = async (args: {
+    sessionId: string;
+    transcriptPath: string;
+    stat: Pick<fs.Stats, "size" | "mtimeMs">;
+    maxBytes: number;
+    tail: { raw: string; truncated: boolean; startOffset: number; endOffset: number };
+    signal?: AbortSignal;
+  }): Promise<TranscriptHistoryCacheEntry> => {
+    args.signal?.throwIfAborted();
+    if (args.tail.raw.length <= TRANSCRIPT_HISTORY_ASYNC_PARSE_THRESHOLD_CHARS) {
+      return buildTranscriptHistoryCacheEntry(args);
+    }
+    const envelopeStartOffsets: number[] = [];
+    const parsedEnvelopes = await parseAgentChatTranscriptAsync(args.tail.raw, {
+      sessionIdFilter: args.sessionId,
+      startOffset: args.tail.startOffset,
+      outStartOffsets: envelopeStartOffsets,
+      byteLength: (line) => Buffer.byteLength(line, "utf8"),
+      signal: args.signal,
+    });
+    args.signal?.throwIfAborted();
+    return finalizeTranscriptHistoryCacheEntry({
+      ...args,
+      parsedEnvelopes,
+      envelopeStartOffsets,
+    });
   };
 
   const normalizedTranscriptHistoryMaxBytes = (requestedMaxBytes: number): number =>
@@ -21792,7 +21842,14 @@ export function createAgentChatService(args: {
         signal,
         supersessionScope,
       );
-      return buildTranscriptHistoryCacheEntry({ sessionId, transcriptPath, stat, maxBytes, tail });
+      return await buildTranscriptHistoryCacheEntryAsync({
+        sessionId,
+        transcriptPath,
+        stat,
+        maxBytes,
+        tail,
+        signal,
+      });
     })();
     if (!bypassCoalescing) transcriptHistoryReadInFlight.set(readKey, read);
     try {

@@ -8,7 +8,7 @@ import {
 import PierreDiffWorker from "@pierre/diffs/worker/worker.js?worker";
 import { captureError } from "../../../shared/sentry/capture";
 import { attachWorkerErrorHandlers, isOpaqueWorkerLoadError } from "../../lib/workerErrors";
-import { isExpectedChunkReloadError } from "../../lib/staleChunkReload";
+import { isExpectedWebChunkNoise } from "../../lib/staleChunkReload";
 import { isWebClientMode } from "../../lib/webClientMode";
 
 export const DIFF_THEMES = {
@@ -56,7 +56,7 @@ function reportWorkerInitFailure(error: unknown): void {
   if (
     reportedWorkerInitFailure
     || (isWebClientMode() && isOpaqueWorkerLoadError(error))
-    || isExpectedChunkReloadError(error)
+    || isExpectedWebChunkNoise(error)
   ) {
     return;
   }

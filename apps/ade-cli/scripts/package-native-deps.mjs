@@ -532,7 +532,12 @@ async function chmodRuntimeExecutables(bundleRoot, target) {
 
 async function makeTarGz(sourceDir, outputPath) {
   await fs.rm(outputPath, { force: true });
-  const tar = spawn("tar", ["-cf", "-", "-C", sourceDir, "."], {
+  // Normalize ownership on Linux GNU tar so older container brains without
+  // CAP_CHOWN never fail trying to restore runner uid/gid 1001:1001 (ADE-BRAIN-C9).
+  const tarArgs = process.platform === "linux"
+    ? ["--owner=0", "--group=0", "-cf", "-", "-C", sourceDir, "."]
+    : ["-cf", "-", "-C", sourceDir, "."];
+  const tar = spawn("tar", tarArgs, {
     stdio: ["ignore", "pipe", "inherit"],
   });
   let spawnError = null;

@@ -4297,20 +4297,22 @@ struct WorkChatSessionView: View, Equatable {
       // A message DAEX Cloud holds is on its way: show the actual phase
       // (waking computer, starting new computer, starting agent), timed from the send.
       WorkActivityIndicator(
-        transcript: cloudHeldWorkingAnchor,
+        transcript: [],
         precomputedPresentation: WorkActivityIndicator.Presentation(
           label: progress.label,
           detail: progress.detail,
           tint: ADEColor.accent
         ),
+        precomputedTurnStartTimestamp: cloudHeld?.workingSince.map(workDateFormatter.string(from:)),
         isStreaming: true
       )
       .id("chat-streaming-status")
       .frame(maxWidth: .infinity, alignment: .leading)
     } else if isStreamingTurn {
       WorkActivityIndicator(
-        transcript: transcript,
+        transcript: [],
         precomputedPresentation: frame?.activityPresentation,
+        precomputedTurnStartTimestamp: frame?.activeTurnStartTimestamp,
         isStreaming: true,
         toolCount: turnToolActivity.active?.count ?? 0,
         onOpenActivity: turnToolActivity.active.map { _ in
@@ -4759,7 +4761,7 @@ struct WorkChatSessionView: View, Equatable {
             freeModels: sponsoredChatFreeModels,
             holdsPhone: sponsoredChatHoldsPhone,
             chatTitle: sponsoredChatTitle,
-            events: transcript,
+            thread: thread,
             sentTurn: sponsoredSentTurn
           )
           // An ADE Free Models chat whose account is locked or throttled: one calm line.
@@ -5730,7 +5732,8 @@ struct WorkChatSessionView: View, Equatable {
     guard let ctoLive, let facts else { return }
     if facts.active {
       if ctoLive.turnStartedAt == nil {
-        ctoLive.turnStartedAt = WorkActivityIndicator.activeTurnStartTimestamp(from: transcript)
+        ctoLive.turnStartedAt = (frame?.activeTurnStartTimestamp
+          ?? WorkActivityIndicator.activeTurnStartTimestamp(from: transcript))
           .flatMap(workActivityTimestamp) ?? Date()
       }
     } else if ctoLive.turnStartedAt != nil {

@@ -34,6 +34,8 @@ import type { CloudComputerState, CloudUpdateChannel } from "./cloud/contract";
 import {
   handleWipeReceipt,
   listMachineWipes,
+  listMachineWipesStatement,
+  parseMachineWipeRows,
   pendingWipeForRegister,
   listWipedDeviceIds,
   requestMachineWipe,
@@ -1567,28 +1569,88 @@ export async function buildAccountMachineListPayload(
   wipes?: Awaited<ReturnType<typeof listMachineWipes>>;
 }> {
   const windowMs = onlineWindowMs(env);
-  // Issue all independent reads concurrently (1 D1 RTT instead of sequential).
-  const [machineResult, cloud, forgotten, removed, wipes] = await Promise.all([
-    env.DB.prepare(`
-      select ${MACHINE_ROW_COLUMNS}
-        from machines
-       where user_id = ?
-       -- 500 is the machine-directory cap, matching the client's effective cap.
-       order by last_seen_at desc
-       limit 500
-    `).bind(userId).all<MachineRow>(),
-    preloaded?.cloudTruth !== undefined ? Promise.resolve(preloaded.cloudTruth) : cloudComputerTruth(env, userId),
-    forgottenMachines(env, userId),
-    removedMachines(env, userId),
-    listMachineWipes(env.DB, userId, now).catch((error: unknown) => {
-      reportCloudFailure("directory.machine_wipes_list_failed", {
-        userId,
-        message: scrubString(error instanceof Error ? error.message : String(error)),
-      });
-      return [];
-    }),
-  ]);
-  const rows = machineResult.results ?? [];
+  const machinesStmt = env.DB.prepare(`
+    select ${MACHINE_ROW_COLUMNS}
+      from machines
+     where user_id = ?
+     -- 500 is the machine-directory cap, matching the client's effective cap.
+     order by last_seen_at desc
+     limit 500
+  `).bind(userId);
+  let rows: MachineRow[];
+  let cloud: Map<string, CloudTruthRow>;
+  let forgotten: Array<{ machineKey: string; deviceId: string | null; name: string | null; forgottenAt: number }>;
+  let removed: Array<{ machineKey: string; deviceId: string | null; revokedAt: number }>;
+  let wipes: Awaited<ReturnType<typeof listMachineWipes>>;
+  try {
+    // Execute all independent machine-directory reads in 1 single D1 batch RTT (instead of 5 separate RPCs).
+    const needCloudTruth = preloaded?.cloudTruth === undefined;
+    const batchStmts: D1PreparedStatement[] = [
+      machinesStmt,
+      ...(needCloudTruth ? [env.DB.prepare(`
+        select machine_key, status, status_changed_at, idle_deleting_at from cloud_computers
+         where user_id = ? and deleted_at is null and machine_key is not null
+         order by created_at
+      `).bind(userId)] : []),
+      env.DB.prepare(`
+        select machine_key, device_id, name, forgotten_at from forgotten_machines
+         where user_id = ?
+         order by forgotten_at desc
+         limit ?
+      `).bind(userId, MAX_FORGOTTEN_LISTED),
+      env.DB.prepare(`
+        select machine_key, device_id, revoked_at
+          from revoked_machines
+         where user_id = ? and sign_out = 1
+         order by revoked_at desc
+         limit ?
+      `).bind(userId, MAX_REMOVED_LISTED),
+      listMachineWipesStatement(env.DB, userId, now),
+    ];
+    const batch = await env.DB.batch(batchStmts);
+    let idx = 0;
+    rows = (batch[idx++]?.results ?? []) as MachineRow[];
+    if (needCloudTruth) {
+      const cloudRows = (batch[idx++]?.results ?? []) as CloudTruthRow[];
+      cloud = new Map(cloudRows.map((row) => [row.machine_key.toLowerCase(), row]));
+    } else {
+      cloud = preloaded.cloudTruth!;
+    }
+    const forgottenRows = (batch[idx++]?.results ?? []) as Array<{ machine_key: string; device_id: string | null; name: string | null; forgotten_at: number }>;
+    forgotten = forgottenRows.map((row) => ({ machineKey: row.machine_key, deviceId: row.device_id ?? null, name: row.name, forgottenAt: row.forgotten_at }));
+    const removedRows = (batch[idx++]?.results ?? []) as Array<{ machine_key: string; device_id: string | null; revoked_at: number }>;
+    removed = removedRows.map((row) => ({ machineKey: row.machine_key, deviceId: row.device_id ?? null, revokedAt: row.revoked_at }));
+    wipes = parseMachineWipeRows(batch[idx++]?.results as Parameters<typeof parseMachineWipeRows>[0]);
+  } catch (batchError) {
+    // Never fan out 5× into an overloaded/resetting D1 database; fail fast on transient Cloudflare errors.
+    // For deterministic secondary-table or schema errors (e.g. partial-migration tests), report any
+    // unclassified batch error before falling back to isolated per-table reads.
+    if (cloudflareTransientKind(batchError)) {
+      throw batchError;
+    }
+    const batchMessage = batchError instanceof Error ? batchError.message : String(batchError);
+    if (!/no such (?:table|column):/i.test(batchMessage)) {
+      reportCloudFailure("directory.machine_list_batch_failed", { userId, message: scrubString(batchMessage) });
+    }
+    const [machineResult, cloudRead, forgottenRead, removedRead, wipesRead] = await Promise.all([
+      machinesStmt.all<MachineRow>(),
+      preloaded?.cloudTruth !== undefined ? Promise.resolve(preloaded.cloudTruth) : cloudComputerTruth(env, userId),
+      forgottenMachines(env, userId),
+      removedMachines(env, userId),
+      listMachineWipes(env.DB, userId, now).catch((error: unknown) => {
+        reportCloudFailure("directory.machine_wipes_list_failed", {
+          userId,
+          message: scrubString(error instanceof Error ? error.message : String(error)),
+        });
+        return [];
+      }),
+    ]);
+    rows = machineResult.results ?? [];
+    cloud = cloudRead;
+    forgotten = forgottenRead;
+    removed = removedRead;
+    wipes = wipesRead;
+  }
   const machines = rows.map((row) => withCloudTruth({
     ...machineRecord(row, now),
     online: typeof row.last_seen_at === "number" && now - row.last_seen_at <= windowMs,

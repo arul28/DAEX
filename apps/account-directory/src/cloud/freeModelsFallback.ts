@@ -140,11 +140,20 @@ const GRAVITY_STREAK = "free_models_gravity_streak";
 /** How close together failures count as one streak, and as one outage (`reportOutage`). */
 const GRAVITY_FAILURE_WINDOW_MS = 5 * 60_000;
 
+export type GravityStreakRow = { value: string; updated_at: number };
+
+export function gravityStreakStatement(env: GravityEnv): D1PreparedStatement {
+  return env.DB.prepare("select value, updated_at from cloud_settings where key = ?").bind(GRAVITY_STREAK);
+}
+
+export function isGravityStreakPaused(streak: GravityStreakRow | null | undefined, now: number): boolean {
+  return streak != null && Number(streak.value) >= GRAVITY_PAUSE_AFTER && now - streak.updated_at < GRAVITY_PAUSE_MS;
+}
+
 /** Whether DAEX's key goes first now: Gravity failed `GRAVITY_PAUSE_AFTER` times or more in a row, the last time under `GRAVITY_PAUSE_MS` ago. */
 export async function gravityPaused(env: GravityEnv, now: number): Promise<boolean> {
-  const streak = await env.DB.prepare("select value, updated_at from cloud_settings where key = ?")
-    .bind(GRAVITY_STREAK).first<{ value: string; updated_at: number }>();
-  return streak != null && Number(streak.value) >= GRAVITY_PAUSE_AFTER && now - streak.updated_at < GRAVITY_PAUSE_MS;
+  const streak = await gravityStreakStatement(env).first<GravityStreakRow>();
+  return isGravityStreakPaused(streak, now);
 }
 
 /**
@@ -153,7 +162,16 @@ export async function gravityPaused(env: GravityEnv, now: number): Promise<boole
  * pauses Gravity, and after a pause the first one pauses it again. Sentry
  * hears of an outage (`reportOutage`), never of each call.
  */
+/** Last same-isolate Gravity `down` failure timestamp per D1 binding so in-flight successes always clear overlapping streaks. */
+const localGravityFailureAt = new WeakMap<D1Database, number>();
+
+export function hasLocalGravityFailureSince(db: D1Database, sinceMs: number): boolean {
+  const at = localGravityFailureAt.get(db);
+  return at != null && at >= sinceMs;
+}
+
 export async function noteGravityFailure(env: GravityEnv, event: string, meta: Record<string, unknown>, down: boolean, now: number): Promise<void> {
+  if (down) localGravityFailureAt.set(env.DB, Date.now());
   logCloud(event, meta);
   const [streak] = await Promise.all([
     down ? countInSettings(env, GRAVITY_STREAK, now, GRAVITY_FAILURE_WINDOW_MS) : 0,
@@ -162,9 +180,15 @@ export async function noteGravityFailure(env: GravityEnv, event: string, meta: R
   if (streak >= GRAVITY_PAUSE_AFTER) logCloud("cloud.free_models.gravity_paused", { streak, seconds: GRAVITY_PAUSE_MS / 1000 });
 }
 
+/** Statement deleting any active Gravity failure streak row (for inclusion in existing post-call write batches). */
+export function clearGravityStreakStatement(env: GravityEnv): D1PreparedStatement {
+  localGravityFailureAt.delete(env.DB);
+  return env.DB.prepare("delete from cloud_settings where key = ?").bind(GRAVITY_STREAK);
+}
+
 /** Gravity answered a call: the streak is over, and a pause with it. Writes nothing while there is none. */
 export async function noteGravityAnswered(env: GravityEnv): Promise<void> {
-  await env.DB.prepare("delete from cloud_settings where key = ?").bind(GRAVITY_STREAK).run();
+  await clearGravityStreakStatement(env).run();
 }
 
 const keySet = (env: GravityEnv): boolean => Boolean(env.OPENROUTER_FREE_MODELS_KEY?.trim());

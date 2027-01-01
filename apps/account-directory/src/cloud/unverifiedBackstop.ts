@@ -165,11 +165,14 @@ export async function unverifiedLimit(
   kind: Operation,
   now: number,
   waitUntil?: CloudWaitUntil,
-  options?: { datacenter?: boolean },
+  options?: { datacenter?: boolean; precomputedUnverified?: boolean },
 ) {
   const none = { refusal: null, soft: false };
   if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
-  if (!(await isUnverifiedFreeAccount(env, account))) return none;
+  const unverified = options?.precomputedUnverified !== undefined
+    ? options.precomputedUnverified
+    : await isUnverifiedFreeAccount(env, account);
+  if (!unverified) return none;
   const datacenter = options?.datacenter ?? isDatacenterAsn(request);
   const vpsSlash48 = isVpsSlash48Asn(request);
   const exactHash = await clientPrefixHash(env, request);
@@ -271,10 +274,12 @@ export async function isUnverifiedNetworkFull(
  * An account the owner exempted is neither, and a paid one never is. A deleted one is held the same while its sign-in token works,
  * by the networks its deletion moved to its hash.
  */
-export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ paid: boolean; unverified: boolean; tight: boolean }> {
+export type FreeAccountLimitsRow = { paid: number; unverified: number; tight: number };
+
+export async function freeAccountLimitsStatement(env: CloudDb, userId: string, now: number): Promise<D1PreparedStatement> {
   const crowded = (table: string, at: string, only = "1") => `exists (select 1 from ${table} mine where mine.user_id in (?1, ?4) and mine.${at} >= ?3
     and (select count(*) from ${table} other where other.ip_prefix_hash = mine.ip_prefix_hash and other.${at} >= ?3 and ${only}) > ${CROWDED_NETWORK_ACCOUNTS})`;
-  const row = await env.DB.prepare(`
+  return env.DB.prepare(`
     select paid, unverified,
       case when paid or free_github_exempt then 0 else
         ${crowded("cloud_free_ip_accounts", "seen_at", `other.counts <> ${NETWORK_COUNTS.copied}`)}
@@ -287,8 +292,16 @@ export async function freeAccountLimits(env: CloudDb, userId: string, now: numbe
       select (${PAID_RULES_SQL}) as paid, free_github_exempt, (${unverifiedSql(true)}) as unverified
       from cloud_accounts where user_id = ?1
     )
-  `).bind(userId, now - DAY, now - 7 * DAY, await deletedAccountKey(userId)).first<{ paid: number; unverified: number; tight: number }>();
+  `).bind(userId, now - DAY, now - 7 * DAY, await deletedAccountKey(userId));
+}
+
+export function parseFreeAccountLimitsRow(row: FreeAccountLimitsRow | null | undefined): { paid: boolean; unverified: boolean; tight: boolean } {
   return { paid: row?.paid === 1, unverified: row?.unverified === 1, tight: row?.tight === 1 };
+}
+
+export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ paid: boolean; unverified: boolean; tight: boolean }> {
+  const row = await (await freeAccountLimitsStatement(env, userId, now)).first<FreeAccountLimitsRow>();
+  return parseFreeAccountLimitsRow(row);
 }
 
 /** Whether a new computer of an unverified account gets the least a create offers (`soft`). A verified account is held on DAEX Free Models only (`freeAccountLimits`). */

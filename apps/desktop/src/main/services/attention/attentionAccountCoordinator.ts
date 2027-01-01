@@ -1,6 +1,7 @@
 import type { PushRelayClient } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import {
   isPushRelayNoAccountTokenError,
+  PushRelayMachineSignedOutError,
   PushRelayRequestError,
   PushRelayUnreachableError,
 } from "../../../../../ade-cli/src/services/push/pushRelayClient";
@@ -303,6 +304,7 @@ export class AttentionAccountCoordinator {
           streamId,
           { signal: accountDeadline.signal },
         );
+        this.presenceNoToken = null;
         this.noteRelayAvailable();
         this.loggedAccountSnapshotFailure = null;
         if (snapshot) {
@@ -739,7 +741,8 @@ export class AttentionAccountCoordinator {
         // renew it yet): nothing to report until a usable one comes back.
         // Backed off, never a Sentry issue per heartbeat.
         if (
-          isPushRelayNoAccountTokenError(error)
+          error instanceof PushRelayMachineSignedOutError
+          || isPushRelayNoAccountTokenError(error)
           || (error instanceof PushRelayRequestError && error.status === 401)
         ) {
           this.notePresenceNoToken(ownerId, error);
@@ -776,15 +779,26 @@ export class AttentionAccountCoordinator {
     const accountOwnerId = this.requireCurrentAccountOwner(request.accountOwnerId);
     if (this.options.accountAttentionClient) {
       if (this.relayBackingOff()) return null;
+      const noToken = this.presenceNoToken;
+      if (noToken?.ownerId === accountOwnerId && Date.now() < noToken.retryAtMs) return null;
       try {
         const preferences =
           await this.options.accountAttentionClient.getAttentionPreferences(accountOwnerId)
           ?? DEFAULT_ATTENTION_PREFERENCES;
+        this.presenceNoToken = null;
         this.noteRelayAvailable();
         this.requireCurrentAccountOwner(accountOwnerId);
         this.observePreferences(accountOwnerId, preferences);
         return preferences;
       } catch (error) {
+        if (
+          error instanceof PushRelayMachineSignedOutError
+          || isPushRelayNoAccountTokenError(error)
+          || (error instanceof PushRelayRequestError && error.status === 401)
+        ) {
+          this.notePresenceNoToken(accountOwnerId, error);
+          return null;
+        }
         if (!isRelayUnavailable(error)) throw error;
         this.noteRelayUnavailable("preferences", error);
         return null;
@@ -811,13 +825,13 @@ export class AttentionAccountCoordinator {
     }
     const accountOwnerId = this.requireCurrentAccountOwner(request.accountOwnerId);
     if (this.options.accountAttentionClient) {
-      this.observePreferences(
+      const updated = await this.options.accountAttentionClient.putAttentionPreferences(
         accountOwnerId,
-        await this.options.accountAttentionClient.putAttentionPreferences(
-          accountOwnerId,
-          request.preferences as AttentionPreferences,
-        ),
+        request.preferences as AttentionPreferences,
       );
+      if (this.presenceNoToken?.ownerId === accountOwnerId) this.presenceNoToken = null;
+      this.noteRelayAvailable();
+      this.observePreferences(accountOwnerId, updated);
       return;
     }
     if (!this.options.localRuntimeConnectionPool) {

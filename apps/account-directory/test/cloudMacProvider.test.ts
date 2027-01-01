@@ -304,7 +304,8 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
   // `mac.ending_soon` names its session by id and label alone.
   it.each([["time_limit", 1, []], ["spend_cap", 0, ["nomac_mac_ending_spend_cap"]], ["credit", 0, ["nomac_mac_ending_credit"]]])(
     "NoMac about to stop a Mac for its %s: extended %i times, or the owner is told", async (reason, extensions, alerts) => {
-      seedMac({ mac_hard_deadline_at: NOW + 10 * MINUTE });
+      seedMac({ mac_hard_deadline_at: NOW + 10 * MINUTE, last_active_at: NOW });
+      harness.insert("cloud_computer_activity", { instance_id: MAC, busy: 1, running_agents: 1, reported_at: NOW });
       session.activity = { hard_deadline_at: NOW + 10 * MINUTE };
       for (const id of ["evt_a", "evt_b"]) {
         await afterAnswer(() => provider.deliverRaw("mac.ending_soon", { session: { id: "ses_mac", label: `adem:${MAC}` }, reason, seconds_left: 600 }, id));

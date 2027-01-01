@@ -15199,7 +15199,8 @@ describe("Pricing v3's ad price", () => {
       { creditMinutes: 0, additional: 0 },
     ])("extends only beyond time already bought with $creditMinutes Mac minutes left", async ({ creditMinutes, additional, lostResponse = false }) => {
       provider.loseExtendResponse = lostResponse;
-      seedMac({ mac_hard_deadline_at: t0 + 60 * MINUTE });
+      seedMac({ mac_hard_deadline_at: t0 + 60 * MINUTE, last_active_at: t0 });
+      harness.insert("cloud_computer_activity", { instance_id: MAC, busy: 1, running_agents: 1, reported_at: t0 });
       const deadline = t0 + 10 * MINUTE;
       session.activity = { hard_deadline_at: deadline };
       harness.exec("update cloud_accounts set used_milli = included_milli - ? where user_id = ?", creditMinutes * MAC_MILLI_PER_MINUTE, OWNER);
@@ -15215,7 +15216,8 @@ describe("Pricing v3's ad price", () => {
 
     it.each([400, 409, 401, 503])("never repeats a Mac extension after HTTP %i for the same deadline", async (status) => {
       const deadline = t0 + 10 * MINUTE;
-      seedMac({ mac_hard_deadline_at: deadline });
+      seedMac({ mac_hard_deadline_at: deadline, last_active_at: t0 });
+      harness.insert("cloud_computer_activity", { instance_id: MAC, busy: 1, running_agents: 1, reported_at: t0 });
       provider.extendStatus = status;
       session.activity = { hard_deadline_at: new Date(deadline).toISOString() };
       await tickAt(t0);

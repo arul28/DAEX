@@ -22,6 +22,7 @@ import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
  */
 export type CloudWakeUse = {
   reason: CloudWakeReason;
+  action?: string;
   adProof?: { chatId: string; messageId: string } | null;
   cause?: "machine_call";
   onStarting?: (start: { mac: boolean }) => void;

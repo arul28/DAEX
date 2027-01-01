@@ -500,10 +500,13 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       await deps.approve(approval, { ...card, deviceWork: deviceWorkOf(args, os, existing.summary.shape ?? null, cloudCatalogOf(before.account)) }, checkStart);
       checkStart();
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
+      const viaCli = approval.by === "agent" && !viaAdeMcp && !approval.automation && !approval.chatSessionId && approval.viaCli === true;
       const wakeResult = await deps.machines.run({
         action: "wake",
         instanceId: box.instanceId,
         ...(viaAdeMcp ? { origin: "mcp" as const } : {}),
+        ...(approval.by === "agent" ? { who: "agent" } : {}),
+        ...(viaCli ? { viaCli: true } : {}),
       }, { beforeWake: beforeSend });
       checkStart();
       if (!wakeResult.ok) throw new Error(wakeResult.message);
