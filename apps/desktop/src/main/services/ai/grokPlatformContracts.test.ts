@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentCliLoginRunner, grokLoginNeedsDeviceAuth, type AgentCliLoginPty } from "./agentCliLoginRunner";
 import { grokFallbackVersion, withGrokFallbackKey } from "./grokKeyFallback";
+import { savedCliSignInPresent } from "./authDetector";
 import { collectAcpProviderDiagnostics } from "./acpProviderDiagnostics";
 import { grokDialect } from "../chat/acpHost/acpDialects/grok";
 import { selectDemandedAgentTools } from "../tools/agentToolDemand";
@@ -26,6 +27,7 @@ function setProcessPlatform(platform: NodeJS.Platform): void {
 
 afterEach(() => {
   setProcessPlatform(originalPlatform);
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   vi.restoreAllMocks();
   for (const dir of tempDirs.splice(0)) {
@@ -253,5 +255,51 @@ describe("Grok Build cross-platform OS and billing contracts", () => {
       env: { ...isolatedEnv, GROK_AUTH: "token" },
     });
     expect(linuxUpperDemand.fetch).toEqual(["grok"]);
+  });
+
+  it("detects Grok auth env vars case-insensitively on win32 while preserving POSIX case sensitivity and Cloud key isolation", async () => {
+    const emptyHome = makeTempDir("grok-auth-detect-home-");
+    vi.spyOn(apiKeyStore, "getApiCredentialSummary").mockReturnValue(null);
+    const savedEnv = new Map<string, string | undefined>();
+    const keysToClear = [
+      "GROK_HOME", "grok_home",
+      "XAI_API_KEY", "xai_api_key",
+      "GROK_CODE_XAI_API_KEY", "grok_code_xai_api_key",
+      "GROK_AUTH", "grok_auth",
+      "CURSOR_AUTH_TOKEN", "cursor_auth_token",
+      "DAEX_CLOUD_INSTANCE_ID", "ADE_CLOUD_INSTANCE_ID", "ADE_HOST_INSTANCE_ID",
+    ];
+    for (const key of keysToClear) {
+      savedEnv.set(key, process.env[key]);
+      delete process.env[key];
+    }
+    process.env.GROK_HOME = emptyHome;
+    try {
+      // Windows: lowercase env keys count locally, but Cloud ignores xai_api_key / grok_code_xai_api_key.
+      setProcessPlatform("win32");
+      expect(await savedCliSignInPresent("grok")).toBe(false);
+
+      process.env.xai_api_key = "win-xai-key";
+      expect(await savedCliSignInPresent("grok")).toBe(true);
+
+      process.env.DAEX_CLOUD_INSTANCE_ID = "cloudbox02";
+      expect(await savedCliSignInPresent("grok")).toBe(false);
+
+      process.env.grok_auth = "win-grok-auth";
+      expect(await savedCliSignInPresent("grok")).toBe(true);
+
+      // POSIX: lowercase env keys are not matched; uppercase keys still match.
+      delete process.env.DAEX_CLOUD_INSTANCE_ID;
+      setProcessPlatform("linux");
+      expect(await savedCliSignInPresent("grok")).toBe(false);
+
+      process.env.GROK_AUTH = "posix-grok-auth";
+      expect(await savedCliSignInPresent("grok")).toBe(true);
+    } finally {
+      for (const [key, value] of savedEnv) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 });

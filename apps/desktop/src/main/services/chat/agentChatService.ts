@@ -16926,8 +16926,9 @@ export function createAgentChatService(args: {
       ? null : "The selected xAI API key is unavailable. Test or replace it first.";
   };
 
-  const nativeKeyRefusal = (provider: "claude" | "codex"): string | null => {
-    const key = getApiCredentialSummary(provider === "claude" ? "anthropic" : "openai", DEFAULT_API_CREDENTIAL_ID);
+  const nativeKeyRefusal = (provider: "claude" | "codex" | "grok"): string | null => {
+    const vendor = provider === "claude" ? "anthropic" : provider === "codex" ? "openai" : "xai";
+    const key = newChatKeySummary(vendor);
     if (key?.rejectedAt) return "Test or replace the rejected API key before using it.";
     if (key?.source !== "store" || key.baseUrl) return "The selected API key is unavailable on this computer.";
     const plan = resolveLaunchBrain({ provider, mode: "chat", model: null, credentialId: DEFAULT_API_CREDENTIAL_ID }, { writeConfig: false });
@@ -77143,8 +77144,16 @@ export function createAgentChatService(args: {
       await prepareLaunchPreview({ provider, presetId: preset, mode: "chat" });
       return null;
     }
-    if (provider !== "claude" && provider !== "codex") return null;
     const credential = route.targetCredentialId ?? "";
+    if (provider === "grok") {
+      if (preset || route.targetAccount || credential !== DEFAULT_API_CREDENTIAL_ID) return null;
+      const refusal = nativeKeyRefusal("grok");
+      if (!refusal) return null;
+      return isAdeCloudComputer()
+        ? `The selected API key isn't available for this model on ${BRAND.CLOUD_NAME}. Check its settings or choose another model for the move.`
+        : refusal;
+    }
+    if (provider !== "claude" && provider !== "codex") return null;
     if (!isAdeCloudComputer()) {
       // Moving a native key chat never authorizes a fallback to a working login.
       return !preset && !route.targetAccount && credential === DEFAULT_API_CREDENTIAL_ID ? nativeKeyRefusal(provider) : null;
@@ -77248,7 +77257,7 @@ export function createAgentChatService(args: {
         // The normal catalog probes the default login, which can be broken
         // even when this move uses a working key in its own config home.
         // The route check above verified the selected key on this computer.
-        const verifiedNativeKey = (targetProvider === "claude" || targetProvider === "codex")
+        const verifiedNativeKey = (targetProvider === "claude" || targetProvider === "codex" || targetProvider === "grok")
           && args.targetCredentialId === DEFAULT_API_CREDENTIAL_ID && !args.targetPresetId && !args.targetAccount;
         const verifiedOpenCodeKey = recheckKey !== undefined && targetProvider === "opencode";
         if (verifiedNativeKey || verifiedOpenCodeKey || isConnectionRoute(args.targetPresetId)) {

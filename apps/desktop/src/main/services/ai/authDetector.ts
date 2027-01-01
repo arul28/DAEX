@@ -28,7 +28,7 @@ import { pinnedToolInstallGeneration } from "../../../../../ade-cli/src/services
 import type { PinnedToolState } from "../../../../../ade-cli/src/services/tools/pinnedTool";
 import { loadQwenUserSettings } from "./qwenUserSettings";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
-import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, devinCredentialFiles, factoryConfigHome, ghHostsFiles, grokConfigHome } from "../shared/providerConfigHomes";
+import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, devinCredentialFiles, factoryConfigHome, ghHostsFiles, grokConfigHome, readEnvCaseInsensitive } from "../shared/providerConfigHomes";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { kimiCodeLoginInKeyring, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import type { AgentCliLoginProvider, AgentCliSavedLogin } from "../../../shared/types/agentCliLogin";
@@ -166,7 +166,7 @@ async function inspectAcpCliCredentials(
   if (cli === "grok") {
     const cloud = isAdeCloudComputer(env);
     const hasSignInEnv = GROK_SIGN_IN_ENV.some((name) =>
-      !(cloud && (name === "XAI_API_KEY" || name === "GROK_CODE_XAI_API_KEY")) && env[name]?.trim(),
+      !(cloud && (name === "XAI_API_KEY" || name === "GROK_CODE_XAI_API_KEY")) && readEnvCaseInsensitive(env, name)?.trim(),
     );
     if (hasSignInEnv || await grokAuthFileUsable(path.join(grokConfigHome({ env, homeDir: home }), "auth.json"))) {
       return { authenticated: true, verified: false };

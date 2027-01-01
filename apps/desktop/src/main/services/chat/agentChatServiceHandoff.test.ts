@@ -12,6 +12,7 @@ import {
   createScheduledWorkDb,
   createService,
   detectAllAuth,
+  detectCliAuthStatuses,
   enforceCrossMachineForkEncodedBudget,
   fs,
   gunzipFromBase64,
@@ -3393,6 +3394,84 @@ describe("createAgentChatService", () => {
           await expect(service.preflightSavedCloudCli(provider, route, null)).resolves.toBeUndefined();
         } finally {
           shared.mockRestore();
+          vi.unstubAllEnvs();
+          service.forceDisposeAll();
+        }
+      });
+
+      it("preflights explicit xAI-key Grok Build moves while enforcing key health, rotation, and signed-out subscription guards", async () => {
+        installCrossMachineDestinationLaneGitFixture({ behindBy: 3 });
+        const keys = await import("../ai/apiKeyStore");
+        const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(null);
+        const keyMaterial = vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("test-xai-key");
+        const defaultCliAuthImpl = vi.mocked(detectCliAuthStatuses).getMockImplementation();
+        vi.mocked(detectAllAuth).mockResolvedValue([]);
+        vi.mocked(detectCliAuthStatuses).mockResolvedValue([
+          { cli: "grok", installed: false, pinnedDownloadPending: true, authenticated: false, verified: false },
+        ] as any);
+        vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox02");
+        const { service } = createService();
+        try {
+          const base = { ...preflightArgs, targetModelId: "xai/grok-4-6", sourceProvider: "grok" as const };
+          const keyRoute = { ...base, targetCredentialId: "default" };
+          const keyVersion = "a".repeat(32);
+
+          // Missing or rejected xAI key blocks explicit key moves before touching git.
+          vi.mocked(runGit).mockClear();
+          expect((await service.preflightCrossMachineDestination(keyRoute)).blockingErrors.join(" ")).toMatch(/API key/);
+          summary.mockReturnValue({
+            provider: "xai", credentialId: "default", label: "xAI", source: "store",
+            createdAt: "", updatedAt: "", keyVersion, rejectedAt: "2026-01-01T00:00:00.000Z",
+          });
+          expect((await service.preflightCrossMachineDestination(keyRoute)).blockingErrors.join(" ")).toMatch(/API key/);
+          expect(runGit).not.toHaveBeenCalled();
+
+          // Unreadable key material also blocks before touching git.
+          const validKey = {
+            provider: "xai", credentialId: "default", label: "xAI", source: "store" as const,
+            createdAt: "", updatedAt: "", keyVersion, useWhenSignedOut: false,
+          };
+          summary.mockReturnValue(validKey);
+          keyMaterial.mockReturnValue(null);
+          expect((await service.preflightCrossMachineDestination(keyRoute)).blockingErrors.join(" ")).toMatch(/API key/);
+          expect(runGit).not.toHaveBeenCalled();
+
+          // Valid explicit xAI key succeeds on DAEX Cloud without probing a Grok subscription login.
+          keyMaterial.mockReturnValue("test-xai-key");
+          vi.mocked(detectCliAuthStatuses).mockClear();
+          expect(await service.preflightCrossMachineDestination({
+            ...keyRoute, targetConnectionKeyVersion: keyVersion,
+          })).toMatchObject({ providerAuthorized: true, modelAvailable: true, blockingErrors: [] });
+          expect(detectCliAuthStatuses).not.toHaveBeenCalled();
+
+          // Rotated key version is refused.
+          await expect(service.preflightCrossMachineDestination({
+            ...keyRoute, targetConnectionKeyVersion: "b".repeat(32),
+          })).rejects.toThrow(/changed or is unavailable/);
+
+          // Signed-out subscription Grok move still fails on Cloud even with a valid xAI key stored.
+          const cloudSub = await service.preflightCrossMachineDestination(base);
+          expect(cloudSub.providerAuthorized).toBe(false);
+          expect(cloudSub.blockingErrors.join(" ")).toMatch(/Sign in to grok/);
+
+          // On local with useWhenSignedOut: false, explicit key moves succeed, rejected keys block, and signed-out subscription moves fail.
+          vi.unstubAllEnvs();
+          expect(await service.preflightCrossMachineDestination(keyRoute)).toMatchObject({
+            providerAuthorized: true, modelAvailable: true, blockingErrors: [],
+          });
+          summary.mockReturnValue({ ...validKey, rejectedAt: "2026-01-01T00:00:00.000Z" });
+          vi.mocked(runGit).mockClear();
+          expect((await service.preflightCrossMachineDestination(keyRoute)).blockingErrors.join(" ")).toMatch(/rejected API key/);
+          expect(runGit).not.toHaveBeenCalled();
+
+          summary.mockReturnValue(validKey);
+          const localSub = await service.preflightCrossMachineDestination(base);
+          expect(localSub.providerAuthorized).toBe(false);
+          expect(localSub.blockingErrors.join(" ")).toMatch(/Sign in to grok/);
+        } finally {
+          if (defaultCliAuthImpl) vi.mocked(detectCliAuthStatuses).mockImplementation(defaultCliAuthImpl);
+          summary.mockRestore();
+          keyMaterial.mockRestore();
           vi.unstubAllEnvs();
           service.forceDisposeAll();
         }
