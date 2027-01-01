@@ -43,6 +43,13 @@ export type ScrubCommandOptions = {
   skipSystemLayer?: boolean;
   /** Explicit repo directories under `homeDir` to scrub; omitted discovers `$HOME/Projects/*` with `.git`. */
   repoDirs?: readonly string[];
+  /**
+   * Whether to harvest verified npm dependency inventories into `.git/daex-snapshot-deps`
+   * and publish the inventory SHA-256 as the snapshot fingerprint. Production jobs set this
+   * only when the source computer advertises `snapshot_deps`, keeping older images on
+   * root lockfile hashes without refresh loops. Defaults to `true`.
+   */
+  verifiedDeps?: boolean;
 };
 
 export type SnapshotScrubGateCategory =
@@ -140,6 +147,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
   const entrypointPath = options.entrypointPath ?? "/usr/local/bin/ade-entrypoint.sh";
   const gateWaitSeconds = options.gateWaitSeconds ?? SNAPSHOT_GATE_WAIT_SECONDS;
   const skipSystem = options.skipSystemLayer === true;
+  const verifiedDeps = options.verifiedDeps !== false;
   const lockfilesList = SNAPSHOT_LOCKFILE_NAMES.join(" ");
   const explicitRepos = (options.repoDirs ?? []).filter((dir) => dir.startsWith(`${homeDir}/`) && !dir.includes(".."));
 
@@ -230,12 +238,16 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     `  STORE="$R/.git/${SNAPSHOT_DEPS}"`,
     '  rm -rf "$STORE" || exit 6',
     '  BASE=$(g rev-parse --verify --quiet "refs/remotes/origin/HEAD^{commit}" || true)',
-    '  if [ -z "$META_SHA" ] && [ -n "$BASE" ] && g ls-files -- ":(glob)**/package-lock.json" ":(glob)**/npm-shrinkwrap.json" | grep -q .; then',
-    '    mkdir "$STORE" || exit 6',
-    '    GIT_NO_LAZY_FETCH=1 /usr/bin/python3 -I - "$R" "$H" "$STORE" "$BASE" "$LEAN" <<\'DAEX_DEPS\' || { rm -rf "$STORE" || exit 6; }',
-    harvestDependencies,
-    "DAEX_DEPS",
-    "  fi",
+    ...(verifiedDeps
+      ? [
+          '  if [ -z "$META_SHA" ] && [ -n "$BASE" ] && g ls-files -- ":(glob)**/package-lock.json" ":(glob)**/npm-shrinkwrap.json" | grep -q .; then',
+          '    mkdir "$STORE" || exit 6',
+          '    GIT_NO_LAZY_FETCH=1 /usr/bin/python3 -I - "$R" "$H" "$STORE" "$BASE" "$LEAN" <<\'DAEX_DEPS\' || { rm -rf "$STORE" || exit 6; }',
+          harvestDependencies,
+          "DAEX_DEPS",
+          "  fi",
+        ]
+      : []),
     '  rm -rf "$R/.ade"',
     '  rm -rf "$R/.daex/worktrees" "$R/.daex/attachments" "$R/.daex/local.yaml" "$R/.daex/sync-site-id" "$R/.daex"/*.db "$R/.daex"/*.db-* 2>/dev/null || true',
     "  g worktree prune 2>/dev/null || true",

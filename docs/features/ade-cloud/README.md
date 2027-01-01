@@ -4630,7 +4630,9 @@ migration `0106_cloud_repo_snapshots.sql`):
   snapshot) and `snapshotUpdated` (it got the newest code).
 - **Warm installs and refresh:** the temporary fork checks root and nested npm
   installs against the default branch, npm’s install record and locally cached
-  archives pinned by SHA-512. It saves only complete verified groups, including
+  archives pinned by SHA-512 (enabled only for computers reporting the
+  `snapshot_deps` feature, so older images stay on root lockfile hashes without
+  refresh loops during rollout). It saves only complete verified groups, including
   declared workspace links and non-hoisted packages. The snapshot fingerprint
   binds the input files, npm record, links and tree digests. The fork reads
   package contents and checks the digests again after the 12-second gate.

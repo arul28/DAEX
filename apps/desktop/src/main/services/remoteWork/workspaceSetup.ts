@@ -40,7 +40,7 @@ import { installedDepRoot, mayInstallNodePackages } from "../lanes/hotSpareFs";
 import { resolveSetupScriptConfig } from "../lanes/setupScriptConfig";
 import { npmWorkspaceMembers, snapshotDependencies } from "../projects/snapshotDependencies";
 import { laneSetupPrimaryPaths, materializePrimaryPaths, readCloudSnapshotEnv } from "../projects/cloudPartialClone";
-import type { createLaneEnvironmentService } from "../lanes/laneEnvironmentService";
+import { canPreSeedSnapshotWithoutInstall, type createLaneEnvironmentService } from "../lanes/laneEnvironmentService";
 import type { createLaneTemplateService } from "../lanes/laneTemplateService";
 import { resolvePathWithinRoot, writeTextAtomic } from "../shared/utils";
 import { pathComparisonKey } from "../shared/pathCompare";
@@ -294,7 +294,7 @@ export async function computeWorkspaceSetupFingerprint(args: {
       current = parent === "." ? "" : parent;
     }
   }
-  for (const member of setupWorkspaceMembers(args.copyPath, args.config) ?? []) {
+  for (const member of setupWorkspaceMembers(args.copyPath, args.config, platform) ?? []) {
     dirs.add(member);
     inputs.push("workspace:" + JSON.stringify(member));
   }
@@ -361,9 +361,9 @@ export function expectedDependencyRoots(config: LaneEnvInitConfig | undefined, p
   return [...roots].sort();
 }
 
-function setupWorkspaceMembers(copyPath: string, config: LaneEnvInitConfig | undefined): string[] | null {
+function setupWorkspaceMembers(copyPath: string, config: LaneEnvInitConfig | undefined, platform: NodeJS.Platform = process.platform): string[] | null {
   const members = new Set<string>();
-  for (const root of expectedDependencyRoots(config)) {
+  for (const root of expectedDependencyRoots(config, platform)) {
     const dir = path.posix.dirname(root);
     const base = path.join(copyPath, dir);
     if (dir !== "." && !isAtOwnPlace(copyPath, base)) return null;
@@ -376,8 +376,8 @@ function setupWorkspaceMembers(copyPath: string, config: LaneEnvInitConfig | und
 
 // A member in the fingerprint with no recorded install was fully hoisted.
 // Even a dangling link there changes what a fresh install would see.
-function workspaceLayoutMatches(copyPath: string, config: LaneEnvInitConfig | undefined, roots: string[]): boolean {
-  const members = setupWorkspaceMembers(copyPath, config);
+function workspaceLayoutMatches(copyPath: string, config: LaneEnvInitConfig | undefined, roots: string[], platform: NodeJS.Platform = process.platform): boolean {
+  const members = setupWorkspaceMembers(copyPath, config, platform);
   if (!members) return false;
   try {
     return members.every((member) => {
@@ -746,7 +746,7 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
         && (!groups.size || (await snapshotDependencies(deps.projectRoot, copyPath, readCloudSnapshotEnv()?.lockfileFingerprint,
           "reuse", logger, groups))?.size === groups.size)
         && !queues.get(key)?.entries.size && copyIdentity === copyIdentityOf(copyPath)
-        && workspaceLayoutMatches(copyPath, resolved.config, record.dependencyRoots)
+        && workspaceLayoutMatches(copyPath, resolved.config, record.dependencyRoots, platform)
         && dependenciesPresent(copyPath, [...record.dependencyRoots, ...dependencyRoots])) {
         const progress = completedProgress(record, laneEnvironmentService.getProgress(laneId));
         return makeResult({
@@ -809,7 +809,7 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
       }
       // With no install command, an existing tree prevents re-seeding. Keep
       // its verification requirement across runs on this same copy.
-      const prior = !resolved.config?.dependencies?.length && !resolved.config?.setupScript
+      const prior = canPreSeedSnapshotWithoutInstall(resolved.config, resolveSetupScriptConfig(resolved.config?.setupScript, platform))
         ? readRecord(laneId, copyPath) : null;
       const snapshotGroups = new Set(prior && prior.copyIdentity === copyIdentity ? prior.snapshotGroups : []);
       let progress: LaneEnvInitProgress;
@@ -916,7 +916,7 @@ export function createWorkspaceSetupService(deps: WorkspaceSetupDependencies) {
         return result;
       }
       if (progress.overallStatus === "completed") {
-        for (const member of setupWorkspaceMembers(copyPath, resolved.config) ?? []) {
+        for (const member of setupWorkspaceMembers(copyPath, resolved.config, platform) ?? []) {
           const nested = member + "/node_modules";
           if (!dependencyRoots.includes(nested) && dependencyRootPresent(copyPath, nested)) dependencyRoots.push(nested);
         }

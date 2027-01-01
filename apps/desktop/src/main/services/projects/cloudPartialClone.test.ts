@@ -414,11 +414,23 @@ describe.skipIf(process.platform === "win32")("Cloud snapshot dependency boundar
     expect(fs.readFileSync(path.join(lane, nested, "pkg/index.js"), "utf8")).toBe("module.exports = 42;");
     expect(fs.existsSync(path.join(lane, nested, ".cache"))).toBe(false);
     expect(fs.existsSync(path.join(lane, "bad/node_modules"))).toBe(false);
+    // Scoped managed-copy reuse ignores unrelated sibling lockfile edits.
+    write(path.join(lane, "bad/package-lock.json"), lock + " ");
+    expect((await snapshotDependencies(repo, lane, fingerprint, "reuse", logger, new Set([workspace])))?.has(workspace)).toBe(true);
+    write(path.join(lane, "bad/package-lock.json"), lock);
     write(path.join(lane, workspace, "package-lock.json"), lock + " ");
     git(lane, "add", "--", workspace + "/package-lock.json");
     git(lane, "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "changed");
     git(repo, "update-ref", "refs/remotes/origin/main", git(lane, "rev-parse", "HEAD"));
     expect(await snapshotDependencies(repo, repo, fingerprint, "refresh", logger)).toBeNull();
+    expect(fs.existsSync(path.join(repo, ".git/daex-snapshot-deps"))).toBe(false);
+    // Legacy-image scrub (`verifiedDeps: false`) emits root lockhash without `.git/daex-snapshot-deps`.
+    const legacyScript = buildSnapshotScrubScript({
+      homeDir: home, entrypointPath: path.join(root, "entry"), gateWaitSeconds: 0, skipSystemLayer: true, verifiedDeps: false,
+    });
+    const legacyParsed = parseSnapshotScrubResult({ exitCode: 0, stdout: execFileSync("/bin/sh", ["-c", legacyScript], { encoding: "utf8" }), stderr: "" });
+    expect(legacyParsed.gateOk).toBe(true);
+    expect(legacyParsed.lockfileFingerprint).toBe(computeRepoLockfileFingerprint(repo));
     expect(fs.existsSync(path.join(repo, ".git/daex-snapshot-deps"))).toBe(false);
   }, 30_000);
 });

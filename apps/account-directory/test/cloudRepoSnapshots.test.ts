@@ -361,17 +361,22 @@ describe("Agent37 per-repo cloud snapshots", () => {
       { instanceId, repoOrigin, lockfileChanged: true });
     expect((await refresh(OWNER_B, project.remote)).status).toBe(404);
     expect(await (await refresh(OWNER_A, project.published)).json()).toMatchObject({ queued: false });
+    // Legacy computers without `snapshot_deps` keep lockfile-only snapshots; upgraded ones enable DAEX_DEPS harvest.
     const build = await refresh(OWNER_A, project.remote);
     expect(build.status).toBe(202);
     const { snapshotId } = await build.json() as { snapshotId: string };
     let tick = Date.now();
-    for (let i = 0; i < 6; i++) {
-      for (const tpl of h.state.templates.values()) tpl.status = "ready";
-      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick });
-      tick += 60_000;
-    }
+    const drain = async () => { for (let i = 0; i < 6; i++) { for (const tpl of h.state.templates.values()) tpl.status = "ready"; await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick }); tick += 60_000; } };
+    await drain();
+    expect(h.state.execs.at(-1)?.command ?? "").not.toContain("DAEX_DEPS");
     const snapshot = () => h.rows("select repo_key, status, snapshot_name from cloud_repo_snapshots where id = ?", snapshotId)[0];
     expect(snapshot()).toMatchObject({ repo_key: project.origin, status: "ready" });
+    h.exec("update cloud_computers set ade_features = ? where instance_id = ?", "chat_queue,snapshot_deps", instanceId);
+    h.exec("update cloud_repo_snapshots set updated_at = ? where id = ?", Date.now() - 15 * 60_000, snapshotId);
+    expect((await refresh(OWNER_A, project.remote)).status).toBe(202);
+    tick = Date.now();
+    await drain();
+    expect(h.state.execs.at(-1)?.command ?? "").toContain("DAEX_DEPS");
     const template = snapshot()!.snapshot_name;
     expect((await launch(OWNER_A, project.origin)).status).toBe(201);
     expect(h.state.creates.at(-1)?.template).toBe(template);

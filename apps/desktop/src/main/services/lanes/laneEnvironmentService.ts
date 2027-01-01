@@ -392,6 +392,21 @@ type PlannedInitStep = {
 /** `exitCode` is the command's own (its shell's). `leftRunning`: something it started still held its output open when it ended. */
 type SpawnResult = { exitCode: number; stdout: string; stderr: string; tail: string; leftRunning?: boolean; stoppedBySignal?: boolean; stoppedForMemory?: SetupMemoryStop };
 
+/**
+ * Whether verified snapshot dependencies can be pre-seeded before setup steps run:
+ * true when there are no configured `dependencies` commands and either no setup script
+ * runs on this platform or its commands contain no script file and no Node package manager.
+ */
+export function canPreSeedSnapshotWithoutInstall(
+  config: LaneEnvInitConfig | undefined,
+  resolvedSetupScript: ResolvedSetupScript | null,
+): boolean {
+  if (config?.dependencies?.length) return false;
+  if (!resolvedSetupScript) return true;
+  if (resolvedSetupScript.scriptPath) return false;
+  return !resolvedSetupScript.steps.some((step) => step.commands.some((command) => mayInstallNodePackages([command])));
+}
+
 export function createLaneEnvironmentService({
   projectRoot,
   adeDir,
@@ -1282,9 +1297,11 @@ export function createLaneEnvironmentService({
       }
 
       const laneVars = buildLaneVars(lane, overrides);
+      // Resolved up front so pre-seeding and step planning see the same platform script.
+      const resolvedSetupScript = resolveSetupScriptConfig(config.setupScript);
       const seedMode = options?.snapshotSeed === "clone" && !options.warmDependencyFingerprint
         ? "none" : options?.snapshotSeed ?? "move";
-      if (!config.dependencies?.length && !config.setupScript) {
+      if (canPreSeedSnapshotWithoutInstall(config, resolvedSetupScript)) {
         const seeded = await seedSnapshotWorktree(lane.worktreePath, seedMode);
         for (const name of seeded?.keys() ?? []) options?.onSnapshotGroup?.(name);
       }
@@ -1397,9 +1414,6 @@ export function createLaneEnvironmentService({
           },
         });
       }
-      // Resolved up front so an unconfigured (or platform-empty) setup script
-      // never shows up as an empty step.
-      const resolvedSetupScript = resolveSetupScriptConfig(config.setupScript);
       if (resolvedSetupScript) {
         if (resolvedSetupScript.macosOnlyOnLinux) {
           // Still run: such templates usually fall back on Linux, just slower. The label says how to fix it.

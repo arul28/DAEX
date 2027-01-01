@@ -214,13 +214,19 @@ export async function snapshotDependencies(
     const raw = fs.readFileSync(file);
     if (sha(raw).toString("hex") !== fingerprint) return null;
     const inventory: Inventory = JSON.parse(raw.toString("utf8"));
-    // An independent install shares the root and its own ancestors. Validate
-    // its workspaces together without re-reading unrelated sibling locks.
-    if (typeof requested === "string") {
-      const group = inventory.groups[requested];
-      if (!group) return null;
-      const dirs = new Set([".", requested, ...group.workspaces.map((member) => path.posix.join(requested, member))]);
-      for (let dir = requested; dir !== "."; dir = path.posix.dirname(dir)) dirs.add(dir);
+    // Independent installs share the root and their own ancestors. Validate
+    // requested groups together without re-reading unrelated sibling locks.
+    if (requested !== undefined) {
+      const names = typeof requested === "string" ? [requested] : [...requested];
+      if (names.length === 0) return seeded;
+      const dirs = new Set(["."]);
+      for (const name of names) {
+        const group = inventory.groups[name];
+        if (!group) return null;
+        dirs.add(name);
+        for (const member of group.workspaces) dirs.add(path.posix.join(name, member));
+        for (let dir = name; dir !== "."; dir = path.posix.dirname(dir)) dirs.add(dir);
+      }
       inventory.files = Object.fromEntries(Object.entries(inventory.files).filter(([file]) => dirs.has(path.posix.dirname(file))));
     }
     if (!await originMatches(primary, inventory, store, action === "refresh")) return null;
@@ -260,14 +266,14 @@ export async function snapshotDependencies(
           if (!stat(src)?.isDirectory()) throw new Error("Missing install");
           if (staging) {
             const copy = path.join(staging, String(pending.length));
-            if (!isAtOwnPlace(store, staging) || !isAtOwnPlace(store, src)) throw new Error("Install moved");
+            if (!isAtOwnPlace(primary, staging) || !isAtOwnPlace(primary, src)) throw new Error("Install moved");
             if (process.platform === "linux") {
               // Keep the data transfer out of the brain. GNU cp preserves
               // relative links and fails if the volume cannot reflink.
               await promisify(execFile)("/bin/cp", ["-RP", "--reflink=always", "--preserve=mode", "--", src, copy],
                 { cwd: staging, timeout: 30_000 });
             } else {
-              await cloneEntryPreservingSymlinks(src, copy, { requireClone: true, stillInPlace: () => isAtOwnPlace(store, staging) });
+              await cloneEntryPreservingSymlinks(src, copy, { requireClone: true, stillInPlace: () => isAtOwnPlace(primary, staging) });
             }
             src = copy;
           }
@@ -289,21 +295,33 @@ export async function snapshotDependencies(
         // No awaits between publishing roots, and undo a partial group.
         for (const entry of pending) {
           directory(worktree, entry.parent);
-          if (stat(entry.dest) || !isAtOwnPlace(store, entry.src)) throw new Error("Install moved");
+          if (stat(entry.dest) || !isAtOwnPlace(primary, entry.src)) throw new Error("Install moved");
           fs.renameSync(entry.src, entry.dest);
           moved.push(entry);
         }
         seeded.set(name, group.workspaces);
       } catch {
-        for (const { src, dest } of moved.reverse()) fs.renameSync(dest, src);
+        for (const { src, dest } of moved.reverse()) {
+          try {
+            fs.renameSync(dest, src);
+          } catch (rollbackError) {
+            logger.warn("lane_env_init.snapshot_dependencies_rollback_failed", {
+              action,
+              code: (rollbackError as NodeJS.ErrnoException | undefined)?.code ?? "unknown",
+            });
+          }
+        }
         logger.info("lane_env_init.snapshot_dependencies_unavailable", { action });
       } finally {
-        if (staging && isAtOwnPlace(store, staging)) await fs.promises.rm(staging, { recursive: true, force: true });
+        if (staging && isAtOwnPlace(primary, staging)) await fs.promises.rm(staging, { recursive: true, force: true });
       }
     }
     return seeded;
-  } catch {
-    logger.warn("lane_env_init.snapshot_dependencies_failed", { action });
+  } catch (error) {
+    logger.warn("lane_env_init.snapshot_dependencies_failed", {
+      action,
+      code: (error as NodeJS.ErrnoException | undefined)?.code ?? "unknown",
+    });
     return seeded.size && action !== "reuse" ? seeded : null;
   }
 }
