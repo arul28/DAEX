@@ -385,9 +385,7 @@ export async function recordCanonicalGmailSignup(
     return true;
   } catch (error) {
     const message = error instanceof Error ? error.message : "unknown";
-    if (!/no such table/i.test(message)) {
-      reportCloudFailure("cloud.canonical_gmail_signup_failed", { userId, message });
-    }
+    reportCloudFailure("cloud.canonical_gmail_signup_failed", { userId, message });
     return false;
   }
 }

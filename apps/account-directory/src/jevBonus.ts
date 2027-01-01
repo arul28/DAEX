@@ -1,7 +1,7 @@
 import * as Sentry from "@sentry/cloudflare";
 import { authenticate, type CallerTokenEnv, type CallerTokenFailureReason } from "./callerToken";
 import { captureJevBonus, type CloudWaitUntil } from "./cloud/analytics";
-import { isCloudBlockedForRequest } from "./cloud/blocks";
+import { identityBlocked, isCloudBlocked } from "./cloud/blocks";
 import type { CloudPlanId } from "./cloud/contract";
 import { isCompAccount, limitsPlanIdOf, takeRequest, type AccountRow, type CloudEnv } from "./cloud/store";
 import { JEV_IMAGES_HEADER, readJevBonusRequest } from "./jevBonusRequest";
@@ -259,7 +259,8 @@ export async function handleJevBonusRequest(
   const signedOut = await refuseSignedOutMachine(request, authentication.userId, env);
   if (signedOut) return finish(signedOut, "machine_signed_out");
   try {
-    if (await isCloudBlockedForRequest(env as unknown as CloudEnv, authentication.userId, request)) {
+    const cloudEnv = env as unknown as CloudEnv;
+    if (await isCloudBlocked(cloudEnv, authentication.userId) || await identityBlocked(cloudEnv, authentication.userId, request)) {
       return finish(json({ error: "account_blocked" }, 403), "account_blocked");
     }
   } catch {

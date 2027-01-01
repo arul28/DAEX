@@ -523,11 +523,13 @@ describe("Free Models & Gravity Ads hardening", () => {
     // 3. Datacenter ASN tightens unverified Free IP cap from 20/day down to 2/day (allowing 1 solo
     // dev on a cloud workstation, requiring GitHub/card at account #2; never affecting verified users),
     // collapses adjacent datacenter IPv4 hosts into one `/24` bucket, and matches numeric pure-hosting
-    // ASNs (e.g. Linode AS63949 / Datacamp AS212238) regardless of org name.
-    const { effectiveClientPrefixHash, isUnverifiedNetworkFull } = await import("../src/cloud/unverifiedBackstop");
+    // ASNs (e.g. Linode AS63949) while keeping consumer VPN backbones (e.g. Datacamp AS212238) excluded
+    // and keeping `effectiveClientPrefixHash` on exact IPv4 `/32` so owner `blockIp` matches `isRequestIpBlocked`.
+    const { clientPrefixHash, effectiveClientPrefixHash, isUnverifiedNetworkFull, unverifiedBucketPrefixHash } = await import("../src/cloud/unverifiedBackstop");
     const dcSeedReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
     Object.defineProperty(dcSeedReq, "cf", { value: { asOrganization: "DigitalOcean, LLC" } });
-    const dcPrefix24Hash = (await effectiveClientPrefixHash(harness.env, dcSeedReq, true))!;
+    const dcPrefix24Hash = (await unverifiedBucketPrefixHash(harness.env, dcSeedReq, true))!;
+    expect(await effectiveClientPrefixHash(harness.env, dcSeedReq, true)).toBe(await clientPrefixHash(harness.env, dcSeedReq));
     for (let i = 0; i < 2; i += 1) {
       harness.insert("cloud_unverified_ip_accounts", {
         ip_prefix_hash: dcPrefix24Hash,
@@ -540,14 +542,15 @@ describe("Free Models & Gravity Ads hardening", () => {
     // Different IP in the exact same datacenter `/24` (.225 vs .222) shares the `/24` bucket.
     const linodeAsnReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.225" } });
     Object.defineProperty(linodeAsnReq, "cf", { value: { asn: 63949, asOrganization: "Akamai Technologies, Inc." } });
-    const datacampReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.229" } });
-    Object.defineProperty(datacampReq, "cf", { value: { asn: 212238, asOrganization: "Datacamp Limited" } });
+    // Consumer VPN backbones (e.g. Datacamp AS212238 used by NordVPN/Surfshark) remain excluded.
+    const vpnExitReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.229" } });
+    Object.defineProperty(vpnExitReq, "cf", { value: { asn: 212238, asOrganization: "Datacamp Limited" } });
     const homeReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
     Object.defineProperty(homeReq, "cf", { value: { asOrganization: "Comcast Cable Communications, LLC" } });
     const ownerAcct = harness.row("select * from cloud_accounts where user_id = ?", OWNER) as never;
     expect(await isUnverifiedNetworkFull(harness.env, dcReq, ownerAcct, clock)).toBe(true);
     expect(await isUnverifiedNetworkFull(harness.env, linodeAsnReq, ownerAcct, clock)).toBe(true);
-    expect(await isUnverifiedNetworkFull(harness.env, datacampReq, ownerAcct, clock)).toBe(true);
+    expect(await isUnverifiedNetworkFull(harness.env, vpnExitReq, ownerAcct, clock)).toBe(false);
     expect(await isUnverifiedNetworkFull(harness.env, homeReq, ownerAcct, clock)).toBe(false);
 
     // 4. Slow-drip 6 sign-ups in 24h (spaced 2 hours apart, evading 3/15m and 5/60m) still durably auto-hold unverified accounts.

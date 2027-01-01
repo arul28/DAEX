@@ -2199,7 +2199,9 @@ export async function askFreeModelCoverage(
     // When a client has never asked for a card itself (`card_at == null`) and server coverage also gets `no_fill`,
     // advance `no_fill_streak` so headless scripts skipping `/cloud/sponsored/ad` cannot farm coverage forever.
     if (live && answer && !answer.ad && answer.reason === "no_fill" && coverMeter?.card_at == null) {
-      await noFillStatement(env, userId, now, { sql: "1", binds: [] }).run().catch(() => {});
+      await noFillStatement(env, userId, now, { sql: "1", binds: [] }).run().catch((error) => {
+        reportCloudFailure("cloud.free_models.cover_no_fill_failed", { message: error instanceof Error ? error.message : "unknown" });
+      });
     }
     await countLater(env, now, userId, answer ? ["fm_cover_answered", ...(answer.ad ? ["fm_cover_fill"] : [])] : ["fm_cover_failed"], waitUntil);
     return answer !== null && answer.reason !== "consent";

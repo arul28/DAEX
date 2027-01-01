@@ -40,7 +40,7 @@ const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 2;
  * users — only tightens unverified Free limits (`unverifiedLimit` / `isUnverifiedNetworkFull`,
  * grouping IPv6 by `/48`).
  */
-const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star|oracle cloud|ionos|netcup|peg tech|velia\.net|datacamp)\b/i;
+const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star|oracle cloud|ionos|netcup|peg tech|velia\.net)\b/i;
 
 /**
  * Pure VPS / cloud / hosting numeric ASNs (Cloudflare `request.cf.asn`) paired with
@@ -66,7 +66,6 @@ const DATACENTER_ASNS = new Set<number>([
   63949,  // Linode / Akamai Connected Cloud
   197540, // netcup
   210644, // Aeza
-  212238, // Datacamp Limited (CDN77)
 ]);
 
 /**
@@ -196,12 +195,25 @@ export async function clientPrefix48Hash(env: CloudEnv, request: Request) {
 }
 
 /**
- * Keyed hash of the caller's network prefix: IPv6 `/48` or IPv4 `/24` when on a pure
- * VPS/datacenter ASN so rotating across subnets or adjacent proxy IPs inside one hosting block
- * shares one bucket; exact IPv4 `/32` or IPv6 `/64` everywhere else so residential ISPs keep
- * per-household granularity.
+ * Keyed hash of the caller's network prefix for Free-network recording (`freeNetworks.ts`) and
+ * owner network blocks (`blocks.ts`): IPv6 `/48` when on a VPS `/48` ASN, and exact IPv4 `/32` or
+ * IPv6 `/64` everywhere else so `blockIp` always matches `isRequestIpBlocked`.
  */
 export async function effectiveClientPrefixHash(env: CloudEnv, request: Request, datacenter: boolean): Promise<string | null> {
+  if (datacenter) {
+    const hash48 = await clientPrefix48Hash(env, request);
+    if (hash48) return hash48;
+  }
+  return clientPrefixHash(env, request);
+}
+
+/**
+ * Keyed hash of the caller's unverified-quota bucket (`unverifiedLimit` / `isUnverifiedNetworkFull`):
+ * IPv6 `/48` or IPv4 `/24` on pure VPS/datacenter ASNs so proxy/VPS farms rotating adjacent IPs
+ * inside one hosting block share a single unverified bucket; exact IPv4 `/32` or IPv6 `/64`
+ * everywhere else so residential ISPs and consumer VPNs keep per-IP granularity.
+ */
+export async function unverifiedBucketPrefixHash(env: CloudEnv, request: Request, datacenter: boolean): Promise<string | null> {
   if (datacenter) {
     const hash48 = await clientPrefix48Hash(env, request);
     if (hash48) return hash48;
@@ -239,7 +251,7 @@ export async function unverifiedLimit(
   const vpsSlash48 = options?.vpsSlash48 ?? isVpsSlash48Asn(request);
   const exactHash = await clientPrefixHash(env, request);
   const vps48Hash = vpsSlash48 ? await clientPrefix48Hash(env, request) : null;
-  let hash = await effectiveClientPrefixHash(env, request, datacenter);
+  let hash = await unverifiedBucketPrefixHash(env, request, datacenter);
   if (!hash) {
     logCloud("cloud.unverified_ip_missing", { operation: kind });
     // A single shared bucket bounds missing or malformed IPs even during open enrollment.
@@ -303,7 +315,7 @@ export async function isUnverifiedNetworkFull(
   const vpsSlash48 = isVpsSlash48Asn(request);
   const exactHash = await clientPrefixHash(env, request);
   const vps48Hash = vpsSlash48 ? await clientPrefix48Hash(env, request) : null;
-  const hash = (await effectiveClientPrefixHash(env, request, datacenter)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
+  const hash = (await unverifiedBucketPrefixHash(env, request, datacenter)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
   const hour = Math.floor(now / HOUR);
   const domainBlockStmt = exactHash && vps48Hash && vps48Hash !== exactHash
     ? env.DB.prepare(`
