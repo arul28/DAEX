@@ -1,9 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { captureError } from "../../../shared/sentry/capture";
+import { isExpectedWebChunkNoise } from "../../lib/staleChunkReload";
 import type { UsageProvider } from "../../../shared/types";
 
 type ToolLogosModule = typeof import("../terminals/ToolLogos");
 let cachedToolLogos: ToolLogosModule | null = null;
+let chunkFailed = false;
 let loading = false;
 const waitingRings = new Set<() => void>();
 
@@ -12,7 +14,7 @@ function getToolLogos() {
 }
 
 function subscribeToToolLogos(notify: () => void) {
-  if (cachedToolLogos) return () => {};
+  if (cachedToolLogos || chunkFailed) return () => {};
   waitingRings.add(notify);
   if (!loading) {
     loading = true;
@@ -24,8 +26,17 @@ function subscribeToToolLogos(notify: () => void) {
         waitingRings.clear();
       },
       (error: unknown) => {
-        // Keep mounted rings subscribed so a later mount can retry for all of them.
         loading = false;
+        if (isExpectedWebChunkNoise(error)) {
+          // Online stale-deploy chunk on web: stop re-fetching a dead hashed URL
+          // on subsequent usage-ring mounts until reload; offline mounts can still retry later.
+          if (typeof navigator === "undefined" || navigator.onLine !== false) {
+            chunkFailed = true;
+            waitingRings.clear();
+          }
+          return;
+        }
+        // Keep mounted rings subscribed so a later mount can retry for all of them.
         captureError(error, {
           handled: true,
           tags: { area: "usage_provider_logo" },
