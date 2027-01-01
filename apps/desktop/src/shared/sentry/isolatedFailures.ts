@@ -7,6 +7,10 @@ const syncFailures = [
   "pull_stalled_defect", "upload_stalled_defect", "cache_stalled_write",
 ] as const;
 
+const brainStartupSteps = ["preflight", "runtime_imports", "services", "rpc", "binding", "sync", "finalize"] as const;
+export type BrainStartupStep = (typeof brainStartupSteps)[number];
+export const BRAIN_STARTUP_PACKAGES = ["ws", "zod", "node-pty", "koffi", "chokidar"] as const;
+
 const hostFailures = [
   "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError",
   "sqlite", "resource", "module", "assertion", "migration", "unexpected",
@@ -205,6 +209,11 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
       "migration_incomplete", "migration_unknown_state", "SQLITE_ERROR", "SQLITE_CORRUPT",
       "SQLITE_IOERR", "SQLITE_NOTADB", "SQLITE_MISUSE", "SQLITE_CANTOPEN", "SQLITE_CONSTRAINT", "SQLITE_READONLY",
     ]);
+    if (stage === "serve" && kind === "module" && event.level === "fatal"
+        && ["MODULE_NOT_FOUND", "ERR_MODULE_NOT_FOUND", "ERR_DLOPEN_FAILED"].includes(tags.detail_code)) {
+      keep("startup_step", brainStartupSteps);
+      keep("module_target", [...BRAIN_STARTUP_PACKAGES, "other_package", "relative_file", "absolute_file", "native", "unknown"]);
+    }
   }
   if (key === "desktop_failure" && stage === "service_install") {
     keep("install_step", ["predecessor_exit", "replacement_pid", "replacement_responsive", "launchd_register",

@@ -268,6 +268,7 @@ import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../
 import { createCloudRunnerLaneResolver, setCloudRunnerChatLocator } from "../../desktop/src/main/services/adeCloud/cloudRunnerLaneResolver";
 import { chatStartedMarkerFile, onChatStarted, startChatStartedMarker } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
+import type { BrainStartupStep } from "../../desktop/src/shared/sentry/isolatedFailures";
 import { reportBrainFailure, startBrainFailureReporting } from "./sentry/brainFailures";
 import { captureError, captureProblem, flushSentry, isSentryActive } from "../../desktop/src/shared/sentry/capture";
 import { canonicalGitOriginUrl } from "../../desktop/src/main/services/github/githubSshAlias";
@@ -36440,7 +36441,7 @@ function removeDeadDevAccountStores(root: string): void {
   }
 }
 
-type ServeStartupReport = { mode: "off" | "capture" | "flush"; recoveryCode?: AdeRecoveryErrorCode };
+type ServeStartupReport = { mode: "off" | "capture" | "flush"; step?: BrainStartupStep; recoveryCode?: AdeRecoveryErrorCode };
 
 async function runServe(
   rest: string[],
@@ -36524,6 +36525,7 @@ async function runServe(
   if (!embedded && isSentryActive()) {
     startBrainFailureReporting();
     startupReport.mode = "capture";
+    startupReport.step = "preflight";
   }
   // One decision, two surfaces: the sentence below and the `brain.jsonl`
   // warning after the socket is up. `describeBrainRoleCeiling` returns null
@@ -36733,6 +36735,7 @@ async function runServe(
     }
   }
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
+  startupReport.step = "runtime_imports";
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
     { openProjectHomesInBackground, ProjectRegistry, setMachineProjectReader },
@@ -36782,6 +36785,7 @@ async function runServe(
     import("./services/sync/machineUpdateRemoteCommands"),
   ]);
 
+  startupReport.step = "services";
   const layout = resolveMachineAdeLayout();
   const headlessProjectLogger: Logger = createBrainLogger(
     brainLogPath(layout),
@@ -39772,6 +39776,7 @@ async function runServe(
   process.env.ADE_DEFAULT_ROLE = options.role;
   try {
 
+  startupReport.step = "rpc";
   const states: HeadlessRpcServerState[] = [];
   let done = false;
   let resolveDone: (() => void) | null = null;
@@ -42191,6 +42196,7 @@ async function runServe(
     });
   };
 
+  startupReport.step = "binding";
   // Claim the RPC socket before entering the sync-host startup loop, not after.
   // That loop retries forever by design (so sync recovers when a rival brain
   // exits), which meant a brain whose socket was already owned never reached
@@ -42553,6 +42559,7 @@ async function runServe(
   }
 
   if (syncEnabled) {
+    startupReport.step = "sync";
     // One machine-wide MCP OAuth renewal timer per long-lived brain process
     // (never started in one-shot CLI commands or duplicated per project).
     const [{ startHeadlessMcpOAuthRenewal }, { createHeadlessAccountVaultBridge }] = await Promise.all([
@@ -43000,6 +43007,7 @@ async function runServe(
     machinePairingAutoRecovery.start();
   }
 
+  startupReport.step = "finalize";
   process.stderr.write(
     `${BRAND.NAME} brain listening on ${socketPath}${tcpUrl ? ` and ${tcpUrl}` : ""}\n`,
   );
@@ -54186,7 +54194,7 @@ async function runParsedCli(
         // The wipe and sync-loop error logs already create issues. Other
         // startup failures reach main as handled errors before forced exit.
         if (startupReport.mode === "flush" || (startupReport.mode === "capture" && !isExpectedRefusal && !(error instanceof CliToolError))) {
-          if (startupReport.mode === "capture") reportBrainFailure("serve", error, startupReport.recoveryCode);
+          if (startupReport.mode === "capture") reportBrainFailure("serve", error, startupReport.recoveryCode, startupReport.step);
           await withTimeout(flushSentry(2_000), 2_000, "Brain startup report timed out").catch(() => {});
         }
         throw error;

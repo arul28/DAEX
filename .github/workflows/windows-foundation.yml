@@ -124,6 +124,7 @@ jobs:
           src/commands/deeplinks.test.ts
           src/lib/cliDelegation.test.ts
           src/lib/trustedWindowsTools.test.ts
+          src/sentry/initBrain.test.ts
           src/serviceManager/common.test.ts
           src/serviceManager/installWindows.test.ts
           src/serviceManager/windowsFastRestart.test.ts
@@ -226,6 +227,7 @@ jobs:
           src/shared/pathCase.test.ts
           src/shared/pathContainment.test.ts
           src/shared/artifactStreamUrl.test.ts
+          src/shared/sentry/eventFilter.test.ts
           src/main/services/remoteRuntime/remoteBootstrap.test.ts
 
       - name: Test Windows PowerShell session-reference prompt
