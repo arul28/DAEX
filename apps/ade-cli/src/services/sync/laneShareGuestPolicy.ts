@@ -11,9 +11,14 @@ import {
   LANE_SHARE_PLAIN_TEXT_ONLY_MESSAGE,
   leadingPromptCommandCharacter,
 } from "../../../../desktop/src/shared/messageAuthor";
-import { devinChatModeFromFields, legacyPermissionModeFromDevinPermissionMode } from "../../../../desktop/src/shared/modelPermissions";
+import {
+  devinChatModeFromFields,
+  devinPermissionModeFromLegacyPermissionMode,
+  legacyPermissionModeFromDevinPermissionMode,
+} from "../../../../desktop/src/shared/modelPermissions";
 import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import { laneShareIsAdeStatePath, rowField } from "./laneShareGuestScrub";
+import { isAcpChatProvider, isAgentChatDevinPermissionMode } from "../../../../desktop/src/shared/types/chat";
 import { isTrackedAgentCliToolType, type TerminalToolType } from "../../../../desktop/src/shared/types/sessions";
 
 /**
@@ -661,14 +666,47 @@ export function laneShareEffectiveModes(session: LaneShareSessionModes): string[
       return withPlan(session.copilotPermissionMode ? ownMode(COPILOT_TO_MODE, session.copilotPermissionMode) : legacy);
     case "pi":
       return withPlan(legacy);
-    case "devin":
+    case "devin": {
       // The mode Devin runs, read as its runtime and the agent ceiling read it
       // (own mode, then the ACP value, then the generic word, where `default`
-      // is Code). Ask is read-only, so it holds as plan.
-      return [legacyPermissionModeFromDevinPermissionMode(devinChatModeFromFields(session)) ?? "edit"];
-    default:
+      // is Code). Ask is read-only, so it holds as plan. Unknown values fail closed.
+      if (session.devinPermissionMode) {
+        if (!isAgentChatDevinPermissionMode(session.devinPermissionMode)) return null;
+      } else if (session.acpPermissionMode) {
+        if (!ownMode(ACP_TO_MODE, session.acpPermissionMode)) return null;
+      } else if (session.permissionMode && !devinPermissionModeFromLegacyPermissionMode(session.permissionMode, "chat")) {
+        return null;
+      }
+      return withPlan(legacyPermissionModeFromDevinPermissionMode(devinChatModeFromFields(session)) ?? null);
+    }
+    default: {
+      if (isAcpChatProvider(session.provider)) {
+        // ACP providers (`qwen`, `kimi`, `grok`, `antigravity`) run from
+        // `acpPermissionMode` first. Unknown values (and `auto-edit` on Kimi,
+        // whose dialect rejects it) fail closed. When `acpPermissionMode` is
+        // absent, include both `permissionMode` and `opencodePermissionMode`
+        // if they diverge so reload sync cannot widen past a lock.
+        if (session.acpPermissionMode) {
+          if (session.provider === "kimi" && session.acpPermissionMode === "auto-edit") return null;
+          return withPlan(ownMode(ACP_TO_MODE, session.acpPermissionMode));
+        }
+        const candidates: string[] = [];
+        if (session.permissionMode) {
+          const fromLegacy = ownMode(ACP_LEGACY_TO_MODE, session.permissionMode);
+          if (!fromLegacy) return null;
+          candidates.push(fromLegacy);
+        }
+        if (session.opencodePermissionMode) {
+          const fromOpenCode = ownMode(ACP_LEGACY_TO_MODE, session.opencodePermissionMode);
+          if (!fromOpenCode) return null;
+          if (!candidates.includes(fromOpenCode)) candidates.push(fromOpenCode);
+        }
+        if (candidates.length === 0) candidates.push("default");
+        return plan && !candidates.includes("plan") ? ["plan", ...candidates] : candidates;
+      }
       // OpenCode and providers that speak its modes.
       return withPlan(session.opencodePermissionMode ? ownMode(OPENCODE_TO_MODE, session.opencodePermissionMode) : legacy);
+    }
   }
 }
 
@@ -677,6 +715,20 @@ function ownMode(map: Readonly<Record<string, string>>, value: string): string |
   return Object.prototype.hasOwnProperty.call(map, value) ? map[value]! : null;
 }
 
+const ACP_TO_MODE: Record<string, string> = {
+  plan: "plan",
+  default: "default",
+  "auto-edit": "edit",
+  auto: "auto",
+  yolo: "full-auto",
+};
+const ACP_LEGACY_TO_MODE: Record<string, string> = {
+  plan: "plan",
+  default: "default",
+  edit: "edit",
+  auto: "auto",
+  "full-auto": "full-auto",
+};
 const DROID_TO_MODE: Record<string, string> = { "read-only": "plan", "auto-low": "edit", "auto-medium": "default", "auto-high": "full-auto" };
 const MUSE_TO_MODE: Record<string, string> = { denyUnmatched: "plan", promptUnmatched: "edit", onRequest: "default", allowAll: "full-auto" };
 const COPILOT_TO_MODE: Record<string, string> = { plan: "plan", ask: "default", assisted: "auto", "auto-edit": "edit", "full-auto": "full-auto" };
