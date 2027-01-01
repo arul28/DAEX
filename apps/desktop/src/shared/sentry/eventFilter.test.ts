@@ -445,7 +445,7 @@ describe("createSentryEventHooks", () => {
     }
   });
 
-  it("reports only the usage worker's observed phase without changing grouping or product analytics", async () => {
+  it("isolates usage and sync timeout phases without changing grouping or product analytics", async () => {
     let invoke: (event: unknown, label: string, error: Error) => Promise<unknown>;
     const ipcMain = { handle(_channel: string, handler: typeof invoke) { invoke = handler; } };
     vi.doMock("electron", () => ({ ipcMain, app: { isReady: () => false }, BrowserWindow: {}, powerMonitor: {} }));
@@ -490,6 +490,28 @@ describe("createSentryEventHooks", () => {
       expect((await report(read, action, IPC.usageGetAdeStats)).extra).not.toHaveProperty("usageStatsPhase");
       expect(await report({ ...read, expected: "network" })).toBeUndefined();
       expect(await report({ ...read, reported: true })).toBeUndefined();
+
+      // Overlap two callers of the same channel. Only the IPC deadline gets a
+      // phase, and a nested operation must not overwrite the caller's step.
+      const { markSyncReadPhase } = await import("../../main/sentry/ipcCallScope");
+      const { IpcHandlerTimeoutError } = await import("../../main/sentry/ipcHandlerTimeout");
+      const channel = IPC.syncListDevices;
+      const deadline = new IpcHandlerTimeoutError(channel, 30_000, 1, { timerLateMs: 0, cpuMs: 1 });
+      const failure = new Error("Device read failed");
+      ipcMain.handle(channel, async (_event, _label, error) => {
+        markSyncReadPhase("sync.listDevices", error === deadline ? "register" : "request");
+        await Promise.resolve();
+        markSyncReadPhase("sync.checkReachability", "connect");
+        throw error;
+      });
+      await Promise.all([deadline, failure].map((error) => expect(invoke({}, channel, error)).rejects.toBe(error)));
+      expect(events).toHaveLength(2);
+      const timedOut = events.find((event) => event.extra.limitMs === 30_000)!;
+      expect(timedOut.extra.syncReadPhase).toBe("register");
+      expect(timedOut.tags).not.toHaveProperty("ipc.phase");
+      expect(timedOut.fingerprint).toEqual(["ipc", channel, "Error"]);
+      expect(exceptionPayloadFromSentryEvent(timedOut)).toEqual(exceptionPayloadFromSentryEvent({ ...timedOut, extra: {} }));
+      expect(events.find((event) => event !== timedOut)!.extra).not.toHaveProperty("syncReadPhase");
     } finally {
       connectSentry(null as unknown as SentryApi);
       vi.doUnmock("electron");
