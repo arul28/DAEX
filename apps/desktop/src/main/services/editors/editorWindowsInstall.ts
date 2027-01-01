@@ -163,7 +163,7 @@ function pathBasenameWindows(target: string): string {
 }
 
 function isWindowsAbsolutePath(candidate: string): boolean {
-  return /^(?:[a-zA-Z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(candidate);
+  return /^(?:[a-zA-Z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/.test(candidate);
 }
 
 function isExpectedExecutable(candidate: string, spec: WindowsEditorSpec): boolean {

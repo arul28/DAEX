@@ -208,5 +208,37 @@ final class CloudHoursAtPriceTests: XCTestCase {
     sync.cloudServerInstances = [box]
     store.seedPreview(access: nil, account: noProof)
     XCTAssertEqual(cloudLaneState(fleetKey: savedKey, sync: sync, store: store), .asleep)
+
+    // Pricing v3 off (server omits `pricing`): a zero-rate paid Small still preserves .waking
+    // for a matching scout text, while an unknown-size / charged computer still reports .refused.
+    let paidSmallNoPricingJSON = #"""
+      {
+        "plan": "paid",
+        "rules": "paid",
+        "hours": { "state": "zero", "usedMilli": 50000, "includedMilli": 50000, "leftMilli": 0 },
+        "catalog": {
+          "plans": { "free": { "includedMilli": 5000 }, "paid": { "includedMilli": 50000 } },
+          "sizes": [{ "id": "c-2x4", "offered": true, "type": "default", "tier": "small", "label": "Small", "cpu": 2, "memoryGb": 4, "multiplierMilli": 0 }]
+        }
+      }
+      """#
+    let paidSmallNoPricing = try JSONDecoder().decode(CloudPhoneAccount.self, from: Data(paidSmallNoPricingJSON.utf8))
+    XCTAssertNil(paidSmallNoPricing.pricing)
+    store.seedPreview(access: nil, account: paidSmallNoPricing)
+    XCTAssertEqual(cloudLaneState(fleetKey: savedKey, sync: sync, store: store), .waking)
+
+    let unknownSizeBox = CloudServerInstance(
+      id: "inst-scout-v3",
+      name: "Scout",
+      status: "stopped",
+      pastDue: false,
+      metadata: ["ade_machine_key": "acct-scout-v3"]
+    )
+    sync.cloudServerInstances = [unknownSizeBox]
+    if case .refused? = cloudLaneState(fleetKey: savedKey, sync: sync, store: store) {
+      // Expected: unknown size at 0 credits without pricing cannot prove 0-rate wake.
+    } else {
+      XCTFail("Expected .refused for unknown-size computer at 0 credits without pricing")
+    }
   }
 }

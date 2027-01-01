@@ -278,13 +278,15 @@ export const ChatFindLayer = memo(function ChatFindLayer({
       return;
     }
     if (current.total === 0) {
-      // Still folding older rows: act once the first count lands.
-      pendingStepRef.current = rowsStillFolding() ? direction : null;
+      // Still folding older rows: act once the first count lands. Keep an
+      // existing queued step intact while older history is still paging in (`partial`).
+      if (rowsStillFolding()) pendingStepRef.current = direction;
+      else if (!partial) pendingStepRef.current = null;
       return;
     }
     pendingStepRef.current = null;
     navigateStep(current, direction);
-  }, [hasStaleRefolds, matchesRef, navigateStep, recountNow, rowsStillFolding, urgentRefoldPending]);
+  }, [hasStaleRefolds, matchesRef, navigateStep, partial, recountNow, rowsStillFolding, urgentRefoldPending]);
   handlers.current.step = step;
 
   // A navigation asked for while the first count or an urgent refold was still coming.
@@ -335,15 +337,23 @@ export const ChatFindLayer = memo(function ChatFindLayer({
       pendingStepRef.current = null;
       return;
     }
+    // Wait for urgent refolding before picking the starting match so a stale
+    // row in view omitted from an intermediate slice does not force a wrap.
+    if (urgentRefoldPending()) {
+      select(null);
+      pendingStepRef.current = "start";
+      return;
+    }
     // A new query starts at the first match in or below the view.
     if (counted.total > 0) {
       pendingStepRef.current = null;
       selectStart(counted);
     } else {
       select(null);
-      pendingStepRef.current = rowsStillFolding() ? "start" : null;
+      if (rowsStillFolding()) pendingStepRef.current = "start";
+      else if (!partial) pendingStepRef.current = null;
     }
-  }, [rowsStillFolding, recountNow, select, selectStart]);
+  }, [partial, rowsStillFolding, recountNow, select, selectStart, urgentRefoldPending]);
 
   /**
    * Open with `nextQuery` filled in, from the palette. `then` is what happens

@@ -1113,7 +1113,6 @@ final class WindowControl {
         // so filtering out identified windows cannot make an unrelated window look unique.
         let unnamed = named.filter { $0.id == nil }.map(\.element)
         guard !unnamed.isEmpty else { return nil }
-        var titleTimedOut = false
         if let title = window.title, !title.isEmpty {
             let identified = named.compactMap { $0.id != nil ? $0.element : nil }
             let result = Self.resolveUniqueTitleMatch(
@@ -1122,7 +1121,10 @@ final class WindowControl {
                 identified: identified,
                 readTitle: Self.readTitle
             )
-            titleTimedOut = result.timedOut
+            if result.timedOut {
+                noteStall(pid: window.pid, during: "reading a window's title")
+                return nil
+            }
             if let matched = result.match { return matched }
         }
         var frameReader = AXWalkReader(deadline: .distantFuture)
@@ -1142,11 +1144,7 @@ final class WindowControl {
                 matching.append(element)
             }
         }
-        if matching.count == 1 { return matching[0] }
-        if titleTimedOut {
-            noteStall(pid: window.pid, during: "reading a window's title")
-        }
-        return nil
+        return matching.count == 1 ? matching[0] : nil
     }
 
     enum TitleReadResult: Equatable {

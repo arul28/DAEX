@@ -837,7 +837,7 @@ func cloudEventWakeOutOfCredits(
 ) -> Bool {
   guard account.outOfHours, account.extraHours?.enabled != true else { return false }
   if cloudFreeGithubHoldLine(account) != nil || cloudFreePlanRefused(account) { return true }
-  guard let instance else { return false }
+  guard let instance else { return true }
   if instance.isMac { return true }
   if let price = account.pricing?.computer(instance.id) {
     let liveAd = price.isAd && (price.adUntil.map { $0 > nowMs } ?? true)
@@ -846,6 +846,6 @@ func cloudEventWakeOutOfCredits(
   }
   guard let resources = instance.resources,
         let tier = cloudPhoneTier(type: instance.type, cpu: resources.cpu, memoryGb: resources.memory, in: cloudAllSizes(account.catalog))
-  else { return false }
+  else { return true }
   return tier.multiplierMilli > 0
 }

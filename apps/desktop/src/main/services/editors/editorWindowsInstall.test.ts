@@ -126,18 +126,23 @@ describe("resolveWindowsEditorExecutable", () => {
         "C:\\Tools\\Zed\\Zed.exe",
         "Code.exe",
         "C:\\Tools\\VSCodium\\VSCodium.exe",
+        "//server/share/Cursor/Cursor.exe",
+        "C:zed.exe",
       ],
       registryApps: [
         { displayName: "Zed", displayIcon: "C:\\Tools\\Zed\\audio.exe,0" },
+        { displayName: "Zed", displayIcon: "C:zed.exe,0" },
         { displayName: "Zed", installLocation: "C:\\Deleted\\Zed\\" },
         { displayName: "Zed (User)", installLocation: "\"C:\\Tools\\Zed\\\"", displayIcon: "C:\\Tools\\Zed\\zed.ico" },
         { displayName: "Visual Studio Code", displayIcon: "Code.exe,0", installLocation: "." },
         { displayName: "VSCodium 1.99", displayIcon: "\"C:\\Tools\\VSCodium\\VSCodium.exe,-1\"" },
+        { displayName: "Cursor", displayIcon: "//server/share/Cursor/Cursor.exe,0" },
       ],
     });
     expect(resolveWindowsEditorExecutable("zed", fallbackIo)).toBe("C:\\Tools\\Zed\\zed.exe");
     expect(resolveWindowsEditorExecutable("vscode", fallbackIo)).toBeNull();
     expect(resolveWindowsEditorExecutable("vscodium", fallbackIo)).toBe("C:\\Tools\\VSCodium\\VSCodium.exe");
+    expect(resolveWindowsEditorExecutable("cursor", fallbackIo)).toBe("//server/share/Cursor/Cursor.exe");
   });
 
   it("does not report an editor whose only candidate path is missing", () => {

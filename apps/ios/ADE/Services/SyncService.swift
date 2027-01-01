@@ -6118,10 +6118,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// True once the host has answered at least one roster push this launch, so
   /// the hub knows the feed is supported (older hosts never answer → fallback).
   @Published private(set) var rosterSupported = false
+  /// Monotonic generation bumped whenever `workSessionsRefreshedProjectIdOnConnection`
+  /// changes so an off-main local roster read captured before a legacy refresh
+  /// cannot merge under the post-refresh liveness policy.
+  private var workSessionsRefreshGeneration: UInt64 = 0
   /// Active project whose SQLite `terminal_sessions` rows were refreshed by
   /// `refreshWorkSessions()` on the current connection (so `runtime_state` is
   /// fresh on legacy hosts without a live roster feed).
-  private var workSessionsRefreshedProjectIdOnConnection: String?
+  private var workSessionsRefreshedProjectIdOnConnection: String? {
+    didSet { workSessionsRefreshGeneration &+= 1 }
+  }
   /// Debounces persistence of the roster snapshot to the App Group cache.
   var rosterPersistTask: Task<Void, Never>?
   private var rosterPersistDirty = false
@@ -39919,17 +39925,34 @@ extension SyncService {
   /// new one.
   func buildActiveProjectLocalRosterOffMain() async -> RemoteRosterProject? {
     guard let projectId = activeProjectId else { return nil }
-    let retainedIds = retainedWorkSessionIds
-    let rows = await readDatabaseOffMain { database in
-      (lanes: database.fetchLanes(includeArchived: false), sessions: database.fetchSessions(retaining: retainedIds))
+    while true {
+      let retainedIds = retainedWorkSessionIds
+      let refreshGeneration = workSessionsRefreshGeneration
+      let preserveAtRead = preservesRemoteTurnLiveness(forProjectId: projectId)
+      let rows = await readDatabaseOffMain { database in
+        (lanes: database.fetchLanes(includeArchived: false), sessions: database.fetchSessions(retaining: retainedIds))
+      }
+      guard activeProjectId == projectId else { return nil }
+      if workSessionsRefreshGeneration != refreshGeneration {
+        // A legacy refresh or host/scope reset completed while this read was in
+        // flight: drop the pre-refresh snapshot if cancelled, else re-read so
+        // the snapshot and its liveness merge policy always come from the same
+        // refresh generation.
+        if Task.isCancelled { return nil }
+        continue
+      }
+      return buildActiveProjectLocalRoster(
+        lanes: rows.lanes,
+        sessionRows: rows.sessions,
+        preserveRemoteTurnLiveness: preserveAtRead || preservesRemoteTurnLiveness(forProjectId: projectId)
+      )
     }
-    guard activeProjectId == projectId else { return nil }
-    return buildActiveProjectLocalRoster(lanes: rows.lanes, sessionRows: rows.sessions)
   }
 
   private func buildActiveProjectLocalRoster(
     lanes: [LaneSummary],
-    sessionRows: [TerminalSessionSummary]
+    sessionRows: [TerminalSessionSummary],
+    preserveRemoteTurnLiveness: Bool? = nil
   ) -> RemoteRosterProject? {
     guard let projectId = activeProjectId else { return nil }
     let visibleLaneIds = Set(lanes.map(\.id))
@@ -40035,7 +40058,7 @@ extension SyncService {
       lanes: rosterLanes,
       chats: chats
     )
-    upsertLocalRosterProject(roster)
+    upsertLocalRosterProject(roster, preserveRemoteTurnLiveness: preserveRemoteTurnLiveness)
     return roster
   }
 
@@ -40051,7 +40074,10 @@ extension SyncService {
       || workSessionsRefreshedProjectIdOnConnection != projectId
   }
 
-  private func upsertLocalRosterProject(_ local: RemoteRosterProject) {
+  private func upsertLocalRosterProject(
+    _ local: RemoteRosterProject,
+    preserveRemoteTurnLiveness: Bool? = nil
+  ) {
     var next = rosterProjects
     let localRoot = normalizedProjectRoot(local.rootPath)
     let existingIndex = next.firstIndex { project in
@@ -40064,7 +40090,7 @@ extension SyncService {
       stored = mergedRosterProject(
         remote: next[existingIndex],
         local: local,
-        preserveRemoteTurnLiveness: preservesRemoteTurnLiveness(forProjectId: local.projectId)
+        preserveRemoteTurnLiveness: preserveRemoteTurnLiveness ?? preservesRemoteTurnLiveness(forProjectId: local.projectId)
       )
       guard next[existingIndex] != stored else { return }
       next[existingIndex] = stored

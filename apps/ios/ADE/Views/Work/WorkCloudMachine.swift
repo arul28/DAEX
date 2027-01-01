@@ -103,12 +103,12 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
     return sync.cloudLaneReplacementInstance(fleetKey: fleetKey) == nil ? .deleted : .waking
   }
   if instance?.isComingUp == true { return .waking }
-  // A wake of a Small still runs at 0 credits under Pricing v3; a bigger size or a Mac does not.
-  if let refusal = store.startRefusal(cloudStartSize(of: instance, account: store.account)) { return .refused(refusal) }
-  // A recent text wakes a resting scout computer through the account server —
-  // only when the account isn't refused, the computer isn't gone/unavailable/lost,
-  // and the server's event-wake credit check allows it (without assuming an interactive ad proof).
-  if sync.scoutTextWakeMatches(fleetKey: fleetKey),
+  // Explicit account access blocks (read-only/disabled) always take precedence,
+  // while event-wake eligibility runs before the generic size-based credit refusal
+  // so a zero-rate Small keeps waking when Pricing v3 (`account.pricing`) is off.
+  let accessBlocked = store.access.map { $0.readOnly || !$0.enabled } ?? false
+  if !accessBlocked,
+     sync.scoutTextWakeMatches(fleetKey: fleetKey),
      instance?.isGone != true,
      instance?.status != "deleting",
      instance?.status != "failed",
@@ -117,6 +117,8 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
      store.account.map({ !cloudEventWakeOutOfCredits($0, instance: instance) }) ?? true {
     return .waking
   }
+  // A wake of a Small still runs at 0 credits under Pricing v3; a bigger size or a Mac does not.
+  if let refusal = store.startRefusal(cloudStartSize(of: instance, account: store.account)) { return .refused(refusal) }
   // Up with no link from this phone (a send through the account woke it): not asleep.
   if instance?.isAwake == true { return .awake }
   return .asleep
