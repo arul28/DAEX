@@ -163,7 +163,7 @@ export async function handleGithubAppRequest(request: Request, env: GithubAppEnv
   const app = callbackApp(path);
   if (app) {
     // Not HEAD: the GET spends the state and exchanges the code.
-    if (request.method === "GET") return handleCallback(env, app, url, waitUntil);
+    if (request.method === "GET") return handleCallback(request, env, app, url, waitUntil);
     if (request.method === "POST") return handleConfirm(request, env, app, waitUntil);
     return notFound();
   }
@@ -481,7 +481,7 @@ function installElsewherePage(setupAction: GithubAppSetupAction | null): Respons
  * Clerk has no verified GitHub, can't be asked, or names another id, nor when
  * the account is connected to a different GitHub user now: that swap is asked.
  */
-async function handleCallback(env: GithubAppEnv, app: GithubSignInApp, url: URL, waitUntil?: WaitUntil): Promise<Response> {
+async function handleCallback(request: Request, env: GithubAppEnv, app: GithubSignInApp, url: URL, waitUntil?: WaitUntil): Promise<Response> {
   const rt = await githubAppRuntime(env, app);
   if (!rt) return failurePage("not_configured");
   const state = url.searchParams.get("state") ?? "";
@@ -682,7 +682,7 @@ async function handleCallback(env: GithubAppEnv, app: GithubSignInApp, url: URL,
   const replacesOther = previous != null && previous.github_user_id !== user.user.id;
   if (account?.githubAccount?.id === user.user.id && !replacesOther) {
     if (!await claimConfirm(rt, row.id)) return failurePage("used");
-    return saveSignIn(env, rt, row, user.user, exchanged.tokens, { confirmedBy: "clerk_match", account, redirectStatus: 302 }, waitUntil);
+    return saveSignIn(request, env, rt, row, user.user, exchanged.tokens, { confirmedBy: "clerk_match", account, redirectStatus: 302 }, waitUntil);
   }
   return confirmPage({
     identity: { githubLogin: user.user.login, adeAccount: maskEmail(account?.emails[0]) },
@@ -782,7 +782,7 @@ async function handleConfirm(request: Request, env: GithubAppEnv, app: GithubSig
   }
 
   const user: GithubUser = { id: row.github_user_id, login: row.github_login };
-  return saveSignIn(env, rt, row, user, tokens, { confirmedBy: "page", redirectStatus: 303 }, waitUntil);
+  return saveSignIn(request, env, rt, row, user, tokens, { confirmedBy: "page", redirectStatus: 303 }, waitUntil);
 }
 
 /**
@@ -790,6 +790,7 @@ async function handleConfirm(request: Request, env: GithubAppEnv, app: GithubSig
  * sends the person back. The row is `exchanging`: its caller claimed it.
  */
 async function saveSignIn(
+  request: Request,
   env: GithubAppEnv,
   rt: GithubAppRuntime,
   row: SignInRow,
@@ -799,6 +800,33 @@ async function saveSignIn(
   how: { confirmedBy: "page" | "clerk_match"; account?: ClerkUserFacts | null; redirectStatus: 302 | 303 },
   waitUntil?: WaitUntil,
 ): Promise<Response> {
+  // Recheck account/identity block status at completion so an account blocked
+  // while OAuth was in flight cannot save a new grant or replace an old one.
+  let blocked = false;
+  let lookupUnavailable = false;
+  try {
+    blocked = await isCloudBlockedForRequest(env as GithubAppEnv & CloudEnv, row.user_id, request);
+  } catch (error) {
+    if (error instanceof BlockLookupUnavailable) {
+      reportCloudFailure("github_app.block_lookup_unavailable", { surface: "worker", component: "github-app" });
+      lookupUnavailable = true;
+    } else {
+      throw error;
+    }
+  }
+  if (blocked || lookupUnavailable) {
+    const dropped = deleteToken(rt.config, tokens.accessToken);
+    if (waitUntil) waitUntil(dropped); else await dropped;
+    await finishSignIn(rt, row, "failed", "error");
+    logSignInApp(rt, {
+      event: "github_app.sign_in_refused",
+      userId: row.user_id,
+      code: blocked ? "account_blocked" : "block_lookup_unavailable",
+      client: row.client_kind,
+      connectMode: row.connect_mode,
+    });
+    return failureResponse(row, blocked ? "refused" : "error", how.redirectStatus);
+  }
   const { saved, previous } = await saveGrant(rt, row.user_id, user, tokens, "web_flow", Date.now());
   if (!saved) {
     await finishSignIn(rt, row, "failed", "error");

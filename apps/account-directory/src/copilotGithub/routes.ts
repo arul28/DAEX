@@ -256,23 +256,46 @@ async function readSignIn(env: CopilotGithubEnv, userId: string, signInId: strin
 }
 
 async function completeCallbackSave(
+  request: Request,
+  env: CopilotGithubEnv,
   rt: CopilotGithubRuntime,
   row: CopilotSignInRow,
   user: { id: number; login: string },
   tokens: GithubTokens,
   adeAccount: string | null,
 ): Promise<Response> {
+  const redirectStatus = row.status === "confirming" ? 303 : 302;
+  // Recheck account/identity block status at completion so an account blocked
+  // while Copilot OAuth was pending cannot save credentials or revoke prior tokens.
+  let blocked = false;
+  let lookupUnavailable = false;
+  try {
+    blocked = await isCloudBlockedForRequest(env as CopilotGithubEnv & CloudEnv, row.user_id, request);
+  } catch (error) {
+    if (error instanceof BlockLookupUnavailable) {
+      reportCloudFailure("copilot_github.block_lookup_unavailable", { surface: "worker", component: "copilot-github" });
+      lookupUnavailable = true;
+    } else {
+      throw error;
+    }
+  }
+  if (blocked || lookupUnavailable) {
+    await deleteToken(rt.config, tokens.accessToken);
+    await finishCopilotSignIn(rt.db, row, "failed", "error");
+    const target = clientReturnUrl(row, "error");
+    return target ? redirect(target, redirectStatus) : failurePage(blocked ? "refused" : "error");
+  }
   const { previousAccessToken } = await saveCopilotAppGrant(rt, row.user_id, user, tokens);
   await finishCopilotSignIn(rt.db, row, "done", "ok", { githubLogin: user.login, githubUserId: user.id });
   if (previousAccessToken && previousAccessToken !== tokens.accessToken) {
     await deleteToken(rt.config, previousAccessToken);
   }
   const target = clientReturnUrl(row, "ok", { login: user.login });
-  if (target) return redirect(target, row.status === "confirming" ? 303 : 302);
+  if (target) return redirect(target, redirectStatus);
   return connectedPage({ githubLogin: user.login, adeAccount }, null, false, "copilot");
 }
 
-async function handleCallbackGet(env: CopilotGithubEnv, url: URL): Promise<Response> {
+async function handleCallbackGet(request: Request, env: CopilotGithubEnv, url: URL): Promise<Response> {
   const rt = await copilotGithubRuntime(env);
   if (!rt) return failurePage("not_configured");
   const state = url.searchParams.get("state") ?? "";
@@ -329,7 +352,7 @@ async function handleCallbackGet(env: CopilotGithubEnv, url: URL): Promise<Respo
   const adeAccount = clerk?.email ? maskEmail(clerk.email) : null;
   // Auto-confirm when Clerk already verified this exact GitHub user for the DAEX account.
   if (clerk?.githubAccount != null && clerk.githubAccount.id === userRes.user.id) {
-    return completeCallbackSave(rt, row, userRes.user, exchanged.tokens, adeAccount);
+    return completeCallbackSave(request, env, rt, row, userRes.user, exchanged.tokens, adeAccount);
   }
   const confirmSecret = randomBase64Url(24);
   const confirmHash = await sha256Hex(confirmSecret);
@@ -404,7 +427,7 @@ async function handleCallbackPost(request: Request, env: CopilotGithubEnv): Prom
   }
   const clerk = await readClerkUser(env, row.user_id).catch(() => null);
   const adeAccount = clerk?.email ? maskEmail(clerk.email) : null;
-  return completeCallbackSave(rt, row, { id: row.github_user_id, login: row.github_login }, tokens, adeAccount);
+  return completeCallbackSave(request, env, rt, row, { id: row.github_user_id, login: row.github_login }, tokens, adeAccount);
 }
 
 /** An enrolled computer cannot change its billing or scope identity in the request body. */
@@ -443,7 +466,7 @@ export async function handleCopilotGithubRequest(
   if (!route) return fail("not_found", "That was not found.", 404);
 
   if (route.kind === "callback") {
-    if (request.method === "GET") return handleCallbackGet(env, url);
+    if (request.method === "GET") return handleCallbackGet(request, env, url);
     if (request.method === "POST") return handleCallbackPost(request, env);
     return fail("method_not_allowed", "Method not allowed.", 405);
   }
