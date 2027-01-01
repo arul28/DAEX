@@ -384,7 +384,15 @@ function safeReadLock(
   platform: NodeJS.Platform = process.platform,
 ): SyncHostSingletonLockFile | null {
   try {
-    const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8")) as unknown;
+    return parseLock(fs.readFileSync(lockPath, "utf8"), platform);
+  } catch {
+    return null;
+  }
+}
+
+function parseLock(contents: string, platform: NodeJS.Platform): SyncHostSingletonLockFile | null {
+  try {
+    const parsed = JSON.parse(contents) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const record = parsed as Record<string, unknown>;
     const owner = record.owner;
@@ -1057,9 +1065,17 @@ export function acquireSyncHostSingleton(
       if (attempt === 1) writeLock(lockPath, owner, "wx");
     }
   }
+  return registerLease(owner, lockPath, deps.platform);
+}
+
+function registerLease(
+  owner: SyncHostSingletonOwner,
+  lockPath: string,
+  platform?: NodeJS.Platform,
+): SyncHostSingletonLease {
   const hadAuthority = holdsSyncHostSingleton();
   heldLeaseIds.add(owner.id);
-  heldLeases.set(owner.id, { owner, lockPath, platform: deps.platform });
+  heldLeases.set(owner.id, { owner, lockPath, platform });
   if (!hadAuthority) notifyAuthorityChanged(true);
   if (acquiredHandlers.size > 0) {
     queueMicrotask(() => {
@@ -1081,7 +1097,7 @@ export function acquireSyncHostSingleton(
         updatedAt: new Date().toISOString(),
       };
       Object.assign(owner, next);
-      const lock = safeReadLock(lockPath, deps.platform);
+      const lock = safeReadLock(lockPath, platform);
       if (lock?.owner.id === owner.id && lock.owner.pid === process.pid) {
         writeLock(lockPath, owner, "w");
       }
@@ -1089,7 +1105,7 @@ export function acquireSyncHostSingleton(
     dispose() {
       heldLeases.delete(owner.id);
       try {
-        const lock = safeReadLock(lockPath, deps.platform);
+        const lock = safeReadLock(lockPath, platform);
         if (lock?.owner.id === owner.id && lock.owner.pid === process.pid) {
           // Another lease of this process still holds sync: the file names it
           // instead of disappearing, so other brains still see an owner.
@@ -1158,10 +1174,12 @@ export async function acquireSyncHostSingletonAsync(
     options.signal?.throwIfAborted();
     return acquireSyncHostSingleton(args, { ...deps, scanListeners: () => listeners });
   }
-  const injected = Boolean(
-    deps.processMatchesOwner || deps.scanListeners || deps.scanListenersReadText || deps.readOwnProcessStartTimeMs,
-  );
-  if (platform !== "win32" || injected || isTestProcess()) return acquireSyncHostSingleton(args, deps);
+  // Tests must opt in with an isolated lock and an injected Windows probe.
+  const probeTest = isTestProcess() && scanEnabled && deps.platform === "win32" && Boolean(deps.lockPath && options.runProbe);
+  if (platform !== "win32" || deps.scanListeners || deps.scanListenersReadText || deps.readOwnProcessStartTimeMs
+    || (!probeTest && (deps.processMatchesOwner || isTestProcess()))) {
+    return acquireSyncHostSingleton(args, deps);
+  }
   let powershell: string;
   try {
     powershell = resolveTrustedWindowsTool("powershell");
@@ -1170,37 +1188,55 @@ export async function acquireSyncHostSingletonAsync(
   }
   const lockPath = deps.lockPath ?? syncHostSingletonLockPath();
   const pidAlive = deps.pidAlive ?? defaultPidAlive;
-  const lockOwner = safeReadLock(lockPath, platform)?.owner ?? null;
+  // This snapshot chooses a probe only. It never authorizes replacing a lock.
+  const lockOwner = await fs.promises.readFile(lockPath, "utf8")
+    .then((contents) => parseLock(contents, platform)?.owner ?? null, () => null);
+  options.signal?.throwIfAborted();
+  const runProbe = options.runProbe ?? execFileText;
   const checkOwner = lockOwner && lockOwner.pid !== process.pid && pidAlive(lockOwner.pid) ? lockOwner : null;
   const [ownerOutput, scanOutput, startOutput] = await Promise.all([
     checkOwner
-      ? execFileText(powershell, windowsOwnerMatchArgs(checkOwner), WINDOWS_OWNER_MATCH_TIMEOUT_MS, 64 * 1024)
+      ? runProbe(powershell, windowsOwnerMatchArgs(checkOwner), WINDOWS_OWNER_MATCH_TIMEOUT_MS, 64 * 1024)
       : null,
     deps.skipListenerScan || isDevTestMachineProcess()
       ? null
-      : execFileText(
+      : runProbe(
         powershell,
         buildWindowsListeningPortHolderQueryArgs(DEFAULT_SYNC_HOST_PORT, SYNC_HOST_MAX_PORT),
         WINDOWS_LISTENER_SCAN_TIMEOUT_MS,
         4 * 1024 * 1024,
       ),
-    execFileText(powershell, windowsOwnStartTimeArgs(), WINDOWS_OWN_START_TIME_TIMEOUT_MS, 16 * 1024),
+    runProbe(powershell, windowsOwnStartTimeArgs(), WINDOWS_OWN_START_TIME_TIMEOUT_MS, 16 * 1024),
   ]);
   options.signal?.throwIfAborted();
   const ownerVerdict = checkOwner && ownerOutput && !ownerOutput.failed
     ? windowsOwnerMatchFromOutput(checkOwner, ownerOutput.stdout)
     : null;
   const startedAtMs = startOutput.failed ? null : ownStartTimeFromOutput(startOutput.stdout);
-  return acquireSyncHostSingleton(args, {
+  // Keep partial results even if the listener probe timed out.
+  const listeners = scanOutput ? windowsSyncHostOwnersFromScan(scanOutput.stdout) : [];
+  const acquireWithConflictCheck = () => acquireSyncHostSingleton(args, {
     ...deps,
-    // The lock may have changed hands while the probes ran; any other owner
-    // gets the synchronous check, as before.
+    lockPath,
+    // Only reuse the probe for the owner we actually checked.
     processMatchesOwner: (owner) => checkOwner && owner.id === checkOwner.id && owner.pid === checkOwner.pid
       ? ownerVerdict
-      : defaultProcessMatchesOwner(owner, platform),
-    ...(scanOutput ? { scanListeners: () => windowsSyncHostOwnersFromScan(scanOutput.stdout) } : {}),
+      : (deps.processMatchesOwner ?? defaultProcessMatchesOwner)(owner, platform),
+    scanListeners: () => listeners,
     readOwnProcessStartTimeMs: () => startedAtMs,
   });
+  if (listeners.length) return acquireWithConflictCheck();
+
+  // An exclusive create proves there is no competing lock without a second
+  // blocking read. No await between creation and registering authority.
+  const owner = currentOwner(args, () => startedAtMs);
+  try {
+    writeLock(lockPath, owner, "wx");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+    return acquireWithConflictCheck();
+  }
+  return registerLease(owner, lockPath, platform);
 }
 
 export function formatSyncHostSingletonConflictMessage(
