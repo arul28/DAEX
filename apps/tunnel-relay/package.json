@@ -18,7 +18,7 @@
     "typescript": "^5.7.3",
     "vitest": "4.1.10",
     "wrangler": "4.177.0",
-    "ws": "8.23.2"
+    "ws": "8.23.4"
   },
   "dependencies": {
     "@sentry/cloudflare": "^11.29.0"
