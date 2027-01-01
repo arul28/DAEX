@@ -8,17 +8,35 @@ import SwiftUI
 /// apps/desktop/src/renderer/components/chat/AgentChatMessageList.tsx:2500)
 /// against the existing `WorkChatEvent` shapes. Does not add new envelope
 /// payloads. Respects Reduce Motion by falling back to the static DAEX "æ" mark.
-struct WorkActivityIndicator: View {
+struct WorkActivityIndicator: View, Equatable {
   let transcript: [WorkChatEnvelope]
   /// Derived by the thread engine off the main actor. When present the view
   /// skips its own transcript scan.
   var precomputedPresentation: Presentation? = nil
+  /// Derived by the thread engine off the main actor. When present the view
+  /// avoids passing or sorting `[WorkChatEnvelope]` on the main thread.
+  var precomputedTurnStartTimestamp: String? = nil
   let isStreaming: Bool
   var toolCount: Int = 0
   var onOpenActivity: (() -> Void)? = nil
   /// The chat's machine and agent, to read how far an agent's first setup is.
   var agentSetupHost: ProviderAccountsHost? = nil
   var agentSetupProvider: String? = nil
+
+  nonisolated static func == (lhs: WorkActivityIndicator, rhs: WorkActivityIndicator) -> Bool {
+    guard lhs.isStreaming == rhs.isStreaming,
+          lhs.toolCount == rhs.toolCount,
+          lhs.precomputedPresentation == rhs.precomputedPresentation,
+          lhs.precomputedTurnStartTimestamp == rhs.precomputedTurnStartTimestamp,
+          lhs.agentSetupHost === rhs.agentSetupHost,
+          lhs.agentSetupProvider == rhs.agentSetupProvider,
+          (lhs.onOpenActivity == nil) == (rhs.onOpenActivity == nil)
+    else { return false }
+    if lhs.transcript.isEmpty && rhs.transcript.isEmpty {
+      return true
+    }
+    return lhs.transcript == rhs.transcript
+  }
 
   /// Anchors the elapsed label to when the streaming turn began. Held in
   /// `@State` so it survives transcript re-renders; only re-derived when the
@@ -87,7 +105,10 @@ struct WorkActivityIndicator: View {
         .accessibilityLabel(activityAccessibilityLabel(presentation: presentation, elapsed: elapsed))
       }
       .onAppear { syncTurnStart() }
-      .onChange(of: transcript.count) { _, _ in syncTurnStart() }
+      .onChange(of: precomputedTurnStartTimestamp ?? "") { _, _ in syncTurnStart() }
+      .onChange(of: precomputedTurnStartTimestamp == nil ? transcript.count : 0) { _, _ in
+        if precomputedTurnStartTimestamp == nil { syncTurnStart() }
+      }
       .task(id: presentation.initializesAgent) {
         await followAgentSetup(presentation.initializesAgent)
       }
@@ -155,7 +176,7 @@ struct WorkActivityIndicator: View {
   /// to the latest envelope timestamp so the counter still advances even when a
   /// discrete `status: started` boundary wasn't emitted.
   private func syncTurnStart() {
-    let anchor = Self.activeTurnStartTimestamp(from: transcript)
+    let anchor = precomputedTurnStartTimestamp ?? Self.activeTurnStartTimestamp(from: transcript)
     guard let anchor, let date = workActivityTimestamp(anchor) else {
       if turnStart == nil {
         turnStart = Date()
@@ -170,8 +191,22 @@ struct WorkActivityIndicator: View {
   /// Timestamp of the active turn's start boundary. Follow-up steers are user
   /// messages too, but they must not reset this anchor — doing so made a
   /// four-hour stalled turn appear to have started seconds ago after a nudge.
-  static func activeTurnStartTimestamp(from transcript: [WorkChatEnvelope]) -> String? {
-    let ordered = sortedWorkChatEnvelopes(transcript)
+  nonisolated static func activeTurnStartTimestamp(from transcript: [WorkChatEnvelope]) -> String? {
+    activeTurnStartTimestamp(fromSortedTranscript: sortedWorkChatEnvelopes(transcript))
+  }
+
+  /// Pre-sorted entry point for `ChatThreadEngine`, which already maintains
+  /// `transcript` in `workChatEnvelopeOrderedBefore` order.
+  nonisolated static func activeTurnStartTimestamp(fromSortedTranscript ordered: [WorkChatEnvelope]) -> String? {
+    activeTurnStartAnchor(fromSortedTranscript: ordered).timestamp
+  }
+
+  /// Returns the active turn's start timestamp and whether it fell back to
+  /// `ordered.last?.timestamp` (so `ChatThreadEngine` knows whether non-boundary
+  /// streaming appends can reuse the cached anchor in O(1)).
+  nonisolated static func activeTurnStartAnchor(
+    fromSortedTranscript ordered: [WorkChatEnvelope]
+  ) -> (timestamp: String?, usedFallback: Bool) {
     let endedTurnIds = Set(ordered.compactMap(Self.endedTurnId(from:)))
 
     if let activeBoundary = ordered.reversed().first(where: { envelope in
@@ -183,7 +218,7 @@ struct WorkActivityIndicator: View {
       guard let turnId = normalizedActivityTurnId(turnId) else { return true }
       return !endedTurnIds.contains(turnId)
     }) {
-      return activeBoundary.timestamp
+      return (activeBoundary.timestamp, false)
     }
 
     let lastTerminalIndex = ordered.lastIndex(where: { envelope in
@@ -202,10 +237,10 @@ struct WorkActivityIndicator: View {
          if case .userMessage = envelope.event { return true }
          return false
        }) {
-      return primaryMessage.timestamp
+      return (primaryMessage.timestamp, false)
     }
 
-    return ordered.last?.timestamp
+    return (ordered.last?.timestamp, true)
   }
 
   struct Presentation: Equatable {
@@ -428,7 +463,7 @@ struct WorkActivityIndicator: View {
     return nil
   }
 
-  static func endedTurnId(from envelope: WorkChatEnvelope) -> String? {
+  nonisolated static func endedTurnId(from envelope: WorkChatEnvelope) -> String? {
     switch envelope.event {
     case .done(_, _, _, let turnId, _, _, _):
       return normalizedActivityTurnId(turnId)
@@ -439,7 +474,7 @@ struct WorkActivityIndicator: View {
     }
   }
 
-  static func hiddenLedgerItemId(from envelope: WorkChatEnvelope) -> String? {
+  nonisolated static func hiddenLedgerItemId(from envelope: WorkChatEnvelope) -> String? {
     switch envelope.event {
     case .command(let command, _, _, _, let itemId, _, _, _):
       return isQuietAgentLedgerCommand(command) ? itemId : nil
@@ -450,12 +485,12 @@ struct WorkActivityIndicator: View {
     }
   }
 
-  private static func normalizedActivityTurnId(_ turnId: String?) -> String? {
+  nonisolated private static func normalizedActivityTurnId(_ turnId: String?) -> String? {
     let key = turnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return key.isEmpty ? nil : key
   }
 
-  private static func isActiveStatus(_ status: String) -> Bool {
+  nonisolated private static func isActiveStatus(_ status: String) -> Bool {
     switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
     case "started", "active", "running", "inprogress", "in_progress", "in-progress":
       return true
@@ -464,7 +499,7 @@ struct WorkActivityIndicator: View {
     }
   }
 
-  private static func isTerminalStatus(_ status: String) -> Bool {
+  nonisolated private static func isTerminalStatus(_ status: String) -> Bool {
     switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
     case "completed", "failed", "interrupted", "cancelled", "canceled", "ended":
       return true

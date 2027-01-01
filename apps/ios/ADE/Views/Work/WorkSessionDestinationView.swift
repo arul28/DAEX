@@ -3863,11 +3863,11 @@ struct WorkSessionDestinationContent: View {
     DuoShellChrome.shared.setSidebarPreferredHidden(duoUsesPane && duoPaneOpen)
   }
 
-  /// The chat as it has always been: header chrome, transcript, composer, and
-  /// the sheets those surfaces present. A wide display only changes where it
-  /// sits, never what it is.
-  fileprivate var chatColumnPresentations: some View {
-    WorkChatColumnRootPart(column: { self })
+  /// Header chrome, analytics screen marker, and Free Models sheet prompt.
+  /// Split into concrete `*Part` wrapper views below so Swift does not decode
+  /// a single 16-level `ModifiedContent<...>` generic type on chat entry (ADE-IOS-3J).
+  fileprivate func chatColumnChrome(box: WorkHeapBoxed<WorkSessionDestinationContent>) -> some View {
+    WorkChatColumnRootPart(column: { box.wrappedValue })
       .modifier(chatColumnCloudAndStateModifier)
       .workSessionNavigationChrome(
         // The wide column's chrome is the rail around the split (`body`).
@@ -3893,6 +3893,10 @@ struct WorkSessionDestinationContent: View {
       // older messages) closed the chat. Back is the button or the edge swipe.
       .adeAnalyticsScreen(.workSession)
       .workCloudFreeModelsAsk($freeModelsAsk)
+  }
+
+  fileprivate func chatColumnPrimarySheets(box: WorkHeapBoxed<WorkSessionDestinationContent>) -> some View {
+    WorkChatColumnChromePart(column: box)
       .sheet(item: $fullscreenImage) { image in
         WorkFullscreenImageView(image: image)
       }
@@ -3916,6 +3920,10 @@ struct WorkSessionDestinationContent: View {
           Task { await attachGitHubIssueToChat(issue, repo: repo) }
         }
       }
+  }
+
+  fileprivate func chatColumnToolsAndPrSheets(box: WorkHeapBoxed<WorkSessionDestinationContent>) -> some View {
+    WorkChatColumnPrimarySheetsPart(column: box)
       .sheet(item: $laneMoveSheetSource) { source in
         LaneMoveSheet(source: source)
       }
@@ -3983,6 +3991,10 @@ struct WorkSessionDestinationContent: View {
       .task(id: prChatWatchTaskKey) {
         await refreshPrChatWatch()
       }
+  }
+
+  fileprivate func chatColumnAlerts(box: WorkHeapBoxed<WorkSessionDestinationContent>) -> some View {
+    WorkChatColumnToolsAndPrSheetsPart(column: box)
       .alert("Stop the turn and restart?", isPresented: $restartStopTurnConfirmPresented) {
         Button("Cancel", role: .cancel) {}
         Button("Stop and restart", role: .destructive) {
@@ -4058,7 +4070,7 @@ struct WorkSessionDestinationContent: View {
   /// instead of each copying it onto the stack (see `body`).
   private var chatColumnBody: some View {
     let column = WorkHeapBoxed(wrappedValue: self)
-    return WorkChatColumnPresentationsPart(column: { column.wrappedValue })
+    return WorkChatColumnPresentationsPart(column: column)
       .modifier(Self.makeLifecycleModifier(column: column))
   }
 
@@ -7485,11 +7497,28 @@ private struct WorkChatColumnRootPart: View {
   var body: some View { column().sessionDestinationRoot }
 }
 
-/// The header and the sheets around the root part, built in their own view
-/// update. See `WorkSessionDestinationContent.body`.
+/// Concrete view boundaries breaking up `chatColumnPresentations` so Swift
+/// never decodes a single deep generic `ModifiedContent<...>` type on chat open.
+private struct WorkChatColumnChromePart: View {
+  let column: WorkHeapBoxed<WorkSessionDestinationContent>
+  var body: some View { column.wrappedValue.chatColumnChrome(box: column) }
+}
+
+private struct WorkChatColumnPrimarySheetsPart: View {
+  let column: WorkHeapBoxed<WorkSessionDestinationContent>
+  var body: some View { column.wrappedValue.chatColumnPrimarySheets(box: column) }
+}
+
+private struct WorkChatColumnToolsAndPrSheetsPart: View {
+  let column: WorkHeapBoxed<WorkSessionDestinationContent>
+  var body: some View { column.wrappedValue.chatColumnToolsAndPrSheets(box: column) }
+}
+
+/// The header, sheets and alerts around the root part, built in concrete
+/// view stages. See `WorkSessionDestinationContent.body`.
 private struct WorkChatColumnPresentationsPart: View {
-  let column: () -> WorkSessionDestinationContent
-  var body: some View { column().chatColumnPresentations }
+  let column: WorkHeapBoxed<WorkSessionDestinationContent>
+  var body: some View { column.wrappedValue.chatColumnAlerts(box: column) }
 }
 
 extension WorkSessionDestinationContent: Equatable {

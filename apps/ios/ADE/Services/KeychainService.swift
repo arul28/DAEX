@@ -33,7 +33,7 @@ final class SecurityKeychainBackend: KeychainBackend {
   }
 }
 
-final class KeychainService {
+final class KeychainService: Sendable {
   /// Read-through cache of item values (nil = known absent), shared by every
   /// instance on the same backend and dropped on any write. Each keychain read
   /// is a round trip to securityd; the machine fleet reads every paired
@@ -41,7 +41,7 @@ final class KeychainService {
   /// watchdog-killed. Failed reads (a locked keychain before first unlock) are
   /// never cached, and a read stores its value only if no write landed while
   /// it ran.
-  private struct Cache {
+  private struct Cache: Sendable {
     var values: [String: String?] = [:]
     var generation = 0
   }
@@ -139,7 +139,7 @@ final class KeychainService {
   /// can refuse a read for a moment (before first unlock, or while securityd
   /// restarts); treating that as "not there" made the phone invent a new
   /// device id, and every computer then refused it as an unknown device.
-  enum StoredRead: Equatable {
+  enum StoredRead: Equatable, Sendable {
     case value(String)
     case absent
     case failed(OSStatus)

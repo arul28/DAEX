@@ -7255,7 +7255,6 @@ private struct WorkSponsoredDockRunningPreviewHost: View {
             freeModels: freeState,
             holdsPhone: false,
             chatTitle: "Refactor billing webhook retries",
-            events: [],
             sentTurn: CloudSponsoredSentTurn(
               turnId: turnId,
               startedAt: Date().addingTimeInterval(-34),

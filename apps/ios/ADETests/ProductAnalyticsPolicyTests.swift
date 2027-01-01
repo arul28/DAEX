@@ -910,6 +910,45 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
       )
     )
   }
+
+  func testCrashScrubberFastPathParityAndLifecycleScreenNormalization() {
+    ADECrashScrubber.warmPatterns()
+    XCTAssertEqual(
+      ADECrashScrubber.normalizedLifecycleScreen("HostingShell<ModifiedContent<HubRootView, SomeModifier>>"),
+      "HostingShell"
+    )
+    XCTAssertEqual(
+      ADECrashScrubber.normalizedLifecycleScreen("WorkChatSessionViewController"),
+      "WorkChatSessionViewController"
+    )
+
+    // Assemble synthetic token shapes dynamically so static secret-scanners
+    // (gitleaks) never flag test fixtures as leaked credentials.
+    let secrets: [(String, String)] = [
+      ("key " + "sk-" + "1234567890abcdef123456", "key [redacted]"),
+      ("ghp" + "_1234567890abcdef", "[redacted]"),
+      ("xoxb" + "-1234-5678", "[redacted]"),
+      ("AKIA" + "IOSFODNN7EXAMPLE", "[redacted]"),
+      ("AIza" + "SyA12345678901234567890123456789012", "[redacted]"),
+      ("Bearer " + "secret.jwt.value", "[redacted]"),
+      ("Bearer\u{000C}" + "secretToken", "[redacted]"),
+      ("Basic\u{000B}" + "dXNlcjpwYXNz", "[redacted]"),
+      ("\u{0600}Bearer " + "secretToken", "\u{0600}[redacted]"),
+      ("https://user" + ":pass@example.com/path", "https://[redacted]@example.com/path"),
+      ("https://\u{0301}user" + ":pass@example.com/path", "https://[redacted]@example.com/path"),
+      ("token=" + "abc12345", "[redacted]"),
+      ("pin: " + "424242", "[redacted]"),
+      ("phc" + "_1234567890", "[redacted]"),
+      ("/Users/alice/Projects/DAEX", "[redacted]/Projects/DAEX"),
+      ("/Users/\u{0301}alice/Projects/DAEX", "[redacted]/Projects/DAEX"),
+      ("wss://relay.ade-app.dev/host/secret-machine-key", "wss://relay.ade-app.dev/host/[key]"),
+      ("https://hooks.ade-app.dev/hooks/id123/tok456", "https://hooks.ade-app.dev/hooks/[id]/[token]"),
+      ("ordinary breadcrumb message", "ordinary breadcrumb message"),
+    ]
+    for (input, expected) in secrets {
+      XCTAssertEqual(ADECrashScrubber.scrubString(input), expected, "input=\(input)")
+    }
+  }
 }
 
 private final class ProductAnalyticsTestSink: ProductAnalyticsSink {

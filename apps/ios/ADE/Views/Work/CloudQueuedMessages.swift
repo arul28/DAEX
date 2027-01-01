@@ -204,12 +204,13 @@ struct CloudHeldMessagesStandalone: View {
             isLive: false
           )
           WorkActivityIndicator(
-            transcript: thread.workingAnchor(sessionId: sessionId),
+            transcript: [],
             precomputedPresentation: WorkActivityIndicator.Presentation(
               label: progress.label,
               detail: progress.detail,
               tint: ADEColor.accent
             ),
+            precomputedTurnStartTimestamp: thread.workingSince.map(workDateFormatter.string(from:)),
             isStreaming: true
           )
           .frame(maxWidth: .infinity, alignment: .leading)
