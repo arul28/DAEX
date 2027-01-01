@@ -22,16 +22,8 @@ import { laneSetupScriptIsConfigured } from "../../../shared/types";
 import { diskFullLine, LANE_SETUP_DISK_FULL_ERROR, laneSetupDiskFullError, laneSetupOutOfMemoryError } from "../../../shared/types/storage";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { forgetRestoredFiles, recordSetupFiles, restoredFilesAtSetupStart } from "../git/setupFiles";
-import {
-  canSkipJsInstallForWarmSnapshot,
-  cloneWorktreeNodeModulesFromSnapshot,
-  computeRepoLockfileFingerprint,
-  isPureJsInstallCommand,
-  readCloudSnapshotEnv,
-  seedWorktreeNodeModulesFromSnapshot,
-  wasWorktreeSeededFromSnapshot,
-  worktreeNodeModulesPresent,
-} from "../projects/cloudPartialClone";
+import { readCloudSnapshotEnv } from "../projects/cloudPartialClone";
+import { snapshotDependencies } from "../projects/snapshotDependencies";
 
 /** A setup that starts this soon after its lane was made is the lane's first. */
 const NEW_LANE_SETUP_MS = 10 * 60_000;
@@ -379,6 +371,8 @@ export type LaneEnvInitOptions = {
   snapshotSeed?: "move" | "clone" | "none";
   /** Setup input fingerprint (manifests, lockfiles, toolchain...) the warm seed was verified for. */
   warmDependencyFingerprint?: string;
+  /** Let managed copies revalidate precisely the groups they received. */
+  onSnapshotGroup?: (group: string) => void;
   /** Called once, at the blocking boundary (only for runs that have background steps). */
   onBlockingDone?: (progress: LaneEnvInitProgress) => void;
 };
@@ -397,6 +391,21 @@ type PlannedInitStep = {
 
 /** `exitCode` is the command's own (its shell's). `leftRunning`: something it started still held its output open when it ended. */
 type SpawnResult = { exitCode: number; stdout: string; stderr: string; tail: string; leftRunning?: boolean; stoppedBySignal?: boolean; stoppedForMemory?: SetupMemoryStop };
+
+/**
+ * Whether verified snapshot dependencies can be pre-seeded before setup steps run:
+ * true when there are no configured `dependencies` commands and either no setup script
+ * runs on this platform or its commands contain no script file and no Node package manager.
+ */
+export function canPreSeedSnapshotWithoutInstall(
+  config: LaneEnvInitConfig | undefined,
+  resolvedSetupScript: ResolvedSetupScript | null,
+): boolean {
+  if (config?.dependencies?.length) return false;
+  if (!resolvedSetupScript) return true;
+  if (resolvedSetupScript.scriptPath) return false;
+  return !resolvedSetupScript.steps.some((step) => step.commands.some((command) => mayInstallNodePackages([command])));
+}
 
 export function createLaneEnvironmentService({
   projectRoot,
@@ -817,32 +826,9 @@ export function createLaneEnvironmentService({
     return execCommand(["docker", ...args], worktreePath, 300_000, { laneId });
   }
 
-  function seedSnapshotWorktree(worktreePath: string): boolean {
-    if (!isAdeCloudComputer() || !readCloudSnapshotEnv()) return false;
-    return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger);
-  }
-
-  /**
-   * Seed warm node_modules for one run. A normal Cloud lane keeps moving the
-   * snapshot's primary node_modules into its worktree; a managed work copy
-   * gets an isolated CoW clone and falls back to a normal install when the
-   * disk can't clone or the lockfile/input fingerprint doesn't match.
-   */
-  async function seedSnapshotWorktreeForRun(
-    worktreePath: string,
-    mode: LaneEnvInitOptions["snapshotSeed"],
-    fingerprint: string | undefined,
-  ): Promise<boolean> {
-    if (mode === "none") return false;
-    if (!isAdeCloudComputer() || !readCloudSnapshotEnv()) return false;
-    if ((mode ?? "move") === "clone") {
-      const result = await cloneWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, {
-        logger,
-        ...(fingerprint ? { fingerprint } : {}),
-      });
-      return result === "seeded";
-    }
-    return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger, fingerprint ? { fingerprint } : {});
+  async function seedSnapshotWorktree(worktreePath: string, mode: LaneEnvInitOptions["snapshotSeed"] = "move") {
+    if (!isAdeCloudComputer() || mode === "none") return null;
+    return snapshotDependencies(projectRoot, worktreePath, readCloudSnapshotEnv()?.lockfileFingerprint, mode, logger);
   }
 
   // Any command runs here, like the setup script beside it. Both come only
@@ -856,29 +842,9 @@ export function createLaneEnvironmentService({
     step: LaneEnvInitStep,
     laneId: string,
     seedMode: LaneEnvInitOptions["snapshotSeed"],
-    warmFingerprint: string | undefined,
+    onSnapshotGroup?: LaneEnvInitOptions["onSnapshotGroup"],
   ): Promise<{ failures: string[] }> {
     const failures: string[] = [];
-    await seedSnapshotWorktreeForRun(worktreePath, seedMode, warmFingerprint);
-    const snapshotLockHash = readCloudSnapshotEnv()?.lockfileFingerprint ?? null;
-    /**
-     * A pure root JS install may be skipped only when the snapshot seed is for
-     * this run's input fingerprint, the lockfile still matches the snapshot,
-     * `node_modules` really exists and is not empty, and (for npm) npm's own
-     * record shows the tree is still what the lockfile asks for.
-     */
-    const canReuseWarmInstall = (depCwd: string, depCommand: string[], installClass: ReturnType<typeof classifyPureLockfileNodeInstallCommand>): boolean => {
-      if (!isAdeCloudComputer() || !snapshotLockHash || seedMode === "none") return false;
-      if (seedMode === "clone" && !warmFingerprint) return false;
-      const rootCwd = depCwd === "" || depCwd === "." || depCwd === "./";
-      if (!rootCwd || !isPureJsInstallCommand(depCommand)) return false;
-      if (!wasWorktreeSeededFromSnapshot(worktreePath, warmFingerprint)) return false;
-      if (!canSkipJsInstallForWarmSnapshot(worktreePath)) return false;
-      if (computeRepoLockfileFingerprint(worktreePath) !== snapshotLockHash) return false;
-      if (!worktreeNodeModulesPresent(worktreePath)) return false;
-      if (installClass.manager === "npm" && !npmInstallMatchesLockfile(worktreePath, { ignoreScripts: installClass.ignoreScripts })) return false;
-      return true;
-    };
     for (const dep of deps) {
       if (processes.isCleanupRequested(laneId)) {
         failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
@@ -893,10 +859,18 @@ export function createLaneEnvironmentService({
         failures.push("An install step has no command.");
         continue;
       }
-      const depCwd = (dep.cwd ?? ".").trim();
       const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
       const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
-      if (canReuseWarmInstall(depCwd, dep.command, installClass)) {
+      const relative = path.relative(worktreePath, cwd).split(path.sep).join("/") || ".";
+      // Decide immediately before this command. An ineligible install must
+      // start clean, particularly when npm needs to build a native package.
+      const snapshot = seedMode !== "none" && isAdeCloudComputer() && readCloudSnapshotEnv();
+      if (snapshot && snapshot.lockfileFingerprint && installClass.isPure && installClass.manager === "npm"
+        && (installClass.ignoreScripts || !hasInstallLifecycleScripts(cwd))
+        && !npmSettingsChangeInstall(cwd, worktreePath, await laneSetupProcessEnv(), true)
+        && (await snapshotDependencies(projectRoot, worktreePath, snapshot.lockfileFingerprint,
+          seedMode ?? "move", logger, relative, installClass.ignoreScripts))?.has(relative)) {
+        onSnapshotGroup?.(relative);
         logger.info("lane_env_init.dependency_skipped_warm_snapshot", {
           command: commandLabel(dep.command.join(" ")),
           worktreePath,
@@ -1323,10 +1297,14 @@ export function createLaneEnvironmentService({
       }
 
       const laneVars = buildLaneVars(lane, overrides);
-      const seedMode = options?.snapshotSeed ?? "move";
-      const warmFingerprint = options?.warmDependencyFingerprint;
-      // On a snapshot-born cloud computer, seed warm primary node_modules into the worktree before any setup step runs.
-      await seedSnapshotWorktreeForRun(lane.worktreePath, seedMode, warmFingerprint);
+      // Resolved up front so pre-seeding and step planning see the same platform script.
+      const resolvedSetupScript = resolveSetupScriptConfig(config.setupScript);
+      const seedMode = options?.snapshotSeed === "clone" && !options.warmDependencyFingerprint
+        ? "none" : options?.snapshotSeed ?? "move";
+      if (canPreSeedSnapshotWithoutInstall(config, resolvedSetupScript)) {
+        const seeded = await seedSnapshotWorktree(lane.worktreePath, seedMode);
+        for (const name of seeded?.keys() ?? []) options?.onSnapshotGroup?.(name);
+      }
       let copiesStuck: string | null = null;
       try {
         await hotSparePool?.keepOnlyAskedInstallCopies(lane.id, lane.worktreePath, configuredDepRootsFromProjectConfig({ laneEnvInit: config }));
@@ -1407,7 +1385,7 @@ export function createLaneEnvironmentService({
           kind: "dependencies",
           label: `Install dependencies (${dependencies.length} command(s))`,
           run: async (progress, step) => {
-            const { failures } = await installDependencies(lane.worktreePath, dependencies, progress, step, lane.id, seedMode, warmFingerprint);
+            const { failures } = await installDependencies(lane.worktreePath, dependencies, progress, step, lane.id, seedMode, options?.onSnapshotGroup);
             return failures.length > 0 ? failures.join("; ") : null;
           },
         });
@@ -1436,9 +1414,6 @@ export function createLaneEnvironmentService({
           },
         });
       }
-      // Resolved up front so an unconfigured (or platform-empty) setup script
-      // never shows up as an empty step.
-      const resolvedSetupScript = resolveSetupScriptConfig(config.setupScript);
       if (resolvedSetupScript) {
         if (resolvedSetupScript.macosOnlyOnLinux) {
           // Still run: such templates usually fall back on Linux, just slower. The label says how to fix it.

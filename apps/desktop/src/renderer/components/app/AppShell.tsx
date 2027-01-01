@@ -17,7 +17,8 @@ import { TopBar } from "./TopBar";
 import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 import { useProjectSidebarShortcuts } from "./projectSidebar/useProjectSidebarShortcuts";
 import { isSettingsRoute } from "./projectSidebar/settingsReturnRoute";
-import { settingsRouteFor } from "../settings/settingsManifest";
+import { clearWebProjectResolver, setWebProjectResolver, settingsRouteFor } from "../settings/settingsManifest";
+import { useWebProject } from "../settings/useWebProject";
 import { useProjectTabShortcuts } from "./useProjectTabShortcuts";
 import { serializeStoredProjectRoute } from "./useProjectRouteOwnership";
 import { ProjectTransitionErrorAlert } from "./ProjectTransitionErrorAlert";
@@ -498,6 +499,17 @@ const AppShellToastViewport = React.memo(function AppShellToastViewport() {
     [chatLaunchesVisible, cloudLaneJobsVisible],
   );
   return <ToastViewport slots={slots} />;
+});
+
+// Chat links need the active project's settings even with Settings and Cmd-K
+// closed. Observe the existing repo cache without starting a GitHub probe.
+const WebSettingsProject = React.memo(function WebSettingsProject() {
+  const { resolver } = useWebProject(false);
+  React.useLayoutEffect(() => {
+    setWebProjectResolver(resolver, "shell");
+    return () => clearWebProjectResolver(resolver);
+  }, [resolver]);
+  return null;
 });
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -1593,6 +1605,7 @@ ${githubReaderPin.key}`;
         isCssZoomedBrowserSurface() ? "h-full w-full" : "h-screen w-screen",
       )}
     >
+      {isWebClientMode() ? <WebSettingsProject /> : null}
       <div className="shrink-0 relative z-20">
         <ShellTopBar
           personalChatsRouteActive={isPersonalChatsRoute}

@@ -48384,11 +48384,12 @@ function nextTempScreenshotPath(): string {
  * desktop that captured it may be another machine, so the CLI writes the file,
  * not the service. A relative path resolves against the caller's cwd.
  */
-function saveScreenshotResult(
+async function saveScreenshotResult(
   result: unknown,
   outPath: string | null,
   surface: "browser" | "app-control" = "browser",
-): { savedPath: string; width: number | null; height: number | null; bytes: number; screenshotScale?: number; devicePixelRatio?: number; coordinateSpace?: string; warning?: string } {
+  options?: GlobalOptions,
+): Promise<{ savedPath: string; width: number | null; height: number | null; bytes: number; screenshotScale?: number; devicePixelRatio?: number; coordinateSpace?: string; warning?: string }> {
   const unwrapped = unwrapActionEnvelope(result);
   const shot = isRecord(unwrapped) ? unwrapped : {};
   const dataUrl = asString(shot.dataUrl);
@@ -48408,11 +48409,39 @@ function saveScreenshotResult(
   const jpeg = /^data:image\/jpe?g;/.test(dataUrl!);
   const requested = path.resolve(outPath ?? nextTempScreenshotPath());
   const savedPath = jpeg && /\.png$/i.test(requested) ? requested.replace(/\.png$/i, ".jpg") : requested;
-  fs.mkdirSync(path.dirname(savedPath), { recursive: true });
+  const managed = process.platform === "linux" && surface === "browser" && shot.headlessLinux === true;
+  if (managed && outPath) {
+    const roots = options && resolveRoots(options);
+    const root = [roots?.projectRoot, roots?.workspaceRoot, os.tmpdir(), "/tmp"]
+      .find((dir) => dir && isPathInside(savedPath, path.resolve(dir)));
+    if (!root) throw new CliToolError("Save browser screenshots inside the project, lane or temporary proof folder.", undefined);
+    const { secureMkdirWithinRoot } = await import("../../desktop/src/main/services/shared/utils");
+    const parent = secureMkdirWithinRoot(root, path.dirname(savedPath));
+    // Pin the resolved directory through the rename. A link swapped into
+    // the requested path cannot redirect the write, even in shared /tmp.
+    const fd = fs.openSync(parent, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      const pinned = `/proc/self/fd/${fd}`;
+      if (!isPathInside(fs.realpathSync(pinned), fs.realpathSync(root))) {
+        throw new CliToolError("The screenshot folder resolves outside the proof root.", undefined);
+      }
+      const temp = path.join(pinned, `.screenshot-${randomUUID()}.tmp`);
+      try {
+        fs.writeFileSync(temp, bytes, { flag: "wx", mode: 0o600 });
+        fs.renameSync(temp, path.join(pinned, path.basename(savedPath)));
+      } finally {
+        fs.rmSync(temp, { force: true });
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } else if (outPath) {
+    fs.mkdirSync(path.dirname(savedPath), { recursive: true });
+    fs.writeFileSync(savedPath, bytes);
+  }
   // A temp screenshot stays private: exclusive create, owner-only. An explicit
   // `--out` is the caller's own path and keeps the default mode.
-  if (outPath) fs.writeFileSync(savedPath, bytes);
-  else fs.writeFileSync(savedPath, bytes, { flag: "wx", mode: 0o600 });
+  if (!outPath) fs.writeFileSync(savedPath, bytes, { flag: "wx", mode: 0o600 });
   // A blank capture of a hidden tab says so; dropping it here left the agent
   // reviewing a white image with no reason why.
   const warning = asString(shot.warning);
@@ -54291,7 +54320,7 @@ async function runParsedCli(
     }
     if (plan.saveScreenshot && (plan.saveScreenshot.outPath || parsed.options.text)) {
       const surface = plan.saveScreenshot.surface ?? "browser";
-      const saved = saveScreenshotResult(result, plan.saveScreenshot.outPath, surface);
+      const saved = await saveScreenshotResult(result, plan.saveScreenshot.outPath, surface, parsed.options);
       return {
         output: parsed.options.text
           ? `${surface === "browser" ? browserTargetLine(unwrapActionEnvelope(result)) : ""}${renderKeyValues(surface === "browser" ? `${BRAND.NAME} browser screenshot` : `${BRAND.NAME} App Control screenshot`, [

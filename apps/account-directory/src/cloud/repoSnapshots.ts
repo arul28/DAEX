@@ -4,6 +4,7 @@ import { sha256Hex } from "../../../worker-common/src/crypto";
 import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_PATHS,
+  CLOUD_SNAPSHOT_DEPS_FEATURE,
   SNAPSHOT_REFRESH_COMMIT_DRIFT,
   type CloudRepoSnapshot,
   type CloudRepoSnapshotDeleteResult,
@@ -34,6 +35,7 @@ import {
   isRepoSnapshotsEnvEnabled,
   isRepoSnapshotsSettingEnabled,
   logCloud,
+  namesFeature,
   ownedComputer,
   readForTick,
   readSetting,
@@ -352,6 +354,8 @@ export async function enqueueRepoSnapshotBuild(
     forceRefresh?: boolean;
     /** Optional floor between ready refreshes even when `forceRefresh` is set (used by the client HTTP route). */
     forceRefreshMinIntervalMs?: number;
+    /** True when the source computer advertises `snapshot_deps` and can read verified `.git/daex-snapshot-deps` inventories. */
+    verifiedDeps?: boolean;
   },
   deps?: EnqueueSnapshotDeps,
 ): Promise<CloudRepoSnapshotRefreshResult> {
@@ -494,6 +498,7 @@ export async function enqueueRepoSnapshotBuild(
     diskGb,
     hadPriorReady,
     priorRevision: existing?.revision ?? 0,
+    verifiedDeps: args.verifiedDeps === true,
   };
 
   await env.DB.prepare(`
@@ -578,6 +583,7 @@ export async function enqueueRepoSnapshotForComputer(
       now: args.now,
       forceRefresh: args.forceRefresh,
       forceRefreshMinIntervalMs: args.forceRefreshMinIntervalMs,
+      verifiedDeps: namesFeature(computer.ade_features, CLOUD_SNAPSHOT_DEPS_FEATURE),
     },
     deps,
   );

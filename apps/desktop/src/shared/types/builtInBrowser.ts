@@ -1325,6 +1325,8 @@ export type BuiltInBrowserScreenshot = {
   width: number;
   height: number;
   dataUrl: string;
+  /** True when captured from a runtime-owned headless Linux Chromium tab. */
+  headlessLinux?: boolean;
   /** Why the image may not show the page, with what to run instead (a blank capture of a hidden tab). */
   warning?: string;
 };
