@@ -2042,6 +2042,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   /// The stored API credential this chat launched from, when the model came
   /// from a provider key rather than a preset. Same additive rule.
   var credentialId: String? = nil
+  var antigravityGoogle: Bool? = nil
   /// An exact native OpenCode login or a versioned Console plan, when
   /// reported by the host. Never infer it from the model or active login.
   var openCodeSelection: ConnectionSelection? = nil
@@ -2343,6 +2344,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.remoteWork == rhs.remoteWork,
       lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval,
       lhs.openCodeRecovery == rhs.openCodeRecovery,
+      lhs.antigravityGoogle == rhs.antigravityGoogle,
       lhs.inheritedUnattended == rhs.inheritedUnattended
     else { return false }
     return true

@@ -619,7 +619,7 @@ import { useThisMachineKeyRead } from "../../state/accountProjectListStore";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import {
   assertConnectionApplied, chatConnection, connectionInstanceId, nativeKeyConnection, openCodeConnectionModel, openCodePayerFields,
-  sessionRunsOnConnection, type DraftConnection, type LaunchConnection,
+  sessionMatchesConnectionPick, sessionRunsOnConnection, type DraftConnection, type LaunchConnection,
 } from "../../lib/connectionLaunch";
 import {
   EMPTY_PAYER, assertWorkChatPayer, homeLaunchPayer, implicitCloudKeyProblem, payerForChoice, pickedPayer, restoredPayer, sameConnection,
@@ -23257,6 +23257,8 @@ function AgentChatPaneContent({
       || sessionEffort !== sendEffort
       || (routeChanged && reasoningTiers.includes(sendEffort))
     );
+    const copilotContextTierChanged = sessionProvider === "copilot"
+      && (whole || (selectedSession?.copilotContextTier ?? "default") !== (nativeControls.copilotContextTier ?? "default"));
     const modelUpdate: { modelId?: string; presetId?: string | null } = !modelChanged
       ? {}
       : openCode ? { modelId, ...(selectedSession?.presetId || whole ? { presetId: null } : {}) }
@@ -23270,6 +23272,7 @@ function AgentChatPaneContent({
       modelChanged,
       fastModeChanged,
       reasoningChanged,
+      copilotContextTierChanged,
       target: connection?.harness,
       // The message rechecks the Cloud version after the switch. The
       // update itself accepts exactly one of connection and cloudApiKey.
@@ -23286,6 +23289,7 @@ function AgentChatPaneContent({
         // A side chat's access is fixed read-only by the brain: its model
         // change carries no permission controls (they would be refused).
         ...(modelChanged && !selectedSession?.sideChatParentSessionId ? summarizeNativeControls(sessionProvider, nativeControls) : {}),
+        ...(!modelChanged && copilotContextTierChanged ? { copilotContextTier: nativeControls.copilotContextTier ?? "default" } : {}),
         ...(modelChanged && sessionProvider === "cursor"
           ? { cursorConfigValues: nativeControls.cursorConfigValues }
           : {}),
@@ -25250,6 +25254,7 @@ function AgentChatPaneContent({
       const selectedFastModeChanged = deferredUpdate?.fastModeChanged === true;
       // A chat with no level of its own takes the one its control shows.
       const selectedReasoningChanged = deferredUpdate?.reasoningChanged === true;
+      const selectedCopilotContextTierChanged = deferredUpdate?.copilotContextTierChanged === true;
       const selectedAttachments = attachmentsSnapshot;
       const selectedContextAttachments = contextAttachmentsSnapshot;
       const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope =>
@@ -25272,6 +25277,7 @@ function AgentChatPaneContent({
         selectedModelChanged
         || selectedFastModeChanged
         || selectedReasoningChanged
+        || selectedCopilotContextTierChanged
         || hasComputerUseSelectionChanged
         || shouldPromoteLightSession
       )) {
@@ -26622,7 +26628,8 @@ function AgentChatPaneContent({
         if (selectedSessionId !== renderSelectedSessionIdRef.current || modelId !== composerModelIdRef.current) return null;
         if (!isAccountReadCurrent(retryAccount) || cloudAccountNow()?.freeModels?.consent !== "granted") return "Free Models access changed. Review it and retry.";
       }
-      if (deferred.modelChanged || deferred.fastModeChanged) {
+      const retryNeedsUpdate = deferred.modelChanged || deferred.fastModeChanged || deferred.copilotContextTierChanged;
+      if (retryNeedsUpdate) {
         try {
           if (payerBlockRef.current) return payerBlockRef.current;
           confirmedSend = await withChatPin(retryPin, (chatPin) => applyDeferredUpdate(chatPin, {
@@ -26638,7 +26645,7 @@ function AgentChatPaneContent({
         retirePickedEffort(effortPick);
       }
       const retireRetryPick = () => {
-        if (sessionRoutePickRef.current !== retryPick || !(deferred.modelChanged || deferred.fastModeChanged)) return;
+        if (sessionRoutePickRef.current !== retryPick || !retryNeedsUpdate) return;
         if (deferredComposerSessionIdRef.current === selectedSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick(current => current === retryPick ? null : current);
       };
@@ -28361,7 +28368,9 @@ function AgentChatPaneContent({
   const connectionTargetId = !selectedSessionId && draftCopyPicked ? draftCopyPick?.targetId ?? null
     : connectionPin?.kind === "remote" ? connectionPin.targetId : null;
   const connectionsEnabled = Boolean(accountScopeValue && !isPersistentIdentitySurface && !subagentView
-    && !selectedSession?.sideChatParentSessionId && !chatScope && (selectedSession?.surface ?? "work") === "work"
+    && !selectedSession?.sideChatParentSessionId && !selectedSession?.identityKey
+    && !selectedSession?.automationId && !selectedSession?.automationRunId && !selectedSession?.inheritedUnattended
+    && !chatScope && (selectedSession?.surface ?? "work") === "work"
     && !cursorCloudMode && !devinCloudMode);
   const localConnection = useThisMachineKeyRead(connectionsEnabled && !cloudConnectionTarget && !connectionTargetId && !isWebClientMode());
   const remoteConnectionKey = useRemoteTargetMachineKey(connectionTargetId);
@@ -32209,7 +32218,8 @@ function AgentChatPaneContent({
     let openCodePick: NonNullable<typeof sessionRoutePick>["openCodePick"];
     if (selectedSessionId && connection?.harness === "opencode") {
       if (!selectedSession || selectedSession.sessionId !== selectedSessionId || selectedSession.sideChatParentSessionId
-        || selectedSession.automationId || reportsToParent || turnActive || selectedSession.currentTurnStartedAt
+        || selectedSession.automationId || selectedSession.automationRunId || selectedSession.inheritedUnattended
+        || reportsToParent || turnActive || selectedSession.currentTurnStartedAt
         || selectedSession.status === "active" || selectedSessionAwaitingInput || selectedSession.awaitingInput) {
         setError({ message: "Choose an OpenCode connection in an idle chat of your own.", kind: "hint" });
         return false;
@@ -32223,15 +32233,28 @@ function AgentChatPaneContent({
       openCodePick = { modelId: nextModelId, machineKey: connectionMachineKey, owner };
     }
     if (!selectedSessionId && payer) setDraftPayer(payer);
+    const cloudApiKey = cloudProvider === "codex" || cloudProvider === "claude" ? cloudProvider : undefined;
+    const cloudKeyVersion = cloudConnectionTarget && connection?.id.startsWith("key:") ? connection.keyVersion : undefined;
+    const returnsToSessionRoute = Boolean(
+      selectedSessionId
+      && !usageLimitSwitchNewestRef.current.has(selectedSessionId)
+      && sessionMatchesConnectionPick(
+        selectedSession?.sessionId === selectedSessionId ? selectedSession : null,
+        { modelId: nextModelId, presetId: options?.presetId ?? null, connection, cloudApiKey, cloudKeyVersion },
+      ),
+    );
     // A new model starts on its default context tier unless the pick
-    // came from its context chip.
-    setCopilotContextTier(options?.copilotContextTier ?? "default");
-    setSessionRoutePick(selectedSessionId ? {
+    // came from its context chip; returning to the chat's current route
+    // without an explicit chip keeps the session's current context tier.
+    setCopilotContextTier(
+      options?.copilotContextTier ?? (returnsToSessionRoute ? (selectedSession?.copilotContextTier ?? "default") : "default"),
+    );
+    setSessionRoutePick(selectedSessionId && !returnsToSessionRoute ? {
       sessionId: selectedSessionId, presetId: options?.presetId ?? null,
       ...(connection ? { connection } : {}),
       ...(openCodePick ? { openCodePick } : {}),
-      ...(cloudProvider === "codex" || cloudProvider === "claude" ? { cloudApiKey: cloudProvider } : {}),
-      ...(cloudConnectionTarget && connection?.id.startsWith("key:") ? { cloudKeyVersion: connection.keyVersion } : {}),
+      ...(cloudApiKey ? { cloudApiKey } : {}),
+      ...(cloudKeyVersion ? { cloudKeyVersion } : {}),
     } : null);
     // Ordinary model selection clears the previous cloud service
     // tier. A service-tier row selection carries the newly chosen
@@ -32315,7 +32338,7 @@ function AgentChatPaneContent({
     // existing updateSession handoff immediately before send(), so
     // no provider runtime is torn down or rebound while the user is
     // still choosing a model or typing.
-    deferredComposerSessionIdRef.current = selectedSessionId;
+    deferredComposerSessionIdRef.current = returnsToSessionRoute ? null : selectedSessionId;
     applyModelSelectionSnapshot(snapshot);
     return true;
   };
