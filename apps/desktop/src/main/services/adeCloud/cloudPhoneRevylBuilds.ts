@@ -155,7 +155,7 @@ export function createAccountCalls(ctx: Pick<CloudPhoneDriverContext, "client">)
           ...(options.run?.dailyCapMinutes != null ? { dailyCapMinutes: options.run.dailyCapMinutes } : {}),
         } : {}),
         providers: CLOUD_PHONE_PROVIDERS,
-      }, { timeoutMs: options.timeoutMs });
+      }, { timeoutMs: options.timeoutMs, beforeSend: options.check });
       if (SAFE_TO_REPEAT.has(action) && (raw.status === 502 || raw.status === 503) && Date.now() < by) {
         const delayMs = Math.min(jitteredRetryMs(retryAttempt++), Math.max(0, by - Date.now()));
         if (delayMs > 0) {

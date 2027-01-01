@@ -274,7 +274,7 @@ export function createRevylDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       // `phoneId`: the held phone. A replacement (another chat stopped and started one) is refused
       // `phone_not_running`, so a command never goes on on a phone it didn't start on.
       options.cmd?.check?.();
-      const raw = await client.phoneCall({ action, phoneId: phone.phoneId, ...(phone.slot ? { slot: phone.slot } : {}), ...(body ? { body } : {}), ...(options.query ? { query: options.query } : {}) }, { timeoutMs: reqTimeout });
+      const raw = await client.phoneCall({ action, phoneId: phone.phoneId, ...(phone.slot ? { slot: phone.slot } : {}), ...(body ? { body } : {}), ...(options.query ? { query: options.query } : {}) }, { timeoutMs: reqTimeout, beforeSend: options.cmd?.check });
       const { code } = raw.status === 409 || raw.status >= 500 ? refusalOf(raw) : { code: "" };
       if (raw.status === 409 && code === "phone_not_running") {
         if (first) throw new CloudPhoneGoneError();

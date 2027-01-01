@@ -526,6 +526,29 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
     expect(calls).toEqual(source === "artifact" ? [] : ["build.app_version"]);
   });
 
+  it.each(["artifact", "launch", "tap"])("blocks a preview closed during token refresh (%s)", async (action) => {
+    const phone: CloudPhoneHeld = {
+      phoneId: "phone-1", provider: "revyl", device: "iphone", account: "account-1", points: null,
+      minutes: { included: 100, used: 0, left: 100 }, checkedAt: Date.now(), renewBy: Date.now() + 3_600_000,
+    };
+    const sent = vi.fn(async () => Response.json({}));
+    let closed = false;
+    const check = () => { if (closed) throw new CloudPhoneError("Preview closed", "phone_stopped"); };
+    const client = createCloudServerProvider({
+      account: "account-1", baseUrl: () => "https://test.invalid", fetch: sent,
+      accessToken: async () => { closed = true; return "test"; },
+    });
+    const ctx = { client: async () => client, touched: () => undefined, fetcher: sent };
+    const driver = createRevylDriver(ctx);
+    const request = action === "artifact"
+      ? createPhoneArtifacts(ctx).install(phone, { kind: "simulator", versionId: "version-1" }, check)
+      : action === "launch"
+        ? driver.control(phone, { action, app: "com.example.demo", skipSettle: true }, { check })
+        : driver.act(phone, ["tap @20,40"], { check });
+    await expect(request).rejects.toMatchObject({ code: "phone_stopped" });
+    expect(sent).not.toHaveBeenCalled();
+  });
+
   it("never asks the service to replay a superseded build after a delayed 401", async () => {
     const first = Promise.withResolvers<Response>();
     const sent = Promise.withResolvers<void>();
@@ -544,18 +567,42 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
     expect(attempts).toBe(2);
   });
 
-  it("keeps following a job after a refused cancel and waits for an asynchronous cancellation", async () => {
+  it("retains the job after a failed original poll and refused cancel", async () => {
+    let submissions = 0;
+    const { build } = nomacFixture(async (url) => {
+      if (url.endsWith("/sessions/phone-1")) return Response.json({ session: { state: "ready" } });
+      if (url.endsWith("/tools/app_run")) return ++submissions === 1 ? reply('Next: job_status {job_id: "job-1"}') : reply("Done.");
+      if (url.endsWith("/tools/job_status")) return Response.json({ result: { isError: true, status: "error", content: [] } });
+      if (url.endsWith("/tools/job_cancel")) return reply("Job not cancelled.");
+      throw new Error(url);
+    });
+    expect(await build()).toMatchObject({ failed: true });
+    await expect(build()).rejects.toMatchObject({ code: "build_busy" });
+    expect(submissions).toBe(1);
+  });
+
+  it.each(["refused", "empty", "negative"])("keeps a build tracked after a refused cancel and an unreadable status (%s)", async (receipt) => {
     const status = Promise.withResolvers<Response>();
     const running = Promise.withResolvers<void>();
     let cancels = 0;
+    let submissions = 0;
+    const refused = () => Response.json({ result: { isError: true, status: "error", content: [] } });
     const { driver, phone, build } = nomacFixture(async (url) => {
-      if (url.endsWith("/tools/app_run")) return reply('Next: job_status {job_id: "job-1"}');
+      if (url.endsWith("/sessions/phone-1")) return Response.json({ session: { state: "ready" } });
+      if (url.endsWith("/tools/app_run")) {
+        if (++submissions > 1) return reply("Done.");
+        return reply('Next: job_status {job_id: "job-1"}');
+      }
       if (url.endsWith("/tools/job_status")) {
+        if (cancels) return refused();
         running.resolve();
         return status.promise;
       }
       if (url.endsWith("/tools/job_cancel")) {
-        if (++cancels === 1) return Response.json({ result: { isError: true, content: [] } });
+        if (++cancels === 1) {
+          if (receipt === "negative") return reply("Job not cancelled.");
+          return receipt === "refused" ? refused() : Response.json({ result: { content: [] } });
+        }
         return Response.json({ state: "running", id: "cancel" }, { status: 202 });
       }
       if (url.endsWith("/calls/cancel")) return reply("Cancelled.");
@@ -565,7 +612,8 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
     try {
       const result = build().catch((error: unknown) => error);
       await running.promise;
-      expect(await driver.cancelRunningJob!(phone)).toBe(false);
+      await expect(build()).rejects.toMatchObject({ code: "build_busy" });
+      expect(submissions).toBe(1);
       const retry = driver.cancelRunningJob!(phone);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(await retry).toBe(true);
@@ -576,23 +624,33 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
     }
   });
 
-
   it.each([
     { scenario: "on time", latency: 999, taps: 1 },
     { scenario: "late reply", latency: 1_001, taps: 0 },
     { scenario: "deadline during polling", latency: 500, taps: 0 },
     { scenario: "busy phone", latency: 0, taps: 0 },
     { scenario: "reconnect", latency: 600, taps: 0 },
+    { scenario: "slow reconnect", latency: 600, taps: 0 },
+    { scenario: "shared reconnect", latency: 0, taps: 1 },
     { scenario: "lost after tap", latency: 100, taps: 1 },
     { scenario: "stop during look", latency: 100, taps: 0 },
     { scenario: "stop during tap retry", latency: 100, taps: 1 },
   ])("only taps after an exact wait succeeds within its deadline ($scenario)", async ({ latency, taps, scenario }) => {
     const phone: CloudPhoneStart["phone"] = { id: "phone-1", state: "ready", device: "iphone", readyAt: Date.now(), queueUntil: null, endReason: null, stopNotice: null, provider: "nomac" };
     const minutes = { included: 100, used: 0, left: 100 };
+    const resume = Promise.withResolvers<void>();
+    let starts = 0;
     const client = {
       account: "account-1",
-      phoneState: async () => ({ access: "on", minutes, phone }),
-      phoneStart: async () => ({ phone, reused: true, token: { token: "token", expiresAt: Date.now() + 3_600_000 }, minutes, apiBase: "https://nomac.example" }),
+      phoneState: async () => {
+        if (scenario === "slow reconnect" && looks) await resume.promise;
+        return { access: "on", minutes, phone };
+      },
+      phoneStart: async () => {
+        starts += 1;
+        if (scenario === "shared reconnect" && starts === 2) await resume.promise;
+        return { phone, reused: true, token: { token: "token", expiresAt: Date.now() + 3_600_000 }, minutes, apiBase: "https://nomac.example" };
+      },
       phoneStop: async () => ({ stopped: true }),
     } as unknown as CloudProvider;
     let looks = 0;
@@ -607,7 +665,7 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
           vi.setSystemTime(Date.now() + latency);
           if (scenario === "stop during look") stopping = service.stop({});
           if (scenario === "busy phone" && looks === 1) return busy();
-          if ((scenario === "reconnect" || scenario === "lost after tap") && looks === 1) return new Response(null, { status: 401 });
+          if ((scenario.endsWith("reconnect") || scenario === "lost after tap") && looks === 1) return new Response(null, { status: 401 });
           if (scenario === "deadline during polling" && looks === 1) return reply('text "Loading" @20,40');
           return reply('button "Ready" @20,40');
         }
@@ -626,13 +684,32 @@ describe("DAEX Cloud iPhone starts and cancellation", () => {
       const steps = ['wait "Ready" 1 exact', 'tap "Ready"'];
       if (scenario === "lost after tap") steps.unshift('tap "First"');
       const result = service.act({ steps }).catch((error: unknown) => error);
+      if (scenario === "shared reconnect") {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(starts).toBe(2);
+        const longer = service.act({ steps: ['wait "Ready" 10 exact', 'tap "Ready"'] }).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(1_001);
+        resume.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await result).toMatchObject({ failed: true });
+        expect(await longer).toMatchObject({ failed: false });
+        expect([looks, actions]).toEqual([2, taps]);
+        return;
+      }
       await vi.advanceTimersByTimeAsync(1_000);
+      if (scenario === "slow reconnect") {
+        expect(await Promise.race([result, Promise.resolve("still waiting")])).toMatchObject({ failed: true });
+        resume.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(starts).toBe(1);
+      }
       await stopping;
       if (scenario.startsWith("stop during")) expect(await result).toMatchObject({ code: "phone_stopped" });
       else if (scenario === "lost after tap") expect(await result).toMatchObject({ code: "phone_ended" });
       else expect(await result).toMatchObject({ failed: taps === 0 });
       expect([looks, actions]).toEqual([scenario === "reconnect" ? 2 : 1, taps]);
     } finally {
+      resume.resolve();
       service.dispose();
       vi.useRealTimers();
     }

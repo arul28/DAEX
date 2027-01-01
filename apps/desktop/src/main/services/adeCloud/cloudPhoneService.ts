@@ -145,6 +145,7 @@ import { demoProofSentence } from "../../../shared/demoVideo/demoProofText";
 import type { DemoArtifactMetadata } from "../../../shared/demoVideo/demoContract";
 import { createRevylDriver } from "./cloudPhoneRevylDriver";
 import { isPathInside } from "../shared/pathCompare";
+import { withDeadline } from "../shared/withTimeout";
 import { iosBuildSetting, iphoneApplicationTargets, parseXcodeProject } from "../apple/xcodeProjectFile";
 import { BRAND } from "../../../shared/brand";
 
@@ -435,6 +436,10 @@ function exactWaitStep(step: string): { label: string; seconds: number } | null 
 
 const EXACT_WAIT_POLL_MS = 700;
 
+function exactWaitTimeout(wait: { label: string; seconds: number }, stopNotice: string | null = null): CloudPhoneToolAnswer {
+  return { ...textAnswer(`Nothing on the screen is exactly ${JSON.stringify(wait.label.trim())} after ${wait.seconds} s.`, true), stopNotice };
+}
+
 
 /** What a command answers that found its own build or test run already under way (`joinSameWork`). */
 const JOINED_WORK = "The same build was already running, so this command waited for it and started nothing new.";
@@ -662,12 +667,15 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     for (const ctrl of set) ctrl.abort(reason);
   };
   const isSlotStopping = (slot: string): boolean => (phoneStopsBySlot.get(slot) ?? 0) > 0;
+  const recoveryExpired = () => new CloudPhoneError("The exact wait expired while reconnecting.", "tool_timeout");
   // Capture before the command's first wait. A Stop counts even when the server
   // has no phone yet. Preparation, approval and retries belong to that same command.
-  const phoneCommand = (slot: string) => {
+  const phoneCommand = (slot: string, attachBy?: number) => {
     const generation = slotStopGen.get(slot) ?? 0;
-    const cancelled = () => closing || isSlotStopping(slot) || (slotStopGen.get(slot) ?? 0) !== generation;
+    const expired = () => attachBy !== undefined && Date.now() >= attachBy;
+    const cancelled = () => closing || isSlotStopping(slot) || (slotStopGen.get(slot) ?? 0) !== generation || expired();
     const check = () => {
+      if (expired()) throw recoveryExpired();
       if (cancelled()) throw new CloudPhoneError("Stop cancelled this cloud iPhone command. Run it again to retry.", "phone_stopped");
     };
     check();
@@ -684,6 +692,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     return {
       slot,
       generation,
+      attachBy,
       cancelled,
       check,
       get signal(): AbortSignal {
@@ -1495,7 +1504,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
   /** `<phone id>:start` and `<phone id>:end`: each is told once. */
   const announced = new Set<string>();
   /** One start at a time per slot: a second caller of the same account and slot waits for the same phone. `attach`: it only takes a phone already up. */
-  const startingBySlot = new Map<string, { generation: number; account: string | null; device?: CloudPhoneDevice; attach?: boolean; phone: Promise<Held> }>();
+  const startingBySlot = new Map<string, { generation: number; account: string | null; device?: CloudPhoneDevice; attach?: boolean; attachBy?: number; phone: Promise<Held> }>();
   /** Automatic session extension throttle & exhaustion sets (bounded by RECENT_PHONES_LIMIT). */
   const lastExtendAttemptAt = new Map<string, number>();
   const extendExhausted = new Set<string>();
@@ -2205,7 +2214,9 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       command.check();
       const other = startingBySlot.get(slot);
       // Let an older start finish its exact-ID cleanup before a new command starts.
-      if (!other || (other.generation === command.generation && other.account === account && !builds.length && (onlyRunning || !other.attach))) return null;
+      // A reconnect can expire at another wait's deadline. Reuse its phone if it succeeds,
+      // but let this caller make its own attempt if that deadline wins.
+      if (!other || (other.attachBy === undefined && other.generation === command.generation && other.account === account && !builds.length && (onlyRunning || !other.attach))) return null;
       return other.phone.catch(() => undefined);
     };
     for (let other = othersStart(); other; other = othersStart()) await other;
@@ -2219,6 +2230,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     if (onlyRunning && !startingBySlot.get(slot)) {
       const client = await provider();
       const state = await client.phoneState!(slotOpt(slot));
+      command.check();
       // Another account's answer says nothing of this one's phone.
       if (accountOf(client) !== account || (await currentAccount()) !== account) throw switched();
       const live = state.phone;
@@ -2337,7 +2349,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
               approval?.release();
             }
           })().finally(() => { if (startingBySlot.get(slot)?.phone === starter) startingBySlot.delete(slot); });
-          startingBySlot.set(slot, { generation: command.generation, account, ...(device ? { device } : {}), ...(onlyRunning ? { attach: true } : {}), phone: starter });
+          startingBySlot.set(slot, { generation: command.generation, attachBy: command.attachBy, account, ...(device ? { device } : {}), ...(onlyRunning ? { attach: true } : {}), phone: starter });
         }
       } finally {
         approvalSlot?.release();
@@ -2372,7 +2384,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     chatSessionId: string | null,
     run: (phone: Held, driver: CloudPhoneDriver) => Promise<T>,
     need?: CloudPhoneAbility | readonly CloudPhoneAbility[],
-    build: { builds?: readonly CloudPhoneBuildNeed[]; account?: string | null; device?: CloudPhoneDevice; slot?: string; command?: PhoneCommand; appPackage?: string; buildVersion?: string; artifact?: CloudPhoneArtifact; onlyRunning?: boolean } = {},
+    build: { builds?: readonly CloudPhoneBuildNeed[]; account?: string | null; device?: CloudPhoneDevice; slot?: string; command?: PhoneCommand; appPackage?: string; buildVersion?: string; artifact?: CloudPhoneArtifact; onlyRunning?: boolean; retryBy?: () => number | undefined } = {},
   ): Promise<T> {
     const slot = build.slot ?? CLOUD_PHONE_DEFAULT_SLOT;
     const command = build.command ?? phoneCommand(slot);
@@ -2391,8 +2403,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       if (stoppedHere.has(phone.phoneId)) throw new CloudPhoneError("The cloud iPhone was stopped while this ran, so it didn't finish.", "phone_stopped");
       clearHeldIfSame(phone);
       // Only for the account the command began under: after a switch, never on the new account's phone.
-      const fresh = await ensure({
-        command,
+      command.check();
+      const by = build.retryBy?.();
+      const recovering = ensure({
+        command: by === undefined ? command : phoneCommand(slot, by),
         chatSessionId,
         needs,
         builds: build.builds ?? [],
@@ -2404,6 +2418,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
         ...(build.artifact ? { artifact: build.artifact } : {}),
         ...(build.onlyRunning ? { onlyRunning: true } : {}),
       });
+      const fresh = by === undefined ? await recovering : await withDeadline(recovering, by - Date.now(), recoveryExpired);
       command.check();
       noteHolder(fresh, chatSessionId);
       noteChatPhone(chatSessionId, fresh.phoneId);
@@ -2417,6 +2432,8 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     }
   }
 
+  type StepBatch = { check: () => void; completed: boolean; waitBy?: number };
+
   /**
    * Steps one at a time, when DAEX has to act between them: while a recording
    * runs, each tap's point is read from the screen just before it (about a
@@ -2424,7 +2441,6 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
    * demo draws a ring there; a step whose point can't be found still runs,
    * with no ring); an exact wait (`exactWaitStep`) is polled here.
    */
-  type StepBatch = { check: () => void; completed: boolean; waitBy?: number };
   async function actStepByStep(phone: Held, driver: CloudPhoneDriver, steps: string[], ringKey: string | null, batch: StepBatch): Promise<CloudPhoneToolAnswer> {
     const lines: string[] = [];
     let last: CloudPhoneToolAnswer | null = null;
@@ -2433,7 +2449,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const wait = exactWaitStep(step);
       if (wait) {
         // Reconnecting during the first read doesn't grant the same wait a fresh deadline.
-        batch.waitBy ??= Date.now() + wait.seconds * 1_000;
+        batch.waitBy ??= Date.now() + Math.ceil(wait.seconds * 1_000);
         last = await waitForExactLabel(phone, driver, wait, batch.waitBy, batch.check);
         batch.waitBy = undefined;
       } else {
@@ -2477,7 +2493,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       }
       await sleep(Math.min(EXACT_WAIT_POLL_MS, left));
     }
-    return { text: `Nothing on the screen is exactly ${JSON.stringify(wanted)} after ${wait.seconds} s.`, failed: true, links: [], images: [], stopNotice };
+    return exactWaitTimeout(wait, stopNotice);
   }
 
   /** A tap step's point on the screen now, normalized to it; null when it can't be told. */
@@ -4101,7 +4117,13 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
           if (batch.completed && error instanceof CloudPhoneGoneError) throw new CloudPhoneError("The cloud iPhone ended during the action sequence.", "phone_ended");
           throw error;
         }
-      }, need, { slot, command, onlyRunning: true });
+      }, need, { slot, command, onlyRunning: true, retryBy: () => batch.waitBy }).catch((error: unknown) => {
+        const wait = exactWaitStep(steps[0]!);
+        if (wait && batch.waitBy !== undefined && Date.now() >= batch.waitBy && error instanceof CloudPhoneError && error.code === "tool_timeout") {
+          return exactWaitTimeout(wait);
+        }
+        throw error;
+      });
     },
 
     /**

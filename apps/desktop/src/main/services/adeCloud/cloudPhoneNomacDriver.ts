@@ -692,15 +692,28 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
       const answer = await calledThrough(phone, first, "Stopping the job", by);
       // HTTP success alone can be a tool refusal or an unfinished cancellation.
       if (answer.status !== 200 || !answer.body?.result || answer.body.state === "running") return false;
-      const receipt = answer.body.result as { content?: unknown; isError?: unknown; status?: unknown };
-      if (!Array.isArray(receipt.content) && receipt.isError !== false && receipt.status !== "ok") return false;
       const result = answerOf(answer.body);
       if (result.failed || isNomacJobStillRunning(answer, result, job)) return false;
+      const receipt = answer.body.result as { status?: unknown };
+      const confirmation = /^(?:job(?: ([\w-]+))? )?(?:cancelled|canceled|stopped)\b/i.exec(result.text.trim());
+      if (confirmation?.[1] && confirmation[1] !== job) return false;
+      if (receipt.status !== "ok" && !confirmation) return false;
       markJobFinished(phone, job);
       return true;
     } catch {
       return false;
     }
+  }
+
+  // A refused status call describes the request, not the job. Only the job's own end frees its slot.
+  function jobEnded(body: Record<string, unknown>, result: CloudPhoneToolAnswer, job: string): boolean {
+    const receipt = body.result as { isError?: unknown; status?: unknown; state?: unknown };
+    const refused = receipt.isError === true || receipt.status === "error" || receipt.state === "error";
+    const jobState = classifyNomacJobBody({ result: refused ? undefined : receipt, job: body.job }, result.text, true, job);
+    if (jobState.running) return false;
+    if (jobState.terminalState || tailLinesOf(result.text).some((line) => TERMINAL_JOB_TEXT.test(line))) return true;
+    // Legacy jobs finish with just the tool's output and no further status hint.
+    return !refused && result.text.trim().length > 0;
   }
 
   /**
@@ -722,9 +735,9 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
         return "ended";
       }
       if (answer.status !== 200 || !answer.body?.result) return "running";
-      const still = isNomacJobStillRunning(answer, answerOf(answer.body, job), job);
-      if (!still) markJobFinished(phone, job);
-      return still ? "running" : "ended";
+      if (!jobEnded(answer.body, answerOf(answer.body, job), job)) return "running";
+      markJobFinished(phone, job);
+      return "ended";
     } catch (error) {
       ctx.logger?.warn?.("cloud_phone.previous_job_unread", { error: error instanceof Error ? error.message : String(error) });
       return "running";
@@ -885,6 +898,10 @@ export function createNomacDriver(ctx: CloudPhoneDriverContext): CloudPhoneDrive
           // NoMac holds this question while the job works. One that waits its turn is answered at once: not asked without a pause.
           const pause = pollStepMs(CALL_POLL_STEPS_MS, jobPollAttempt++) - (Date.now() - askedAt);
           if (pause > 0) await sleep(pause);
+        } else if (!jobEnded(next.body, result, currentJob)) {
+          // End this caller's wait, but leave the job for cancellation in finally.
+          if (!result.failed) throw failureOf(next, doing);
+          break;
         } else {
           markJobFinished(phone, currentJob);
           job = null;
