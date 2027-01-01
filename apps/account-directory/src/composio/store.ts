@@ -230,7 +230,7 @@ function utcMonthString(now = Date.now()): string {
 export async function isCloudMachineKey(db: D1Database, userId: string, machineKey: string | null): Promise<boolean> {
   if (!machineKey) return false;
   try {
-    const row = await db.prepare("SELECT 1 AS hit FROM cloud_computers WHERE user_id = ? AND machine_key = ? LIMIT 1")
+    const row = await db.prepare("SELECT 1 AS hit FROM cloud_computers WHERE user_id = ? AND machine_key = ? AND deleted_at IS NULL LIMIT 1")
       .bind(userId, machineKey)
       .first<{ hit: number }>();
     return Boolean(row?.hit);
