@@ -14,7 +14,7 @@ extension PrVerifyPayload {
   var pill: (text: String, color: Color, spoken: String) {
     switch outcome {
     case .bugs(let total, let proven) where proven > 0:
-      (isSummary ? "Proven \(proven)/\(total)" : "Proven", ADEColor.dangerText,
+      (isSummary ? "Proven \(proven)/\(total)" : "Proven", ADEColor.dangerTagText,
        isSummary ? "\(proven) of \(total) proven by running the code" : "Proven by running the code")
     case .bugs:
       // Not "Verified": beside the card's name that reads as a pass.
@@ -34,8 +34,6 @@ struct PrVerifyCardView: View {
   /// When the review was posted, where the page around the card does not say.
   var at: String? = nil
   @Binding var folds: PrVerifyFolds
-  @ObservedObject var feedback = VerifyFeedbackStore.shared
-  @Environment(\.openURL) private var openURL
 
   private var symbol: (name: String, color: Color) {
     switch payload.outcome {
@@ -61,7 +59,7 @@ struct PrVerifyCardView: View {
       }
       ForEach(payload.bugs) { bug in
         Rectangle().fill(ADEKit.rule).frame(height: 1)
-        PrVerifyBugView(bug: bug, atFirst: payload.bugs.count == 1, showsTier: payload.isSummary, folds: $folds, feedback: feedback)
+        PrVerifyBugView(bug: bug, atFirst: payload.bugs.count == 1, showsTier: payload.isSummary, folds: $folds)
       }
       if payload.unlistedBugs > 0 {
         Text("\(payload.unlistedBugs) more in the run.")
@@ -70,20 +68,19 @@ struct PrVerifyCardView: View {
       }
       if let url = prVerifyRunURL(payload.marker.runId) {
         Rectangle().fill(ADEKit.rule).frame(height: 1)
-        Button { openURL(url) } label: {
+        // Our own link: Safari would open it, not this app.
+        Button { DeepLinkRouter.shared.handle(url) } label: {
           HStack(spacing: 5) {
             Text("Open Verify run")
-            Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .bold))
+            Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .bold)).accessibilityHidden(true)
             Spacer(minLength: 0)
           }
           .font(.footnote.weight(.semibold))
           .foregroundStyle(ADEColor.accentText)
-          .frame(minHeight: 32)
-          .contentShape(Rectangle())
+          // The tap area reaches into the card's own spacing.
+          .contentShape(Rectangle().inset(by: -10))
         }
         .buttonStyle(.plain)
-        // The tap area reaches into the card's own spacing.
-        .padding(.vertical, -7)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -97,15 +94,17 @@ struct PrVerifyCardView: View {
         .foregroundStyle(symbol.color)
         .frame(width: 28, height: 28)
         .background(symbol.color.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 1) {
         Text("\(Brand.name) Verify")
           .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
         Text(reviewed)
           .font(.caption)
           .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(2)
       }
-      .lineLimit(1)
       Spacer(minLength: 6)
       ADEKitTag(text: payload.pill.text, color: payload.pill.color)
         .accessibilityLabel(payload.pill.spoken)
@@ -128,7 +127,7 @@ private struct PrVerifyBugView: View {
   let atFirst: Bool
   let showsTier: Bool
   @Binding var folds: PrVerifyFolds
-  @ObservedObject var feedback: VerifyFeedbackStore
+  @ObservedObject private var feedback = VerifyFeedbackStore.shared
 
   private var severityColor: Color {
     switch bug.severity {
@@ -162,6 +161,7 @@ private struct PrVerifyBugView: View {
             .foregroundStyle(ADEColor.textMuted)
             .rotationEffect(.degrees(open ? 90 : 0))
             .padding(.top, 3)
+            .accessibilityHidden(true)
         }
         .contentShape(Rectangle())
       }
@@ -171,21 +171,36 @@ private struct PrVerifyBugView: View {
     }
   }
 
+  /// The place goes under the severity where the two do not fit on one line.
   private var details: some View {
-    HStack(spacing: 6) {
-      Text(bug.severity.rawValue.adeSentenceCased)
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(severityColor)
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 6) {
+        labels
+        place.fixedSize()
+      }
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 6) { labels }
+        place
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var place: some View {
+    if let location = bug.location { ADEKitChip(symbol: nil, text: location, mono: true) }
+  }
+
+  @ViewBuilder
+  private var labels: some View {
+    Text(bug.severity.rawValue.adeSentenceCased)
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(severityColor)
+      .fixedSize()
+    if showsTier {
+      Text(bug.tier == .proven ? "Proven" : "Confirmed")
+        .font(.caption)
+        .foregroundStyle(ADEColor.textSecondary)
         .fixedSize()
-      if showsTier {
-        Text(bug.tier == .proven ? "Proven" : "Confirmed")
-          .font(.caption)
-          .foregroundStyle(ADEColor.textSecondary)
-          .fixedSize()
-      }
-      if let location = bug.location {
-        ADEKitChip(symbol: nil, text: location, mono: true)
-      }
     }
   }
 
@@ -217,14 +232,14 @@ private struct PrVerifyBugView: View {
         // What PROVEN means (`verifyTypes.ts`): four runs that agree.
         result("With this pull request", "Failed 2 of 2", "xmark.circle.fill", ADEColor.danger)
         result("Without it", "Passed 2 of 2", "checkmark.circle.fill", ADEColor.success)
-        if bug.script != nil || bug.output != nil { repro }
+        if bug.script != nil || bug.scriptNote != nil || bug.output != nil { repro }
       }
     }
   }
 
   private func result(_ title: String, _ value: String, _ symbol: String, _ color: Color) -> some View {
     HStack(spacing: 6) {
-      Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(color)
+      Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(color).accessibilityHidden(true)
       Text(title).foregroundStyle(ADEColor.textSecondary)
       Spacer(minLength: 6)
       Text(value).foregroundStyle(ADEColor.textPrimary)
@@ -241,10 +256,11 @@ private struct PrVerifyBugView: View {
       withAnimation(.snappy(duration: 0.2)) { folds.toggle(id) }
     } label: {
       HStack(spacing: 5) {
-        Text(bug.script == nil ? "Output" : "Script and output")
+        Text(bug.script == nil && bug.scriptNote == nil ? "Output" : bug.output == nil ? "Script" : "Script and output")
         Image(systemName: "chevron.right")
           .font(.system(size: 9, weight: .bold))
           .rotationEffect(.degrees(open ? 90 : 0))
+          .accessibilityHidden(true)
         Spacer(minLength: 0)
       }
       .font(.caption.weight(.semibold))
@@ -256,6 +272,12 @@ private struct PrVerifyBugView: View {
     .accessibilityValue(open ? "Expanded" : "Collapsed")
     if open {
       if let script = bug.script { code("Script", script) }
+      if let note = bug.scriptNote {
+        Text(note)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       if let command = bug.command { code("Run it with", command) }
       if let output = bug.output { code("Output with this pull request", output) }
     }
@@ -287,7 +309,7 @@ private struct PrVerifyBugView: View {
         }
         ADEKitActionButton(
           title: isIntended ? "Undo" : "Intended behavior",
-          symbol: isIntended ? "arrow.uturn.backward" : "hand.thumbsup"
+          symbol: isIntended ? "arrow.uturn.backward" : "checkmark.circle"
         ) {
           let value = !isIntended
           ADEHaptics.light()
@@ -296,6 +318,7 @@ private struct PrVerifyBugView: View {
             if feedback.errors[ref] != nil { ADEHaptics.error() }
           }
         }
+        .accessibilityLabel(isIntended ? "Undo intended behavior" : "Intended behavior")
         .disabled(feedback.sending.contains(ref))
       }
       if let error = feedback.errors[ref] {

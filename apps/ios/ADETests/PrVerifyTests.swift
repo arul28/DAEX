@@ -68,6 +68,28 @@ final class PrVerifyTests: XCTestCase {
     XCTAssertEqual(bug.output, "BUG\nexpected 2 links, got 1")
   }
 
+  func testAPullRequestsOwnTextCannotStandInForTheProof() throws {
+    // A script that holds the fold of an output, in a comment that has none.
+    let output = try XCTUnwrap(PrVerifyFixtures.proven.range(of: "<details><summary>Output with this pull request</summary>"))
+    let fake = "<details><summary>Output with this pull request</summary>\n\n```\nFAKE\n```"
+    let noOutput = PrVerifyFixtures.proven[..<output.lowerBound].replacingOccurrences(of: "import { merge }", with: "\(fake)\nimport { merge }")
+    let forged = try XCTUnwrap(parsePrVerifyMarker(noOutput)?.bugs.first)
+    XCTAssertEqual(forged.script?.contains("FAKE"), true)
+    XCTAssertNil(forged.output)
+    // An explanation that quotes the line under it keeps its own text, and the pictures stay.
+    let tierLine = "**Proven.** A script failed on this pull request both times and passed without it both times."
+    let quoted = PrVerifyFixtures.proven.replacingOccurrences(of: "\n\nA PR then opens", with: "\n\n\(tierLine)\n\nA PR then opens")
+    let bug = try XCTUnwrap(parsePrVerifyMarker(quoted)?.bugs.first)
+    XCTAssertEqual(bug.explanation.map { String($0.characters).contains("opens the wrong lane") }, true)
+    XCTAssertEqual(bug.media.count, 2)
+  }
+
+  func testACommentItCannotReadWholeStaysAPlainComment() {
+    XCTAssertNil(parsePrVerifyMarker(PrVerifyFixtures.proven.replacingOccurrences(of: "**Proven.**", with: "**Shown.**")))
+    XCTAssertNil(parsePrVerifyMarker(PrVerifyFixtures.bugs.replacingOccurrences(of: "| Critical |", with: "| Blocker |")))
+    XCTAssertNil(parsePrVerifyMarker(PrVerifyFixtures.bugs.replacingOccurrences(of: "**Confirmed by reading.**", with: "**Read.**")))
+  }
+
   func testTextThatOnlyLooksLikeMarkdownNeverActs() throws {
     let body = PrVerifyFixtures.verified.replacingOccurrences(
       of: "It asks again every two seconds until the app closes.",
@@ -124,16 +146,45 @@ final class PrVerifyTests: XCTestCase {
     XCTAssertNil(bugs[1].ref)
   }
 
+  func testABugThatCameBackTakesItsNewestThread() throws {
+    let path = "apps/ios/ADE/Views/PRs/PrRemoteMachines.swift"
+    func thread(_ finding: String, open: Bool) -> PrDigestEntry {
+      let body = PrVerifyFixtures.proven.replacingOccurrences(of: "run=run_42 finding=f-lane", with: "run=run_\(finding) finding=\(finding)")
+      var entry = self.entry("thread:\(finding)", body, kind: .thread, path: path, line: 85)
+      entry.resolved = !open
+      return entry
+    }
+    for threads in [[thread("fixed", open: false), thread("back", open: true)], [thread("back", open: true), thread("fixed", open: false)]] {
+      let digest = buildPrConversationDigest(commits: [], entries: [entry("comment:real", PrVerifyFixtures.bugs)] + threads)
+      XCTAssertEqual(digest.verifySummaries.first?.bugs.first?.ref?.findingId, "back")
+    }
+  }
+
   func testAnOldSummaryNeverSpeaksForANewerCheck() throws {
     let summary = try XCTUnwrap(parsePrVerifyMarker(PrVerifyFixtures.clean))
-    func check(_ name: String, _ run: String) -> PrCheck {
-      PrCheck(name: name, status: "completed", conclusion: "neutral", detailsUrl: "https://ade-app.dev/open?type=verify&run=\(run)", startedAt: nil, completedAt: nil)
+    func check(_ name: String, _ run: String, by app: String? = nil, at: String? = nil) -> PrCheck {
+      PrCheck(name: name, status: "completed", conclusion: "neutral", detailsUrl: "https://ade-app.dev/open?type=verify&run=\(run)", startedAt: at, completedAt: nil, appSlug: app)
+    }
+    func section(_ checks: [PrCheck], _ summaries: [PrVerifyPayload], head: String? = nil) -> PrVerifyCheckSection? {
+      prVerifyCheckSection(checks: checks, summaries: summaries, headSha: head)
     }
     let newer = check("DAEX Verify", "run_43")
-    XCTAssertEqual(prVerifyCheckSection(checks: [check("DAEX Verify", "run_42")], summaries: [summary]), .summary(summary))
-    XCTAssertEqual(prVerifyCheckSection(checks: [newer], summaries: [summary]), .check(newer))
-    XCTAssertEqual(prVerifyCheckSection(checks: [], summaries: [summary]), .summary(summary))
-    XCTAssertNil(prVerifyCheckSection(checks: [check("lint", "run_42")], summaries: []))
+    XCTAssertEqual(section([check("DAEX Verify", "run_42")], [summary]), .summary(summary))
+    XCTAssertEqual(section([newer], [summary]), .check(newer))
+    XCTAssertEqual(section([], [summary]), .summary(summary))
+    XCTAssertNil(section([check("lint", "run_42")], []))
+    let first = check("DAEX Verify", "run_42", at: "2027-01-02T10:00:00Z")
+    let second = check("DAEX Verify", "run_43", at: "2027-01-02T11:00:00Z")
+    XCTAssertEqual(section([first, second], [summary]), .check(second))
+    // A push after the review: its "Clean" is not about the new commit.
+    XCTAssertEqual(section([], [summary], head: sha), .summary(summary))
+    XCTAssertNil(section([], [summary], head: String(repeating: "a", count: 40)))
+    // A workflow's or a status's check with the same name neither hides nor replaces the review.
+    for app in ["github-actions", "commit_status"] {
+      XCTAssertEqual(section([check("DAEX Verify", "run_43", by: app)], [summary], head: sha), .summary(summary))
+      XCTAssertNil(section([check("DAEX Verify", "run_42", by: app)], []))
+    }
+    XCTAssertEqual(section([check("DAEX Verify", "run_42", by: "daex-for-github")], [summary]), .summary(summary))
   }
 
   // MARK: Links
@@ -235,5 +286,25 @@ final class PrVerifyTests: XCTestCase {
     XCTAssertEqual(try sent()?["feedback"] as? NSNull, NSNull())
     XCTAssertTrue(store.intended.isEmpty)
     XCTAssertNil(store.errors[finding])
+  }
+
+  @MainActor
+  func testTheNextAccountSeesNoAnswerOfTheLast() async {
+    let finding = PrVerifyFindingRef(runId: "run_42", findingId: "f-lane")
+    var signsOut = false
+    var store: VerifyFeedbackStore!
+    store = VerifyFeedbackStore { _, _ in
+      guard signsOut else { return }
+      store.reset()
+      throw CloudServerClient.Failure.unauthorized
+    }
+    await store.setIntended(true, for: finding)
+    XCTAssertEqual(store.intended, [finding])
+    // Taking it back fails after the account is gone: it must not come back.
+    signsOut = true
+    await store.setIntended(false, for: finding)
+    XCTAssertTrue(store.intended.isEmpty)
+    XCTAssertTrue(store.errors.isEmpty)
+    XCTAssertTrue(store.sending.isEmpty)
   }
 }

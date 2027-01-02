@@ -30,8 +30,19 @@ final class VerifyFeedbackStore: ObservableObject {
   @Published private(set) var sending: Set<PrVerifyFindingRef> = []
   @Published private(set) var errors: [PrVerifyFindingRef: String] = [:]
 
+  /// Counts the accounts: an answer still on its way for the last one is dropped.
+  private var account = 0
+
   init(send: @escaping (PrVerifyFindingRef, Bool) async throws -> Void) {
     self.send = send
+  }
+
+  /// The answers are the signed-in account's.
+  func reset() {
+    account += 1
+    intended = []
+    sending = []
+    errors = [:]
   }
 
   /// Shows the answer at once and takes it back when the server did not get it.
@@ -40,12 +51,14 @@ final class VerifyFeedbackStore: ObservableObject {
     show(value, for: finding)
     errors[finding] = nil
     sending.insert(finding)
-    defer { sending.remove(finding) }
-    do {
-      try await send(finding, value)
-    } catch {
+    let sender = account
+    var failure: Error?
+    do { try await send(finding, value) } catch { failure = error }
+    guard sender == account else { return }
+    sending.remove(finding)
+    if let failure {
       show(!value, for: finding)
-      errors[finding] = Self.message(for: error)
+      errors[finding] = Self.message(for: failure)
     }
   }
 

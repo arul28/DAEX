@@ -16,7 +16,7 @@ struct SendToMacTarget: Equatable, Identifiable {
     case pr(owner: String, repo: String, number: Int)
     case linearIssue(identifier: String, branch: String?)
     case automationRun(ruleId: String, runId: String)
-    case verify
+    case verify(repo: String?)
     case other
   }
 
@@ -112,7 +112,7 @@ struct SendToMacTarget: Equatable, Identifiable {
       }
     case "verify":
       let query = URLComponents(url: url, resolvingAgainstBaseURL: false).map(ADEDeepLinkURLParsing.adeQueryValues(from:)) ?? [:]
-      self.kind = ADEDeepLinkURLParsing.verifyLink(path: parts, query: query) == nil ? .other : .verify
+      self.kind = Self.verifyKind(ADEDeepLinkURLParsing.verifyLink(path: parts, query: query))
     case "linear-issue":
       // `ade://linear-issue/<ADE-123>[?branch=<branch>]` — Linear hand-off.
       // The branch hint is optional; the desktop resolves the actual lane
@@ -131,6 +131,11 @@ struct SendToMacTarget: Equatable, Identifiable {
     default:
       self.kind = .other
     }
+  }
+
+  private static func verifyKind(_ link: ADEVerifyLink?) -> Kind {
+    guard let link else { return .other }
+    return .verify(repo: link.runId == nil ? link.repo.map { "\($0.owner)/\($0.name)" } : nil)
   }
 
   private static func parseHttpsOpenURL(_ url: URL) -> Kind? {
@@ -175,7 +180,7 @@ struct SendToMacTarget: Equatable, Identifiable {
             let run = query["id"], ADEDeepLinkURLParsing.isValidOpaqueId(run) else { return .other }
       return .automationRun(ruleId: rule, runId: run)
     case "verify":
-      return ADEDeepLinkURLParsing.verifyLink(query: query) == nil ? .other : .verify
+      return verifyKind(ADEDeepLinkURLParsing.verifyLink(query: query))
     case "linear-issue":
       guard let identifier = query["issue"], !identifier.isEmpty else { return .other }
       let branch = query["branch"]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -241,8 +246,8 @@ struct SendToMacTarget: Equatable, Identifiable {
       return identifier
     case .automationRun:
       return "Open in Automations on your computer."
-    case .verify:
-      return envelope?.repoSlug.map { "Reviews of \($0)" } ?? "Open this review on your computer."
+    case .verify(let repo):
+      return repo.map { "Reviews of \($0)" } ?? "Open this review on your computer."
     case .other:
       return url.absoluteString
     }

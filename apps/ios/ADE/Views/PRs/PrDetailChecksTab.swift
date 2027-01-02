@@ -120,6 +120,7 @@ struct PrChecksSections: View {
   let checks: [PrCheck]
   /// Newest first. Joined with Verify's check by the review both name.
   var verifySummaries: [PrVerifyPayload] = []
+  var headSha: String? = nil
   let overallChecksStatus: String?
   let checksReason: String?
   let missingRequired: [String]
@@ -140,11 +141,13 @@ struct PrChecksSections: View {
 
   var body: some View {
     let stats = prChecksSummaryStats(checks: checks, overallChecksStatus: overallChecksStatus)
+    let verify = prVerifyCheckSection(checks: checks, summaries: verifySummaries, headSha: headSha)
     let groups: (failing: [PrCheck], running: [PrCheck], finished: [PrCheck]) = {
       var failing: [PrCheck] = []
       var running: [PrCheck] = []
       var finished: [PrCheck] = []
-      for check in checks {
+      // Verify's own check has its section above these.
+      for check in checks where verify != .check(check) {
         switch prCheckConclusionKind(check) {
         case .failure: failing.append(check)
         case .pending: running.append(check)
@@ -192,11 +195,11 @@ struct PrChecksSections: View {
         }
       }
 
-      if let verify = prVerifyCheckSection(checks: checks, summaries: verifySummaries) {
+      if let verify {
         Section {
           switch verify {
           case .summary(let summary):
-            PrVerifyCardView(payload: summary, folds: $place.verify)
+            PrVerifyCardView(payload: summary, at: summary.at, folds: $place.verify)
               .adeFlatRow(insets: EdgeInsets(top: 2, leading: 16, bottom: 10, trailing: 16), separator: .hidden)
           case .check(let check):
             row(check)
@@ -640,11 +643,23 @@ struct PrCheckDetailSections: View {
       }
       if let logURL {
         Section {
-          Link(destination: logURL) {
-            Label(prVerifyRunId(of: check) == nil ? "Open log on GitHub" : "Open Verify run", systemImage: "arrow.up.right.square")
-              .font(.subheadline.weight(.medium))
-              .foregroundStyle(ADEColor.accent)
+          Group {
+            if prVerifyRunId(of: check) != nil {
+              // Our own link: Safari would open it, not this app.
+              Button { DeepLinkRouter.shared.handle(logURL) } label: {
+                Label("Open Verify run", systemImage: "arrow.up.right.square")
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+            } else {
+              Link(destination: logURL) {
+                Label("Open log on GitHub", systemImage: "arrow.up.right.square")
+              }
+            }
           }
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(ADEColor.accent)
           .adeFlatRow(separator: .hidden)
         }
       }

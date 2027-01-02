@@ -171,7 +171,7 @@ struct PrConversationDigest: Equatable {
   static let empty = PrConversationDigest(openThreads: [], items: [])
 }
 
-private func prDigestTime(_ value: String?) -> TimeInterval {
+func prDigestTime(_ value: String?) -> TimeInterval {
   prParsedDate(value)?.timeIntervalSince1970 ?? 0
 }
 
@@ -208,7 +208,7 @@ func buildPrConversationDigest(
     }
   }
   if !verifySummaries.isEmpty, !verifyFindings.isEmpty {
-    let findings = Array(verifyFindings.values)
+    let findings = entries.compactMap { entry in verifyFindings[entry.id].map { (payload: $0, isOpen: entry.isOpenThread) } }
     verifySummaries = verifySummaries.mapValues { prVerifyJoin($0, findings: findings) }
   }
 

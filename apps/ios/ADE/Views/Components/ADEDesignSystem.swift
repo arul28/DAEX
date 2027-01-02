@@ -101,6 +101,8 @@ enum ADEColor {
   static let warningText = adaptiveColor(light: hex(0x92400e), dark: hex(0xf59e0b))
   static let workingText = adaptiveColor(light: hex(0x1d4ed8), darkSystem: ADESharedTheme.statusRunning)
   static let dangerText = adaptiveColor(light: hex(0x991b1b), dark: hex(0xef4444))
+  /// `dangerText` on a wash of itself, where the darker red falls under 4.5:1.
+  static let dangerTagText = adaptiveColor(light: hex(0x991b1b), dark: hex(0xf87171))
   /// Adaptive status-word tokens matching `ADESharedTheme` in dark mode while
   /// meeting WCAG AA (≥ 4.5:1) on light `pageBackground`/`recessedBackground`.
   static let reviewText = adaptiveColor(light: hex(0x6d28d9), darkSystem: ADESharedTheme.statusReview)

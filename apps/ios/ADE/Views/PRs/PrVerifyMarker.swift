@@ -86,6 +86,8 @@ struct PrVerifyBug: Equatable, Identifiable {
   var explanation: AttributedString?
   var media: [PrDescriptionMedia] = []
   var script: String?
+  /// Said in place of a script too long for a comment.
+  var scriptNote: String?
   var command: String?
   /// What the script printed with the pull request. The output without it is
   /// kept only in the run.
@@ -112,6 +114,8 @@ struct PrVerifyPayload: Equatable {
   /// The summary's own sentence, without the commit: "Found 2 bugs, 1 proven…".
   let verdict: String
   var bugs: [PrVerifyBug]
+  /// When the comment was written, where its conversation says so.
+  var at: String? = nil
 
   var isSummary: Bool { marker.finding == nil }
   var shortSha: String { String(marker.sha.prefix(7)) }
@@ -137,6 +141,7 @@ func parsePrVerifyMarker(_ body: String?) -> PrVerifyPayload? {
 func prVerifyPayload(_ entry: PrDigestEntry) -> PrVerifyPayload? {
   guard prIsVerifyAuthor(entry.author, accountIsBot: entry.authorIsBot),
         var payload = parsePrVerifyMarker(entry.body) else { return nil }
+  payload.at = entry.at
   // A line comment says where it is only through its thread.
   if !payload.isSummary, !payload.bugs.isEmpty {
     payload.bugs[0].file = entry.path
@@ -146,17 +151,26 @@ func prVerifyPayload(_ entry: PrDigestEntry) -> PrVerifyPayload? {
 }
 
 /// Gives a summary's bugs what their own line comments say: the finding's id,
-/// the explanation, the script and its proof.
-func prVerifyJoin(_ summary: PrVerifyPayload, findings: [PrVerifyPayload]) -> PrVerifyPayload {
+/// the explanation, the script and its proof. A bug that was fixed and came back
+/// has a thread for each time: this review's own comes first, then an open one,
+/// then one on the same line, then the newest.
+func prVerifyJoin(_ summary: PrVerifyPayload, findings: [(payload: PrVerifyPayload, isOpen: Bool)]) -> PrVerifyPayload {
+  let newestFirst = findings.sorted { prDigestTime($0.payload.at ?? "") > prDigestTime($1.payload.at ?? "") }
   var joined = summary
   for index in joined.bugs.indices {
     let bug = joined.bugs[index]
-    let matches = findings.compactMap(\.bugs.first).filter { $0.title == bug.title && $0.file == bug.file }
-    guard let found = matches.first(where: { $0.line == bug.line }) ?? matches.first else { continue }
+    var best: (rank: Int, bug: PrVerifyBug)?
+    for finding in newestFirst {
+      guard let found = finding.payload.bugs.first, found.title == bug.title, found.file == bug.file else { continue }
+      let rank = (finding.payload.marker.runId == summary.marker.runId ? 4 : 0) + (finding.isOpen ? 2 : 0) + (found.line == bug.line ? 1 : 0)
+      if rank > best?.rank ?? -1 { best = (rank, found) }
+    }
+    guard let found = best?.bug else { continue }
     joined.bugs[index].ref = found.ref
     joined.bugs[index].explanation = found.explanation ?? bug.explanation
     joined.bugs[index].media = found.media.isEmpty ? bug.media : found.media
     joined.bugs[index].script = found.script
+    joined.bugs[index].scriptNote = found.scriptNote
     joined.bugs[index].command = found.command
     joined.bugs[index].output = found.output
   }
@@ -178,9 +192,20 @@ private func prVerifyFindingPayload(
   marker: PrVerifyMarker,
   finding: PrVerifyMarker.Finding
 ) -> PrVerifyPayload? {
-  guard let heading = text.firstMatch(of: #/\n\n\*\*(?:Critical|High|Medium): ([^\n]+)\*\*(?=\n|$)/#) else { return nil }
-  let parts = prVerifySplit(text[heading.range.upperBound...], tier: finding.tier)
-  let script = prVerifyFold(parts.proof, "Script that shows it").flatMap(prVerifyFence)
+  guard let heading = text.firstMatch(of: #/\n\n\*\*(?:Critical|High|Medium): ([^\n]+)\*\*(?=\n|$)/#),
+        let parts = prVerifySplit(text[heading.range.upperBound...], tier: finding.tier) else { return nil }
+  // The folds in the order they are written, each read past the one before it:
+  // a script can hold text that looks like the fold of its output.
+  var rest = parts.proof
+  var script: (code: String, rest: Substring)?
+  var command: (code: String, rest: Substring)?
+  var note: String?
+  if let fold = prVerifyFold(rest, "Script that shows it") {
+    script = prVerifyFence(fold)
+    command = script.flatMap { prVerifyFence($0.rest) }
+    if script == nil { note = fold.range(of: "\n\n</details>").map { prVerifyPlainText(fold[..<$0.lowerBound]) } }
+    rest = command?.rest ?? script?.rest ?? fold
+  }
   let bug = PrVerifyBug(
     id: finding.id,
     ref: PrVerifyFindingRef(runId: marker.runId, findingId: finding.id),
@@ -190,8 +215,9 @@ private func prVerifyFindingPayload(
     explanation: prVerifyProse(parts.explanation),
     media: prVerifyMedia(parts.proof),
     script: script?.code,
-    command: script.flatMap { prVerifyFence($0.rest)?.code },
-    output: prVerifyFold(parts.proof, "Output with this pull request").flatMap(prVerifyFence)?.code
+    scriptNote: note,
+    command: command?.code,
+    output: prVerifyFold(rest, "Output with this pull request").flatMap(prVerifyFence)?.code
   )
   return PrVerifyPayload(
     marker: marker,
@@ -220,6 +246,7 @@ private func prVerifySummaryPayload(_ text: String, marker: PrVerifyMarker) -> P
   let row = #/\| (Critical|High|Medium) \| ([^\n]+?) \| \[([^\n]+)\]\((https://github\.com/[^\s()]+)\) \| (Proven|Confirmed by reading) \|/#
   let written = text.range(of: "\n\n### Not on a changed line\n\n").map { text[$0.upperBound...] }
   var bugs: [PrVerifyBug] = []
+  var blocks: [String] = []
   for line in text[line.range.upperBound...].split(separator: "\n") {
     if line.hasPrefix("### ") { break }
     guard let match = line.wholeMatch(of: row), let severity = PrVerifySeverity(rawValue: match.1.lowercased()) else { continue }
@@ -227,7 +254,7 @@ private func prVerifySummaryPayload(_ text: String, marker: PrVerifyMarker) -> P
     let heading = match.2.replacingOccurrences(of: #"\|"#, with: "|")
     let place = prVerifyPlainText(match.3.replacing(#/\\([\[\]|])/#) { $0.1 })
     let location = place.wholeMatch(of: #/(.+):(\d{1,9})/#)
-    var bug = PrVerifyBug(
+    let bug = PrVerifyBug(
       id: "\(marker.runId):\(bugs.count)",
       severity: severity,
       tier: tier,
@@ -235,20 +262,33 @@ private func prVerifySummaryPayload(_ text: String, marker: PrVerifyMarker) -> P
       file: location.map { String($0.1) } ?? place,
       line: location.flatMap { Int($0.2) }
     )
-    // A bug that is on no changed line is written out below the table.
-    if let written, let start = written.range(of: "#### \(heading)\n\n[\(match.3)](\(match.4))\n") {
-      let parts = prVerifySplit(written[written.index(before: start.upperBound)...], tier: tier)
-      bug.explanation = prVerifyProse(parts.explanation)
-      bug.media = prVerifyMedia(parts.proof)
-    }
     bugs.append(bug)
+    blocks.append("#### \(heading)\n\n[\(match.3)](\(match.4))\n")
+  }
+  // A list this version cannot read whole shows as the plain comment, which has it all.
+  if case .bugs(let total, _) = outcome, bugs.count != min(total, 25) { return nil }
+  // A bug that is on no changed line is written out below the table, up to the
+  // next one, which the table may have had no room for. No explanation can hold
+  // such a heading: its brackets are entities.
+  if let written {
+    for index in bugs.indices {
+      guard let start = written.range(of: blocks[index]) else { continue }
+      let rest = written[written.index(before: start.upperBound)...]
+      let next = rest.firstRange(of: #/\n\n#### [^\n]+\n\n\[[^\n]+\]\(https://github\.com/[^\s()]+\)\n/#)
+      guard let parts = prVerifySplit(rest[..<(next?.lowerBound ?? rest.endIndex)], tier: bugs[index].tier) else { return nil }
+      bugs[index].explanation = prVerifyProse(parts.explanation)
+      bugs[index].media = prVerifyMedia(parts.proof)
+    }
   }
   return PrVerifyPayload(marker: marker, outcome: outcome, verdict: verdict, bugs: bugs)
 }
 
 /// What stands before the line that says how the bug was checked, and after it.
-private func prVerifySplit(_ text: Substring, tier: PrVerifyTier) -> (explanation: Substring, proof: Substring) {
-  guard let line = text.range(of: "\n\n\(prVerifyTierLine(tier))") else { return ("", "") }
+/// An explanation can quote that line, so it is the last one before the first
+/// fold, which no explanation can open.
+private func prVerifySplit(_ text: Substring, tier: PrVerifyTier) -> (explanation: Substring, proof: Substring)? {
+  let folds = text.range(of: "\n\n<details>")?.lowerBound ?? text.endIndex
+  guard let line = text[..<folds].range(of: "\n\n\(prVerifyTierLine(tier))", options: .backwards) else { return nil }
   return (text[..<line.lowerBound], text[line.upperBound...])
 }
 
@@ -265,9 +305,11 @@ private func prVerifyMedia(_ text: Substring) -> [PrDescriptionMedia] {
   return media
 }
 
-/// The text from inside a `<details>` on.
+/// The text from inside the next `<details>` on, when it is the one named.
 private func prVerifyFold(_ text: Substring, _ summary: String) -> Substring? {
-  text.range(of: "<details><summary>\(summary)</summary>\n\n").map { text[$0.upperBound...] }
+  guard let fold = text.range(of: "<details><summary>") else { return nil }
+  let named = "\(summary)</summary>\n\n"
+  return text[fold.upperBound...].hasPrefix(named) ? text[fold.upperBound...].dropFirst(named.count) : nil
 }
 
 /// The code block the text starts with (after "Run it with:", for a command),
@@ -332,8 +374,11 @@ func prVerifyRunURL(_ runId: String) -> URL? {
 }
 
 /// The review a check is about (`VERIFY_CHECK_NAME` and its details link), or nil.
+/// Any workflow can use the name, so the App must have made it, where the host
+/// says who did.
 func prVerifyRunId(of check: PrCheck) -> String? {
-  guard check.name == "\(Brand.name) Verify" else { return nil }
+  guard check.name == "\(Brand.name) Verify",
+        check.appSlug.map({ Brand.githubAppSlugs.contains($0.lowercased()) }) ?? true else { return nil }
   return ADEDeepLinkURLParsing.verifyRunId(fromLink: check.detailsUrl)
 }
 
@@ -341,16 +386,18 @@ func prVerifyRunId(of check: PrCheck) -> String? {
 enum PrVerifyCheckSection: Equatable {
   case summary(PrVerifyPayload)
   /// A check whose review left no summary: a clean one may post none, and one
-  /// that failed keeps the last. An older summary must not speak for it, and
-  /// any workflow can make a check with this name, so it is shown as a check.
+  /// that failed keeps the last. An older summary must not speak for it.
   case check(PrCheck)
 }
 
-func prVerifyCheckSection(checks: [PrCheck], summaries: [PrVerifyPayload]) -> PrVerifyCheckSection? {
-  for check in checks {
-    guard let runId = prVerifyRunId(of: check) else { continue }
-    return summaries.first { $0.marker.runId == runId }.map(PrVerifyCheckSection.summary) ?? .check(check)
-  }
+/// `headSha`: the pull request's newest commit, where it is known. The checks are
+/// that commit's, so a review of an earlier one is left to the Overview.
+func prVerifyCheckSection(checks: [PrCheck], summaries: [PrVerifyPayload], headSha: String?) -> PrVerifyCheckSection? {
+  let head = headSha?.lowercased() ?? ""
+  let current = summaries.filter { head.isEmpty || $0.marker.sha == head }
+  let newest = checks.filter { prVerifyRunId(of: $0) != nil }.max { ($0.startedAt ?? "") < ($1.startedAt ?? "") }
   // The App may post a review without the right to write checks.
-  return summaries.first.map(PrVerifyCheckSection.summary)
+  guard let newest else { return current.first.map(PrVerifyCheckSection.summary) }
+  let runId = prVerifyRunId(of: newest)
+  return current.first { $0.marker.runId == runId }.map(PrVerifyCheckSection.summary) ?? .check(newest)
 }

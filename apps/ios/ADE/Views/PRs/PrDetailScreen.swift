@@ -2009,6 +2009,7 @@ private struct PrDetailPage: View, Equatable {
       description: cleanedDescription,
       digest: digest,
       verifySummaries: data.verifySummaries,
+      headSha: snapshot?.status?.headSha,
       threadsById: threadsById,
       isLoadingDescription: isAwaitingPrDetail,
       descriptionState: descriptionState,
@@ -2322,6 +2323,7 @@ struct PrDuoDetailModel {
   var description: String
   var digest: PrConversationDigest
   var verifySummaries: [PrVerifyPayload] = []
+  var headSha: String? = nil
   var threadsById: [String: PrReviewThread]
   var isLoadingDescription = false
   var descriptionState: PrDescriptionState? = nil
@@ -3331,6 +3333,7 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
         PrChecksSections(
           checks: model.checks,
           verifySummaries: model.verifySummaries,
+          headSha: model.headSha,
           overallChecksStatus: model.overallChecksStatus,
           checksReason: model.checksReason,
           missingRequired: model.missingRequired,
