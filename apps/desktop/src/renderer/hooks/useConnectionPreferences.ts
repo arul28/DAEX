@@ -66,12 +66,6 @@ async function request(operation: ApiConnectionOperation): Promise<ApiConnection
   return response.result;
 }
 
-/** Whether the account has an API key of the person's own. One read of its own, which keeps nothing. */
-export async function readHasAccountKey(): Promise<boolean> {
-  const list = await request({ action: "list" });
-  return Boolean(list.connections?.length || list.nativeKeys?.length);
-}
-
 function readPreferences(result: ApiConnectionResult) {
   const preferences = parseConnectionPreferences(result.preferences);
   if (!preferences || !result.preferencesRevision) throw new Error("Refresh your connection settings and try again.");
@@ -112,6 +106,24 @@ export function refreshConnectionPreferences(): void {
 
 function refreshIfStale() {
   if (!snapshot.loading && Date.now() - fetchedAt > 15_000) refreshConnectionPreferences();
+}
+
+/** Whether the account has an API key of the person's own, from the read every other surface here shares. */
+export async function readHasAccountKey(): Promise<boolean> {
+  // A read runs only while someone listens.
+  const release = subscribe(() => undefined);
+  try {
+    refreshIfStale();
+    let joined: Promise<void>;
+    do {
+      joined = read;
+      await joined;
+    } while (joined !== read);
+    if (!snapshot.loaded) throw new Error("Couldn’t load API keys.");
+    return snapshot.connections.length > 0 || snapshot.nativeKeys.length > 0;
+  } finally {
+    release();
+  }
 }
 
 /** Show an acknowledged edit immediately. The next list supersedes it, even

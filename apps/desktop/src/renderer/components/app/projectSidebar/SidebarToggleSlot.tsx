@@ -138,6 +138,15 @@ export function SidebarToggleSlot({ visible, shortcut, locked, tabStripRef, sett
     };
   }, [settleStrip, tabStripRef, visible]);
 
+  // Gone mid-slide: nothing is held out of place, and no finish runs.
+  useLayoutEffect(() => () => {
+    for (const running of slides.current) {
+      running.onfinish = null;
+      running.cancel();
+    }
+    slides.current = [];
+  }, []);
+
   if (!visible && place === "none") return null;
   return (
     <div

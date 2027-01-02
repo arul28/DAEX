@@ -27,19 +27,7 @@ export function useOwnWebComputers(): WebMachineEntry[] {
   // launch from this page, the phone, another window) is not in the index yet
   // and would count as the person's own: read the list again, once per key.
   useEffect(() => {
-    const unseen = own.flatMap((machine) => {
-      const key = machine.accountMachine?.machineKey?.trim();
-      return key && !checkedMachineKeys.has(key) ? [key] : [];
-    });
-    if (!unseen.length) return;
-    const seenAt = Date.now();
-    const check = refreshCloudMachines().then(() => (adeCloudLaneIndexReadAtMs() ?? 0) >= seenAt, () => false);
-    for (const key of unseen) checkedMachineKeys.set(key, check);
-    while (checkedMachineKeys.size > MAX_CHECKED_MACHINE_KEYS) {
-      const oldest = checkedMachineKeys.keys().next().value;
-      if (!oldest) break;
-      checkedMachineKeys.delete(oldest);
-    }
+    checkMachineKeys(own.flatMap((machine) => machine.accountMachine?.machineKey?.trim() || []));
   }, [own]);
   return own;
 }
@@ -48,29 +36,61 @@ export function useOwnWebComputers(): WebMachineEntry[] {
 const MAX_CHECKED_MACHINE_KEYS = 256;
 const checkedMachineKeys = new Map<string, Promise<boolean>>();
 
+/** Reads the cloud computers again for the keys not checked yet. A read that failed checked nothing: the next call tries again. */
+function checkMachineKeys(keys: readonly string[]): void {
+  const unseen = keys.filter((key) => !checkedMachineKeys.has(key));
+  if (!unseen.length) return;
+  const seenAt = Date.now();
+  const check = refreshCloudMachines()
+    .then(() => (adeCloudLaneIndexReadAtMs() ?? 0) >= seenAt, () => false)
+    .then((read) => {
+      if (!read) for (const key of unseen) if (checkedMachineKeys.get(key) === check) checkedMachineKeys.delete(key);
+      return read;
+    });
+  for (const key of unseen) checkedMachineKeys.set(key, check);
+  while (checkedMachineKeys.size > MAX_CHECKED_MACHINE_KEYS) {
+    const oldest = checkedMachineKeys.keys().next().value;
+    if (!oldest) break;
+    checkedMachineKeys.delete(oldest);
+  }
+}
+
 /**
  * Whether one of `own` (`useOwnWebComputers`) is surely the person's own, for what can't be taken back: it is
  * on, which a deleted DAEX Cloud computer never is, and a read of the cloud computers made after it showed
- * here doesn't have it. Null while that read runs. Call it after `useOwnWebComputers` in the same component.
+ * here doesn't have it. Null until such a read came in; one that failed is tried again when the window is used
+ * again or back online.
  */
 export function useSureOwnWebComputer(own: readonly WebMachineEntry[]): boolean | null {
-  const [checked, setChecked] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const [checked, setChecked] = useState<ReadonlySet<string>>(() => new Set());
   const online = own.flatMap((machine) => {
     const key = machine.accountMachine?.machineKey?.trim();
     return key && machine.status !== "offline" ? [key] : [];
   });
   const onlineKeys = online.join("\n");
   useEffect(() => {
+    if (!onlineKeys) return undefined;
     let alive = true;
-    for (const key of onlineKeys ? onlineKeys.split("\n") : []) {
-      void checkedMachineKeys.get(key)?.then((read) => {
-        if (alive) setChecked((keys) => (keys.get(key) === read ? keys : new Map([...keys, [key, read]])));
-      });
-    }
-    return () => { alive = false; };
+    const keys = onlineKeys.split("\n");
+    const check = () => {
+      checkMachineKeys(keys);
+      for (const key of keys) {
+        void checkedMachineKeys.get(key)?.then((read) => {
+          if (alive && read) setChecked((known) => (known.has(key) ? known : new Set([...known, key])));
+        });
+      }
+    };
+    check();
+    window.addEventListener("focus", check);
+    window.addEventListener("online", check);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", check);
+      window.removeEventListener("online", check);
+    };
   }, [onlineKeys]);
-  if (online.some((key) => checked.get(key))) return true;
-  return online.every((key) => checked.has(key)) ? false : null;
+  if (online.some((key) => checked.has(key))) return true;
+  return online.length ? null : false;
 }
 
 registerAccountOwnedCache("cloud: checked own-computer machine keys", () => {

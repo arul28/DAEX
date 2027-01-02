@@ -42,7 +42,8 @@ const SECRET_PATTERNS: readonly RegExp[] = [
 ];
 
 /** A prompt on its way from daex.dev, after the `#` of the web app's address (`shared/sitePrompt.ts`). */
-const SITE_PROMPT_PARAM = new RegExp(`(${SITE_PROMPT_HASH_KEY}(?:=|%3D))[A-Za-z0-9_%-]*`, "gi");
+const SITE_PROMPT_PARAM = new RegExp(`(${SITE_PROMPT_HASH_KEY}(?:=|%(?:25)*3D))[A-Za-z0-9_%-]*`, "gi");
+const scrubSitePrompt = (input: string): string => input.replace(SITE_PROMPT_PARAM, `$1${REDACTED}`);
 
 /** Query parameters whose value is a credential. */
 const SECRET_QUERY_PARAM = /([?&](?:token|access_token|refresh_token|id_token|code|state|key|api_key|apikey|secret|client_secret|signature|sig|password|auth|(?:__clerk_)?ticket)=)[^&#\s]*/gi;
@@ -124,7 +125,7 @@ function scrubStringBody(
   if (!options?.skipCoveredControl) {
     output = scrubCoveredControlDetails(output);
   }
-  output = output.replace(SITE_PROMPT_PARAM, `$1${REDACTED}`);
+  output = scrubSitePrompt(output);
   for (const pattern of SECRET_PATTERNS) {
     pattern.lastIndex = 0;
     output = output.replace(pattern, (match, prefix?: string) =>
@@ -423,10 +424,12 @@ export function scrubRecord(record: Record<string, unknown> | undefined | null):
 }
 
 /** Structural view of the parts of a Sentry event this module rewrites. */
-type ScrubbableException = { value?: string; stacktrace?: { frames?: Array<{ vars?: Record<string, unknown> }> } };
+type ScrubbableException = { value?: string; stacktrace?: { frames?: Array<{ vars?: Record<string, unknown>; filename?: string; abs_path?: string }> } };
 type ScrubbableRequest = { url?: string; query_string?: unknown; headers?: Record<string, string>; cookies?: unknown; data?: unknown };
 export type ScrubbableEvent = {
   message?: string;
+  transaction?: string;
+  debug_meta?: { images?: Array<{ code_file?: string }> };
   logentry?: { message?: string; formatted?: string; params?: unknown[] };
   exception?: { values?: ScrubbableException[] };
   extra?: Record<string, unknown>;
@@ -442,6 +445,11 @@ const KEEP_CONTEXT_KEYS = new Set(["os", "device", "app", "runtime", "culture", 
 
 export function scrubEvent<T extends ScrubbableEvent>(event: T): T {
   if (event.message) event.message = scrubString(event.message);
+  if (event.transaction) event.transaction = scrubString(event.transaction);
+  // File names stay as they are, but one can be the page's own address, which may still hold a prompt from daex.dev.
+  for (const image of event.debug_meta?.images ?? []) {
+    if (image.code_file) image.code_file = scrubSitePrompt(image.code_file);
+  }
   if (event.logentry) {
     if (event.logentry.message) event.logentry.message = scrubString(event.logentry.message);
     if (event.logentry.formatted) event.logentry.formatted = scrubString(event.logentry.formatted);
@@ -452,6 +460,8 @@ export function scrubEvent<T extends ScrubbableEvent>(event: T): T {
     for (const frame of exception.stacktrace?.frames ?? []) {
       // Local variables can hold anything; ADE never sends them.
       if (frame.vars) delete frame.vars;
+      if (frame.filename) frame.filename = scrubSitePrompt(frame.filename);
+      if (frame.abs_path) frame.abs_path = scrubSitePrompt(frame.abs_path);
     }
   }
   if (event.extra) event.extra = scrubRecord(event.extra);

@@ -30,6 +30,7 @@ import {
   type CloudFreeModelsFacts,
   FREE_MODEL_FALLBACK_DEFAULT_ID,
   isFreeModelId,
+  daexFreeModelsRunNow,
   pickFreeDefaultModelId,
   pickOpenCodeZenFallbackModelId,
   zenFreeDefaultModelId,
@@ -67,7 +68,7 @@ import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog }
 import { ACCOUNT_MACHINE_TARGET_PREFIX, localBindingFromRecent } from "../app/projectTabGrouping";
 import { AgentChatComposer, LiveDraftComposer } from "../chat/AgentChatComposer";
 import type { ComposerDraftStore } from "../chat/chatLiveEvents";
-import { adeCloudAccountBlock, runAdeCloudTrayAction, type AdeCloudTrayAction } from "../chat/useAdeCloudDraft";
+import { adeCloudAccountBlock, runAdeCloudTrayAction, type AdeCloudTrayAction, type AdeCloudTrayNotice } from "../chat/useAdeCloudDraft";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
@@ -693,6 +694,7 @@ export default function HomeComposer({
   const aiStatus = aiStatusEntry?.scopeKey === destinationScopeKey ? aiStatusEntry.status : null;
   const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
   const cloudAccess = useAdeCloudAccess(isCloudTarget);
+  const cloudBlock = isCloudTarget && cloudAccess.state === "blocked" ? cloudAccess.reason : null;
   const cloudAccountReadFailed = useCloudAccountReadFailed(isCloudTarget);
   const availableCloudTiers = useMemo(() => cloudTiers(cloudCatalogOf(cloudAccount)), [cloudAccount]);
   // A size this account isn't offered (any more) never starts: the nearest one does, as everywhere else.
@@ -1076,6 +1078,11 @@ export default function HomeComposer({
   const promptCheckoutMode = laneMode === "primary" ? "primary" : "new_lane";
   const promptModelFamily = coarseHomeModelFamily(effectiveModelId, descriptor?.family ?? null);
 
+  const noDefaultModel = isCloudTarget && !effectiveModelId && cloudSignIns.nothingSignedIn === true;
+  useEffect(() => {
+    if (!noDefaultModel) setSendHint(null);
+  }, [noDefaultModel]);
+
   const triggerSend = async () => {
     if (sendInFlightRef.current || locked) return;
     const text = getLiveDraft();
@@ -1115,7 +1122,7 @@ export default function HomeComposer({
       return;
     }
     // No free model reaches this account and it has nothing of its own: Work would stop it at a sign-in.
-    if (isCloudTarget && !effectiveModelId && cloudSignIns.nothingSignedIn === true) {
+    if (noDefaultModel) {
       captureHomePromptFunnel({ stage: "blocked", ...about, reason: "send_blocked" });
       setSendHint("Choose a model first.");
       return;
@@ -1153,7 +1160,8 @@ export default function HomeComposer({
         const answer = await confirmFreeModelSend(() => mountedRef.current && sitePromptInBox() && getLiveDraft() === text);
         if (answer !== "granted") {
           captureHomePromptFunnel({ stage: "blocked", ...about, reason: "send_blocked" });
-          captureWebSitePrompt({ outcome: "blocked", reason: "terms" });
+          const free = cloudAccount?.freeModels;
+          captureWebSitePrompt({ outcome: "blocked", reason: free && !daexFreeModelsRunNow(free) ? "model_unavailable" : "terms" });
           if (answer === "declined") toastFreeModelsAdsOff(`${BRAND.NAME} Free Models need ads. Turn them on and try again, or pick another model.`);
           return;
         }
@@ -1433,7 +1441,13 @@ export default function HomeComposer({
     access: cloudRepoAccess,
     accountAddError,
   });
-  const effectiveCloudNotice = cloudNotice ?? (
+  const effectiveCloudNotice: AdeCloudTrayNotice | null = cloudNotice ?? (cloudBlock ? {
+    // The account can't use DAEX Cloud at all: nothing is made for a send that can't run.
+    tone: "blocked",
+    message: cloudBlock,
+    short: cloudBlock,
+    actions: [],
+  } : null) ?? (
     githubCliOnly && isCloudTarget && cloudGitPreflightResult && !cloudGitPreflightResult.ok
       ? {
           tone: "blocked" as const,
@@ -1482,8 +1496,12 @@ export default function HomeComposer({
     newCloudProject: isNewProject && isCloudTarget,
     submitting,
     account: cloudAccount,
-    cloudBlock: cloudAccess.state === "blocked" ? cloudAccess.reason : null,
+    cloudBlock,
     accountReadFailed: cloudAccountReadFailed,
+    projectsError: destinationsError,
+    modelsFailed: cloudModelRead.error != null,
+    readModelsAgain: cloudModelRead.retry,
+    noDefaultModel: noDefaultModel && !cloudDefaultPending,
     cloudModelIds: cloudModels,
     modelId: effectiveModelId,
     pickedModelId: modelChoice?.id ?? null,
@@ -1492,8 +1510,10 @@ export default function HomeComposer({
     setOs: setCloudOs,
     blocked: blockedReasonKind,
     connectionBlock,
+    connectionReading: launch.picker?.loading === true || launch.reading,
     send: () => void triggerSendRef.current(),
   });
+  const shownSendHint = sitePrompt.waiting ? sitePrompt.hint : connectionBlock ?? sendHint ?? sitePrompt.hint;
 
   const grokBillingControl: GrokBillingControl | null = homeGrokBilling.showControl ? {
     active: homeGrokBilling.effectiveMode,
@@ -1590,9 +1610,9 @@ export default function HomeComposer({
       <HomeCloudSlot
         gate={cloudGate}
         accountNotice={effectiveCloudNotice}
-        sendHint={sitePrompt.waiting ? sitePrompt.hint : connectionBlock ?? sendHint ?? sitePrompt.hint}
+        sendHint={shownSendHint}
         onRetryHint={sitePrompt.waiting ? undefined : connectionBlock ? retryConnection :
-          sendHint != null && sendHint === destinationsError ? onRetryDestinations : undefined}
+          shownSendHint != null && shownSendHint === destinationsError ? onRetryDestinations : undefined}
         onAction={onCloudTrayAction}
       />
     ),

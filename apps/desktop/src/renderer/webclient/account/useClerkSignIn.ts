@@ -186,8 +186,8 @@ function savePendingGithubAuth(signInId: string, redeemSecret: string, mode: "in
   return false;
 }
 
-function readPendingGithubAuth(signInId?: string): PendingGithubAuth | null {
-  return pendingGithubAuths().find((row) => signInId === undefined || row.signInId === signInId) ?? null;
+function readPendingGithubAuth(signInId: string): PendingGithubAuth | null {
+  return pendingGithubAuths().find((row) => row.signInId === signInId) ?? null;
 }
 
 function clearPendingGithubAuth(signInId: string): void {
@@ -343,6 +343,8 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
   /** After "Use another account" (or a sign-out), Google and GitHub show their account picker. */
   const selectAccountRef = useRef(setup.fresh);
   const captchaBypassRef = useRef(false);
+  /** The sign-in this page itself left for GitHub with; other tabs have their own. */
+  const githubAuthLeftForRef = useRef<string | null>(null);
   const setupRef = useRef(setup);
   setupRef.current = setup;
   const finishedRef = useRef(false);
@@ -656,7 +658,8 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
       setBusy(null);
       setStep((current) => (current.kind === "finishing" ? { kind: "form" } : current));
       // If the user pressed Back from GitHub's install screen, surface the direct sign-in link now.
-      if (readPendingGithubAuth()?.mode === "install") {
+      const leftFor = githubAuthLeftForRef.current;
+      if (leftFor && readPendingGithubAuth(leftFor)?.mode === "install") {
         setShowDirectGithubFallback(true);
       }
     };
@@ -732,6 +735,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     // Hardened/private browsers that refuse both sessionStorage and localStorage
     // cannot preserve `redeemSecret` across the redirect; fall back to Clerk OAuth.
     if (!savePendingGithubAuth(data.signInId, data.redeemSecret, mode)) return false;
+    githubAuthLeftForRef.current = data.signInId;
     window.location.assign(data.authorizeUrl);
     await new Promise(() => undefined);
     return true;

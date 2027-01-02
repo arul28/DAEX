@@ -191,7 +191,10 @@ describe("createSentryEventHooks", () => {
       hooks.beforeSend(errorEvent(`replaceState failed for ${url}`, {
         tags: { route: `#${hash}` },
         request: { url },
-        extra: { encoded: encodeURIComponent(url) },
+        transaction: url,
+        extra: { encoded: encodeURIComponent(url), nested: encodeURIComponent(encodeURIComponent(url)) },
+        debug_meta: { images: [{ type: "sourcemap", code_file: url, debug_id: "1" }] },
+        exception: { values: [{ type: "Error", value: `replaceState failed for ${url}`, stacktrace: { frames: [{ filename: url, abs_path: url }] } }] },
         breadcrumbs: [{ category: "navigation", data: { from: `/#${hash}`, to: "/" } }],
       })),
       hooks.beforeBreadcrumb({ category: "navigation", data: { from: "/", to: `/#${hash}` } }),

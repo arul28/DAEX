@@ -14,8 +14,22 @@ export type SitePromptBox = {
   model: string | null;
   computer: SitePromptComputer;
   sendsItself: boolean;
-  /** The box has that model and computer now: a press sends what it shows. */
-  picksSet: boolean;
+  /**
+   * That model and computer: `wait` while they are on their way into the box,
+   * `set` once it has them, `stopped` when something is in the way. Only
+   * `wait` holds a press back.
+   */
+  picks: "wait" | "set" | "stopped";
+  /** Why it did not send itself, for the line above the box. */
+  hint: SitePromptHint | null;
+};
+
+/** `until`: what makes the line old, besides the prompt going: another pick by the person, or what it asked for. */
+export type SitePromptHint = {
+  text: string;
+  until?: "os" | "model" | "default_model" | "free_models";
+  os: SitePromptComputer | null;
+  pickedModelId: string | null;
 };
 
 export const useSitePromptBox = create<{ box: SitePromptBox | null }>(() => ({ box: null }));
@@ -44,16 +58,20 @@ export function sitePromptWasTaken(): boolean {
   return taken;
 }
 
-/** From here on only a press sends it. */
-export function stopSitePromptSend(change: Partial<Pick<SitePromptBox, "model" | "computer" | "picksSet">> = {}): void {
+export function changeSitePromptBox(change: Partial<SitePromptBox>): void {
   const { box } = useSitePromptBox.getState();
-  if (box) useSitePromptBox.setState({ box: { ...box, ...change, sendsItself: false } });
+  if (box) useSitePromptBox.setState({ box: { ...box, ...change } });
 }
 
-/** Send pressed before the box has the prompt's model and computer: it goes once they are set. False when they are. */
+/** From here on only a press sends it. */
+export function stopSitePromptSend(change: Partial<SitePromptBox> = {}): void {
+  changeSitePromptBox({ ...change, sendsItself: false });
+}
+
+/** Send pressed before the box has the prompt's model and computer: it goes once they are set. False when the press goes as the box is. */
 export function sendSitePromptOnceReady(text: string): boolean {
   const { box } = useSitePromptBox.getState();
-  if (!box || box.picksSet) return false;
+  if (!box || box.picks !== "wait") return false;
   if (!box.sendsItself || box.text !== text) useSitePromptBox.setState({ box: { ...box, text, sendsItself: true } });
   return true;
 }

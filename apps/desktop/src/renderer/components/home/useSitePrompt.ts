@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { adeFreeModelByAlias } from "../../../shared/adeFreeModels";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { adeFreeModelByAlias, adeFreeModelById, isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import type { CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudComputerOs } from "../../../shared/cloudMac";
 import { daexFreeModelsRunNow } from "../../../shared/freeModels";
@@ -13,7 +13,7 @@ import {
   waitingSitePrompt,
   type WaitingSitePrompt,
 } from "../../lib/sitePromptArrival";
-import { noteSitePromptTaken, stopSitePromptSend, useSitePromptBox, type SitePromptBox } from "../../lib/sitePromptBox";
+import { changeSitePromptBox, noteSitePromptTaken, stopSitePromptSend, useSitePromptBox, type SitePromptBox, type SitePromptHint } from "../../lib/sitePromptBox";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { accountProjectListUserId } from "../../state/accountProjectListClient";
 import { readAccountProjectList } from "../../state/accountProjectListStore";
@@ -30,6 +30,8 @@ const SEND_LIMIT_MS = 45_000;
 const BLOCK_GRACE_MS = 6_000;
 /** The accounts and keys are still being read for a moment too. */
 const CONNECTION_GRACE_MS = 15_000;
+/** A moment offline, or another project picked and taken back. */
+const MOMENT_MS = 3_000;
 const CHECK_EVERY_MS = 250;
 
 /** A page that redraws its box mounts it again at once; a person who left does not. */
@@ -61,7 +63,7 @@ function placeSitePrompt(prompt: WaitingSitePrompt): void {
   useHomeComposerDraftStore.setState({
     restoredDestination: { target, machine: { project: target.id, key: HOME_CLOUD_OPTION_ID } },
   });
-  useSitePromptBox.setState({ box: { id: prompt.id, text: prompt.prompt, model: prompt.model, computer: prompt.computer, sendsItself, picksSet: false } });
+  useSitePromptBox.setState({ box: { id: prompt.id, text: prompt.prompt, model: prompt.model, computer: prompt.computer, sendsItself, picks: "wait", hint: null } });
   if (!sendsItself) captureWebSitePrompt({ outcome: "blocked", reason: prompt.trusted ? "too_old" : "not_trusted" });
 }
 
@@ -115,6 +117,12 @@ type SitePromptSendFacts = {
   /** Why this account can't use DAEX Cloud, in the server's words. */
   cloudBlock: string | null;
   accountReadFailed: boolean;
+  /** The account's projects couldn't be read: what the box says about it. */
+  projectsError: string | null;
+  modelsFailed: boolean;
+  readModelsAgain: () => void;
+  /** Nothing this account has can run a chat by itself: the person picks a model. */
+  noDefaultModel: boolean;
   /** The model the box would send. */
   modelId: string;
   /** The model the person picked in the box, if they did. */
@@ -125,14 +133,18 @@ type SitePromptSendFacts = {
   /** What stands before Send, which the box already shows. */
   blocked: "cloud_gate" | "account_notice" | null;
   connectionBlock: string | null;
+  connectionReading: boolean;
   send: () => void;
 };
 
 type Check =
   | { go: true }
-  | { wait: SitePromptBlock }
-  /** `change`: what the box holds from here. `until`: the person's own pick that makes the hint old. */
-  | { stop: SitePromptBlock; hint: string | null; change?: Parameters<typeof stopSitePromptSend>[0]; until?: "os" | "model" };
+  /** Waits `within` this long (else the whole limit), then stops and says `say`; null when the box says it already. */
+  | { wait: SitePromptBlock; within?: number; say?: string | null }
+  /** `change`: what the box holds from here. */
+  | { stop: SitePromptBlock; say: string | null; until?: SitePromptHint["until"]; change?: Partial<SitePromptBox> };
+
+const PRESS_SEND = "Press Send to start.";
 
 /** Puts the computer picked on daex.dev in the box. Null once it has it. */
 function checkComputer(box: SitePromptBox, facts: SitePromptSendFacts): Check | null {
@@ -140,133 +152,165 @@ function checkComputer(box: SitePromptBox, facts: SitePromptSendFacts): Check | 
   if (box.computer === "mac" && !facts.macOffered) {
     return {
       stop: "mac_unavailable",
-      hint: `A ${BRAND.CLOUD_NAME} Mac isn't available right now. Send to use Linux.`,
-      change: { computer: "linux" },
+      say: `A ${BRAND.CLOUD_NAME} Mac isn't available right now. Send to use Linux.`,
       until: "os",
+      change: { computer: "linux", picks: "wait" },
     };
   }
   facts.setOs(box.computer);
   return { wait: "account" };
 }
 
-/** Whether the model picked on daex.dev is in the box and runs for this account now. Null when it does. */
+/** Whether the model the box sends (the one picked on daex.dev, unless the person picked another) is in it and runs for this account now. */
 function checkModel(box: SitePromptBox, facts: SitePromptSendFacts): Check | null {
-  if (!box.model) return facts.cloudModelIds.includes(facts.modelId) ? null : { wait: "models" };
-  // Another model picked in the box since goes before the one from daex.dev.
-  if (facts.pickedModelId) return null;
-  const model = adeFreeModelByAlias(box.model);
-  const name = model?.displayName ?? "That model";
-  if (!model || !facts.cloudModelIds.includes(model.id)) {
-    useHomeComposerDraftStore.getState().requestModel(null);
-    return { stop: "model_unavailable", hint: `${name} isn't available right now. Send to use the model shown.`, change: { model: null }, until: "model" };
+  const store = useHomeComposerDraftStore.getState();
+  const picked = facts.pickedModelId !== null || store.requestedPayer !== null;
+  const asked = !picked && box.model ? adeFreeModelByAlias(box.model) : null;
+  if (!picked && box.model && (!asked || !facts.cloudModelIds.includes(asked.id))) {
+    store.requestModel(null);
+    const say = `${asked?.displayName ?? "That model"} isn't available right now. Send to use the model shown.`;
+    return { stop: "model_unavailable", say, until: "model", change: { model: null, picks: "wait" } };
   }
+  if (!picked && !asked && facts.noDefaultModel) {
+    return { stop: "model_unavailable", say: "Choose a model first.", until: "default_model", change: { picks: "set" } };
+  }
+  if (asked && facts.modelId !== asked.id) {
+    // The box lost it when the person went to another page and came back.
+    if (store.requestedModelId !== asked.id) store.requestModel(asked.id);
+    return { wait: "models" };
+  }
+  const modelId = facts.modelId;
   const free = facts.account?.freeModels;
-  if (free && !daexFreeModelsRunNow(free)) {
+  if (isAdeFreeModelId(modelId) && free && !daexFreeModelsRunNow(free)) {
     // A press goes on to what the account can do about it.
-    return {
-      stop: "model_unavailable",
-      hint: free.locked?.sentence || `${name} isn't available right now. Pick another model.`,
-      change: { picksSet: true },
-      until: "model",
-    };
+    const say = free.locked?.sentence || `${adeFreeModelById(modelId)?.displayName ?? "That model"} isn't available right now. Pick another model.`;
+    return { stop: "model_unavailable", say, until: "free_models", change: { picks: "set" } };
   }
-  return facts.modelId === model.id ? null : { wait: "models" };
+  return asked || picked || facts.cloudModelIds.includes(modelId) ? null : { wait: "models" };
 }
 
 /** Whether the box has the model and the computer picked on daex.dev. Null when it has both. */
 function checkPicks(box: SitePromptBox, facts: SitePromptSendFacts): Check | null {
-  if (facts.cloudBlock) return { stop: "cloud_gate", hint: facts.cloudBlock };
-  if (!facts.account) return { wait: facts.accountReadFailed ? "account_unread" : "account" };
-  if (facts.cloudModelIds.length === 0) return { wait: "models" };
-  return checkComputer(box, facts) ?? checkModel(box, facts);
+  // The box itself says why.
+  if (facts.cloudBlock) return { stop: "cloud_gate", say: null };
+  // Without a model the box's Send is off.
+  const tryAnyway = facts.modelId ? "Press Send to try anyway." : "Choose a model, then press Send.";
+  if (!facts.account) {
+    return facts.accountReadFailed
+      ? { wait: "account_unread", within: BLOCK_GRACE_MS, say: `Couldn't check your account. ${tryAnyway}` }
+      : { wait: "account" };
+  }
+  const computer = checkComputer(box, facts);
+  if (computer) return computer;
+  if (facts.cloudModelIds.length === 0) {
+    return facts.modelsFailed
+      ? { wait: "models", within: BLOCK_GRACE_MS, say: `Couldn't check ${BRAND.CLOUD_NAME} models. ${tryAnyway}` }
+      : { wait: "models" };
+  }
+  return checkModel(box, facts);
 }
 
 function checkSend(box: SitePromptBox, facts: SitePromptSendFacts): Check {
-  if (!sameWords(facts.draft(), box.text)) return { stop: "edited", hint: null };
-  if (navigator.onLine === false) return { wait: "offline" };
-  if (!facts.newCloudProject) return { wait: "edited" };
+  if (!sameWords(facts.draft(), box.text)) return { stop: "edited", say: PRESS_SEND, change: { picks: "wait" } };
+  if (navigator.onLine === false) return { wait: "offline", within: MOMENT_MS, say: "You're offline. Your prompt is saved here." };
+  if (!facts.newCloudProject) return { wait: "edited", within: MOMENT_MS };
   if (facts.submitting || peekHomePromptHandoff()) return { wait: "other_prompt" };
-  if (readAccountProjectList().state !== "ready" || !accountProjectListUserId()) return { wait: "projects" };
+  if (readAccountProjectList().state !== "ready" || !accountProjectListUserId()) {
+    return facts.projectsError ? { wait: "projects", within: BLOCK_GRACE_MS, say: facts.projectsError } : { wait: "projects" };
+  }
   const picks = checkPicks(box, facts);
   if (picks) return picks;
-  if (facts.blocked) return { wait: facts.blocked };
-  if (facts.connectionBlock) return { wait: "connection" };
+  if (facts.blocked) return { wait: facts.blocked, within: BLOCK_GRACE_MS, say: null };
+  if (facts.connectionBlock) return { wait: "connection", within: facts.connectionReading ? CONNECTION_GRACE_MS : BLOCK_GRACE_MS, say: null };
   return { go: true };
 }
 
-/** What can settle by itself in a moment, and how long that gets. */
-const GRACE_MS: Partial<Record<SitePromptBlock, number>> = {
-  account_unread: BLOCK_GRACE_MS,
-  cloud_gate: BLOCK_GRACE_MS,
-  account_notice: BLOCK_GRACE_MS,
-  connection: CONNECTION_GRACE_MS,
-};
+function subscribeOnline(listener: () => void): () => void {
+  window.addEventListener("online", listener);
+  window.addEventListener("offline", listener);
+  return () => {
+    window.removeEventListener("online", listener);
+    window.removeEventListener("offline", listener);
+  };
+}
+const onlineNow = (): boolean => navigator.onLine !== false;
 
 /**
  * Puts what was picked on daex.dev in Home's box, and sends the prompt through
  * the box's own Send once everything that send needs has been read: by itself
  * when daex.dev opened this page, else after one press. Whatever stands in the
- * way leaves the words and the picks in the box for the person. Returns the
- * line above the box; while it waits, that line stands before any other.
+ * way ends the wait, leaves the words and the picks in the box, and says so in
+ * the line above it; the next press is the box's own. Returns that line; while
+ * it waits, that line stands before any other.
  */
 export function useSitePromptSend(facts: SitePromptSendFacts): { waiting: boolean; hint: string | null } {
   const box = useSitePromptBox((state) => state.box);
+  const online = useSyncExternalStore(subscribeOnline, onlineNow, onlineNow);
   const factsRef = useRef(facts);
   useEffect(() => {
     factsRef.current = facts;
   });
-  /** A hint stands until the person changes what it is about. */
-  const [hint, setHint] = useState<{ text: string; until?: "os" | "model"; os: CloudComputerOs; pickedModelId: string | null } | null>(null);
-  const open = box && (box.sendsItself || !box.picksSet) ? box : null;
+  const { newCloudProject, os, pickedModelId } = facts;
+  // The person's own pick in the box takes the place of the one from daex.dev. Back on a new project, the
+  // box started over: the picks go in again.
+  const wasNewCloudProject = useRef(false);
+  useEffect(() => {
+    const back = newCloudProject && !wasNewCloudProject.current;
+    wasNewCloudProject.current = newCloudProject;
+    const now = useSitePromptBox.getState().box;
+    if (!now || !newCloudProject) return;
+    if (back) {
+      if (now.picks !== "wait") changeSitePromptBox({ picks: "wait" });
+    } else if (now.picks === "set" && (now.computer !== os || (now.model !== null && pickedModelId !== null))) {
+      changeSitePromptBox({ computer: os, model: pickedModelId === null ? now.model : null });
+    }
+  }, [box, newCloudProject, os, pickedModelId]);
+  // What stood in the way changed: the picks get another try, and the line about it goes.
+  const inTheWay = JSON.stringify([
+    online, facts.cloudBlock, facts.account !== null, facts.accountReadFailed, facts.cloudModelIds.length > 0, facts.modelsFailed, facts.projectsError,
+  ]);
+  useEffect(() => {
+    const now = useSitePromptBox.getState().box;
+    if (!now || now.sendsItself) return;
+    const hint = now.hint && !now.hint.until && now.hint.text !== PRESS_SEND ? { ...now.hint, text: PRESS_SEND } : now.hint;
+    if (now.picks === "stopped" || hint !== now.hint) changeSitePromptBox({ picks: now.picks === "stopped" ? "wait" : now.picks, hint });
+  }, [inTheWay]);
+  const open = box && (box.sendsItself || (box.picks === "wait" && newCloudProject)) ? box : null;
   useEffect(() => {
     if (!open) return undefined;
     const startedAt = Date.now();
-    let graceFrom: number | null = null;
-    const say = (text: string | null, until?: "os" | "model") => {
-      const { os, pickedModelId } = factsRef.current;
-      setHint(text ? { text, until, os, pickedModelId } : null);
-    };
-    const stop = (reason: SitePromptBlock, text: string | null, change?: Parameters<typeof stopSitePromptSend>[0], until?: "os" | "model") => {
-      stopSitePromptSend(change);
+    const since = new Map<string, number>();
+    const stop = (reason: SitePromptBlock, say: string | null, until: SitePromptHint["until"], change: Partial<SitePromptBox>) => {
+      const now = factsRef.current;
+      stopSitePromptSend({ ...change, hint: say ? { text: say, until, os: now.os, pickedModelId: now.pickedModelId } : null });
       if (open.sendsItself) captureWebSitePrompt({ outcome: "blocked", reason });
-      say(text, until);
     };
     const check = () => {
       if (useSitePromptBox.getState().box !== open) return;
-      const now = Date.now();
-      if (!open.sendsItself) {
-        // Only its picks, for the press that comes.
-        if (now - startedAt >= SEND_LIMIT_MS || !factsRef.current.newCloudProject) return;
-        const picks = checkPicks(open, factsRef.current);
-        if (!picks) stopSitePromptSend({ picksSet: true });
-        else if ("stop" in picks && picks.change) stop(picks.stop, picks.hint, picks.change, picks.until);
-        return;
-      }
-      const result = checkSend(open, factsRef.current);
+      const now = factsRef.current;
+      // With no press and no send of its own, only the picks go in.
+      const result = open.sendsItself ? checkSend(open, now) : checkPicks(open, now);
+      if (!result) return stopSitePromptSend({ picks: "set" });
       if ("go" in result) {
         // Before the send: nothing that happens in it can start another.
-        stopSitePromptSend({ picksSet: true });
-        factsRef.current.send();
+        stopSitePromptSend({ picks: "set", hint: null });
+        now.send();
         return;
       }
-      if ("stop" in result) return stop(result.stop, result.hint, result.change, result.until);
-      const grace = GRACE_MS[result.wait];
-      if (grace !== undefined) {
-        if (graceFrom === null) {
-          graceFrom = now;
-          if (result.wait !== "connection") refreshCloudAccount();
-        } else if (now - graceFrom >= grace) {
-          if (result.wait === "account_unread") stop(result.wait, "Couldn't check your account. Press Send to try again.");
-          // The box itself says what stands before Send.
-          else stop(result.wait, null, { picksSet: true });
+      if ("stop" in result) return stop(result.stop, result.say, result.until, { picks: "stopped", ...result.change });
+      const at = Date.now();
+      if (result.within !== undefined) {
+        const key = `${result.wait}:${result.within}`;
+        if (!since.has(key)) {
+          since.set(key, at);
+          if (result.wait === "models") now.readModelsAgain();
+          else if (result.wait !== "connection" && result.wait !== "offline" && result.wait !== "edited") refreshCloudAccount();
         }
-        return;
-      }
-      graceFrom = null;
-      if (now - startedAt < SEND_LIMIT_MS) return;
-      if (result.wait === "offline") stop(result.wait, "You're offline. Your prompt is saved here.");
-      // That press goes as the box is.
-      else stop(result.wait, "Press Send to start.", { picksSet: true });
+        if (at - since.get(key)! < result.within && at - startedAt < SEND_LIMIT_MS) return;
+      } else if (at - startedAt < SEND_LIMIT_MS) return;
+      const picks = open.picks === "set" || checkPicks(open, now) === null ? "set" : "stopped";
+      const say = result.say === undefined ? (open.sendsItself ? PRESS_SEND : open.hint?.text ?? null) : result.say;
+      stop(result.wait, say, undefined, { picks });
     };
     const timer = setInterval(check, CHECK_EVERY_MS);
     return () => clearInterval(timer);
@@ -277,12 +321,28 @@ export function useSitePromptSend(facts: SitePromptSendFacts): { waiting: boolea
     return () => {
       leftTimer = setTimeout(() => {
         if (!useSitePromptBox.getState().box?.sendsItself) return;
-        stopSitePromptSend();
+        stopSitePromptSend({ hint: { text: PRESS_SEND, os: null, pickedModelId: null } });
         captureWebSitePrompt({ outcome: "blocked", reason: "left" });
       }, LEFT_AFTER_MS);
     };
   }, []);
   if (box?.sendsItself) return { waiting: true, hint: "Getting your project ready…" };
-  const old = hint?.until === "os" ? hint.os !== facts.os : hint?.until === "model" && hint.pickedModelId !== facts.pickedModelId;
-  return { waiting: false, hint: box && hint && !old ? hint.text : null };
+  return { waiting: false, hint: box?.hint && newCloudProject && !hintIsOld(box.hint, facts) ? box.hint.text : null };
+}
+
+function hintIsOld(hint: SitePromptHint, facts: SitePromptSendFacts): boolean {
+  switch (hint.until) {
+    case "os":
+      return hint.os !== facts.os;
+    case "model":
+      return hint.pickedModelId !== facts.pickedModelId;
+    case "default_model":
+      return !facts.noDefaultModel;
+    case "free_models": {
+      const free = facts.account?.freeModels;
+      return hint.pickedModelId !== facts.pickedModelId || !free || daexFreeModelsRunNow(free);
+    }
+    case undefined:
+      return false;
+  }
 }

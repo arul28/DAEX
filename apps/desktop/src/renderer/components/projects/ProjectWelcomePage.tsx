@@ -1076,14 +1076,15 @@ export function ProjectWelcomePage() {
     });
   }, [accountStatus.userId, accountStatusLoading, destinationsHydrated, emptyHome, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup, shownFirstPage]);
 
-  const webDirectoryLoading = workspace?.directoryLoading === true;
+  // The account's computers are being read, or couldn't be: an empty list then says nothing.
+  const webComputersUnread = workspace?.directoryLoading === true || workspace?.account.state === "directory_unavailable";
   const checklist = useHomeChecklist({
     userId: firstPageGroup === "new" ? accountStatus.userId ?? "preview" : null,
     web: isWebClientMode(),
     emptyHome: simpleHome,
     hasProject: homeProjectCount > 0 ? true : destinationsHydrated ? false : null,
     // The step stays ticked, so a cloud computer that only looks like the person's own for a moment must not tick it.
-    hasDesktopApp: webDirectoryLoading && !sureOwnComputer ? null : sureOwnComputer,
+    hasDesktopApp: webComputersUnread && !sureOwnComputer ? null : sureOwnComputer,
   });
   const checklistActions = useMemo((): HomeChecklistActions => ({
     project: focusHomePrompt,

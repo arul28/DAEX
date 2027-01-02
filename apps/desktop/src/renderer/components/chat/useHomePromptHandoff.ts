@@ -140,8 +140,9 @@ export function useHomePromptHandoff(args: {
   useEffect(() => {
     const current = argsRef.current;
     if (!current.enabled) return;
-    const prepared = current.prepareDestination();
-    if (!prepared || current.waitingFor || current.parked) {
+    // Out of sight it takes no prompt, so its draft keeps its computer and lane too.
+    const prepared = !current.parked && current.prepareDestination();
+    if (!prepared || current.waitingFor) {
       const waiting = peekHomePromptHandoff();
       if (waiting && current.coverMatches(waiting.target)) noteHomePromptGate(current.parked ? "parked" : current.waitingFor ?? "destination");
       return;
