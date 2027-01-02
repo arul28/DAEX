@@ -720,6 +720,9 @@ const firstSuccessNextStep: LifecycleCampaign = {
 export const WHATS_NEW: ReadonlyArray<EmailRow & { day: string }> = [
   { day: "2026-11-29", title: "Cloud Macs with Xcode", detail: "By the minute, on monthly credits" },
   { day: "2026-11-26", title: "DAEX Cloud iPhone", detail: "A simulator, on monthly credits" },
+  { day: "2027-01-01", title: "Live Copilot & Qwen4 models", detail: "Pick from live GitHub Copilot and Qwen4 catalogs" },
+  { day: "2026-12-23", title: "No GitHub needed on Free", detail: "Start a free DAEX Cloud computer in one click" },
+  { day: "2026-12-20", title: "DAEX Voice", detail: "Talk directly to your agents and Scouts" },
   { day: "2026-11-30", title: "Computer size", detail: "Your last pick is the default" },
   { day: "2026-11-29", title: "Project menu", detail: "Rename a project or move its folder" },
   { day: "2026-11-29", title: "DAEX Free Models", detail: "Free with ads in the US, Canada, UK and Australia" },
