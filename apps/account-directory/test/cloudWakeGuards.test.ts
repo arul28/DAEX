@@ -338,6 +338,28 @@ describe("DAEX Cloud hung-VM backstop and zero-work wake-thrash guard", () => {
     })).status).toBe(200);
     expect(harness.row("select active_work_at from cloud_wake_guards where instance_id = 'legitfree1'").active_work_at).toBe(clock - MIN);
 
+    // An uncapped Free computer (`timed_wake_streak = 1`, stale `last_active_at`) running non-agent shell work
+    // still refreshes `active_work_at` so `extendMac` / `sleepHungComputers` protect active builds,
+    // without advancing `guard_active_at` or resetting `timed_wake_streak`.
+    seedComputer(harness, {
+      instance_id: "buildfree1",
+      status: "running",
+      awake_since: clock - 2 * HOUR,
+      last_awake_at: clock - 2 * HOUR,
+      status_changed_at: clock - 2 * HOUR,
+      last_active_at: clock - 2 * HOUR,
+      machine_key: "mk-build-free",
+    });
+    harness.exec("insert into cloud_wake_guards (instance_id, guard_active_at, timed_wake_streak, timed_wake_window_start, updated_at) values ('buildfree1', ?, 1, ?, ?)", clock - 2 * HOUR, clock - HOUR, clock - HOUR);
+    expect((await harness.send(OWNER, "POST", "/cloud/instances/buildfree1/activity", {
+      busy: true, runningAgents: 0, activeWork: true, reportedAt: clock - MIN,
+    })).status).toBe(200);
+    expect(harness.row("select guard_active_at, active_work_at, timed_wake_streak from cloud_wake_guards where instance_id = 'buildfree1'")).toEqual({
+      guard_active_at: clock - 2 * HOUR,
+      active_work_at: clock - MIN,
+      timed_wake_streak: 1,
+    });
+
     await runCloudMinuteCron(harness.env, { now: clock, provider: createCloudProvider("provider-key") });
     expect(computer(harness, INSTANCE).status).toBe("sleeping");
     expect(computer(harness, "legitfree1").status).toBe("running");

@@ -209,7 +209,7 @@ async function serveBackgroundCard(
     kind: "card",
   };
   const answer = await deps.askGravity(env, request, cardAsk, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };
-  if (writeProof && !freeGithubHeld && zeroFillAdPrice != null && answer.ad != null) {
+  if (writeProof && !freeGithubHeld && zeroFillAdPrice != null && answer.ad != null && !answer.ad.test) {
     const proof = await writeCardProof(env, userId, resolved.slotChatId, key, () => writeProof(key));
     if (proof) proved = proof.proved;
   }

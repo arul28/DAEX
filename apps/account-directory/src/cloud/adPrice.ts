@@ -859,6 +859,12 @@ const REFUSED_PREFIX = "ref:";
 const REFUSED_WAITS_MS = MESSAGE_COVER_MS;
 /** The mark of a card request asked with a turn's message (`phase: "send"`, kind `reply`): backs its targets, never a proof. */
 const ASK_PREFIX = "ask:";
+/**
+ * Non-backing target marker written when `phase: "send"` is deferred under zero-fill refusal (`dsk:<turn>`):
+ * records the turn's server-verified targets so a later timed card or reply-end live fill can recover the turn,
+ * without backing `/sent` messages, clearing openings, repairing refused messages, or granting any ad-price window.
+ */
+export const DEFERRED_ASK_PREFIX = "dsk:";
 /** A first message released from a computer that ran at the price with ads (`releaseFirstProof`): it still opened a window, and holds none. */
 const RELEASED_PREFIX = "rel:";
 /** A DAEX Free Models meter's start over for one turn (`startMeterOverOnce`): no target, never a proof. */
@@ -869,7 +875,7 @@ const METER_PREFIX = "fmr:";
  * person's act (idle sleep, a free's wake rule, a repeat, the windows) leaves
  * them out (`notMarkerSql`).
  */
-const MARKER_PREFIXES = [REFUSED_PREFIX, ASK_PREFIX, RELEASED_PREFIX, METER_PREFIX] as const;
+const MARKER_PREFIXES = [REFUSED_PREFIX, ASK_PREFIX, DEFERRED_ASK_PREFIX, RELEASED_PREFIX, METER_PREFIX] as const;
 const MARKER_LIST = MARKER_PREFIXES.map((prefix) => `'${prefix}'`).join(", ");
 /** SQL: the row (`table`: its alias's prefix) is no marker (`MARKER_PREFIXES`). */
 export const notMarkerSql = (table = ""): string => `substr(${table}turn_id, 1, 4) not in (${MARKER_LIST})`;
@@ -950,13 +956,14 @@ export { TIMED_KEY_PREFIX, ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX };
 
 const NOT_SIDEBAR = `substr(turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) <> '${SIDEBAR_KEY_PREFIX}'`;
 const NOT_NOTICE = `substr(turn_id, 1, ${NOTICE_KEY_PREFIX.length}) <> '${NOTICE_KEY_PREFIX}'`;
+const NOT_DEFERRED_ASK = `substr(turn_id, 1, ${DEFERRED_ASK_PREFIX.length}) <> '${DEFERRED_ASK_PREFIX}'`;
 
 /**
- * A routed, sidebar, or notice-only proof (`sponsoredCards.ts` / `gravity.ts`, keys
- * `routed:<ms>`, `sidebar:<ms>`, `notice:<turnId>`, matched case-exactly): one window
- * and nothing more. No Gravity card request went for it, so it backs no message and clears no opening.
+ * A routed, sidebar, notice-only, or zero-fill-deferred Send marker (`sponsoredCards.ts` / `gravity.ts`, keys
+ * `routed:<ms>`, `sidebar:<ms>`, `notice:<turnId>`, `dsk:<turnId>`, matched case-exactly): never backs
+ * `/sent` messages or clears message openings.
  */
-const NOT_ROUTED = `(substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}' and ${NOT_SIDEBAR} and ${NOT_NOTICE})`;
+const NOT_ROUTED = `(substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}' and ${NOT_SIDEBAR} and ${NOT_NOTICE} and ${NOT_DEFERRED_ASK})`;
 
 /** The newest card request (kind `reply`: a reply's proof, a timed card's, or a send's mark; never a routed card's) on computer `id`, or on any of the account's phone sessions; 0 with none. */
 const lastCardSql = (userId: string, column: TargetColumn, id: string | null): Sql => (column === "instance_id"
@@ -1428,15 +1435,34 @@ async function repairRefusedMessage(env: GravityEnv, account: AccountRow, ask: {
 }
 
 /**
- * The targets a turn's own card request named: its send's mark (`ask:`) or
+ * Records a zero-fill-deferred Send's server-verified targets (`dsk:<turn>`, kind `reply`) so a later timed
+ * card or reply-end live fill can recover the turn without backing `/sent` messages, clearing openings, or
+ * repairing refused messages. Never fails the ask.
+ */
+export async function noteDeferredSendTargets(env: GravityEnv, account: AccountRow, ask: { chatId: string; turnId: string } & ProofTargets, now: number): Promise<void> {
+  if (!ask.instanceId && !ask.phoneId) return;
+  try {
+    const day = underProofDaySql(account.user_id, now);
+    await env.DB.prepare(`
+      insert into cloud_ad_proofs (user_id, chat_id, turn_id, kind, instance_id, phone_id, at, target_at)
+      select ?, ?, ?, 'reply', ?, ?, ?, null where ${day.sql}
+      on conflict (user_id, chat_id, turn_id) do nothing
+    `).bind(account.user_id, ask.chatId, `${DEFERRED_ASK_PREFIX}${ask.turnId}`, ask.instanceId, ask.phoneId, now, ...day.binds).run();
+  } catch (error) {
+    reportCloudFailure("cloud.ad_price.deferred_send_mark_failed", { message: error instanceof Error ? error.message : "unknown" });
+  }
+}
+
+/**
+ * The targets a turn's own card request named: its send's mark (`ask:` or `dsk:`) or
  * its reply's proof, of those this ask names (`targets`). A reply's end that
  * reads the turn's kept answer backs only these, never a computer or phone
  * the turn's request didn't name (one attached later). Null only if neither
  * row exists, as when Send preceded the first Free Models inference.
  */
 export async function turnRequestTargets(env: GravityEnv, userId: string, chatId: string, turnId: string, targets: ProofTargets): Promise<ProofTargets | null> {
-  const rows = await env.DB.prepare(`select instance_id, phone_id from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id in (?, ?) and kind = 'reply'`)
-    .bind(userId, chatId, `${ASK_PREFIX}${turnId}`, turnId).all<{ instance_id: string | null; phone_id: string | null }>();
+  const rows = await env.DB.prepare(`select instance_id, phone_id from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id in (?, ?, ?) and kind = 'reply'`)
+    .bind(userId, chatId, `${ASK_PREFIX}${turnId}`, `${DEFERRED_ASK_PREFIX}${turnId}`, turnId).all<{ instance_id: string | null; phone_id: string | null }>();
   const named = rows.results ?? [];
   if (!named.length) return null;
   return {

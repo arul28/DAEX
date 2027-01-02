@@ -760,17 +760,30 @@ describe("Free Models & Gravity Ads hardening", () => {
     harness.insert("cloud_timer_idle", { instance_id: INSTANCE, user_id: OWNER, idle_since: clock - 2 * DAY, woke_at: clock - MINUTE });
     for (let i = 0; i < DATACENTER_AD_PRICE_ZERO_FILL; i += 1) {
       harness.insert("cloud_sponsored_turns", {
-        user_id: OWNER, chat_id: "chat-vm", turn_id: `dc-nf-${i}`, ad_json: null, reason: "no_fill", created_at: clock - (10 - i) * MINUTE,
+        user_id: OWNER, chat_id: "chat-vm", turn_id: `dc-nf-${i}`, ad_json: null, reason: "no_fill", created_at: clock - (50 - i) * MINUTE,
       });
     }
-    const dcReq = (path: string, body: Row) => {
+    // Neutral `#end:` markers, `limit` rows, partner failures, and `test: true` cards after those 5 misses
+    // must NOT displace the 5 qualifying `no_fill` rows out of `adPriceZeroFillReason`.
+    for (let i = 0; i < 35; i += 1) {
+      harness.insert("cloud_sponsored_turns", {
+        user_id: OWNER,
+        chat_id: "chat-vm",
+        turn_id: i % 4 === 0 ? `#end:t-${i}` : `neutral-${i}`,
+        ad_json: i % 4 === 3 ? JSON.stringify({ brand: "Test", test: true }) : null,
+        reason: i % 4 === 0 ? null : i % 4 === 1 ? "limit" : i % 4 === 2 ? "partner_unavailable" : null,
+        created_at: clock - (40 - i) * MINUTE,
+      });
+    }
+    const dcReq = (path: string, body: Row, method = "POST", extraHeaders: Record<string, string> = {}) => {
       const req = new Request(`https://directory.test${path}`, {
-        method: "POST",
+        method,
         headers: {
           authorization: `Bearer ${token}`,
           "content-type": "application/json",
           "cf-connecting-ip": "192.155.98.82",
           [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION,
+          ...extraHeaders,
         },
         body: JSON.stringify(body),
       });
@@ -779,6 +792,16 @@ describe("Free Models & Gravity Ads hardening", () => {
     };
     const dcSentRefused = await dcReq("/cloud/sponsored/sent", { instanceId: INSTANCE, chatId: "chat-vm", messageId: "m-dc-1" });
     expect(await dcSentRefused.json()).toEqual({ counted: false, reason: "no_ads_here" });
+    // Legacy (`!knowsPricingV3`) consent PUT under zero-fill must NOT advance `looked_at`.
+    harness.exec("update cloud_sponsored_consent set looked_at = null where user_id = ?", OWNER);
+    const legacyConsentReq = new Request("https://directory.test/cloud/sponsored/consent", {
+      method: "PUT",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "cf-connecting-ip": "192.155.98.82" },
+      body: JSON.stringify({ consent: "granted", confirmed: true }),
+    });
+    Object.defineProperty(legacyConsentReq, "cf", { value: { country: "US", regionCode: "TX", asn: 63949, asOrganization: "Akamai Connected Cloud" } });
+    expect((await handleCloudRequest(legacyConsentReq, harness.env)).status).toBe(200);
+    expect(harness.row("select looked_at from cloud_sponsored_consent where user_id = ?", OWNER).looked_at).toBeNull();
     // `timerIdle` stays intact (automated VPS zero-fill proof never resets idle cleanup) and IP was recorded in `cloud_free_ip_accounts`.
     expect(harness.rows("select instance_id from cloud_timer_idle where instance_id = ?", INSTANCE)).toHaveLength(1);
     expect(harness.rows("select user_id from cloud_free_ip_accounts where user_id = ?", OWNER)).toHaveLength(1);
@@ -790,18 +813,30 @@ describe("Free Models & Gravity Ads hardening", () => {
     expect(await dcSentRecovered.json()).toEqual({ counted: true });
     expect(harness.rows("select instance_id from cloud_timer_idle where instance_id = ?", INSTANCE)).toEqual([]);
 
-    // 3. GitHub-verified Free referral ring (>= 3 accounts on one IP in `cloud_free_ip_accounts` / `cloud_signup_ips.signed_up_at`)
-    // is held pending (`same_network = 1`), while 2 roommates sharing home Wi-Fi still get paid.
+    // 3. GitHub-verified Free referral ring (>= 3 Free accounts on one IP in `cloud_free_ip_accounts` / `cloud_signup_ips.signed_up_at`,
+    // or routed-`/48` VPS viewer `datacenter = 2`) is held pending (`same_network = 1`), while 2 roommates sharing home Wi-Fi
+    // (even with a 3rd Paid account on that IP) still get paid.
     const setupVerifiedFree = (uid: string, ghId: number) => {
       seedAccount(harness, uid, { plan: "free", included_milli: 50_000, earned_granted_milli: 0 });
       harness.insert("cloud_free_github_claims", { github_user_id: ghId, user_id: uid, claimed_at: clock - 40 * DAY });
     };
     setupVerifiedFree("user_roommate_a", 8001);
     setupVerifiedFree("user_roommate_b", 8002);
+    seedAccount(harness, "user_roommate_paid", { plan: "paid", stripe_status: "active", included_milli: 100_000, earned_granted_milli: 0 });
     harness.insert("cloud_signup_ips", { user_id: "user_roommate_a", ip_hash: "home_wifi_hash", signed_up_at: clock - DAY });
     harness.insert("cloud_signup_ips", { user_id: "user_roommate_b", ip_hash: "home_wifi_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_signup_ips", { user_id: "user_roommate_paid", ip_hash: "home_wifi_hash", signed_up_at: clock - DAY });
     harness.insert("cloud_referrals", { friend_user_id: "user_roommate_b", referrer_user_id: "user_roommate_a", entered_at: clock - MINUTE, state: "pending", same_network: 0 });
     expect(await rewardReferralIfDue(harness.env, "user_roommate_b", { now: clock, waitUntil: undefined })).toBe("rewarded");
+
+    setupVerifiedFree("user_vps48_a", 8101);
+    setupVerifiedFree("user_vps48_b", 8102);
+    harness.insert("cloud_signup_ips", { user_id: "user_vps48_a", ip_hash: "vps48_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_signup_ips", { user_id: "user_vps48_b", ip_hash: "vps48_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_free_model_viewers", { user_id: "user_vps48_b", chat_id: "c-vps", ip: "2a01:4f8::1", datacenter: 2, seen_at: clock - MINUTE });
+    harness.insert("cloud_referrals", { friend_user_id: "user_vps48_b", referrer_user_id: "user_vps48_a", entered_at: clock - MINUTE, state: "pending", same_network: 0 });
+    expect(await rewardReferralIfDue(harness.env, "user_vps48_b", { now: clock, waitUntil: undefined })).toBe("none");
+    expect(harness.row("select state, same_network from cloud_referrals where friend_user_id = 'user_vps48_b'")).toEqual({ state: "pending", same_network: 1 });
 
     setupVerifiedFree("user_farm_1", 9001);
     setupVerifiedFree("user_farm_2", 9002);

@@ -71,12 +71,13 @@ export type AdPriceZeroFillReason = "datacenter_zero_fill" | "crowded_zero_fill"
 const AD_PRICE_ZERO_FILL_SCAN_LIMIT = SUSTAINED_AD_PRICE_ZERO_FILL + 10;
 const NO_FILL_TURN_REASONS = new Set(["no_fill", "no_fill_send", "no_fill_send_deferred"]);
 
-function isLiveFilledAdJson(adJson: string | null): boolean {
+function isLiveFilledAdJson(adJson: string | null, userId: string): boolean {
   if (!adJson) return false;
   try {
     const parsed = JSON.parse(adJson) as { test?: unknown };
     return parsed?.test !== true;
-  } catch {
+  } catch (error) {
+    reportCloudFailure("cloud.ad_price.zero_fill_ad_json_unreadable", { userId, message: error instanceof Error ? error.message : "unknown" });
     return true;
   }
 }
@@ -89,9 +90,10 @@ function isLiveFilledAdJson(adJson: string | null): boolean {
  * - Crowded Free network (> `CROWDED_NETWORK_ACCOUNTS` = 3 Free accounts on the same IP prefix in 7d):
  *   refused at >= 10 consecutive zero-fill turns.
  * - Any Free network: refused at >= 25 consecutive zero-fill turns.
- * Derived strictly from 24h `cloud_sponsored_turns` so any real live Gravity ad fill recovers
- * immediately, LLM call writes never re-trigger refusal, and old streaks naturally expire after 24h
- * (preventing permanent wake deadlock on sleeping Free Small computers).
+ * Derived strictly from 24h qualifying `cloud_sponsored_turns` (excluding neutral `#end:` markers,
+ * `limit` refusals, partner failures, and `test: true` cards before limiting) so any real live Gravity
+ * ad fill recovers immediately, LLM call writes never re-trigger refusal, and old streaks naturally
+ * expire after 24h (preventing permanent wake deadlock on sleeping Free Small computers).
  * Paid plans are never refused. Fails open on transient DB errors so a blip never breaks legit users.
  */
 export async function adPriceZeroFillReason(
@@ -111,6 +113,10 @@ export async function adPriceZeroFillReason(
         select ad_json, reason
         from cloud_sponsored_turns
         where user_id = ?1 and created_at >= ?2
+          and (
+            (ad_json is not null and (not json_valid(ad_json) or coalesce(json_extract(ad_json, '$.test'), 0) <> 1))
+            or (ad_json is null and reason in ('no_fill', 'no_fill_send', 'no_fill_send_deferred'))
+          )
         order by created_at desc
         limit ?3
       `).bind(account.user_id, dayAgo, AD_PRICE_ZERO_FILL_SCAN_LIMIT),
@@ -128,7 +134,7 @@ export async function adPriceZeroFillReason(
     const turns = (turnsBatch?.results ?? []) as Array<{ ad_json: string | null; reason: string | null }>;
     let consecutiveNoFills = 0;
     for (const turn of turns) {
-      if (isLiveFilledAdJson(turn.ad_json)) break;
+      if (isLiveFilledAdJson(turn.ad_json, account.user_id)) break;
       if (turn.ad_json == null && turn.reason != null && NO_FILL_TURN_REASONS.has(turn.reason)) {
         consecutiveNoFills += 1;
       }

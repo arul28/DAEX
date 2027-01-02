@@ -27,7 +27,7 @@ import { SHOWN_CREDIT_MILLI } from "./plans";
 import { pricingV3Mode } from "./sponsoredSwitch";
 import { AGE_UNKNOWN_MESSAGE, computerPaidAnother, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
-import { GRANT_LANDED_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, PAID_RULES_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The referral program (README, "Referrals and the free plan"), and the one
@@ -314,8 +314,9 @@ async function shareNetwork(env: CloudEnv, friendId: string, referrerId: string,
 
 /**
  * True when a GitHub-verified Free referral pair sharing a network looks like a multi-account farm
- * rather than two roommates on home Wi-Fi: either >= 3 distinct accounts share that IP in the last 7d,
- * or either account has been observed on a pure datacenter/VPS ASN (`cloud_free_model_viewers.datacenter = 1`).
+ * rather than two roommates on home Wi-Fi: either >= 3 distinct Free accounts share that IP in the last 7d,
+ * or either account has been observed on a pure datacenter/VPS ASN (`cloud_free_model_viewers.datacenter >= 1`,
+ * covering both standard datacenter ASNs `1` and routed-`/48` budget VPS ASNs `2`).
  */
 async function shareFarmFreeNetwork(env: CloudEnv, friendId: string, referrerId: string, now: number): Promise<boolean> {
   const since = now - NETWORK_LOOKBACK_MS;
@@ -328,8 +329,10 @@ async function shareFarmFreeNetwork(env: CloudEnv, friendId: string, referrerId:
           and f.seen_at >= ?3 and r.seen_at >= ?3
           and f.counts <> ?4 and r.counts <> ?4
           and (
-            select count(*) from cloud_free_ip_accounts o
+            select count(distinct o.user_id) from cloud_free_ip_accounts o
+            left join cloud_accounts a on a.user_id = o.user_id
             where o.ip_prefix_hash = f.ip_prefix_hash and o.seen_at >= ?3 and o.counts <> ?4
+              and (a.user_id is null or not (${PAID_RULES_SQL}))
           ) >= ?5
       )
       or exists (
@@ -338,12 +341,14 @@ async function shareFarmFreeNetwork(env: CloudEnv, friendId: string, referrerId:
         where f.user_id = ?1 and r.user_id = ?2
           and (
             select count(distinct o.user_id) from cloud_signup_ips o
+            left join cloud_accounts a on a.user_id = o.user_id
             where o.ip_hash = f.ip_hash and o.signed_up_at >= ?3
+              and (a.user_id is null or not (${PAID_RULES_SQL}))
           ) >= ?5
       )
       or exists (
         select 1 from cloud_free_model_viewers v
-        where v.user_id in (?1, ?2) and v.datacenter = 1 and v.seen_at >= ?3
+        where v.user_id in (?1, ?2) and v.datacenter >= 1 and v.seen_at >= ?3
       )
     ) as farm
   `).bind(friendId, referrerId, since, NETWORK_COUNTS.copied, FARM_REFERRAL_ACCOUNTS_ON_IP).first<{ farm: number }>();
