@@ -117,7 +117,7 @@ import { terminateProcessTree } from "../shared/processExecution";
 import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
 import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, usesCloudAutomationKey } from "./automationModelRoute";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
-import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
 import { resolveTailscaleCliPath } from "../sync/resolveTailscaleCliPath";
@@ -727,8 +727,18 @@ const CLI_TURN_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.launchCli", "pt
 /** `chat` actions whose `text` can go on to a chat that moved to another machine. */
 const MOVED_CHAT_MESSAGE_ACTIONS: ReadonlySet<string> = new Set(["messageSession", "sendMessage", "steer"]);
 
-/** Steps that write into an existing chat: that chat is the run's own, so its echo event is too. */
+/** Steps that write into an existing chat now: that chat is the run's own, so its echo event is too. */
 const CHAT_WRITE_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.sendMessage", "chat.messageSession", "chat.steer"]);
+
+/** The chat an ADE action step writes into, now or once its wait is over. */
+function chatWrittenByAction(domain: string, action: string, args: unknown): string | null {
+  // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
+  const target = Array.isArray(args) ? args[0] : args;
+  if (!isRecord(target)) return null;
+  const name = `${domain}.${action}`;
+  const sessionId = name === "chat.armWait" ? target.sendToSessionId : CHAT_WRITE_ADE_ACTIONS.has(name) ? target.sessionId : null;
+  return typeof sessionId === "string" ? sessionId : null;
+}
 
 /** The terminal session an action started or prompted, from its result or its arguments. */
 function cliSessionIdOfActionResult(result: unknown, args: unknown): string | null {
@@ -1069,11 +1079,16 @@ export function scopeAutomationAdeActionArgs(
       // A message a rule writes into an existing chat is the rule's, not the
       // person's, wherever the chat is (a local Scout included). Stamp the run
       // it came from after the strip, so the spend gate reads the host's mark.
-      if (isRecord(candidate) && CHAT_WRITE_ADE_ACTIONS.has(`chat.${action ?? ""}`)) {
-        candidate.metadata = {
-          ...(isRecord(candidate.metadata) ? candidate.metadata : {}),
-          automationRun: { automationId: ruleId, ...(runId ? { runId } : {}) },
-        };
+      // A queued prompt and a side chat's message carry the same mark.
+      if (isRecord(candidate)) {
+        const automationRun = { automationId: ruleId, ...(runId ? { runId } : {}) };
+        if (CHAT_WRITE_ADE_ACTIONS.has(`chat.${action ?? ""}`)) {
+          candidate.metadata = { ...(isRecord(candidate.metadata) ? candidate.metadata : {}), automationRun };
+        } else if (action === "armWait") {
+          candidate.sendMetadata = { automationRun };
+        } else if (action === "startSideChat") {
+          candidate.automationRun = automationRun;
+        }
       }
     }
   } else if (domain === "cloud" || domain === "cloud_phone") {
@@ -4166,11 +4181,8 @@ export function createAutomationService({
           resolveAutomationModelRoute(chat.config, chat.cliProvider);
         }
       }
-      if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
-        // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
-        const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
-        if (isRecord(target) && typeof target.sessionId === "string") noteRunFootprint(trigger, { sessionId: target.sessionId });
-      }
+      const writtenChatId = chatWrittenByAction(domain, actionName, resolvedArgs);
+      if (writtenChatId) noteRunFootprint(trigger, { sessionId: writtenChatId });
       const callable = fn as (...a: unknown[]) => unknown;
       const result = Array.isArray(resolvedArgs)
         ? await callable(...resolvedArgs)
@@ -6927,9 +6939,6 @@ export function createAutomationService({
       }
       const resolvedChat = resolveChatProviderForDescriptor(resolved.modelDescriptor);
       const selection = resolved.route?.selection;
-      if (!selection && (resolvedChat.provider === "claude" || resolvedChat.provider === "codex")) {
-        return { problem: "Claude and ChatGPT plans only work in CLI sessions on DAEX Cloud. Choose Use key for this automation or pick another model." };
-      }
       const permissionConfig = buildPermissionConfig(rule, { publishPhase: false });
       const held = requiresPublishGate(rule) || rule.verification.mode === "dry-run";
       const permissions = held ? "plan" : resolveProviderPermissionMode(resolved.providerGroup, permissionConfig) ?? "full-auto";

@@ -38,7 +38,7 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { codexConfigApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import type { AgentChatCodexApprovalPolicy } from "../../../shared/types/chat";
 import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../../shared/cliLaunch";
-import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { getModelById } from "../../../shared/modelRegistry";
 import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, type AutomationSourceLookup } from "./automationModelRoute";
 import type { CloudAccountSignIn } from "../../../../../account-directory/src/cloud/contract";
 import { AdeExpectedError } from "../../../shared/expectedError";

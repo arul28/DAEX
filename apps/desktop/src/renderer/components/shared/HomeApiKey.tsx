@@ -103,7 +103,7 @@ export function useHomeKey(provider: NativeKeyProvider, target: SignInHome | nul
   return { status: keyStatus(keys, home), reload };
 }
 
-/** What the model picker of an automation on DAEX Cloud needs: Claude and Codex chats there run only on an API key. */
+/** What the model picker of an automation needs when its key matters: always on DAEX Cloud, where Claude and Codex chats run only on one. */
 export type AutomationKeyPolicy = {
   home: SignInHome | null;
   /** The providers whose saved key the person chose for this job. */
@@ -157,7 +157,8 @@ function automationKeyState(provider: NativeKeyProvider, status: KeyStatus, need
       stepText: problem ?? (status === "endpoint" ? "Uses your saved key and its endpoint" : status === "ready" ? `Billed to your ${name}` : null),
     };
   }
-  if (!needsKey) return { ...base, action: null, needsPerson: false, pickerText: null, stepText: null };
+  // The plan works here. A saved key is only offered under the step.
+  if (!needsKey) return { ...base, action: usable ? action : null, needsPerson: false, pickerText: null, stepText: usable ? `Uses the ${SUBSCRIPTION[provider]} sign-in on ${place}` : null };
   const next = status === "elsewhere" ? `Your API key isn’t set up for ${place}.`
     : status === "rejected" ? `${KEY_VENDOR[provider]} rejected your API key.`
       : status === "unknown" ? "Couldn’t check for an API key." : "Use an API key instead.";
@@ -173,7 +174,7 @@ export function useAutomationKey(provider: NativeKeyProvider, target: SignInHome
   const { using, enabled = true } = options;
   const home = cloudOr(target);
   const needsKey = home === "cloud";
-  const { status, reload } = useHomeKey(provider, target, enabled && (needsKey || using));
+  const { status, reload } = useHomeKey(provider, target, enabled);
   const place = home ? placeOf(home) : null;
   return useMemo(() => ({
     ...automationKeyState(provider, status, needsKey, using, place),
@@ -253,26 +254,33 @@ export function HomeKeySheet({ provider, home: target, onSaved, onClose }: {
 }
 
 /** Under an automation step's model: the key it is billed to, or the one thing to fix. */
-export function AutomationKeyLine({ provider, home, selected, onUse, onOpenKey }: {
+export function AutomationKeyLine({ provider, home, selected, onUse, onStop, onOpenKey }: {
   provider: NativeKeyProvider;
   home: SignInHome | null;
   selected: boolean;
   onUse: () => void;
+  /** Back to the sign-in. Offered only where the sign-in works. */
+  onStop: () => void;
   onOpenKey: () => void;
 }) {
   const id = useId();
   const state = useAutomationKey(provider, home, { using: selected });
   const action = automationKeyAction(state, onUse, onOpenKey);
   if (!state.stepText) return null;
-  if (!state.needsPerson) return <p role="status" className="text-xs text-[var(--kit-text-3)]">{state.stepText}</p>;
+  const canStop = selected && cloudOr(home) !== "cloud";
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs">
-      <Warning size={14} className="shrink-0 text-[var(--kit-warn)]" aria-hidden />
-      <span id={id} role="status" className="min-w-0 text-fg">{state.stepText}</span>
-      {action && (
+      {state.needsPerson ? <Warning size={14} className="shrink-0 text-[var(--kit-warn)]" aria-hidden /> : null}
+      <span id={id} role="status" className={cn("min-w-0", state.needsPerson ? "text-fg" : "text-[var(--kit-text-3)]")}>{state.stepText}</span>
+      {action && (state.needsPerson || state.action?.kind === "use") && (
         <button type="button" className="kit-btn shrink-0"
           data-size="sm" aria-label={action.ariaLabel} aria-describedby={id} onClick={action.onClick}>
           {action.label}
+        </button>
+      )}
+      {canStop && (
+        <button type="button" className="kit-btn kit-btn-ghost shrink-0" data-size="sm" aria-describedby={id} onClick={onStop}>
+          Stop using key
         </button>
       )}
     </div>

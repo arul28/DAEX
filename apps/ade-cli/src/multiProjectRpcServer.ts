@@ -1243,7 +1243,7 @@ function safeParams(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
-/** CLI launches without a parent slot still inherit the caller's billing restrictions. */
+/** CLI launches without a parent slot still inherit the caller's permission ceiling. */
 function launchesCli(method: string, params: Record<string, unknown>, action: Record<string, unknown> | null): boolean {
   return method === "pty.create" || params.name === "spawn_agent"
     || (action?.domain === "pty" && action.action === "create")
@@ -6538,12 +6538,6 @@ export function createMultiProjectRpcRequestHandler(
             return await runUnwatchGroups(remoteUnwatchRepoOwnerGroups, () => scope);
           }
         }
-        // A tracked CLI can also delegate. It lives in a project session row,
-        // outside the chat directory. Do not open a project for unrelated calls.
-        const launchesAgent = parentSlot || launchesCli(forwardMethod, forwardParams, forwardedAction);
-        const callerRuntime = callerChat && launchesAgent
-          ? located?.runtime ?? callerRuntimeForWorkGroup ?? await locateSessionRuntime(callerChat)
-          : null;
         const outbound: MachineCallRequest = {
           machine,
           scope: effectiveScope,

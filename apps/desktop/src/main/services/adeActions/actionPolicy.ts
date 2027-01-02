@@ -517,10 +517,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     // A person's composer only. An agent makes a chat with `createSession`,
     // whose actor cap and message provenance the runtime applies per action.
     "createSessionAndSend",
-    // Starting the person's CTO thread runs its opening turn on the person's
-    // sign-in. An agent, an automation step or a hosted MCP connection would
-    // otherwise make a chat with no unattended lineage, which the local-Scout
-    // sign-in exemption (`chatSpendCapGate.ts`) would let spend a subscription.
+    // Starting the person's CTO thread is theirs: an agent, an automation step
+    // or a hosted MCP connection would open it with words the person never wrote.
     "ensureCtoSession",
     // Letting agents run with Full access as root covers the whole machine;
     // an agent must not grant it to itself.

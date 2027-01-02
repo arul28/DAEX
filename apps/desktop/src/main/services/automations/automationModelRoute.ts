@@ -1,5 +1,6 @@
 import { AUTOMATION_AGENT_LAUNCHES } from "../adeActions/actionPolicy";
 import { isRecord } from "../shared/utils";
+import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isHarnessPresetBody } from "../../../shared/harnessPresets";
 import { decodeRoutePresetId, launchModelIdFor } from "../../../shared/harnessRoutes";
@@ -7,7 +8,6 @@ import { getDefaultModelDescriptor, getModelById, resolveModelAlias, resolveProv
 import type { ModelConfig } from "../../../shared/types";
 import { createCredentialModelDescriptorBase } from "../chat/harnessPresetCredentialCatalog";
 import { resolveLaunchBrain } from "../chat/harnessPresetLaunch";
-import { cliOnlySubscriptionSentence } from "../../../shared/cloudSignIns";
 
 /**
  * Resolve only the route the author selected: null is the computer's own
@@ -70,7 +70,7 @@ export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined
   if (row && row[1] !== provider) throw unsupported();
   if (!credentialId) {
     // A CLI launch runs on the plan there. A chat needs a key.
-    if (!cli && (provider === "claude" || provider === "codex")) throw new AdeExpectedError(cliOnlySubscriptionSentence(provider), "user");
+    if (!cli && (provider === "claude" || provider === "codex")) throw new AdeExpectedError(`${provider === "claude" ? "Claude" : "ChatGPT"} plans only work in CLI sessions on ${BRAND.CLOUD_NAME}. Choose Use key for this automation or pick another model.`, "user");
     return null;
   }
   if (credentialId !== "default" || (provider !== "claude" && provider !== "codex" && provider !== "antigravity" && provider !== "grok")) throw unsupported();

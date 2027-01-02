@@ -5936,6 +5936,8 @@ export type AgentChatStartSideChatArgs = {
   expectedSideSessionId?: string | null;
   /** Who made the call; see `AgentChatRuntimeActor`. Stamped by the RPC server only. */
   runtimeActor?: AgentChatRuntimeActor;
+  /** The automation run that wrote `text`, so it never counts as the person's. Stamped by the automation service only. */
+  automationRun?: AgentChatEventMetadata["automationRun"];
 };
 
 export type AgentChatStartSideChatResult = {

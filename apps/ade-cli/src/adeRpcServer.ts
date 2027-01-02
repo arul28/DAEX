@@ -5549,15 +5549,28 @@ function stampChatRuntimeActor(
 ): Record<string, unknown> {
   const stamp = (target: Record<string, unknown>): Record<string, unknown> => {
     const { runtimeActor: _callerValue, ...rest } = target;
+    // Only the automation service says a side chat's message is a rule's.
+    if (action === "startSideChat") delete rest.automationRun;
     return actor ? { ...rest, runtimeActor: actor } : rest;
   };
   if (action === "createSessionAndSend") {
     return isRecord(args.create) ? { ...args, create: stamp(args.create) } : args;
   }
   if (action !== "startLaunch") return stamp(args);
+  if (isRecord(args.cli)) args = { ...args, cli: withoutImplicitGrokKey(args.cli, actor) };
   const chat = isRecord(args.chat) ? args.chat : null;
   const create = chat && isRecord(chat.create) ? chat.create : null;
   return chat && create ? { ...args, chat: { ...chat, create: stamp(create) } } : args;
+}
+
+/**
+ * A signed-out Grok CLI can start on the saved xAI key, which costs money per
+ * use. Only the person's own launch may: one an agent or a Scout makes names
+ * its key, or stays on the account sign-in.
+ */
+function withoutImplicitGrokKey(launch: Record<string, unknown>, actor: AgentChatRuntimeActor | null): Record<string, unknown> {
+  const namesItsSignIn = launch.presetId || launch.credentialId || launch.instanceId || launch.connectionKeyVersion || launch.cloudKeyVersion;
+  return actor && launch.provider === "grok" && !namesItsSignIn ? { ...launch, disableAutomaticApiKey: true } : launch;
 }
 
 function chatUpdateSessionMutatesSpawnKind(chatArgs: Record<string, unknown>): boolean {
@@ -9645,6 +9658,13 @@ async function runTool(args: {
         }
       }
     }
+    if (domain === "pty" && action === "create") {
+      const actor = await callerRuntimeActor(runtime, session, isUserClient);
+      if (actor) requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
+      if (isRecord(scopedObjectArgs.runtimeCliLaunch)) {
+        scopedObjectArgs = { ...scopedObjectArgs, runtimeCliLaunch: withoutImplicitGrokKey(scopedObjectArgs.runtimeCliLaunch, actor) };
+      }
+    }
     if ((domain === "ios_simulator" || domain === "android_emulator") && action === "deviceLease" && !argsList && !hasScalarArg) {
       // Set here, never taken from the caller: a killed `ade apple lease
       // --wait` leaves the line instead of winning a turn nobody will use.
@@ -12913,8 +12933,10 @@ export function createAdeRpcRequestHandler(args: {
       rejectAuthOnlyTerminal(runtime, session, method, ptyArgs);
       if (method === "pty.create") {
         ensurePtyCreateAuthorized(runtime, session, method, ptyArgs);
+        const actor = await callerRuntimeActor(runtime, session, isUserClientSession(session));
         const result = await runtime.ptyService.create({
           ...ptyArgs,
+          ...(isRecord(ptyArgs.runtimeCliLaunch) ? { runtimeCliLaunch: withoutImplicitGrokKey(ptyArgs.runtimeCliLaunch, actor) } : {}),
         } as Parameters<typeof runtime.ptyService.create>[0]);
         return {
           ...result,

@@ -28050,8 +28050,8 @@ function AgentChatPaneContent({
   const openCodeNeed = openCodeRecovery
     ? openCodeKeyNeed(openCodeRecovery, openCodeRefusalKey != null && openCodeRefusalKey !== settledOpenCodeRefusal)
     : null;
-  // A guest does not pay for the owner's chat. A side chat answers with its main chat's session. The computer
-  // refuses a new key for a quick chat, a scout and unattended work. None of them gets keys to choose.
+  // A guest does not pay for the owner's chat. A side chat answers with its main chat's session. A quick
+  // chat, a scout and an automation's chat choose their model elsewhere. None of them gets keys to choose here.
   const openCodeKeyElsewhere = chatScope?.kind === "lane_share_guest" ? "The owner of this chat needs to choose an OpenCode key first"
     : selectedSession?.sideChatParentSessionId ? "Choose an OpenCode key in the main chat, then open a new side chat"
       : chatScope?.kind === "bot" ? "Choose another model in this scout's settings to continue"
@@ -30637,10 +30637,8 @@ function AgentChatPaneContent({
         && !subagentView
         && !effectiveSelectedSession.sideChatParentSessionId
         && !effectiveSelectedSession.identityKey
-        && !effectiveSelectedSession.automationId
-        && !effectiveSelectedSession.automationRunId
         && !chatScope
-        && (effectiveSelectedSession.surface ?? "work") === "work"
+        && effectiveSelectedSession.surface !== "personal"
       }
       events={selectedEvents}
       runtimePin={chatRuntimePin}

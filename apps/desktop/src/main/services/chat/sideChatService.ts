@@ -610,7 +610,12 @@ export function createSideChatService<
       if (existed && pickedModel && pickedModel.modelId !== side.session.modelId) {
         await deps.switchSideChatModel(side, pickedModel.modelId);
       }
-      if (text) await deps.sendMessage({ sessionId: side.session.id, text }, { routeActiveToSteer: true });
+      if (!text) return;
+      await deps.sendMessage({
+        sessionId: side.session.id,
+        text,
+        ...(args.automationRun ? { metadata: { automationRun: args.automationRun } } : {}),
+      }, { routeActiveToSteer: true });
     };
 
     const opened = await serializeSideChatStart(parentId, async () => {

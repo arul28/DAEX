@@ -164,6 +164,10 @@ export function AgentStepEditor({
     setChosenKeys({ scope: keyScope, providers: [...new Set([...keysInUse, provider])] });
     if (provider === keyProvider && !usesDefaultKey) setModel(modelId, { credentialId: DEFAULT_API_CREDENTIAL_ID });
   };
+  const stopKey = (provider: NativeKeyProvider) => {
+    setChosenKeys({ scope: keyScope, providers: keysInUse.filter((entry) => entry !== provider) });
+    setModel(modelId);
+  };
   const setEffort = (effort: string | null) => {
     const next: ModelConfig = {
       ...(step.modelConfig ?? { modelId }),
@@ -209,7 +213,8 @@ export function AgentStepEditor({
               modelsFromAccount: true, skipRuntimeCatalogFilter: true,
               availableModelIds: cloudModelIds, constrainToAvailableModelIds: cloudModelIds.length > 0,
             } : runtimePin ? { runtimePin } : {})}
-            automationKeys={home !== "cloud" && !isCloudChatPin(home) ? null : {
+            // On a computer the plan works, so the key notes show only for a job on a key.
+            automationKeys={home !== "cloud" && !isCloudChatPin(home) && keysInUse.length === 0 ? null : {
               home,
               keysInUse,
               onUseKey: chooseKey,
@@ -240,6 +245,7 @@ export function AgentStepEditor({
           home={home}
           selected={usesDefaultKey}
           onUse={() => chooseKey(keyProvider)}
+          onStop={() => stopKey(keyProvider)}
           onOpenKey={() => setKeySheet({ provider: keyProvider, scope: keyScope, fromPicker: false })}
         />
       ) : null}

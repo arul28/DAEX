@@ -3382,8 +3382,8 @@ extension WorkSessionDestinationContent {
     )
   }
 
-  /// The key choice of a chat on paid OpenCode Zen or Go. The computer refuses a
-  /// new key for a quick chat, a side chat, a scout and an automation's chat.
+  /// The key choice of a chat on paid OpenCode Zen or Go. A quick chat, a side
+  /// chat, a scout and an automation's chat choose their model elsewhere.
   var openCodeKeyActions: WorkOpenCodeKeyActions? {
     guard let summary = composerChatSummary, let recovery = summary.openCodeRecovery,
           summary.sideChatParentSessionId?.isEmpty != false, summary.identityKey != "cto",

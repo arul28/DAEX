@@ -18,7 +18,7 @@ vi.mock("../../utils/codexComputerUse", () => ({
 }));
 
 import { launchAgentChatCli, type AgentChatCliLaunchDeps } from "./agentChatCliLaunch";
-import { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 
 type LaneBaseAndBranch =
   AgentChatCliLaunchDeps["laneService"]["getLaneBaseAndBranch"] extends (

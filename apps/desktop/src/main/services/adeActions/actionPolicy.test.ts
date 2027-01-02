@@ -482,7 +482,7 @@ describe("isCtoOnlyAdeAction", () => {
     expect(isAutomationAllowedAdeAction("chat", "removeDeletedChats")).toBe(false);
   });
 
-  it("keeps starting the CTO thread user-only so no agent or automation starts an unattended-free chat", () => {
+  it("keeps starting the CTO thread user-only", () => {
     expect(isAllowedAdeAction("chat", "ensureCtoSession")).toBe(true);
     expect(isUserOnlyAdeAction("chat", "ensureCtoSession")).toBe(true);
     expect(isAutomationAllowedAdeAction("chat", "ensureCtoSession")).toBe(false);

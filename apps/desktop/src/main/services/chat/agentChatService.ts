@@ -807,7 +807,6 @@ import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import { isServedRouteMismatch } from "./servedModelMismatch";
 import { createPiWorkerExitTracker } from "./piWorkerExits";
 import {
-  harnessPreflightEnv,
   resolveLaunchBrain,
   type HarnessPresetLaunchPlan,
 } from "./harnessPresetLaunch";
@@ -87866,8 +87865,11 @@ export function createAgentChatService(args: {
       ? parseSideSlashCommand(args.text)
       : null;
     if (sideCommand) {
-      if (args.metadata?.automationRun) throw new AdeExpectedError("Automations cannot open a side chat. Choose a model for a new automation chat.", "user");
-      await startSideChat({ sessionId: args.sessionId, text: sideCommand.prompt });
+      await startSideChat({
+        sessionId: args.sessionId,
+        text: sideCommand.prompt,
+        ...(args.metadata?.automationRun ? { automationRun: args.metadata.automationRun } : {}),
+      });
       emitLiveOnlyChatEvent(managed, {
         type: "system_notice",
         noticeKind: "info",

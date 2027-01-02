@@ -1322,10 +1322,10 @@ Automations
   Agents: create one only when the person asks for it. A saved automation runs
   without asking and can start cloud computers.
 
-  Billing guard: an automation, including one run with --cloud, can't use a Claude
-  or ChatGPT/Codex subscription. Its run is refused and names the fix. Give the rule
-  a model on an API key or another provider (daex harness routes --text), and check
-  a subscription's limits with daex usage limits --text.
+  An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
+  plan included. Check a plan's limits with daex usage limits --text. On DAEX Cloud
+  an automation runs in a chat, and plans work only in CLI sessions there, so
+  give a rule run with --cloud an API key or another provider's model.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
