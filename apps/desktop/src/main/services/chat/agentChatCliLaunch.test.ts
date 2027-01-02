@@ -18,7 +18,7 @@ vi.mock("../../utils/codexComputerUse", () => ({
 }));
 
 import { launchAgentChatCli, type AgentChatCliLaunchDeps } from "./agentChatCliLaunch";
-import { getMachineProviderInstanceStore, resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 
 type LaneBaseAndBranch =
   AgentChatCliLaunchDeps["laneService"]["getLaneBaseAndBranch"] extends (
@@ -383,23 +383,6 @@ describe("launchAgentChatCli attached issue ids", () => {
         provider: "claude", instanceId: "acct-work", nativeChat: { sessionId: "source", mode: "resume" }, kickoffPrompt: "",
       }), deps)).rejects.toThrow("Missing history");
       expect(deps.create).not.toHaveBeenCalled();
-    });
-
-    it.each([{ automationId: "rule" }, { inheritedUnattended: true as const }])("checks unattended Codex launches against the account selected for the CLI", async origin => {
-      const account = getMachineProviderInstanceStore().create({ provider: "codex", label: "Work" }).instance;
-      const deps = { ...makeDeps(), pickAccount: () => account.id };
-      const args = makeArgs(origin);
-      fs.mkdirSync(account.configHome, { recursive: true });
-      const authFile = path.join(account.configHome, "auth.json");
-      fs.writeFileSync(authFile, JSON.stringify({ auth_mode: "chatgpt" }));
-      await expect(launchAgentChatCli(args, deps)).rejects.toThrow(/Codex subscription/);
-      expect(deps.create).not.toHaveBeenCalled();
-
-      fs.writeFileSync(authFile, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "test-key" }));
-      await launchAgentChatCli(args, deps);
-      const createArg = deps.create.mock.calls[0]?.[0] as PtyCreateArgs;
-      expect(createArg.env?.CODEX_HOME).toBe(account.configHome);
-      expect(createArg.inheritedUnattended).toBe(true);
     });
 
     it("hands the CLI the chat's provider account, never a rewritten HOME", async () => {

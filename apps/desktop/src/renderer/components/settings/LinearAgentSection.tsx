@@ -8,9 +8,7 @@ import { getModelById } from "../../../shared/modelRegistry";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
-import { defaultUnattendedModelId, unattendedSubscriptionNotice, UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
-import { decodeRoutePresetId } from "../../../shared/harnessRoutes";
-import { useHarnessPresets } from "./harnesses/useHarnessPresets";
+import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
 import { RulePermissionPicker } from "../automations/RulePermissionPicker";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { confirmDialog } from "../ui/dialog";
@@ -92,13 +90,8 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
   const [busy, setBusy] = useState<string | null>(null);
   const registeredOnceRef = useRef(false);
 
-  const [effectiveModelId, setModelId] = useState(defaultUnattendedModelId);
+  const [effectiveModelId, setModelId] = useState(() => defaultBackgroundModelId());
   const [route, setRoute] = useState<Pick<ModelConfig, "credentialId" | "presetId">>({});
-  const { presetById } = useHarnessPresets();
-  const source = route.presetId ? (decodeRoutePresetId(route.presetId) ?? presetById(route.presetId))?.source : undefined;
-  const notice = source?.kind === "account"
-    ? (source.provider === "claude" ? UNATTENDED_CLAUDE_NOTICE : UNATTENDED_CODEX_NOTICE)
-    : route.credentialId || source ? null : unattendedSubscriptionNotice(effectiveModelId);
   const [effort, setEffort] = useState<string | null>(null);
   const [permissionConfig, setPermissionConfig] = useState<AiPermissionSettings | undefined>(undefined);
   const [answerMentions, setAnswerMentions] = useState(true);
@@ -408,7 +401,6 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
                       setRoute({ credentialId: selection?.credentialId, presetId: selection?.presetId });
                       setEffort(null);
                     }} hidePermissionRail triggerClassName="w-full justify-between" />
-                    {notice && <p className="mt-2 text-xs text-muted-fg">{notice}</p>}
                   </Field>
                   {hasReasoning ? (
                     <Field label="Reasoning">

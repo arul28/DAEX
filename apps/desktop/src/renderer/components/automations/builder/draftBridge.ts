@@ -153,7 +153,10 @@ export function draftToSteps(draft: AutomationRuleDraft): WorkflowStep[] {
   } else if (execution?.kind === "built-in") {
     for (const action of execution.builtIn?.actions ?? []) {
       const step = actionToStep(action);
-      if (step) steps.push(step);
+      if (!step) continue;
+      // A step that names no model runs on the rule's, so show that one.
+      if (step.kind === "agent-session" && !step.modelConfig && draft.modelConfig) step.modelConfig = draft.modelConfig;
+      steps.push(step);
     }
   }
   return steps;
@@ -347,6 +350,9 @@ export function applyStepsToDraft(draft: AutomationRuleDraft, steps: WorkflowSte
     stepsForSave = stepsForSave.map(step => clearAutomationKey(step));
   }
 
+  // Each step carries its own model and key. One left on the rule would bill a
+  // step that shows the computer's sign-in.
+  const { modelConfig: _ruleModel, ...draftWithoutModel } = draft;
   if (soloAgent) {
     const first = stepsForSave[0]!;
     const previousSession = draft.execution?.kind === "agent-session" ? draft.execution.session ?? {} : {};
@@ -355,7 +361,7 @@ export function applyStepsToDraft(draft: AutomationRuleDraft, steps: WorkflowSte
     delete sessionWithoutFast.stopAfterMin;
     delete sessionWithoutFast.stopWhenIdleMin;
     return {
-      ...draft,
+      ...draftWithoutModel,
       execution: {
         ...(draft.execution ?? { kind: "agent-session" }),
         kind: "agent-session",
@@ -382,7 +388,7 @@ export function applyStepsToDraft(draft: AutomationRuleDraft, steps: WorkflowSte
     .filter((action): action is AutomationDraftAction => action != null);
 
   return {
-    ...draft,
+    ...draftWithoutModel,
     execution: {
       ...(draft.execution ?? { kind: "built-in" }),
       kind: "built-in",

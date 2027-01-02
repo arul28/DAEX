@@ -631,7 +631,7 @@ export function ChatAccountNote({
   providerConnectionStatus?: AiProviderConnectionStatus | null;
   /** Scoped launch connections for this chat's own computer/Cloud (never local-only on remote). */
   connections?: ModelPickerConnections;
-  /** False for side chats, scouts, unattended chats, or off-registry CLI sessions. */
+  /** False for side chats, scouts, quick chats, or off-registry CLI sessions. */
   allowConnectionSwitch?: boolean;
   events: readonly AgentChatEventEnvelope[];
   /** The chat's copy, the tab's own included; null when unknown (the tab's machine). */

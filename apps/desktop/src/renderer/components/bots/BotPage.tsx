@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
+import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
 import { getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
 import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
 import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
@@ -155,7 +155,7 @@ function summaryOf(value: unknown, bot: BotSummary): AgentChatSessionSummary | n
  * the home applies its own brain when the send lands.
  */
 function registrySummary(bot: BotSummary): AgentChatSessionSummary {
-  const modelId = bot.brain?.modelId || defaultUnattendedModelId();
+  const modelId = bot.brain?.modelId || defaultBackgroundModelId(bot.home?.kind === "cloud");
   // The model's own agent (Grok, Kimi, ...); Grok when the id is unknown.
   const descriptor = modelId ? getModelById(modelId) : null;
   const provider = (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "grok") as AgentChatSessionSummary["provider"];

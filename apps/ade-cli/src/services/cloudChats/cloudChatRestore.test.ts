@@ -37,7 +37,7 @@ describe("restoreCloudChat for a CLI", () => {
         if (failedReads-- > 0) throw new Error("DAEX Cloud is busy.");
         return saved.copy && machineKey === (saved.moved ? "key-new" : "key-old")
           ? { session: {
-            kind: "cli", toolType: "claude", title: "Fix the login page", cliRoute: { credentialId: "default", inheritedUnattended: true },
+            kind: "cli", toolType: "claude", title: "Fix the login page", cliRoute: { credentialId: "default" },
             workGroup: { id: "wg-1", name: "Group" }, parentChatId: "lead-1", spawnKind: "peer", startedAt: "2026-07-01T00:00:00.000Z", statusNote: "Reading",
             lastActivityAt: saved.activity ?? "2026-07-01T00:01:00.000Z", cliHistoryRevision: saved.screenRevision,
           }, format: "text", text: "$ ready\n" }
@@ -108,7 +108,7 @@ describe("restoreCloudChat for a CLI", () => {
   it("moves the saved copy only after the CLI runs here, moves nothing for a capsule-only CLI, and keeps a running CLI when the move fails", async () => {
     const withCopy = setup({ copy: true });
     expect(await withCopy.run()).toMatchObject({ sessionId: "cli-1", promptSent: true, moved: true });
-    expect(withCopy.routes).toEqual([{ credentialId: "default", inheritedUnattended: true }]);
+    expect(withCopy.routes).toEqual([{ credentialId: "default" }]);
     expect(withCopy.places).toEqual([["lead-1", "peer", "2026-07-01T00:00:00.000Z", "Reading"]]);
     expect(withCopy.steps).toEqual(["restore cli-1 with capsule", "move key-old/cli-1 -> key-new by newbox1234"]);
 
@@ -158,7 +158,7 @@ describe("restoreCloudChat for a chat", () => {
     failFirst: boolean,
     preflightChat?: CloudChatRestoreDeps["preflightChat"],
     settings?: CloudChatRowSettings,
-    source?: { inheritedUnattended?: true; provider?: string },
+    source?: { provider?: string },
   ) => {
     const capsuleBytes = gzipSync(Buffer.from(JSON.stringify({
       v: 1,
@@ -230,15 +230,15 @@ describe("restoreCloudChat for a chat", () => {
     expect(chat.restores[1]).toMatchObject({ ...settings, capsule: null });
   });
 
-  it.each(["current", "stale", "missing"])("keeps agent provenance but drops a different provider's key on restore with a %s capsule", async freshness => {
+  it.each(["current", "stale", "missing"])("drops a different provider's key on restore with a %s capsule", async freshness => {
     const checked = vi.fn(async () => {});
     const missing = freshness === "missing";
     const chat = setup(freshness === "stale" ? { at: T1, sequence: 1 } : { at: T2, sequence: 2 }, false, checked,
-      { credentialId: "default", ...(missing ? { inheritedUnattended: true } : {}) }, { inheritedUnattended: true });
+      { credentialId: "default" });
     if (missing) chat.state.capsuleAt = null;
     await chat.run("openai/gpt-5.5");
-    expect(checked).toHaveBeenCalledWith("openai/gpt-5.5", { inheritedUnattended: true });
-    expect(chat.restores[0]).toMatchObject({ modelId: "openai/gpt-5.5", capsule: null, inheritedUnattended: true });
+    expect(checked).toHaveBeenCalledWith("openai/gpt-5.5", {});
+    expect(chat.restores[0]).toMatchObject({ modelId: "openai/gpt-5.5", capsule: null });
     expect(chat.restores[0]).not.toHaveProperty("credentialId");
   });
 

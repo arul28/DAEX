@@ -13,11 +13,11 @@ import path from "node:path";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { CloudApiError, type createCloudApiClient } from "../../../shared/cloudApiClient";
 import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
-import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
+import { getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
 import type {
   AgentChatCreateArgs, AgentChatInterruptArgs, AgentChatSession, AgentChatTranscriptEntry, CreateLaneArgs, DeleteLaneArgs, LaneTemplate, ModelConfig,
 } from "../../../shared/types";
-import { defaultUnattendedModelId } from "../../../shared/unattendedModel";
+import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
 import { verifyRepoRefOf } from "../../../shared/verify/verifyRoutes";
 import {
   VERIFY_SHA, parseVerifyRepoConfig,
@@ -95,7 +95,7 @@ const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeou
 /** The chat settings of the repository's model. A plan is as good as a key here: the person picked it for this. */
 function modelOf(config: ModelConfig | null | undefined) {
   const route = resolveAutomationModelRoute(config ?? undefined);
-  const descriptor = route?.descriptor ?? (config?.modelId ? getModelById(config.modelId) : getAppDefaultModelDescriptor()) ?? getModelById(defaultUnattendedModelId());
+  const descriptor = route?.descriptor ?? getModelById(config?.modelId ?? defaultBackgroundModelId());
   if (!descriptor) throw new AdeExpectedError("Pick a model for Verify.", "user");
   if (isAdeFreeModelId(descriptor.id)) throw new AdeExpectedError("DAEX Free Models answer chats, not reviews. Pick another model for Verify.", "user");
   const { provider, model } = resolveChatProviderForDescriptor(descriptor);

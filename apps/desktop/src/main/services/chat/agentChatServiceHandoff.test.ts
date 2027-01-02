@@ -2563,7 +2563,7 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("forks a Claude side chat with the main chat's key and unattended restrictions, keeping the threads separate", async () => {
+    it("forks a Claude side chat with the main chat's key, keeping the threads separate", async () => {
       const keys = await import("../ai/apiKeyStore");
       vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue({
         provider: "anthropic", credentialId: "default", label: "Native", source: "store", createdAt: "", updatedAt: "",
@@ -2609,7 +2609,6 @@ describe("createAgentChatService", () => {
       const sidePersisted = readPersistedChatState(side.id);
       expect(sidePersisted.sideChatParentSessionId).toBe(main.id);
       expect(sidePersisted.credentialId).toBe("default");
-      expect(sidePersisted.inheritedUnattended).toBe(true);
       expect(sidePersisted.forkFromSdkSessionId).toBe(mainSdkSessionId);
       expect(sidePersisted.sdkSessionId).not.toBe(mainSdkSessionId);
       expect(readPersistedChatState(main.id).sdkSessionId).toBe(mainSdkSessionId);
@@ -3368,7 +3367,6 @@ describe("createAgentChatService", () => {
           expect(plan.blockingErrors.join(" ")).toMatch(/CLI/);
           expect((await service.preflightCrossMachineDestination(key)).blockingErrors.join(" ")).toMatch(/API key/);
           expect(await service.preflightCrossMachineDestination({ ...key, cliToolType: provider })).toMatchObject({ providerAuthorized: false });
-          expect(await service.preflightCrossMachineDestination({ ...args, cliToolType: provider, inheritedUnattended: true })).toMatchObject({ providerAuthorized: false });
           expect(runGit).not.toHaveBeenCalled();
           const cli = await service.preflightCrossMachineDestination({ ...args, cliToolType: provider });
           expect(cli).toMatchObject({ blockingErrors: [], laneFastForward: { behindBy: 3 } });
@@ -3744,7 +3742,6 @@ describe("createAgentChatService", () => {
         handoffId: "handoff-revalidate-1",
         targetModelId: "opencode/openai/gpt-5.4-mini",
       });
-      expect(prepared.capsule.source.inheritedUnattended).toBe(true);
       installCleanCrossMachineGitFixture("feature/primary", " M src/changed-after-review.ts\n");
 
       await expect(service.validateCrossMachineSource({
@@ -4167,25 +4164,22 @@ describe("createAgentChatService", () => {
       try {
         const sessionId = "bound-cli";
         sessionService.create({ sessionId, laneId: "lane-1", toolType: "codex", ptyId: "live" });
-        const metadata = { provider: "codex", launch: { credentialId: "default", connectionKeyVersion: keyVersion }, inheritedUnattended: true };
+        const metadata = { provider: "codex", launch: { credentialId: "default", connectionKeyVersion: keyVersion } };
         Object.assign(mockState.sessions.get(sessionId)!, { resumeMetadata: metadata });
         const args = { sourceSessionId: sessionId, handoffId: "bound-cli-move", targetModelId: "openai/gpt-5.5" };
-        await expect(service.prepareCrossMachineHandoff({ ...args, mode: "brief" })).rejects.toThrow(/automated CLI/);
-        metadata.inheritedUnattended = false;
         await expect(service.prepareCrossMachineHandoff({ ...args, mode: "fork" })).rejects.toThrow(/key or preset/);
         expect(stop).not.toHaveBeenCalled();
-        metadata.inheritedUnattended = true;
         sessionService.end({ sessionId, status: "completed" });
         const { capsule } = await service.prepareCloudRestCapsule(args);
-        expect(capsule).toMatchObject({ source: { inheritedUnattended: true }, cli: { launch: { credentialId: "default", nativeKeyVersion: keyVersion } } });
+        expect(capsule).toMatchObject({ cli: { launch: { credentialId: "default", nativeKeyVersion: keyVersion } } });
         expect(JSON.stringify(capsule)).not.toContain("test-key");
         const restore = { sessionId: "restored-cli", laneId: "lane-1", toolType: "codex", title: null, capsule, prompt: "Continue", clientMessageId: "m1" };
-        const cliRoute = { credentialId: "default", nativeKeyVersion: keyVersion, inheritedUnattended: true } as const;
+        const cliRoute = { credentialId: "default", nativeKeyVersion: keyVersion } as const;
         await expect(service.restoreSavedCloudCli({ ...restore, cliRoute: { ...cliRoute, nativeKeyVersion: "b".repeat(32) } }))
           .rejects.toThrow(/does not match its history/);
         await expect(service.restoreSavedCloudCli({ ...restore, capsule: null, cliRoute: { credentialId: "default" } })).rejects.toThrow(/API key/);
         await service.restoreSavedCloudCli({ ...restore, cliRoute });
-        expect(create.mock.calls[0]?.[0].runtimeCliLaunch).toMatchObject({ ...metadata.launch, inheritedUnattended: true });
+        expect(create.mock.calls[0]?.[0].runtimeCliLaunch).toMatchObject(metadata.launch);
         summary.mockReturnValue(null);
         await expect(service.restoreSavedCloudCli({ ...restore, sessionId: "screen-only", capsule: null, cliRoute }))
           .rejects.toThrow(/API key/);

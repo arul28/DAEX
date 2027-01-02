@@ -71,18 +71,6 @@ describe("Claude CLI launch sign-in", () => {
     });
   }
 
-  it("rejects subscription CLI workers for automations and their descendants before provisioning", async () => {
-    const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
-    for (const source of [
-      { madeBy: { kind: "agent", agent: "automation" } },
-      { madeBy: { kind: "agent", agent: "chat" }, launch: { ...launch, provider: "codex", modelId: "gpt-5.5", cli: { inheritedUnattended: true } } },
-    ]) {
-      const response = await harness.send(OWNER, "POST", "/cloud/launches", { ...request, launchId, ...source });
-      expect(await response.json()).toMatchObject({ error: { code: "key_required" } });
-    }
-    expect(harness.rows("select * from cloud_launches where launch_id = ?", launchId)).toHaveLength(0);
-  });
-
   it.each(["claude", "codex", "antigravity"])("checks %s key consent before allocating a computer", async provider => {
     const vendor = provider === "codex" ? "openai" : provider === "antigravity" ? "antigravity-gemini" : "anthropic";
     const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
@@ -151,7 +139,7 @@ describe("Claude CLI launch sign-in", () => {
     cloudKeyFixture(vendor, true);
     for (const conflict of [
       { cloudKeyVersion: replacement }, { credentialId: "default" }, { instanceId: provider }, { presetId: "saved" },
-      { disableAutomaticApiKey: true }, { model: "different" }, { provider: "opencode" }, { inheritedUnattended: true },
+      { disableAutomaticApiKey: true }, { model: "different" }, { provider: "opencode" },
     ]) expect((await start({ launch: nested(conflict) })).status).toBe(400);
     for (const conflict of [
       { chat: { ...chat, credentialId: "default" } }, { chat: { ...chat, preferApiKey: true } },

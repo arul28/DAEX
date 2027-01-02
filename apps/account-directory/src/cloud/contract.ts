@@ -2540,8 +2540,6 @@ export type CloudChatRowSettings = Partial<Record<CloudChatRowTextSetting, strin
   credentialId?: "default" | null;
   /** A device-only key must be reselected on the destination. */
   requiresLocalKey?: true;
-  /** A restore must not turn automation work into a personal subscription chat. */
-  inheritedUnattended?: true;
   fastMode?: boolean;
   fastTier?: "ultrafast" | null;
 };
@@ -2568,9 +2566,6 @@ export function cloudChatRowSettingsOf(value: unknown, row?: { provider?: unknow
   const provider = row?.provider ?? record.provider;
   const model = row?.model ?? record.model;
   const directId = typeof record.presetId === "string" && isConnectionRoute(record.presetId) ? record.presetId : undefined;
-  if (record.inheritedUnattended === true || record.surface === "automation" || record.automationId || record.automationRunId) {
-    settings.inheritedUnattended = true;
-  }
   if (record.credentialId === "default" || record.credentialId === null) settings.credentialId = record.credentialId;
   if (record.requiresLocalKey === true || (typeof record.credentialId === "string"
     && record.credentialId !== "default" && record.credentialId.trim())) settings.requiresLocalKey = true;

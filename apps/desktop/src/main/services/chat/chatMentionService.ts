@@ -70,7 +70,7 @@ import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import { adeCloudComputerOs, isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { stripUnboundCloudKeys } from "../adeCloud/cloudSignInBoot";
 import { cloudCodexKeyFileRefusal } from "../ai/providerConnectionStatus";
-import { claudeUnattendedRouteAllowed, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
+import { claudeUsesApiRoute, codexUsesApiRoute } from "../ai/apiBilledRoute";
 import { codexTerminalConfigHome } from "../providerAccounts/machineProviderLoginRunner";
 import { assertNewSessionConnection } from "./sessionConnectionAdmission";
 import type {
@@ -193,7 +193,7 @@ export type ChatMentionServiceDeps = {
   /**
    * Optional: dynamically check whether a DAEX Cloud Claude/Codex subscription
    * chat launch is currently refused by the host (CLI-only on Cloud). When
-   * omitted, the mention service evaluates the same unattended-route gate as
+   * omitted, the mention service evaluates the same API-route check as
    * `agentChatService.cloudSubscriptionRefusal`.
    */
   checkCloudSubscriptionChatRefusal?:
@@ -1613,7 +1613,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
       const base = !trimmedInstance || trimmedInstance === defaultProviderInstanceId("claude");
       const env: NodeJS.ProcessEnv = { ...process.env };
       stripUnboundCloudKeys("claude", env);
-      return base && (await claudeUnattendedRouteAllowed(env))
+      return base && (await claudeUsesApiRoute(env))
         ? null
         : cliOnlySubscriptionSentence("claude");
     }
@@ -1632,7 +1632,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     stripUnboundCloudKeys("codex", checkEnv);
     const staleLogin = await cloudCodexKeyFileRefusal(checkEnv);
     if (staleLogin) return staleLogin;
-    if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return null;
+    if (await codexUsesApiRoute(checkEnv)) return null;
     return cliOnlySubscriptionSentence("codex");
   };
 

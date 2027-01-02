@@ -14,6 +14,8 @@ vi.mock("node:child_process", () => ({
 vi.mock("./museAuth", () => ({ inspectMuseCredentials: () => ({ source: null }) }));
 
 import * as codexRpc from "../usage/codexAppServerRpc";
+import * as nativeAccounts from "../usage/providerAccountIdentity";
+import { claudeUsesApiRouteSync, codexUsesApiRoute } from "./apiBilledRoute";
 import { readCliLaunchSignIn } from "../pty/cliSignInGate";
 import { codexConfigTomlUsesCustomProvider } from "./codexCustomProviderRoute";
 import { codexKeyringAccount, probeCodexKeyringLogin, probeCodexKeyringLoginStatus } from "./codexKeyringAuth";
@@ -534,5 +536,84 @@ describe("savedLoginUsability", () => {
     ["blank tokens", "empty", { accessToken: "", refreshToken: "" }],
   ])("reads %s as %s", (_label, expected, login) => {
     expect(savedLoginUsability(login, now)).toBe(expected);
+  });
+});
+
+// DAEX Cloud runs a plan only in a CLI session, so this decides whether a chat there bills a key or a plan.
+describe("API-billed routes", () => {
+  let root: string;
+  beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), "api-route-")); });
+  afterEach(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+  it("reads a Claude settings-file route, and counts OAuth and bad settings as a plan", () => {
+    const config = path.join(root, ".claude");
+    fs.mkdirSync(config);
+    const settings = (body: unknown) => fs.writeFileSync(path.join(config, "settings.json"), typeof body === "string" ? body : JSON.stringify(body));
+    // Keep the user's own Claude config out of the check.
+    const uses = (env: NodeJS.ProcessEnv = {}) => claudeUsesApiRouteSync({ CLAUDE_CONFIG_DIR: path.join(root, "no-user-config"), ...env }, root);
+
+    expect(uses()).toBe(false);
+    for (const env of [
+      { ANTHROPIC_API_KEY: "sk-ant-api-settings" }, { ANTHROPIC_AUTH_TOKEN: "sk-ant-api-settings" },
+      { ANTHROPIC_BASE_URL: "https://gateway.example.org" }, { CLAUDE_CODE_USE_BEDROCK: "1" }, { CLAUDE_CODE_USE_VERTEX: "true" },
+    ] as NodeJS.ProcessEnv[]) {
+      expect(uses(env)).toBe(true);
+      settings({ env });
+      expect(uses()).toBe(true);
+      settings({});
+    }
+    expect(uses({ ANTHROPIC_AUTH_TOKEN: "sk-ant-oat01-example" })).toBe(false);
+
+    settings({ env: { ANTHROPIC_API_KEY: "sk-ant-api-settings" } });
+    expect(uses({ CLAUDE_CODE_OAUTH_TOKEN: "subscription" })).toBe(false);
+    // An explicit empty value in settings clears an ambient key, leaving the login.
+    settings({ env: { ANTHROPIC_API_KEY: "" } });
+    expect(uses({ ANTHROPIC_API_KEY: "sk-ambient" })).toBe(false);
+    for (const body of ['{ "env": { "ANTHROPIC_API_KEY": "sk-broken"', { env: { CLAUDE_CODE_USE_BEDROCK: "0" } }, { env: { ANTHROPIC_BASE_URL: "file:///tmp/gateway" } }]) {
+      settings(body);
+      expect(uses()).toBe(false);
+    }
+    settings({ apiKeyHelper: "get-work-key" });
+    expect(uses()).toBe(true);
+  });
+
+  it("reads the Codex login and config, and trusts an ambient key only when no login is saved", async () => {
+    const auth = (body: unknown) => fs.writeFileSync(path.join(root, "auth.json"), JSON.stringify(body));
+    const config = (body: string) => fs.writeFileSync(path.join(root, "config.toml"), body);
+    const uses = (env: NodeJS.ProcessEnv = {}) => codexUsesApiRoute({ CODEX_HOME: root, ...env });
+    const ambient = { OPENAI_API_KEY: "sk-inherited" };
+    const tokens = { access_token: "oauth-token" };
+
+    expect(await uses()).toBe(false);
+    expect(await uses(ambient)).toBe(true);
+    expect(await uses({ OPENAI_BASE_URL: "https://openrouter.ai/api/v1" })).toBe(true);
+    expect(await uses({ OPENAI_BASE_URL: "https://chatgpt.com/backend-api/codex" })).toBe(false);
+    auth({ OPENAI_API_KEY: "sk-key" });
+    expect(await uses()).toBe(true);
+    auth({ auth_mode: "chatgpt", tokens, OPENAI_API_KEY: "sk-key" });
+    expect(await uses(ambient)).toBe(false);
+
+    const custom = 'base_url = "https://gateway.example.org/v1"';
+    config("[model_providers.unused]\n" + custom);
+    expect(await uses()).toBe(false);
+    config('model_provider = "work"\n[model_providers.work]\nrequires_openai_auth = true\n' + custom);
+    expect(await uses()).toBe(false);
+    config('model_provider = "work"\n[model_providers.work]\n' + custom);
+    expect(await uses()).toBe(true);
+
+    config('cli_auth_credentials_store = "keyring"');
+    const probe = vi.spyOn(nativeAccounts, "readNativeCodexAccount");
+    try {
+      probe.mockResolvedValue({ type: "chatgpt" });
+      expect(await uses(ambient)).toBe(false);
+      probe.mockRejectedValue(new Error("locked"));
+      expect(await uses(ambient)).toBe(false);
+      probe.mockResolvedValue(null);
+      expect(await uses(ambient)).toBe(true);
+      probe.mockResolvedValue({ type: "apiKey" });
+      expect(await uses()).toBe(true);
+    } finally {
+      probe.mockRestore();
+    }
   });
 });

@@ -200,7 +200,7 @@ function parseTrigger(value: unknown): CloudAutomationTrigger | string {
   return "DAEX Cloud runs a rule on a schedule, a custom webhook or Run now. Other triggers run on one of your computers.";
 }
 
-const KEY_REQUIRED = "Choose Use key for this automation or pick a different model. Cloud automations cannot run on Claude or ChatGPT subscriptions.";
+const KEY_REQUIRED = "An automation on DAEX Cloud runs in a chat, and Claude and ChatGPT plans only work in CLI sessions there. Choose Use key for this automation or pick a different model.";
 
 function needsKeyChoice(spec: CloudAutomationSpec): boolean {
   const { provider, credentialId } = spec.chat;

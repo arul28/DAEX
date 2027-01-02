@@ -67,10 +67,10 @@ describe("createAgentChatService", () => {
     });
 
     it.each([
-      ["full-auto", "bypassPermissions", "danger-full-access", "never", true],
-      ["ask", "default", "workspace-write", "on-request", false],
+      ["full-auto", "bypassPermissions", "danger-full-access", "never"],
+      ["ask", "default", "workspace-write", "on-request"],
     ] as const)("caps a child of a tracked CLI caller at the level that CLI launched with (%s)", async (
-      _level, launchedClaudeMode, expectedSandbox, expectedApproval, unattended,
+      _level, launchedClaudeMode, expectedSandbox, expectedApproval,
     ) => {
       const { service, sessionService } = createService();
       const defaultGet = sessionService.get.getMockImplementation()!;
@@ -80,7 +80,7 @@ describe("createAgentChatService", () => {
           laneId: "lane-1",
           tracked: true,
           toolType: "claude",
-          resumeMetadata: { provider: "claude", launch: { claudePermissionMode: launchedClaudeMode }, inheritedUnattended: unattended },
+          resumeMetadata: { provider: "claude", launch: { claudePermissionMode: launchedClaudeMode } },
         }
         : defaultGet(sessionId)) as any);
 
@@ -94,7 +94,6 @@ describe("createAgentChatService", () => {
       });
       expect(child).toMatchObject({ codexSandbox: expectedSandbox, codexApprovalPolicy: expectedApproval });
       expect(sessionService.get).toHaveBeenCalledWith("cli-tracked-1");
-      expect(Boolean(readPersistedChatState(child.id).inheritedUnattended)).toBe(unattended);
       // The level this brain hands another machine for a child the CLI starts
       // there (`machines.call` caller) is the same one, not unknown (`ask`).
       expect(service.permissionLevelOf("cli-tracked-1")).toBe(_level);

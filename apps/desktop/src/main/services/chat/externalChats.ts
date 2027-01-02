@@ -63,7 +63,6 @@ export function readExternalChatScope(value: unknown): ExternalChatScope | null 
 }
 
 export type ExternalChatContext = {
-  inheritedUnattended?: true;
   /** Where it lives on this machine; null for a chat on another machine. */
   scope?: ExternalChatScope | null;
   /** The account machine the chat runs on; null for a chat on this machine. */
@@ -179,7 +178,6 @@ function readContext(value: unknown): ExternalChatContext | null {
     machineKey: typeof record.machineKey === "string" ? record.machineKey : null,
     machineName: typeof record.machineName === "string" ? record.machineName : null,
     permissionLevel: readPermissionLevel(record.permissionLevel),
-    ...(record.inheritedUnattended === true ? { inheritedUnattended: true } : {}),
     ...(childReportMode ? { childReportMode } : {}),
     updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : 0,
   };
@@ -464,10 +462,8 @@ export function rememberExternalChat(
   const previous = externalChats.get(id);
   // Most callers only know where the chat is: what it said about reports stays.
   const childReportMode = context.childReportMode ?? previous?.childReportMode;
-  const inheritedUnattended = context.inheritedUnattended || previous?.inheritedUnattended;
   if (
     previous
-    && previous.inheritedUnattended === inheritedUnattended
     && previous.childReportMode === childReportMode
     && sameExternalChatScope(previous.scope, context.scope)
     && previous.machineKey === context.machineKey
@@ -479,7 +475,7 @@ export function rememberExternalChat(
   externalChats.delete(id);
   externalChats.set(id, {
     ...context, ...(childReportMode ? { childReportMode } : {}),
-    ...(inheritedUnattended ? { inheritedUnattended } : {}), updatedAt: Date.now(),
+    updatedAt: Date.now(),
   });
   evictOldest();
   save();

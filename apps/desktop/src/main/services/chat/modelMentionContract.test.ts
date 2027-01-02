@@ -217,7 +217,7 @@ describe("model mention contract (Cloud launch, cross-machine, sign-in & @@ shor
     expect(keyExpanded).toContain('"credentialId":"default","connectionKeyVersion":"rev-cloud-1"');
     expect(keyExpanded).not.toContain("daex new cli");
 
-    // 2. When Cloud Chat permits the subscription (e.g., once Cloud Chat is enabled or unattended route allowed),
+    // 2. When Cloud Chat permits the subscription (e.g., once Cloud Chat is enabled or an API route is in use),
     //    the exact same `@model:pick.v1.*` token automatically switches back to `ade new chat --mode chat`.
     const chatAllowedService = createChatMentionService({
       listChatSessions: async () => [],
