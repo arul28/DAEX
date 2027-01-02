@@ -1253,7 +1253,7 @@ struct WorkNewChatScreen: View {
       let accountId = CloudPlanProvider(rawValue: provider).map(CloudPlan.chatAccount) ?? provider
       payers.pickAccount(accountId, provider: provider, modelId: modelId)
     } else {
-      if draftPayer?.isKey == true { payers.clear() }
+      if draftPayer?.isAccount != true { payers.leaveDefault() }
       sessionMode = .cli
     }
   }

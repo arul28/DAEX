@@ -22,7 +22,7 @@ export const bareVersion = (value) => String(value ?? "").trim().replace(/^(?:da
 export const isPrerelease = (value) => bareVersion(value).includes("-");
 
 /** The settings one move writes (`entries`), writes once (`once`), and removes (`cleared`). */
-export function settingsOfMove(build, channel, releaseVersion, { back = false } = {}) {
+export function settingsOfMove(build, channel, releaseVersion, { back = false, plansReady = false } = {}) {
   const image = `${TEMPLATE}@${build}`;
   const entries = (channel === "stable"
     ? ["template_version_stable", "template_version", "auto_update_stable"]
@@ -32,9 +32,11 @@ export function settingsOfMove(build, channel, releaseVersion, { back = false } 
   if (known) entries.push([`mac_release_version_${channel}`, release]);
   return {
     entries,
-    // First promoted template build per channel that supports Claude/ChatGPT plans (`planSwitch.ts`).
-    // Never overwritten on later moves so `--move-back` to a build below the floor turns plans back off.
-    once: back ? [] : [[`provider_plans_ready_${channel}`, image]],
+    // First promoted template build per channel whose live brain reported `cloudProviderPlans: true`
+    // (`ade runtime status --json`, `planSwitch.ts`). Never overwritten on later moves so `--move-back`
+    // to a build below the floor turns plans back off, and promoting an older tag without plan support
+    // never locks that build as the floor.
+    once: !back && plansReady ? [[`provider_plans_ready_${channel}`, image]] : [],
     cleared: back ? [`mac_min_version_${channel}`, ...(known ? [] : [`mac_release_version_${channel}`])] : [],
   };
 }

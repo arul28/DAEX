@@ -120,8 +120,29 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     // A disconnect that lands while ChatGPT answers wins, and the new login is signed out there.
     duringExchange = () => harness.send(OWNER, "DELETE", "/cloud/sign-ins/codex-plan");
     expect(await signIn(me)).not.toMatchObject({ state: "done" });
+    duringExchange = null;
     expect(await row()).toMatchObject({ saved: false });
     expect(asked.at(-1)).toMatchObject({ path: "/oauth/revoke", body: { token: `refresh-${issued}` } });
+
+    // A D1 batch that commits before its response is lost must recognize its own write on retry instead of revoking it.
+    const revokesBefore = asked.filter((call) => call.path === "/oauth/revoke").length;
+    const rawBatch = harness.env.DB.batch.bind(harness.env.DB);
+    let failFirstCommit = true;
+    harness.env.DB.batch = (async (statements: Parameters<typeof rawBatch>[0]) => {
+      const result = await rawBatch(statements);
+      if (failFirstCommit) {
+        failFirstCommit = false;
+        throw new Error("simulated D1 response loss after commit");
+      }
+      return result;
+    }) as typeof harness.env.DB.batch;
+    try {
+      expect(await signIn(me)).toEqual({ state: "done", accountId: "codex-plan" });
+    } finally {
+      harness.env.DB.batch = rawBatch;
+    }
+    expect(asked.filter((call) => call.path === "/oauth/revoke")).toHaveLength(revokesBefore);
+    expect((await post(TOKEN, {}, computer)).status).toBe(200);
   });
 
   it("gives the access token to the person's own Cloud computer only, and never the refresh token", async () => {

@@ -55,7 +55,21 @@ export function useChatLaunchCliDriver(
     }
   }, [loadStartedCli, ready]);
 
-  const awaitingSignature = useChatLaunchSelector((state) => {
+  // Track all awaiting launches globally for `inFlight` pruning so switching
+  // projects while a PTY launch is pending never drops its id and launches a
+  // duplicate terminal when switching back.
+  const allAwaitingSignature = useChatLaunchSelector((state) => {
+    const originClientId = getChatLaunchOriginClientId();
+    return Object.values(state.entries)
+      .filter((entry) => entry.snapshot.kind === "cli"
+        && entry.snapshot.phase === "awaiting-client"
+        && entry.snapshot.originClientId === originClientId)
+      .map((entry) => entry.launchId)
+      .sort()
+      .join("\n");
+  }, sameString);
+
+  const projectAwaitingSignature = useChatLaunchSelector((state) => {
     const originClientId = getChatLaunchOriginClientId();
     return Object.values(state.entries)
       .filter((entry) => entry.snapshot.kind === "cli"
@@ -68,10 +82,11 @@ export function useChatLaunchCliDriver(
   }, sameString);
 
   useEffect(() => {
-    const awaiting = new Set(awaitingSignature ? awaitingSignature.split("\n") : []);
+    const allAwaiting = new Set(allAwaitingSignature ? allAwaitingSignature.split("\n") : []);
     for (const id of [...inFlight]) {
-      if (!awaiting.has(id)) inFlight.delete(id);
+      if (!allAwaiting.has(id)) inFlight.delete(id);
     }
+    const awaiting = projectAwaitingSignature ? projectAwaitingSignature.split("\n") : [];
     for (const launchId of awaiting) {
       if (inFlight.has(launchId)) continue;
       const entry = getChatLaunchEntry(launchId);
@@ -120,7 +135,7 @@ export function useChatLaunchCliDriver(
         console.warn("chat launch completeClient failed", error);
       });
     }
-  }, [awaitingSignature]);
+  }, [allAwaitingSignature, projectAwaitingSignature]);
 }
 
 export function resetChatLaunchCliDriverForTests(): void {

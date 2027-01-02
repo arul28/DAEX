@@ -42,6 +42,11 @@ export function providerPlanOn(provider: PlanProvider): boolean {
   return enabled.has(provider) && isAdeCloudComputer();
 }
 
+/** True once at least one authoritative plan-switch read has landed on this computer. */
+export function providerPlanReadKnown(): boolean {
+  return readAt > 0 && isAdeCloudComputer();
+}
+
 /** True until a read says off: a warm start made now could miss the saved sign-in. */
 export function providerPlanMayBeOn(provider: PlanProvider): boolean {
   return reader !== null && (readAt === 0 || enabled.has(provider)) && isAdeCloudComputer();

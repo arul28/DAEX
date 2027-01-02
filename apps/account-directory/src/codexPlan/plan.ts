@@ -208,9 +208,42 @@ async function saveLogin(
   env: CodexPlanEnv, keys: UserKeys, userId: string, signIn: SignInRow, login: CodexLogin, now: number,
 ): Promise<{ ok: true; accountId: string } | { ok: false; message: string }> {
   const identity = await identityHash(userId, login);
+  // Keep one sealed payload per target slot across retries so a retry after an uncertain
+  // D1 batch error can recognize its own committed write and never revoke the saved login.
+  const sealedByAccount = new Map<string, string>();
+  const sealedFor = async (accountId: string): Promise<string> => {
+    let sealed = sealedByAccount.get(accountId);
+    if (!sealed) {
+      sealed = await sealJson(keys, loginAad(userId, accountId), login);
+      sealedByAccount.set(accountId, sealed);
+    }
+    return sealed;
+  };
+  let initialRows: PlanRow[] | null = null;
+  const finish = async (accountId: string, beforeRows: readonly PlanRow[]): Promise<{ ok: true; accountId: string }> => {
+    logCloud("codex_plan.signed_in", { userId, added: accountId !== CODEX_PLAN_ID });
+    // Another ChatGPT account took this place: nothing uses the old sign-in any more.
+    const replaced = beforeRows.find((row) => row.account_id === accountId && row.identity_hash !== identity);
+    const old = replaced && await openLogin(keys, replaced);
+    if (old) await revokeLogin(old);
+    return { ok: true, accountId };
+  };
+  const committedOnEarlierAttempt = async (): Promise<string | null> => {
+    if (sealedByAccount.size === 0) return null;
+    const currentSignIn = await env.DB.prepare(
+      "select state, saved_account_id from codex_plan_sign_ins where id = ? and user_id = ?",
+    ).bind(signIn.id, userId).first<{ state: string; saved_account_id: string | null }>();
+    if (currentSignIn?.state !== "done" || !currentSignIn.saved_account_id) return null;
+    const savedAccountId = currentSignIn.saved_account_id;
+    const expectedSealed = sealedByAccount.get(savedAccountId);
+    if (!expectedSealed) return null;
+    const committed = await rowOf(env.DB, userId, savedAccountId);
+    return committed?.login_sealed === expectedSealed ? savedAccountId : null;
+  };
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const rows = await rowsOf(env.DB, userId);
+      initialRows ??= rows;
       // The same ChatGPT account signed in again renews the account that holds it, never a second copy.
       const accountId = rows.find((row) => row.identity_hash === identity)?.account_id ?? signIn.account_id;
       if (!rows.some((row) => row.account_id === accountId) && rows.length >= MAX_PLAN_ACCOUNTS) {
@@ -234,7 +267,7 @@ async function saveLogin(
             state = 'active', generation = codex_plans.generation + 1,
             lease_id = null, lease_until = null, refresh_not_before = null, refresh_failures = 0
         `).bind(
-          userId, accountId, identity, await sealJson(keys, loginAad(userId, accountId), login), login.accessExpiresAt, renewAtOf(login, now), now, now, now,
+          userId, accountId, identity, await sealedFor(accountId), login.accessExpiresAt, renewAtOf(login, now), now, now, now,
           signIn.id,
           redirected ? 1 : 0, userId, accountId,
           userId, accountId, userId, MAX_PLAN_ACCOUNTS,
@@ -242,21 +275,23 @@ async function saveLogin(
         env.DB.prepare("update codex_plan_sign_ins set state = 'done', code_sealed = null, saved_account_id = ? where id = ? and state = 'waiting'").bind(accountId, signIn.id),
       ]);
       if (written?.meta.changes === 0) {
+        const committedAccountId = await committedOnEarlierAttempt();
+        if (committedAccountId) return await finish(committedAccountId, initialRows);
         const currentRows = await rowsOf(env.DB, userId);
         if (!currentRows.some((row) => row.account_id === accountId) && currentRows.length >= MAX_PLAN_ACCOUNTS) {
           return { ok: false, message: `You can save up to ${MAX_PLAN_ACCOUNTS} ChatGPT accounts. Disconnect one first.` };
         }
         return { ok: false, message: `This account was disconnected. ${START_AGAIN}` };
       }
-      logCloud("codex_plan.signed_in", { userId, added: accountId !== CODEX_PLAN_ID });
-      // Another ChatGPT account took this place: nothing uses the old sign-in any more.
-      const replaced = rows.find((row) => row.account_id === accountId && row.identity_hash !== identity);
-      const old = replaced && await openLogin(keys, replaced);
-      if (old) await revokeLogin(old);
-      return { ok: true, accountId };
+      return await finish(accountId, rows);
     } catch (error) {
-      if (attempt === 2) reportCloudFailure("codex_plan.save_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
-      else await sleep(200 * (attempt + 1));
+      if (attempt === 2) {
+        const committedAccountId = await committedOnEarlierAttempt().catch(() => null);
+        if (committedAccountId) return await finish(committedAccountId, initialRows ?? []);
+        reportCloudFailure("codex_plan.save_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+      } else {
+        await sleep(200 * (attempt + 1));
+      }
     }
   }
   return { ok: false, message: `DAEX couldn't save this sign-in. ${START_AGAIN}` };

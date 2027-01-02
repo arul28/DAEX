@@ -21,6 +21,8 @@ export type MachineRuntimeInfo = {
   protocolVersion?: number | null;
   /** The installed desktop app's version; null with no app, or from brains before v1.2.126. */
   desktopAppVersion?: string | null;
+  /** Whether this brain supports Claude/ChatGPT plans saved for every DAEX Cloud computer. */
+  cloudProviderPlans?: boolean;
 };
 
 export function readMachineRuntimeInfo(value: unknown): MachineRuntimeInfo {
@@ -56,6 +58,9 @@ export function readMachineRuntimeInfo(value: unknown): MachineRuntimeInfo {
     minCompatibleProtocol: finiteRuntimeInteger(value.runtimeInfo.minCompatibleProtocol),
     protocolVersion: finiteRuntimeInteger(value.runtimeInfo.protocolVersion),
     desktopAppVersion: asString(value.runtimeInfo.desktopAppVersion),
+    ...(isRecord(value.capabilities) && value.capabilities.cloudProviderPlans === true
+      ? { cloudProviderPlans: true }
+      : {}),
   };
 }
 
@@ -76,6 +81,7 @@ export function runningRuntimeStatus(runtimeInfo: MachineRuntimeInfo, socketPath
     packageChannel: runtimeInfo.packageChannel,
     projectRoot: runtimeInfo.projectRoot,
     pid: runtimeInfo.pid,
+    ...(runtimeInfo.cloudProviderPlans ? { cloudProviderPlans: true } : {}),
     message: `${BRAND.NAME} runtime endpoint is running.`,
   };
 }

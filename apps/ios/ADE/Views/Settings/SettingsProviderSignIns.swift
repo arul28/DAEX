@@ -111,16 +111,26 @@ let providerCloudCatalogue: [String] = ["claude", "codex", "droid", "copilot", "
     ProviderCloudTile(provider: provider, label: label, state: state, account: account, source: source, signIn: signIn)
   }
   if let plan = CloudPlanProvider(rawValue: provider), CloudPlan.showsInSettings(plan) {
-    let source: String = if CloudPlan.runs(plan) {
-      "On all your cloud computers"
-    } else if !CloudPlan.isOn(provider) {
+    if CloudPlan.runs(plan) {
+      var answer = tile(.signedIn, nil, "On all your cloud computers")
+      answer.byPlan = true
+      return answer
+    }
+    // A saved OpenAI API key still signs Codex in on DAEX Cloud when no ChatGPT plan is running
+    // (mirrors Desktop's `adeCloudSignInModel.ts` C2 before C1).
+    if provider == "codex", status.cloud.inUse[provider] == "key" {
+      var answer = tile(.signedIn, nil, "Saved key")
+      answer.byPlan = true
+      return answer
+    }
+    let source: String = if !CloudPlan.isOn(provider) {
       "Saved sign-in paused · disconnect available"
     } else if CloudPlan.ended(plan) {
       "Sign in to \(plan.accountName) again"
     } else {
       "Sign in once for every cloud computer"
     }
-    var answer = tile(CloudPlan.runs(plan) ? .signedIn : .notSignedIn, nil, source)
+    var answer = tile(.notSignedIn, nil, source)
     answer.byPlan = true
     return answer
   }

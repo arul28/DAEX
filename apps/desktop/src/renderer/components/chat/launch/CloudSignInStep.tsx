@@ -1,7 +1,7 @@
 import { CloudPlanConnection } from "../CloudPlanConnection";
 import { ONLY_CLOUD, ProviderApiKeySheet } from "../../settings/providers/keys/ProviderApiKeySheet";
 import { useCloudKeyStatus } from "../useCloudChatRecovery";
-import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent, onAccountScopeChange } from "../../../state/accountScopedStorage";
 import { planAccountIdFor, useProviderPlan } from "../../../lib/providerPlanSwitch";
 import { captureError } from "../../../../shared/sentry/capture";
 import { readRecord } from "../../../../shared/guards";
@@ -96,26 +96,55 @@ function modelSwitchOf({ choice, from, fromModelId }: PendingSwitch, launchModel
 type PendingSwitch = { choice: CloudSignInModelChoice; from: CloudSignInStepFacts; fromModelId: string | null };
 
 /** The last switch of each launch, shared by every card that shows the launch, also one opened later. */
+const MAX_SWITCH_ENTRIES = 64;
+const SWITCH_HISTORY_TTL_MS = 30 * 60_000;
 const switches = new Map<string, { atMs: number; pending: PendingSwitch | null }>();
 const switchListeners = new Set<() => void>();
+
+function notifySwitches(): void {
+  for (const listener of [...switchListeners]) listener();
+}
+
+onAccountScopeChange(() => {
+  if (switches.size === 0) return;
+  switches.clear();
+  notifySwitches();
+});
 
 function subscribeSwitches(listener: () => void): () => void {
   switchListeners.add(listener);
   return () => { switchListeners.delete(listener); };
 }
 
-function setSwitch(launchId: string, atMs: number, pending: PendingSwitch | null): void {
-  switches.set(launchId, { atMs, pending });
-  for (const listener of [...switchListeners]) listener();
+function pruneSwitches(now: number): void {
+  for (const [id, entry] of switches) {
+    if (entry.pending === null && now - entry.atMs >= SWITCH_HISTORY_TTL_MS) {
+      switches.delete(id);
+    }
+  }
+  if (switches.size <= MAX_SWITCH_ENTRIES) return;
+  for (const [id, entry] of switches) {
+    if (switches.size <= MAX_SWITCH_ENTRIES) break;
+    if (entry.pending === null) switches.delete(id);
+  }
+  while (switches.size > MAX_SWITCH_ENTRIES) {
+    const oldest = switches.keys().next().value;
+    if (oldest === undefined) break;
+    switches.delete(oldest);
+  }
 }
 
-/** The computer read the switch, or never did: the step counts again. */
+function setSwitch(launchId: string, atMs: number, pending: PendingSwitch | null): void {
+  switches.delete(launchId);
+  switches.set(launchId, { atMs, pending });
+  pruneSwitches(Date.now());
+  notifySwitches();
+}
+
+/** The computer read the switch, or never did: keep `atMs` so the new sign-in's wait timer starts from the switch. */
 function endSwitch(launchId: string, pending: PendingSwitch): void {
   const last = switches.get(launchId);
-  if (last?.pending === pending) {
-    switches.delete(launchId);
-    for (const listener of [...switchListeners]) listener();
-  }
+  if (last?.pending === pending) setSwitch(launchId, last.atMs, null);
 }
 
 function beginSwitch(launchId: string, pending: PendingSwitch): void {

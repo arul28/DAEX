@@ -1680,6 +1680,7 @@ final class WorkPayerModel: ObservableObject {
   /// The harness's own sign-in, picked by name (a menu row or "Use Google sign-in").
   func pickAccount(_ id: String, provider: String, modelId: String, email: String? = nil) {
     guard let harness = ConnectionHarness(rawValue: provider), harness != .opencode else { return }
+    leftDefault = false
     let selection = ConnectionSelection.account(harness, instanceId: id)
     let resolvedEmail = nonEmptyTrimmed(email)?.lowercased()
       ?? normalizedAccountEmail(for: harness, selection: selection)
@@ -1733,6 +1734,18 @@ final class WorkPayerModel: ObservableObject {
   func clear() -> (provider: String, modelId: String)? {
     defer { payer = nil }
     leftDefault = false
+    guard let payer, payer.isApi else { return nil }
+    return (payer.baseProvider, payer.baseModelId)
+  }
+
+  /// Leaves the saved default for this one draft so `seed()` does not put it
+  /// back (for example, switching to Cloud CLI while the Cloud default is an
+  /// API key). Answers the model the composer goes back to when clearing an API
+  /// connection.
+  @discardableResult
+  func leaveDefault() -> (provider: String, modelId: String)? {
+    defer { payer = nil }
+    leftDefault = true
     guard let payer, payer.isApi else { return nil }
     return (payer.baseProvider, payer.baseModelId)
   }

@@ -1,4 +1,4 @@
-import { providerPlanOn, refreshProviderPlan } from "../../../../desktop/src/main/services/adeCloud/providerPlanSwitch";
+import { providerPlanMayBeOn, providerPlanOn, providerPlanReadKnown, refreshProviderPlan } from "../../../../desktop/src/main/services/adeCloud/providerPlanSwitch";
 import { isPlanProvider } from "../../../../desktop/src/shared/providerPlans";
 /**
  * A server launch, run by the new computer itself (docs/features/ade-cloud/
@@ -912,7 +912,7 @@ function beginLaunchSignIn(
   // Native SDK chats wait for scoped keys without opening a terminal
   // subscription sign-in sheet. The host still enforces billing policy.
   const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
-  const planChat = isPlanProvider(request.chat?.provider) && providerPlanOn(request.chat.provider)
+  let planChat = isPlanProvider(request.chat?.provider) && providerPlanOn(request.chat.provider)
     && !request.chat.automaticCloudKey && !request.chat.credentialId && !request.chat.cloudKeyVersion
     && !launch?.chat?.create?.credentialId && !launch?.chat?.create?.presetId;
   const isNativeSdkChat = (request.chat?.automaticCloudKey || (isPlanProvider(request.chat?.provider) && !planChat))
@@ -974,7 +974,7 @@ function beginLaunchSignIn(
     // Project setup binds the scoped connection store. Validate the shape
     // now, and run the fresh check in ready() after that binding exists.
     if (cloudLaunchConnection(request)) return;
-    const allowNewKey = !planChat && !cloudLaunchIsAutomated(request) && !cliRoute && !existing && !target.switchedFrom && !request.launch?.parentGrant
+    const allowNewKey = () => !planChat && !cloudLaunchIsAutomated(request) && !cliRoute && !existing && !target.switchedFrom && !request.launch?.parentGrant
       && !request.disableAutomaticApiKey && !launch?.chat?.create?.disableAutomaticApiKey
       && !request.continueChat && (!request.madeBy || request.madeBy.kind === "person");
     // Scheduled launches have no account bearer at provisioning. Capture the
@@ -1032,7 +1032,7 @@ function beginLaunchSignIn(
       if (await checkCancelledAfterSync()) throw new Error(STOPPED_ON_COMPUTER);
     };
     if (request.chat?.automaticCloudKey) {
-      if (!allowNewKey) throw new Error("Start a new chat to confirm the Cloud default key.");
+      if (!allowNewKey()) throw new Error("Start a new chat to confirm the Cloud default key.");
       let result = await checkDefault();
       if (result !== "ready" && deps.waitForProviderLoginSync && !signal.aborted) {
         await syncLogin();
@@ -1059,7 +1059,7 @@ function beginLaunchSignIn(
         presetId: controls?.presetId,
         credentialId: request.chat?.credentialId ?? controls?.credentialId,
         instanceId: controls?.instanceId,
-        useStoredKey: !allowNewKey ? undefined : (credentialId: string) => {
+        useStoredKey: !allowNewKey() ? undefined : (credentialId: string) => {
           if (!signal.aborted) storedKey = credentialId;
         },
       };
@@ -1080,10 +1080,29 @@ function beginLaunchSignIn(
       if (typeof result === "object") throw new Error(result.error);
       if (result !== "ready" && (target.switchedFrom || route.credentialId)) throw new Error("The selected Cloud key is unavailable.");
       // A restore validates the saved route at its own destination preflight.
+      let fallThroughToPlanSignIn = false;
       if (deps.providerReady && result === "missing" && !request.continueChat) {
-        throw new Error(cliOnlySubscriptionSentence(target.provider));
+        if (isPlanProvider(target.provider) && !providerPlanReadKnown() && providerPlanMayBeOn(target.provider) && !route.presetId) {
+          await refreshProviderPlan(
+            target.provider,
+            (error) => deps.logger.warn("cloud_boot_launch.provider_plan_unread", { launchId: deps.launchId, error: errorText(error) }),
+            0,
+          );
+          if (signal.aborted) throw new Error(STOPPED_ON_COMPUTER);
+          if (!providerPlanReadKnown()) {
+            throw new Error(`This computer couldn't reach your ${BRAND.NAME} account to check your subscription. Start again.`);
+          }
+          if (providerPlanOn(target.provider)) {
+            planChat = true;
+            const afterPlan = await deps.providerReady(target.provider, { ...route, useStoredKey: undefined, fresh: true, model: target.modelId });
+            if (afterPlan === "ready") return;
+            if (typeof afterPlan === "object") throw new Error(afterPlan.error);
+            fallThroughToPlanSignIn = true;
+          }
+        }
+        if (!fallThroughToPlanSignIn) throw new Error(cliOnlySubscriptionSentence(target.provider));
       }
-      return;
+      if (!fallThroughToPlanSignIn) return;
     }
     const providerReady = deps.providerReady;
     if (!providerReady) return;
@@ -1136,7 +1155,7 @@ function beginLaunchSignIn(
             cli: cliRoute,
             ...(githubOnly && !credentialId && !presetId ? { githubOnly: true } : {}),
             presetId, credentialId, instanceId: accountId,
-            useStoredKey: !allowNewKey || switches > 0 ? undefined : (credentialId) => {
+            useStoredKey: !allowNewKey() || switches > 0 ? undefined : (credentialId) => {
               // Launch on the route that actually passed readiness, even when the key arrived mid-wait.
               if (!signal.aborted) storedKey = credentialId;
             },
@@ -1160,7 +1179,10 @@ function beginLaunchSignIn(
           request.chat.effort = null;
           request.chat.fast = false;
           const planProvider = isPlanProvider(target.provider) ? target.provider : null;
-          const plan = planProvider !== null && !outcome.credentialId && await refreshProviderPlan(planProvider);
+          let plan = planProvider !== null && !outcome.credentialId && await refreshProviderPlan(planProvider);
+          if (planProvider !== null && !outcome.credentialId && !plan && !providerPlanReadKnown() && providerPlanMayBeOn(planProvider)) {
+            plan = await refreshProviderPlan(planProvider, undefined, 0);
+          }
           if (request.continueChat?.kind !== "cli" && ((planProvider && !plan)
             || (outcome.credentialId === "default" && (target.provider === "antigravity" || target.provider === "grok")))) {
             storedKey = undefined;
@@ -1180,7 +1202,9 @@ function beginLaunchSignIn(
             const refusal = typeof nextState === "object"
               ? nextState.error
               : planProvider
-                ? cliOnlySubscriptionSentence(planProvider)
+                ? (!providerPlanReadKnown() && providerPlanMayBeOn(planProvider)
+                  ? `This computer couldn't reach your ${BRAND.NAME} account to check your subscription. Start again.`
+                  : cliOnlySubscriptionSentence(planProvider))
                 : "The selected Cloud API key is unavailable.";
             throw new Error(refusal);
           }
@@ -1458,9 +1482,25 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     const startStages: CloudLaunchStage[] = [computerStage, joinStage, { id: "clone", status: "running", detail: repository }];
     // A restart during sign-in must not report success (and charge the wait) before rechecking.
     if (record.state !== "waiting_for_sign_in") await report({ state: "joined", stages: startStages });
-    // The account is signed in here by now. Without this read a subscription would be refused as CLI-only.
-    if (isPlanProvider(request.chat?.provider)) {
-      await refreshProviderPlan(request.chat.provider, (error) => logger.warn("cloud_boot_launch.provider_plan_unread", { launchId, error: errorText(error) }));
+    // The account is signed in here by now. Retry a transient boot read before deciding whether a subscription can run in Chat.
+    const launchControls = (request.launch as Partial<ChatLaunchArgs> | undefined)?.chat?.create;
+    const explicitChatKeyOrPreset = Boolean(
+      request.chat?.automaticCloudKey || request.chat?.credentialId || request.chat?.cloudKeyVersion
+      || launchControls?.credentialId || launchControls?.presetId,
+    );
+    if (isPlanProvider(request.chat?.provider) && request.continueChat?.kind !== "cli" && !explicitChatKeyOrPreset) {
+      const chatProvider = request.chat.provider;
+      const retryDelaysMs = [1_000, 2_000];
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+        await refreshProviderPlan(
+          chatProvider,
+          (error) => logger.warn("cloud_boot_launch.provider_plan_unread", { launchId, attempt, error: errorText(error) }),
+          attempt === 0 ? undefined : 0,
+        );
+        if (providerPlanReadKnown() || !providerPlanMayBeOn(chatProvider)) break;
+        const delay = retryDelaysMs[attempt];
+        if (delay !== undefined) await sleep(delay);
+      }
     }
     const providerGate = beginLaunchSignIn(deps, request, startStages, record.state === "waiting_for_sign_in" ? record.signIn : null, report, sleep);
     const { controller, setupReport } = providerGate;
