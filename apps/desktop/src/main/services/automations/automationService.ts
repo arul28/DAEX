@@ -114,11 +114,10 @@ import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
-import { defaultUnattendedModelId, usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
-import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, unattendedSubscriptionModelRefusal, usesCloudAutomationKey } from "./automationModelRoute";
-import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
-import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
-import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
+import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, usesCloudAutomationKey } from "./automationModelRoute";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
 import { resolveTailscaleCliPath } from "../sync/resolveTailscaleCliPath";
@@ -583,7 +582,7 @@ type WatchedFileRoot = {
   branchRef?: string;
 };
 
-export const defaultAutomationChatModelId = defaultUnattendedModelId;
+export const defaultAutomationChatModelId = (onCloud = isAdeCloudComputer()): string => defaultBackgroundModelId(onCloud);
 
 type AutomationRunRow = {
   id: string;
@@ -728,8 +727,18 @@ const CLI_TURN_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.launchCli", "pt
 /** `chat` actions whose `text` can go on to a chat that moved to another machine. */
 const MOVED_CHAT_MESSAGE_ACTIONS: ReadonlySet<string> = new Set(["messageSession", "sendMessage", "steer"]);
 
-/** Steps that write into an existing chat: that chat is the run's own, so its echo event is too. */
+/** Steps that write into an existing chat now: that chat is the run's own, so its echo event is too. */
 const CHAT_WRITE_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.sendMessage", "chat.messageSession", "chat.steer"]);
+
+/** The chat an ADE action step writes into, now or once its wait is over. */
+function chatWrittenByAction(domain: string, action: string, args: unknown): string | null {
+  // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
+  const target = Array.isArray(args) ? args[0] : args;
+  if (!isRecord(target)) return null;
+  const name = `${domain}.${action}`;
+  const sessionId = name === "chat.armWait" ? target.sendToSessionId : CHAT_WRITE_ADE_ACTIONS.has(name) ? target.sessionId : null;
+  return typeof sessionId === "string" ? sessionId : null;
+}
 
 /** The terminal session an action started or prompted, from its result or its arguments. */
 function cliSessionIdOfActionResult(result: unknown, args: unknown): string | null {
@@ -1012,7 +1021,6 @@ export function scopeAutomationAdeActionArgs(
       if (runId) target.automationRunId = runId;
       else delete target.automationRunId;
     }
-    if (chat.cloud) chat.create.inheritedUnattended = true;
   }
   if (domain === "chat" || domain === "cloud") {
     // An automation's own step makes no Lead: the args of a new chat, alone, with a message or in a launch.
@@ -1071,11 +1079,16 @@ export function scopeAutomationAdeActionArgs(
       // A message a rule writes into an existing chat is the rule's, not the
       // person's, wherever the chat is (a local Scout included). Stamp the run
       // it came from after the strip, so the spend gate reads the host's mark.
-      if (isRecord(candidate) && CHAT_WRITE_ADE_ACTIONS.has(`chat.${action ?? ""}`)) {
-        candidate.metadata = {
-          ...(isRecord(candidate.metadata) ? candidate.metadata : {}),
-          automationRun: { automationId: ruleId, ...(runId ? { runId } : {}) },
-        };
+      // A queued prompt and a side chat's message carry the same mark.
+      if (isRecord(candidate)) {
+        const automationRun = { automationId: ruleId, ...(runId ? { runId } : {}) };
+        if (CHAT_WRITE_ADE_ACTIONS.has(`chat.${action ?? ""}`)) {
+          candidate.metadata = { ...(isRecord(candidate.metadata) ? candidate.metadata : {}), automationRun };
+        } else if (action === "armWait") {
+          candidate.sendMetadata = { automationRun };
+        } else if (action === "startSideChat") {
+          candidate.automationRun = automationRun;
+        }
       }
     }
   } else if (domain === "cloud" || domain === "cloud_phone") {
@@ -4162,18 +4175,14 @@ export function createAutomationService({
       if (chat) {
         // A Cloud launch uses the executing computer's key store and turn gate.
         if (chat.cloud) {
-          resolveCloudAutomationModelRoute(chat.config, "lane", chat.provider);
+          resolveCloudAutomationModelRoute(chat.config, "lane", chat.provider, chat.cli);
         } else if (!chat.fork) {
-          const route = resolveAutomationModelRoute(chat.config, chat.cliProvider);
-          const descriptor = route?.descriptor ?? getModelById(chat.config.modelId) ?? resolveModelAlias(chat.config.modelId);
-          await checkAutomationRoute(chat.cliProvider || (descriptor ? resolveProviderGroupForModel(descriptor) : chat.provider), route, chat.laneId || null, chat.instanceId);
+          // A missing or unsupported key fails here, before anything starts.
+          resolveAutomationModelRoute(chat.config, chat.cliProvider);
         }
       }
-      if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
-        // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
-        const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
-        if (isRecord(target) && typeof target.sessionId === "string") noteRunFootprint(trigger, { sessionId: target.sessionId });
-      }
+      const writtenChatId = chatWrittenByAction(domain, actionName, resolvedArgs);
+      if (writtenChatId) noteRunFootprint(trigger, { sessionId: writtenChatId });
       const callable = fn as (...a: unknown[]) => unknown;
       const result = Array.isArray(resolvedArgs)
         ? await callable(...resolvedArgs)
@@ -4418,12 +4427,6 @@ export function createAutomationService({
         targetLaneId = trimToNull(trigger.laneId);
       }
       try {
-        if (mode === "brief" && (usesClaudeCode(targetModelId) || usesCodex(targetModelId))) {
-          const laneId = targetLaneId || automationSource(sourceSessionId)?.laneId
-            || (await agentChatServiceRef.getSessionSummary(sourceSessionId))?.laneId;
-          const refusal = await unattendedSubscriptionModelRefusal(targetModelId, laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot);
-          if (refusal) throw new AdeExpectedError(refusal, "user");
-        }
         const result = await agentChatServiceRef.handoffSession({
           automationId: rule.id, automationRunId: runId, surface: "automation",
           sourceSessionId,
@@ -4516,7 +4519,6 @@ export function createAutomationService({
       );
       const { modelId, modelDescriptor, providerGroup, route } = resolveAutomationModelDescriptor(action.modelConfig ?? rule.modelConfig);
       const resolvedChat = resolveChatProviderForDescriptor(modelDescriptor);
-      await checkAutomationRoute(resolvedChat.provider, route, laneId);
       const fastMode = action.fastMode === true
         && modelSupportsFastMode(modelDescriptor);
       const permissionConfig = buildPermissionConfig(rule, { publishPhase: false }, action);
@@ -5040,27 +5042,9 @@ export function createAutomationService({
     }
   };
 
-  // The selected key or preset patches the host environment. Read project
-  // settings from the target lane, or the project before making a new lane.
-  const checkAutomationRoute = async (
-    provider: string,
-    route: ReturnType<typeof resolveAutomationModelRoute>,
-    laneId: string | null,
-    instanceId?: string,
-  ) => {
-    if (provider !== "claude" && provider !== "codex") return;
-    const refusal = await unattendedSubscriptionTurnRefusal(
-      provider,
-      harnessPreflightEnv(provider, route?.env, instanceId),
-      laneId ? laneService.getLaneWorktreePath(laneId) : projectRoot,
-      { codexConfigToml: route?.codexConfigToml },
-    );
-    if (refusal) throw new AdeExpectedError(refusal, "user");
-  };
-
   const resolveAutomationModelDescriptor = (config: ModelConfig | undefined, cloud?: "home" | "lane") => {
     const route = cloud ? resolveCloudAutomationModelRoute(config, cloud) : resolveAutomationModelRoute(config);
-    const modelId = route?.descriptor.id ?? config?.modelId ?? defaultAutomationChatModelId();
+    const modelId = route?.descriptor.id ?? config?.modelId ?? defaultAutomationChatModelId(cloud ? true : undefined);
     // Nobody watches an automation's chat, and an ADE Free Model runs only in one someone has open.
     if (isAdeFreeModelId(modelId)) throw new Error(ADE_FREE_MODELS_UNWATCHED_MESSAGE);
     const modelDescriptor = route?.descriptor ?? getModelById(modelId)
@@ -5259,14 +5243,11 @@ export function createAutomationService({
     // A Linear agent run answers in its own lane here.
     let laneId: string | null;
     try {
-      const newLane = !boundChatId && !cloudTarget && createsLaneForRun(args.rule);
-      if (newLane) await checkAutomationRoute(resolvedChat.provider, route, null);
       await hooks?.beforeRun?.({ rule: args.rule, trigger: args.trigger, runId: run.id });
       laneId = boundChatId || cloudTarget
         ? null
         : laneForAutomationChat((await hooks?.resolveLane?.({ rule: args.rule, trigger: args.trigger, runId: run.id }))
           ?? await resolveExecutionLaneId(args.rule, args.trigger, null, run.id));
-      if (laneId && !newLane) await checkAutomationRoute(resolvedChat.provider, route, laneId);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       updateRun(run.id, { ended_at: nowIso(), status: "failed", error_message: message });
@@ -6958,9 +6939,6 @@ export function createAutomationService({
       }
       const resolvedChat = resolveChatProviderForDescriptor(resolved.modelDescriptor);
       const selection = resolved.route?.selection;
-      if (!selection && (resolvedChat.provider === "claude" || resolvedChat.provider === "codex")) {
-        return { problem: "Choose Use key for this automation or pick another model. DAEX Cloud automations cannot run on a subscription." };
-      }
       const permissionConfig = buildPermissionConfig(rule, { publishPhase: false });
       const held = requiresPublishGate(rule) || rule.verification.mode === "dry-run";
       const permissions = held ? "plan" : resolveProviderPermissionMode(resolved.providerGroup, permissionConfig) ?? "full-auto";

@@ -26,6 +26,11 @@ vi.mock("../ai/utils", () => ({ extractFirstJsonObject: vi.fn(() => null) }));
 vi.mock("../shared/remoteTrackingBranch", () => ({ fetchRemoteTrackingBranch: vi.fn() }));
 
 import { createPrService } from "./prService";
+import { createPrChatWatchStore, prChatWatchSummary } from "./prChatWatchStore";
+import { createPrWatchService } from "./prWatchService";
+import { createPrCommentMutations } from "./prCommentMutations";
+import { classifyPrAuthor } from "../../../shared/prBotIdentity";
+import { evaluatePrWatch, holdPrWatchChanges, initialPrWatchState, type PrWatchRemark } from "../../../shared/prWatch";
 
 const LANE_ID = "lane-contracts";
 const REPO = { owner: "test-owner", name: "test-repo" };
@@ -501,5 +506,273 @@ describe("prService create & review reply contracts", () => {
     } finally {
       cleanup();
     }
+  });
+
+  it("handles unlisted review bots, outdated-unresolved bot threads, pending review-bot check settlement, held terminal stops, empty COMMENTED reviews, prefixed comment IDs, stop() held cleanup, and projectPrCoords retry", async () => {
+    // 1. Bot classification for heydeer & cursor/bugbot.
+    expect(classifyPrAuthor("heydeer[bot]", true)).toMatchObject({ kind: "heydeer", role: "agent-reviewer" });
+    expect(classifyPrAuthor("cursor[bot]", true)).toMatchObject({ kind: "cursor", role: "agent-reviewer" });
+    expect(classifyPrAuthor("bugbot[bot]", true)).toMatchObject({ kind: "cursor", role: "agent-reviewer" });
+
+    // 2. Unlisted bot inline review_comment (even outdated & unresolved) is never dropped.
+    const T0 = "2026-12-28T00:00:00.000Z";
+    const at = (iso: string) => Date.parse(iso);
+    const pr = (headSha: string, checksStatus: "pending" | "passing" = "pending") => ({
+      githubPrNumber: 1,
+      githubUrl: "https://github.com/acme/widgets/pull/1",
+      baseBranch: "main",
+      state: "open" as const,
+      headSha,
+      checksStatus,
+    });
+    const ci = (done: boolean) => ({
+      name: "ci-pass",
+      status: done ? "completed" as const : "in_progress" as const,
+      conclusion: done ? "success" as const : null,
+      detailsUrl: null,
+      startedAt: null,
+      completedAt: null,
+      appSlug: "github-actions",
+    });
+    const unlistedInline: PrWatchRemark = {
+      id: "review:unlisted-1",
+      author: "brand-new-reviewer[bot]",
+      authorIsBot: true,
+      body: "Missing null check",
+      path: "src/app.ts",
+      line: 12,
+      createdAt: "2026-12-28T00:01:00.000Z",
+      kind: "review_comment",
+      isResolved: false,
+      isOutdated: true,
+    };
+    const inlineRes = evaluatePrWatch({
+      mode: "watch",
+      state: initialPrWatchState(T0, "head-1"),
+      pr: pr("head-1"),
+      checks: [ci(false)],
+      remarks: [unlistedInline],
+      nowMs: at("2026-12-28T00:01:30.000Z"),
+    });
+    expect(inlineRes.changes).toEqual([{ kind: "remarks", remarks: [unlistedInline] }]);
+
+    // 3. Pending non-required review-bot check settling clean after ci-pass wakes once.
+    const bugbotPending = { name: "Cursor Bugbot", status: "in_progress" as const, conclusion: null, detailsUrl: null, startedAt: null, completedAt: null, appSlug: "cursor" };
+    const bugbotDone = { ...bugbotPending, status: "completed" as const, conclusion: "success" as const };
+    const pass1 = evaluatePrWatch({
+      mode: "watch",
+      state: initialPrWatchState(T0, "head-1"),
+      pr: pr("head-1", "passing"),
+      checks: [ci(true), bugbotPending],
+      remarks: [],
+      nowMs: at("2026-12-28T00:02:00.000Z"),
+    });
+    expect(pass1.changes).toEqual([{ kind: "checks_passed" }]);
+    expect(pass1.next.pendingReviewBotChecks).toEqual(["Cursor Bugbot"]);
+
+    const pass2 = evaluatePrWatch({
+      mode: "watch",
+      state: pass1.next,
+      pr: pr("head-1", "passing"),
+      checks: [ci(true), bugbotDone],
+      remarks: [],
+      nowMs: at("2026-12-28T00:03:00.000Z"),
+    });
+    expect(pass2.changes).toEqual([{ kind: "checks_passed" }]);
+    expect(pass2.next.pendingReviewBotChecks).toBeUndefined();
+
+    const pass3 = evaluatePrWatch({
+      mode: "watch",
+      state: pass2.next,
+      pr: pr("head-1", "passing"),
+      checks: [ci(true), bugbotDone],
+      remarks: [],
+      nowMs: at("2026-12-28T00:04:00.000Z"),
+    });
+    expect(pass3.changes).toEqual([]);
+
+    // 4. Terminal merged stop is held while busy instead of queueing wakes mid-turn.
+    const mergedEval = evaluatePrWatch({
+      mode: "watch",
+      state: pass3.next,
+      pr: { ...pr("head-1", "passing"), state: "merged" },
+      checks: null,
+      remarks: [],
+      nowMs: at("2026-12-28T00:05:00.000Z"),
+    });
+    expect(mergedEval.stop).toBe("merged");
+    const heldMerged = holdPrWatchChanges(mergedEval, pass3.next);
+    expect(heldMerged.changes).toEqual([]);
+    expect(heldMerged.stop).toBeNull();
+
+    // 5. stop() clears state.held so unwatch never reports holding: true, and empty COMMENTED reviews are skipped.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-pr-watch-contracts-"));
+    const db = await openFreshKvDb(path.join(tmpDir, "ade.db"), makeLogger());
+    try {
+      db.run("insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('proj-1', ?, 'widgets', 'main', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')", [tmpDir]);
+      const store = createPrChatWatchStore({ db, projectId: "proj-1", logger: makeLogger() });
+      const armed = store.arm({ prId: "pr-5", sessionId: "chat-1", mode: "ship", armedBy: "agent", headSha: "head-1" });
+      store.commitPass({
+        watchId: armed.id,
+        expectedStartedAt: armed.startedAt,
+        expectedPassSeq: 0,
+        state: { ...armed.state, held: [{ kind: "checks_passed" }] },
+      });
+      const stopped = store.stop(armed.id, "unwatched")!;
+      expect(stopped.state.held).toEqual([]);
+      expect(prChatWatchSummary(stopped, { githubPrNumber: 5 }).holding).toBe(false);
+
+      const w2 = store.arm({ prId: "pr-6", sessionId: "chat-2", mode: "watch", armedBy: "agent", headSha: "head-1" });
+      const posted = new Date(Date.parse(w2.startedAt) + 5_000).toISOString();
+      const messageSession = vi.fn(async () => {});
+      const watcher = createPrWatchService({
+        logger: makeLogger(),
+        sessionService: { get: () => ({ toolType: "claude-chat" }) },
+        prService: {
+          chatWatchStore: store,
+          listAll: () => [{ id: "pr-6", githubPrNumber: 6, githubUrl: "https://github.com/acme/widgets/pull/6", title: "W", laneId: "lane-1", repoOwner: "acme", repoName: "widgets", state: "open", baseBranch: "main", headBranch: "feat", headSha: "head-1", checksStatus: "pending" }] as never,
+          refresh: async () => [{ id: "pr-6", githubPrNumber: 6, githubUrl: "https://github.com/acme/widgets/pull/6", title: "W", laneId: "lane-1", repoOwner: "acme", repoName: "widgets", state: "open", baseBranch: "main", headBranch: "feat", headSha: "head-1", checksStatus: "pending" }] as never,
+          getHeadChecks: async () => ({ headSha: "head-1", checks: [], complete: true, source: "rest", mergeConflicts: null }),
+          readComments: async () => ({ comments: [], complete: true }),
+          getReviews: async () => [{ reviewer: "coderabbitai[bot]", reviewerIsBot: true, reviewerAvatarUrl: null, state: "commented", body: "   ", submittedAt: posted }],
+          getReviewThreadStates: async () => [],
+        },
+        messageSession,
+        emitPrEvent: () => {},
+      });
+      try {
+        await watcher.evaluate({ force: true });
+        expect(messageSession).not.toHaveBeenCalled();
+      } finally {
+        watcher.dispose();
+      }
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 6. Prefixed GraphQL comment IDs (`review:` / `issue:`) are stripped before validation.
+    const commentApi = vi.fn(async (req: { method?: string; path: string }) => {
+      if (req.path === "/graphql") {
+        return { data: { data: { node: { __typename: "PullRequestReviewComment", databaseId: 777 } } } };
+      }
+      return {
+        data: {
+          id: 777,
+          pull_request_url: "https://api.github.com/repos/test-owner/test-repo/pulls/90",
+          user: { login: "octocat" },
+        },
+      };
+    });
+    const { updateGithubCommentByCoords } = createPrCommentMutations({
+      githubService: { apiRequest: commentApi as never },
+      resolveWriteViewerLogin: async () => "octocat",
+      forgetActivityInputs: () => {},
+    });
+    await updateGithubCommentByCoords({
+      repoOwner: REPO.owner,
+      repoName: REPO.name,
+      prNumber: 90,
+      commentId: "review:PRRC_kwDOabc",
+      body: "Updated",
+      source: "issue",
+    });
+    expect(commentApi).toHaveBeenCalledWith(expect.objectContaining({
+      method: "POST",
+      path: "/graphql",
+      body: expect.objectContaining({ variables: { id: "PRRC_kwDOabc" } }),
+    }));
+    expect(commentApi).toHaveBeenCalledWith(expect.objectContaining({
+      method: "PATCH",
+      path: "/repos/test-owner/test-repo/pulls/comments/777",
+    }));
+
+    // 7. projectPrCoords retries once on transient getRepoOrThrow failure and surfaces real error on persistent failure.
+    const { service, githubService, cleanup } = await buildService({
+      apiRequest: async (args) => {
+        if (args.method === "GET" && args.path.endsWith("/pulls/404")) {
+          return {
+            data: {
+              number: 404,
+              html_url: "https://github.com/test-owner/test-repo/pull/404",
+              title: "Retried",
+              body: "Retried",
+              state: "open",
+              draft: false,
+              merged_at: null,
+              mergeable: true,
+              mergeable_state: "clean",
+              head: { ref: "feat", sha: "abc" },
+              base: { ref: "main", sha: "def" },
+            },
+          };
+        }
+        return { data: [] };
+      },
+    });
+    try {
+      githubService.getRepoOrThrow
+        .mockRejectedValueOnce(new Error("transient git lock"))
+        .mockResolvedValueOnce(REPO);
+      await expect(service.getDetail("404")).resolves.toMatchObject({ body: "Retried" });
+      expect(githubService.getRepoOrThrow).toHaveBeenCalledTimes(2);
+
+      githubService.getRepoOrThrow.mockReset();
+      githubService.getRepoOrThrow.mockRejectedValue(new Error("git origin unreadable"));
+      await expect(service.getDetail("404")).rejects.toThrow(/git origin unreadable/);
+      expect(githubService.getRepoOrThrow).toHaveBeenCalledTimes(2);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("drops held closed/unreadable terminal stops when a PR reopens or recovers readability before the chat goes idle", () => {
+    const t0Iso = "2026-12-28T00:00:00.000Z";
+    const t0 = Date.parse(t0Iso);
+    const pr = {
+      githubPrNumber: 9,
+      githubUrl: "https://github.com/o/r/pull/9",
+      state: "open" as const,
+      isDraft: false,
+      headSha: "head-1",
+      baseBranch: "main",
+      checksStatus: "pending" as const,
+      mergeConflicts: false,
+    };
+    const start = initialPrWatchState(t0Iso, "head-1");
+
+    const closedEval = evaluatePrWatch({
+      mode: "watch", state: start, pr: { ...pr, state: "closed" }, checks: [], remarks: [], nowMs: t0 + 60_000,
+    });
+    expect(closedEval.stop).toBe("closed");
+    const heldClosed = holdPrWatchChanges(closedEval, start);
+    expect(heldClosed.stop).toBeNull();
+    const reopenedEval = evaluatePrWatch({
+      mode: "watch", state: heldClosed.next, pr, checks: [], remarks: [], nowMs: t0 + 120_000,
+    });
+    expect(reopenedEval.changes).toEqual([]);
+    expect(reopenedEval.stop).toBeNull();
+    expect(reopenedEval.next.held).toEqual([]);
+
+    const firstUnreadable = evaluatePrWatch({
+      mode: "watch", state: start, pr, checks: null, remarks: null, permanentlyUnreadable: true, nowMs: t0 + 60_000,
+    });
+    const terminalUnreadable = evaluatePrWatch({
+      mode: "watch", state: firstUnreadable.next, pr, checks: null, remarks: null, permanentlyUnreadable: true, nowMs: t0 + 35 * 60_000,
+    });
+    expect(terminalUnreadable.stop).toBe("unreadable");
+    const heldUnreadable = holdPrWatchChanges(terminalUnreadable, firstUnreadable.next);
+    const recoveredEval = evaluatePrWatch({
+      mode: "watch", state: heldUnreadable.next, pr, checks: [], remarks: [], permanentlyUnreadable: false, nowMs: t0 + 36 * 60_000,
+    });
+    expect(recoveredEval.changes).toEqual([]);
+    expect(recoveredEval.stop).toBeNull();
+    expect(recoveredEval.next.held).toEqual([]);
+
+    const stillUnreadable = evaluatePrWatch({
+      mode: "watch", state: heldUnreadable.next, pr, checks: null, remarks: null, permanentlyUnreadable: true, nowMs: t0 + 36 * 60_000,
+    });
+    expect(stillUnreadable.stop).toBe("unreadable");
+    expect(stillUnreadable.changes.map((c) => c.kind)).toEqual(["unreadable"]);
   });
 });

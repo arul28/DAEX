@@ -315,10 +315,12 @@ function permissionRequest(
  * Media arrives as one permission, scoped to `media:audio`, `media:video` or
  * `media:audio+video`, so camera and microphone stay independent switches. A
  * combined request needs both: never open the microphone because camera was on.
- * Anything else (clipboard, MIDI, notifications) is not covered by this
- * setting and still prompts.
+ * Sanitized clipboard writes (`clipboard-sanitized-write`, used by page "Copy"
+ * buttons) are always allowed in agent-driven tabs so they do not hang on a
+ * hidden OS modal prompt, while `clipboard-read` still prompts.
  */
 function autoGrants(auto: BuiltInBrowserAutoGrant, scoped: string): boolean {
+  if (scoped === "clipboard-sanitized-write") return true;
   if (scoped === "geolocation") return auto.geolocation;
   if (scoped === "media:audio") return auto.microphone;
   if (scoped === "media:video") return auto.camera;

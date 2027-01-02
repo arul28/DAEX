@@ -398,9 +398,15 @@ describe("ADE_ACTION_ACCESS", () => {
     ["attention", "reportPresence", null],
     ["work_tools", "noteWatching", null],
     ["cloud_phone", "stop", null],
+    ["cloud_phone", "tunnelStop", null],
+    ["cloud_phone", "expoStop", null],
+    ["remote_work", "delete", null],
+    ["mac_desktop", "stopRecording", null],
     ["tests", "stop", null],
-    // Asleep, a cancel that is not delivered leaves the timer to fire at the next wake.
-    ["chat", "cancelScheduledWork", "user_command"],
+    ["chat", "cancelWait", null],
+    ["chat", "cancelCrossMachineHandoff", null],
+    ["chat", "cancelScheduledWork", null],
+    ["chat", "revokeMcpAppGrant", null],
     ["built_in_browser", "switchTab", null],
     ["layout", "set", null],
     ["cloud", "sleep", null],
@@ -482,19 +488,10 @@ describe("isCtoOnlyAdeAction", () => {
     expect(isAutomationAllowedAdeAction("chat", "removeDeletedChats")).toBe(false);
   });
 
-  it("keeps starting the CTO thread user-only so no agent or automation starts an unattended-free chat", () => {
+  it("keeps starting the CTO thread user-only", () => {
     expect(isAllowedAdeAction("chat", "ensureCtoSession")).toBe(true);
     expect(isUserOnlyAdeAction("chat", "ensureCtoSession")).toBe(true);
     expect(isAutomationAllowedAdeAction("chat", "ensureCtoSession")).toBe(false);
-  });
-
-  it("limits automation steps to chat actions that preserve billing safeguards", () => {
-    for (const action of ["startSideChat", "armWait"]) {
-      expect(isAllowedAdeAction("chat", action)).toBe(true);
-      expect(isAutomationAllowedAdeAction("chat", action)).toBe(false);
-    }
-    expect(isAutomationAllowedAdeAction("chat", "handoffSession")).toBe(true);
-    expect(isAutomationAllowedAdeAction("chat", "waitFor")).toBe(true);
   });
 
   it("keeps archive deletion user-only and archive restore CTO-only", () => {

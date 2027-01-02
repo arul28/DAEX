@@ -1763,7 +1763,6 @@ function buildChatDomainService(
         throw new Error("Typing into a CLI session is not available in this runtime.");
       }
       const automationId = typeof record.automationId === "string" ? record.automationId : undefined;
-      if (automationId) await requireService(runtime.ptyService, "Terminal service not available.").checkAutomationInput({ sessionId });
       noteSessionInputOrigin(sessionId, inputOrigin);
       return agentChatService.typeIntoAgentCliWhenFree({
         ...(automationId ? { automationId, automationRunId: typeof record.automationRunId === "string" ? record.automationRunId : undefined } : {}),
@@ -6437,7 +6436,6 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       return automations ? automations.isTrustedAutomationRun(runId) : Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
     },
     runsInAutomation: (chatSessionId) => chatRunsInAutomation(runtime, chatSessionId),
-    unattendedCaller: async (id) => (await chatHolding(id))?.chat.isUnattendedCaller?.(id) === true,
     isSubagentChat: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
@@ -7868,19 +7866,20 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
-      async write(args: Parameters<typeof runtime.ptyService.write>[0] & { automationId?: string }) {
-        if (args.automationId) await runtime.ptyService.checkAutomationInput({ ptyId: args.ptyId });
-        return runtime.ptyService.write(args);
-      },
       create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
         return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
       },
       async sendToSession({ inputOrigin, ...args }: PtySendToSessionArgs & { inputOrigin?: unknown }) {
         if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");
+        const trustedInputOrigin = parseSessionInputOrigin(inputOrigin);
         const text = (args.expandMentions || args.attachments?.length) && runtime.agentChatService
           ? await runtime.agentChatService.expandCliContinuation(args)
           : args.text;
-        return runtime.ptyService.sendToSession({ ...args, text }, undefined, parseSessionInputOrigin(inputOrigin) ? "desktop" : undefined);
+        const result = await runtime.ptyService.sendToSession({ ...args, text }, undefined, trustedInputOrigin ? "desktop" : undefined);
+        if (trustedInputOrigin && (args.expandMentions || args.attachments?.length) && args.text.includes("@cloud:")) {
+          runtime.agentChatService?.recordCliPersonCloudMentions?.({ sessionId: args.sessionId, text: args.text });
+        }
+        return result;
       },
       createAuthTerminal: (args: unknown) => createAuthTerminal(runtime.ptyService, args),
       dispose(args: PtyDisposeArgs) {

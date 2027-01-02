@@ -388,7 +388,17 @@ function swipeCall(args: Args, verb: string): Call {
 }
 
 function testsCall(args: Args): Call {
-  const sub = flag(args, "--path");
+  if (args.flags.has("--build-only") || args.flags.has("--build-for-testing")) {
+    throw new CliUsageError(
+      `--build-only is Mac-only (not supported with --machine cloud). Use \`daex apple build --machine cloud\` to check a compile on the ${BRAND.CLOUD_NAME} iPhone, or switch to a Mac (\`daex devices use ios@<Mac>\`).`,
+    );
+  }
+  if (args.flags.has("--timeout-ms")) {
+    throw new CliUsageError(
+      `--timeout-ms is Mac-only (not supported with --machine cloud; cloud test runs use the cloud build timeout). Omit --timeout-ms, or switch to a Mac (\`daex devices use ios@<Mac>\`).`,
+    );
+  }
+  const sub = flag(args, "--path") ?? flag(args, "--project");
   const scheme = flag(args, "--scheme");
   const only = flag(args, "--only");
   return { action: "runTests", args: { root: args.root(), ...(sub ? { path: sub } : {}), ...(scheme ? { scheme } : {}), ...(only ? { only } : {}) }, timeoutMs: CLOUD_PHONE_BUILD_TIMEOUT_MS, label: "tests" };
@@ -914,10 +924,16 @@ const CLOUD_EXPO_STRICT: Readonly<Record<string, StrictFlagSpec & { positional: 
 /** `apple test --machine cloud`: a typo (`--onyl`) must stop here (exit 2), never run the whole suite on a paid phone. */
 const CLOUD_TEST_STRICT: StrictFlagSpec & { positional: "one" | "none" } = {
   values: {
-    "--path": "path", "--scheme": "scheme", "--only": "only", "--lane": "lane", "--slot": "slot",
+    "--path": "path", "--project": "path", "--scheme": "scheme", "--only": "only", "--lane": "lane", "--slot": "slot",
     "--project-root": "projectRoot", "--root": "projectRoot",
+    // Accepted here so `testsCall` gives a clear Mac-only message instead of a generic unknown-flag error.
+    "--timeout-ms": "timeoutMs",
   },
-  booleans: { "--here": "here" },
+  booleans: {
+    "--here": "here",
+    // Accepted here so `testsCall` gives a clear Mac-only message instead of a generic unknown-flag error.
+    "--build-only": "buildOnly", "--build-for-testing": "buildOnly",
+  },
   positional: "none",
 };
 

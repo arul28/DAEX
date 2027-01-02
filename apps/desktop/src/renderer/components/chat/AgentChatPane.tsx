@@ -1049,6 +1049,18 @@ import { useIsUpstreamChat, useLaneCatalogMachines } from "../../state/upstreamL
 import { scoutParentRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
+/**
+ * Expected payer/account block raised during launch or pre-send recheck (such
+ * as a transient "Checking…" state or an OpenCode selection change). Surfaced
+ * as a calm `"hint"` notice rather than a red failure banner + diagnostic upload.
+ */
+class PayerBlockHintError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PayerBlockHintError";
+  }
+}
+
 // Card answer timing breadcrumbs (click → closed → host accepted → first provider event) go to the debug log.
 setCardAnswerTimingLog(logRendererDebugEvent);
 
@@ -18742,7 +18754,7 @@ function AgentChatPaneContent({
   const buildChatCreateArgs = useCallback((launchState?: DraftLaunchSnapshot, lead = launchLeadOf(launchState)) => {
     const launchModelId = launchState?.modelId ?? modelId;
     const payer = launchState?.payer ?? draftCloudPayerRef.current ?? draftPayer;
-    if (!launchState && payerBlockRef.current) throw new Error(payerBlockRef.current);
+    if (!launchState && payerBlockRef.current) throw new PayerBlockHintError(payerBlockRef.current);
     // `effectiveReasoningEffort`, not the raw state: the control displays the
     // remembered family effort when nothing explicit is set, and the launch
     // must carry the value the user can actually see.
@@ -20259,7 +20271,9 @@ function AgentChatPaneContent({
     try {
       run = buildRun(prepared);
     } catch (buildError) {
-      setError(errorMessage(buildError));
+      setError(buildError instanceof PayerBlockHintError
+        ? { message: buildError.message, kind: "hint" }
+        : errorMessage(buildError));
       return false;
     }
 
@@ -24466,7 +24480,7 @@ function AgentChatPaneContent({
         }, deferredUpdate?.target, true, () => {
           if (accountChanged() || backInDraft || takenBackBy()) throw new Error("The message was withdrawn.");
           if (routePickAtSend?.openCodePick && (sessionRoutePickRef.current !== routePickAtSend || payerBlockRef.current)) {
-            throw new Error(payerBlockRef.current || "The OpenCode selection changed. Review it and send again.");
+            throw new PayerBlockHintError(payerBlockRef.current || "The OpenCode selection changed. Review it and send again.");
           }
         }));
         if (accountChanged()) return null;
@@ -25049,6 +25063,7 @@ function AgentChatPaneContent({
       // goes in its chat's saved draft now, unless it already shows in the
       // chat or a newer draft is there.
       if (!paneMountedRef.current) {
+        const isUnmountedPayerHint = submitError instanceof PayerBlockHintError;
         if (takenBack && handedOff) {
           // Its words are in the draft below, or not wanted: it leaves the chat's queue once a pane shows its
           // row (`useShownOutgoingMessages`).
@@ -25068,7 +25083,7 @@ function AgentChatPaneContent({
               clearUnknownPersonalDraft(firstSend.companionStateKey);
             }
             const kept = putUnsentSendInSavedDraft(targetKey, unsentRestoreAtSend, undefined, true);
-            toastUnsentSend({ savedInDraft: kept, error: submitError });
+            toastUnsentSend({ savedInDraft: kept, error: submitError, ...(isUnmountedPayerHint ? { report: false } : {}) });
             return null;
           }
           const savedSnap = targetKey
@@ -25077,6 +25092,7 @@ function AgentChatPaneContent({
           toastUnsentSend({
             savedInDraft: storedDraftIsSent(savedSnap, firstSend.sent, firstSend.files),
             error: submitError,
+            ...(isUnmountedPayerHint ? { report: false } : {}),
           });
           return null;
         }
@@ -25086,7 +25102,10 @@ function AgentChatPaneContent({
             if (targetKey) putUnsentSendInSavedDraft(targetKey, unsentRestoreAtSend, handedOff?.clientSendId);
             else keepUnsentInUnknownMemory();
           } else {
-            keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, { error: submitError });
+            keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, {
+              error: submitError,
+              ...(isUnmountedPayerHint ? { report: false } : {}),
+            });
           }
         }
         return null;
@@ -25287,9 +25306,11 @@ function AgentChatPaneContent({
           clearUnknownPersonalDraft(firstSend.companionStateKey);
         }
       }
+      const isPayerBlockHint = submitError instanceof PayerBlockHintError;
       if (!submittingChatOpen && !arrivedAnyway) {
         keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, {
           error: submitError,
+          ...(isPayerBlockHint ? { report: false } : {}),
         });
       }
       const putBack = submittingChatOpen && !arrivedAnyway ? putSendBackInComposer() : undefined;
@@ -25304,6 +25325,12 @@ function AgentChatPaneContent({
       if (!submittingChatOpen) {
         // The open chat is another one: this failure is not its news.
         console.warn("[chat] a send failed after another chat was opened", { sessionId: failedChatId, message });
+      } else if (isPayerBlockHint) {
+        setError({
+          message,
+          kind: "hint",
+          ...(failedChatId ? { sessionId: failedChatId } : {}),
+        });
       } else setError(notSent
         ? {
           message: updatingAtSend.updating
@@ -27464,7 +27491,7 @@ function AgentChatPaneContent({
     : connectionPin?.kind === "remote" ? connectionPin.targetId : null;
   const connectionsEnabled = Boolean(accountScopeValue && !isPersistentIdentitySurface && !subagentView
     && !selectedSession?.sideChatParentSessionId && !selectedSession?.identityKey
-    && !selectedSession?.automationId && !selectedSession?.automationRunId && !selectedSession?.inheritedUnattended
+    && !selectedSession?.automationId && !selectedSession?.automationRunId
     && !chatScope && (selectedSession?.surface ?? "work") === "work" && !devinCloudMode);
   const localConnection = useThisMachineKeyRead(connectionsEnabled && !cloudConnectionTarget && !connectionTargetId && !isWebClientMode());
   const remoteConnectionKey = useRemoteTargetMachineKey(connectionTargetId);
@@ -28055,14 +28082,14 @@ function AgentChatPaneContent({
   const openCodeNeed = openCodeRecovery
     ? openCodeKeyNeed(openCodeRecovery, openCodeRefusalKey != null && openCodeRefusalKey !== settledOpenCodeRefusal)
     : null;
-  // A guest does not pay for the owner's chat. A side chat answers with its main chat's session. The computer
-  // refuses a new key for a quick chat, a scout and unattended work. None of them gets keys to choose.
+  // A guest does not pay for the owner's chat. A side chat answers with its main chat's session. A quick
+  // chat, a scout and an automation's chat choose their model elsewhere. None of them gets keys to choose here.
   const openCodeKeyElsewhere = chatScope?.kind === "lane_share_guest" ? "The owner of this chat needs to choose an OpenCode key first"
     : selectedSession?.sideChatParentSessionId ? "Choose an OpenCode key in the main chat, then open a new side chat"
       : chatScope?.kind === "bot" ? "Choose another model in this scout's settings to continue"
       : chatScope || selectedSession?.identityKey === "cto" || selectedSession?.surface === "personal"
         || selectedSession?.surface === "automation" || selectedSession?.automationId || selectedSession?.automationRunId
-        || selectedSession?.inheritedUnattended ? "Choose another model to continue this chat" : null;
+        ? "Choose another model to continue this chat" : null;
   const openCodeSendBlockReason = openCodeNeed === "reconnect" || openCodeNeed === "fork"
     ? openCodeKeyElsewhere ?? (openCodeNeed === "fork" ? "Fork this chat to continue" : "Choose an OpenCode key first")
     : null;
@@ -30654,11 +30681,8 @@ function AgentChatPaneContent({
         && !subagentView
         && !effectiveSelectedSession.sideChatParentSessionId
         && !effectiveSelectedSession.identityKey
-        && !effectiveSelectedSession.automationId
-        && !effectiveSelectedSession.automationRunId
-        && !effectiveSelectedSession.inheritedUnattended
         && !chatScope
-        && (effectiveSelectedSession.surface ?? "work") === "work"
+        && effectiveSelectedSession.surface !== "personal"
       }
       events={selectedEvents}
       runtimePin={chatRuntimePin}
@@ -31653,7 +31677,7 @@ function AgentChatPaneContent({
     let openCodePick: NonNullable<typeof sessionRoutePick>["openCodePick"];
     if (selectedSessionId && connection?.harness === "opencode") {
       if (!selectedSession || selectedSession.sessionId !== selectedSessionId || selectedSession.sideChatParentSessionId
-        || selectedSession.automationId || selectedSession.automationRunId || selectedSession.inheritedUnattended
+        || selectedSession.automationId || selectedSession.automationRunId
         || reportsToParent || turnActive || selectedSession.currentTurnStartedAt
         || selectedSession.status === "active" || selectedSessionAwaitingInput || selectedSession.awaitingInput) {
         setError({ message: "Choose an OpenCode connection in an idle chat of your own.", kind: "hint" });

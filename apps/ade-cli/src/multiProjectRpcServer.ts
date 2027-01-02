@@ -1243,7 +1243,7 @@ function safeParams(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
-/** CLI launches without a parent slot still inherit the caller's billing restrictions. */
+/** CLI launches without a parent slot still inherit the caller's permission ceiling. */
 function launchesCli(method: string, params: Record<string, unknown>, action: Record<string, unknown> | null): boolean {
   return method === "pty.create" || params.name === "spawn_agent"
     || (action?.domain === "pty" && action.action === "create")
@@ -2910,7 +2910,6 @@ export function createMultiProjectRpcRequestHandler(
         machineKey: typeof claim.machineKey === "string" ? claim.machineKey.trim().slice(0, 200) || null : null,
         machineName: typeof claim.machineName === "string" ? claim.machineName.trim().slice(0, 120) || null : null,
         permissionLevel: readPermissionLevel(claim.permissionLevel),
-        ...(claim.inheritedUnattended === true ? { inheritedUnattended: true } : {}),
         childReportMode: readLeadChildReportMode(claim.childReportMode),
       });
       // The latest turn it called in, for `release_remote_work_devices`.
@@ -6539,12 +6538,6 @@ export function createMultiProjectRpcRequestHandler(
             return await runUnwatchGroups(remoteUnwatchRepoOwnerGroups, () => scope);
           }
         }
-        // A tracked CLI can also delegate. It lives in a project session row,
-        // outside the chat directory. Do not open a project for unrelated calls.
-        const launchesAgent = parentSlot || launchesCli(forwardMethod, forwardParams, forwardedAction);
-        const callerRuntime = callerChat && launchesAgent
-          ? located?.runtime ?? callerRuntimeForWorkGroup ?? await locateSessionRuntime(callerChat)
-          : null;
         const outbound: MachineCallRequest = {
           machine,
           scope: effectiveScope,
@@ -6552,7 +6545,6 @@ export function createMultiProjectRpcRequestHandler(
           params: forwardParams,
           caller: {
             chatSessionId: effectiveCallerChat,
-            ...(callerChat && callerRuntime?.agentChatService?.isUnattendedCaller?.(callerChat) ? { inheritedUnattended: true } : {}),
             permissionLevel: located?.runtime.agentChatService?.permissionLevelOf(callerChat ?? "") ?? null,
             ...(callerChat && located ? { childReportMode: leadReportModeOf(located.runtime.sessionService.get(callerChat)) } : {}),
             turnId: callerChat ? located?.runtime.agentChatService?.remoteTurnIdOf(callerChat) ?? null : null,

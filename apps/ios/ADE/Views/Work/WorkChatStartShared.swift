@@ -641,9 +641,11 @@ struct WorkPayerPlace: Equatable {
     if !signedIn || fleetKey == nil {
       keptSeparate = .known(false)
     } else if let machine = account.verifiedMachine(forFleetKey: fleetKey) {
-      keptSeparate = account.hasFreshMachinesList() ? .known(machine.keptSeparate == true) : .loading
+      keptSeparate = .known(machine.keptSeparate == true)
+    } else if loading || account.hasStaleLoadedMachine(forFleetKey: fleetKey) {
+      keptSeparate = .loading
     } else {
-      keptSeparate = loading ? .loading : .unknown
+      keptSeparate = .unknown
     }
     return Self(
       machineKey: known ?? fleetKey, fleetKey: fleetKey, name: name,
@@ -904,20 +906,26 @@ final class WorkPayerModel: ObservableObject {
     guard let current = place,
           current.fleetKey == next.fleetKey,
           current.signedIn == next.signedIn,
-          current.isCloud == next.isCloud,
-          current != next else { return }
-    place = next
+          current.isCloud == next.isCloud else { return }
+    if current != next {
+      place = next
+    }
 
-    // A draft can outlive the directory cache. Recheck a previously listed
-    // computer once on expiry, without restarting the provider or mention reads.
-    // Failed and missing entries stay unknown until the person retries.
+    // A draft can outlive the 15 s directory TTL. Recheck a previously listed
+    // computer in the background without flashing `.loading` while within the
+    // 120 s grace window, or recover once past it. Failed and missing entries
+    // stay unknown until the person retries.
     let account = AccountService.shared
-    guard next.keptSeparate == .loading, let fleetKey = next.fleetKey,
-          account.verifiedMachine(forFleetKey: fleetKey) != nil,
+    guard next.signedIn, !next.isCloud, let fleetKey = next.fleetKey,
+          !account.machinesRefreshing,
+          !account.hasFreshMachineMetadata(forFleetKey: fleetKey),
           let owner = account.identity?.userId else { return }
+    let shouldRevalidate = account.verifiedMachine(forFleetKey: fleetKey) != nil
+      || (next.keptSeparate == .loading && account.hasStaleLoadedMachine(forFleetKey: fleetKey))
+    guard shouldRevalidate else { return }
     Task { [weak self] in
-      guard self?.place == next, account.identity?.userId == owner,
-            account.verifiedMachine(forFleetKey: fleetKey) != nil else { return }
+      guard self?.place?.sameDestination(as: next) == true, account.identity?.userId == owner,
+            !account.hasFreshMachineMetadata(forFleetKey: fleetKey) else { return }
       await account.refreshMachineMetadata(forFleetKey: fleetKey, force: false)
     }
   }
@@ -1992,7 +2000,6 @@ struct WorkOpenChatPayers<Content: View>: View {
           (summary.identityKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
           (summary.automationId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
           (summary.automationRunId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
-          summary.inheritedUnattended != true,
           (summary.surface ?? "work") == "work"
     else { return nil }
     return WorkOpenChatPayer(

@@ -881,19 +881,7 @@ function LaneGitActionsPaneOnMachine({
       } else if (actionName === "force push") {
         showToast({ title: `Force-pushed ${laneLabel}`, tone: "success" });
       } else if (actionName === "pull") {
-        // A pull that stops on merge/rebase conflicts still resolves (the git
-        // service treats detected conflicts as a completed operation), so check
-        // conflict state before claiming success.
-        const postPullConflicts = await window.ade.git.getConflictState(actionLaneId, pin).catch(() => null);
-        if (postPullConflicts?.inProgress) {
-          showToast({
-            title: laneLabel,
-            message: `Pull stopped on ${postPullConflicts.kind === "merge" ? "merge" : "rebase"} conflicts — resolve them to finish.`,
-            tone: "error",
-          });
-        } else {
-          showToast({ title: `Pulled ${laneLabel}`, tone: "success" });
-        }
+        showToast({ title: `Pulled ${laneLabel}`, tone: "success" });
       }
       scheduleLaneGitActionRuntimeClear(actionScopeKey, actionVersion, 3_000, {
         notice: null,
@@ -907,6 +895,14 @@ function LaneGitActionsPaneOnMachine({
           error: null,
         });
         return;
+      }
+      const errCode = err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
+      const isConflictError =
+        errCode === "git_rebase_conflict"
+        || errCode === "git_merge_conflict"
+        || /\bconflict(s|ed)?\b/i.test(message);
+      if (actionName === "pull" || isConflictError) {
+        await refreshAll({ fetchRemote: false }, actionLaneId).catch(() => undefined);
       }
       if (actionName === "push" && isNonFastForwardError(message)) {
         patchLaneGitActionsCachedState(projectStateKey, actionLaneId, { forcePushSuggested: true });

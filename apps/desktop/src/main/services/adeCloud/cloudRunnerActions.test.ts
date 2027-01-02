@@ -5,6 +5,7 @@ import type { AdeCardPayload, AdeCardRead } from "../../../shared/adeCard";
 import { cloudTierRequestOfCard, CLOUD_TIER_REQUEST_CARD_VARIANT } from "../../../shared/cloudTierRequest";
 import { buildCloudAgentActionsBundle, type CloudAgentActionDeps } from "./cloudAgentActions";
 import { buildCloudRunnerActions, type CloudRunnerActionDeps } from "./cloudRunnerActions";
+import { clearCloudRunnerMentionPreApprovals, recordCloudMentionPreApprovals } from "./cloudRunnerMentionApproval";
 import { createCloudMachines } from "./cloudMachines";
 import type { CloudProvider } from "./cloudProvider";
 import { createCloudApiClient } from "../../../shared/cloudApiClient";
@@ -586,5 +587,194 @@ describe("shared lane runners", () => {
     await expect(actions.runner_stop({ approval: agentFor("chat_unknown") }))
       .rejects.toThrow("workspace membership unknown");
     expect(launches).toEqual([]);
+  });
+});
+
+describe("@cloud: mention pre-approval for borrowed runners", () => {
+  const macOffer = {
+    label: "Mac",
+    cpu: 4,
+    memoryGb: 16,
+    driveGb: 20,
+    creditMilliPerMinute: 500,
+    stopAfterIdleMinutes: 5,
+    startSeconds: { min: 60, max: 120 },
+    summary: "macOS",
+    keeps: "Keeps ~/drive.",
+  };
+  const paidCatalog = { ...catalog, mac: macOffer };
+  const paidAccount = {
+    plan: "paid",
+    planId: "plus",
+    hours: { state: "ok", left: 10, included: 50, extraAllowed: false },
+    catalog: paidCatalog,
+  };
+  const agentFor = (chatSessionId: string) => ({ by: "agent" as const, chatSessionId });
+
+  function makeBundle(options: {
+    boxes?: Array<Record<string, unknown>>;
+    account?: Record<string, unknown>;
+    permissionLevel?: "ask" | "plan" | "full-auto";
+    resolveRunnerLaneId?: (chatId: string) => Promise<string | null>;
+  } = {}) {
+    const boxes = options.boxes ?? [];
+    const account = options.account ?? paidAccount;
+    const asked: string[] = [];
+    const notices: string[] = [];
+    const ran: string[] = [];
+    let nextId = 0;
+    const deps = {
+      accountScope: () => `mention-preapprove-${++nextId}-${Math.random()}`,
+      machines: {
+        list: async () => ({ state: "ok", machines: boxes, account }),
+        account: async () => account,
+        run: async ({ action, instanceId }: { action: string; instanceId: string }) => {
+          ran.push(`${action}:${instanceId}`);
+          const box = boxes.find((candidate) => candidate.instanceId === instanceId);
+          if (box && action === "wake") Object.assign(box, { state: "running", status: "running", machineKey: `mk_${instanceId}` });
+          return { ok: true, message: "ok" };
+        },
+        instanceMetadata: async () => ({}),
+        recentInstances: () => [],
+      },
+      alwaysAllow: { read: async () => ({ alwaysAllow: [] }), update: async () => ({ alwaysAllow: [] }) },
+      lanes: {
+        account: () => ({} as never),
+        client: async () => ({} as never),
+        api: () => ({
+          startLaunch: async (payload: Record<string, unknown>) => {
+            const id = `r_${++nextId}`;
+            const isMac = payload.os === "mac";
+            const shape = isMac
+              ? undefined
+              : catalog.sizes.find((entry) => entry.id === payload.shapeId || entry.tier === payload.sizeId)
+                ?? catalog.sizes.find((entry) => entry.tier === "small")!;
+            boxes.push({
+              instanceId: id,
+              machineKey: `mk_${id}`,
+              name: isMac ? "DAEX Cloud Mac" : "DAEX Cloud",
+              os: payload.os,
+              state: "running",
+              status: "running",
+              runnerLaneId: payload.runnerLaneId ?? null,
+              runnerChatId: payload.runnerLaneId ? null : payload.chatSessionId,
+              type: isMac ? "mac" : shape?.type === "vm" ? "vm" : "box",
+              ...(shape ? { shapeId: `${shape.cpu}x${shape.memoryGb}`, resources: { cpu: shape.cpu, memoryGb: shape.memoryGb, diskGb: 12 } } : {}),
+            });
+            return { launchId: payload.launchId, state: "done", instanceId: id };
+          },
+          cancelLaunch: async () => ({}),
+        }),
+      },
+      approvals: {
+        requestChatInput: async (req: { title: string }) => {
+          asked.push(req.title);
+          return { decision: "decline", answers: {} };
+        },
+        permissionLevel: () => options.permissionLevel ?? "ask",
+        isAutomationRun: async () => false,
+        runsInAutomation: async () => false,
+        notice: (_chatId: string, msg: string) => notices.push(msg),
+      },
+      resolveRunnerLaneId: options.resolveRunnerLaneId ?? (async () => "lane_1"),
+    } as unknown as CloudAgentActionDeps;
+    return { actions: buildCloudAgentActionsBundle(deps).actions, boxes, asked, notices, ran };
+  }
+
+  it("pre-approves runner creation and subsequent idle re-wakes for explicit human @cloud:linux?size=medium and @cloud:mac mentions across a lane", async () => {
+    clearCloudRunnerMentionPreApprovals();
+    try {
+      const recorded = recordCloudMentionPreApprovals({
+        chatSessionId: "chat_lead",
+        laneId: "lane_1",
+        text: "Run the build on @cloud:linux?size=medium and verify on @cloud:mac",
+      });
+      expect(recorded.map((g) => g.token)).toEqual(["@cloud:linux?size=medium", "@cloud:mac"]);
+
+      const env = makeBundle();
+      const createdLinux = await env.actions.runner_ensure({ os: "linux", size: "medium", approval: agentFor("chat_lead") });
+      expect(createdLinux).toMatchObject({ os: "linux", size: "medium", created: true });
+      expect(env.asked).toEqual([]);
+      expect(env.notices.some((n) => n.includes("@cloud:linux?size=medium"))).toBe(true);
+
+      // Runner goes idle and sleeps; a sibling chat in the same lane wakes it without --size and without a card.
+      env.boxes[0]!.state = "stopped";
+      env.boxes[0]!.status = "stopped";
+      env.boxes[0]!.machineKey = null;
+      const wokeLinux = await env.actions.runner_ensure({ os: "linux", approval: agentFor("chat_subagent") });
+      expect(wokeLinux).toMatchObject({ os: "linux", woke: true });
+      expect(env.asked).toEqual([]);
+
+      // Mac creation & re-wake are also pre-approved.
+      const createdMac = await env.actions.runner_ensure({ os: "mac", approval: agentFor("chat_lead") });
+      expect(createdMac).toMatchObject({ os: "mac", created: true });
+      env.boxes[1]!.state = "stopped";
+      env.boxes[1]!.status = "stopped";
+      env.boxes[1]!.machineKey = null;
+      const wokeMac = await env.actions.runner_ensure({ os: "mac", approval: agentFor("chat_subagent") });
+      expect(wokeMac).toMatchObject({ os: "mac", woke: true });
+      expect(env.asked).toEqual([]);
+
+      // Delete is never pre-approved by a mention.
+      await expect(env.actions.runner_stop({ delete: true, approval: agentFor("chat_lead") })).rejects.toThrow(/said no/i);
+      expect(env.asked).toHaveLength(1);
+    } finally {
+      clearCloudRunnerMentionPreApprovals();
+    }
+  });
+
+  it("enforces size/OS ceilings, rejects non-human/unqualified mentions, and keeps plan-mode and out-of-hours gates", async () => {
+    clearCloudRunnerMentionPreApprovals();
+    try {
+      // Non-human, relayed, automation, guest, and remoteMcp text must never record pre-approvals.
+      for (const metadata of [
+        { agentRelay: { fromSessionId: "c0" } },
+        { automationRun: { ruleId: "r1" } },
+        { scheduledWake: { scheduleId: "s1", kind: "cron" as const } },
+        { hostContinuation: { reason: "cto_child_report" as const } },
+        { sentBy: { kind: "chat" as const, id: "c0" } },
+        { author: { kind: "guest" as const, id: "g1" } },
+        { plainPrompt: true as const },
+        { remoteMcp: { appName: "ext" } },
+      ]) {
+        expect(recordCloudMentionPreApprovals({
+          chatSessionId: "chat_relayed",
+          laneId: "lane_relayed",
+          text: "Use @cloud:linux?size=medium and @cloud:mac",
+          metadata: metadata as never,
+        })).toEqual([]);
+      }
+      // Unqualified @cloud:linux and invalid size must never pre-approve spend.
+      expect(recordCloudMentionPreApprovals({
+        chatSessionId: "chat_auto",
+        laneId: "lane_auto",
+        text: "Run on @cloud:linux and @cloud:linux?size=huge",
+      })).toEqual([]);
+
+      // Human @cloud:linux?size=medium does NOT pre-approve large, mac, or another lane.
+      recordCloudMentionPreApprovals({
+        chatSessionId: "chat_med",
+        laneId: "lane_med",
+        text: "Use @cloud:linux?size=medium",
+      });
+      const env = makeBundle({ resolveRunnerLaneId: async (id) => (id === "chat_other" ? "lane_other" : "lane_med") });
+      await expect(env.actions.runner_ensure({ os: "linux", size: "large", approval: agentFor("chat_med") })).rejects.toThrow(/said no/i);
+      await expect(env.actions.runner_ensure({ os: "mac", approval: agentFor("chat_med") })).rejects.toThrow(/said no/i);
+      await expect(env.actions.runner_ensure({ os: "linux", size: "medium", approval: agentFor("chat_other") })).rejects.toThrow(/said no/i);
+      expect(env.asked).toHaveLength(3);
+
+      // Plan mode still refuses even with a valid mention pre-approval.
+      const planEnv = makeBundle({ permissionLevel: "plan", resolveRunnerLaneId: async () => "lane_med" });
+      await expect(planEnv.actions.runner_ensure({ os: "linux", size: "medium", approval: agentFor("chat_med") })).rejects.toThrow(/plan mode/i);
+
+      // Out of hours still refuses even with a valid mention pre-approval.
+      const brokeEnv = makeBundle({
+        account: { ...paidAccount, hours: { state: "zero", left: 0, included: 50, extraAllowed: false } },
+        resolveRunnerLaneId: async () => "lane_med",
+      });
+      await expect(brokeEnv.actions.runner_ensure({ os: "linux", size: "medium", approval: agentFor("chat_med") })).rejects.toThrow(/credits|hours/i);
+    } finally {
+      clearCloudRunnerMentionPreApprovals();
+    }
   });
 });

@@ -210,4 +210,15 @@ describe("Apple plan execution contracts", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("cloud apple test accepts --project as alias for --path and explains Mac-only flags clearly", () => {
+    expect(cloudAppleCall("test", ["--project", "apps/ios", "--scheme", "App"], () => "/repo")).toMatchObject({
+      action: "runTests",
+      args: { root: "/repo", path: "apps/ios", scheme: "App" },
+    });
+    expect(() => cloudAppleCall("test", ["--build-only"], () => "/repo")).toThrow(/--build-only is Mac-only.*daex apple build --machine cloud/);
+    expect(() => cloudAppleCall("test", ["--build-for-testing"], () => "/repo")).toThrow(/--build-only is Mac-only/);
+    expect(() => cloudAppleCall("test", ["--timeout-ms", "120000"], () => "/repo")).toThrow(/--timeout-ms is Mac-only/);
+    expect(() => cloudAppleCall("test", ["--onyl", "AppTests"], () => "/repo")).toThrow(/unknown flag "--onyl"/i);
+  });
 });

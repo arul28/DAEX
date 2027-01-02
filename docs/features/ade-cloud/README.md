@@ -82,7 +82,9 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
 - `cloudAgentActions.ts`, `cloudRunnerActions.ts`, `cloudRunnerCards.ts` (their
-  approval card texts), `cloudRunnerRelease.ts` (borrowed computers go with their
+  approval card texts), `cloudRunnerMentionApproval.ts` (in-memory 24 h
+  pre-approvals from a person's own `@cloud:mac` or `@cloud:linux?size=<tier>`
+  mention), `cloudRunnerRelease.ts` (borrowed computers go with their
   chat), `cloudDesktopActions.ts`,
   `cloudExternalApprovalBroker.ts`, `cloudTierRequestActions.ts`,
   `cloudActionArgs.ts` - CLI and agent verbs, approval cards (in-chat cards, plus
@@ -821,10 +823,10 @@ chat to an API route by itself.
   model choice applies to a new composer chat.
 - **Launches that name their model** (an automation, an outside agent, the CLI,
   a queued message, a continued saved chat) run the model they name. The
-  automatic free default does not apply to them. A subscription there is refused
-  with a notice, and a standalone automation, its descendants and a Cloud Scout
-  need a route that does not use a subscription (see
-  [guardrails](../automations/guardrails.md#unattended-claude-and-codex-runs)).
+  automatic free default does not apply to them. A chat on a subscription there is
+  refused with a notice, whoever started it, a Cloud Scout and an automation's
+  chat included. A CLI session runs on the plan, whoever started it (see
+  [Models and sign-ins](../automations/guardrails.md#models-and-sign-ins)).
 - **The sign-in step's "Start with … instead"** moves a launch to a free model
   only when the person clicks it (`POST /cloud/launches/:id/free-model`).
 - **Saved native keys (`useForCloudChats`).** A saved OpenAI, Anthropic or Gemini
@@ -859,11 +861,12 @@ chat to an API route by itself.
 
 **Agent limitations**
 
-- A subscription SDK chat, a subscription Scout or a standalone automation on a
-  cloud computer is refused. Use a CLI session for a chat, a non-subscription
-  route, or another model. A Scout is never a CLI session.
-- The unattended check reads the computer's environment and Codex config and
-  auth. A saved model name alone does not prove an API key is in use.
+- An SDK chat on a subscription is refused on a cloud computer, a Scout's and an
+  automation's included. Use a CLI session, a non-subscription route, or another
+  model. A Scout is never a CLI session.
+- That check (`ai/apiBilledRoute.ts`) reads the computer's environment and the
+  Claude and Codex config and auth. A saved model name alone does not prove an
+  API key is in use.
 - `invalid_api_key` means the provider refused a saved key. DAEX marks it
   rejected, and it stays unused until the person replaces or tests it. Signing
   in again (OAuth, a ChatGPT or Claude login) is not a retry for that key.
@@ -3131,7 +3134,7 @@ already in use or DAEX couldn't confirm that it stopped.
 A chat can keep its agent where it runs while offloading heavy tools (`app-control`, `screen`, `android`, `shell`, or `apple`/`expo --os mac`) to a DAEX Cloud runner. Each lane can share one Linux runner and one Mac runner across its Lead, subagents and tracked CLI sessions. Personal and other non-lane sessions retain chat ownership. A chat on a DAEX Cloud computer borrows only the other OS: Linux borrows a Mac, a Mac borrows Linux (`cloudComputerRules.ts`; the brain's check in `cloudRunnerActions.ts` decides, the CLI only answers sooner):
 
 - **Targeting & `@DAEX Cloud` chip:** In the chat composer's `@` menu, one `DAEX Cloud` row inserts a segmented inline chip (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`) that expands on send into `<ade-mention kind="cloud">`. Individual per-lane cloud computers are hidden from `@` mentions, `daex devices`, and cross-machine `--machine` targeting (enforced both in CLI and on the brain in `agentMachineBridge.ts`).
-- **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
+- **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). A person's own typed `@cloud:mac` or `@cloud:linux?size=<tier>` pre-approves starting, waking, or using that runner for 24 hours in that chat and its lane, up to the named size. Plain `@cloud:linux`, relayed, automation, and MCP text never do. Deletes, resizes, plan mode, and credit limits still apply. Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
 - **Server & D1:** `POST /cloud/launches` with `kind: "runner"` reserves a runner for an account, lane and OS in `cloud_chat_runners` (migrations 0144, 0167 and 0168). The brain resolves the lane from the caller. For shared runners the public computer record carries `runnerLaneId` and `runnerGeneration`. A move fences both ends until completion or rollback. It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), starts at the largest disk that a setup of its repository needed before (`cloud_repo_disks`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
 - **Settings › DAEX Cloud lists computers by what uses them.** One line says how many of the plan's places are in use, how many run and what that costs an hour; a strip draws one block for each place. Rows are grouped by Lead, then other lanes, then "Borrowed by a chat" (one a Lead's chat borrowed is under that Lead). A lane still in setup is there too, under the Lead in its launch's `parentChatId` when it has one. The facts come from what the window already holds (the account's newest 50 saved chats, the connected computers' lists, the front project's own chats): no poll, and nothing wakes a computer. A Lead those lists don't have can't head a group, so its lanes show under "Lanes". Links open a chat from its saved copy (`account-project` with `savedCopy`), else through the app's `work` route, which looks the copy up; a chat of the person's own computer goes through that computer. A chat or a pull request belongs to a row only when the computer's machine key (or the key of the computer a move replaced), the lane id and the repository all agree; a chat whose computer isn't known is looked up on the click, never assumed to be here. Stop now on a Mac asks first while a chat runs there, and while no connected computer can say.
 - **"Safe to delete" needs proof (`provenSafe`, `cloudDashboardModel.ts`).** The row and "Free up space" say it only for a computer that rests, whose own checks from this very rest (not older than its last save report, `backups.savedAt`) say that every lane is saved and on GitHub, that no file git ignores would be lost, that Docker holds no container or volume (`CloudLaneWork.dockerData`), and that the pull request of the lane's current branch is merged (`CloudLaneWork.prs`, one for each lane; the pull request of an earlier branch never counts). Anything unread, older or incomplete gives no advice: the button is then "Open". Older computers and servers leave these fields out, so they give none either. The checks don't read files outside the lanes' folders.

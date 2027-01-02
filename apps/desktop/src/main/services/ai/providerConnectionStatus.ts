@@ -34,7 +34,7 @@ import {
 } from "../../../shared/acpProviderMetadata";
 import { codexConfigHome, COPILOT_TOKEN_ENV_KEYS } from "../shared/providerConfigHomes";
 import { claudeApiKeyHelperConfigured, claudeRouteSettings, claudeRouteSettingsSync, customAnthropicEndpoint } from "./claudeApiKeyHelper";
-import { claudeRouteAllowed } from "../bots/unattendedClaude";
+import { claudeRouteIsApi } from "./apiBilledRoute";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { isLiveLockTimeout, pinnedToolForProvider, pinnedToolState } from "./pinnedProviderTools";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
@@ -402,7 +402,7 @@ export async function buildProviderConnections(
   const claudeLocalSource = claudeDefaultCreds ?? (claudeKeychain === "present" ? { source: "macos-keychain" as const } : null);
   // Reflect the settings-file route the launch host actually uses. A shell
   // key alone must not make an unbound Cloud subscription look runnable.
-  const claudeCustom = claudeRouteAllowed({
+  const claudeCustom = claudeRouteIsApi({
     ...process.env, ANTHROPIC_API_KEY: undefined, ANTHROPIC_AUTH_TOKEN: undefined, ...claudeSettings.env,
   }, claudeSettings.helper === true);
   const claudeEnvAuth = claudeAuthEnvPresent({ ...process.env, ...claudeSettings.env });

@@ -2527,7 +2527,10 @@ export function createPrService({
    * has no GitHub repository. Reads no PR, so stopping a watch never waits on
    * GitHub.
    */
-  const projectPrCoords = async (target: string): Promise<PrGithubCoords | null> => {
+  const projectPrCoords = async (
+    target: string,
+    options?: { allowMissingRepo?: boolean },
+  ): Promise<PrGithubCoords | null> => {
     // A watch exposes comments and a write changes GitHub. Both are limited to this project,
     // whichever form (`gh:` id, URL, number) names them.
     const synthetic = parseSyntheticGithubPrId(target);
@@ -2545,9 +2548,22 @@ export function createPrService({
     let projectRepo: GitHubRepoRef;
     try {
       projectRepo = canonicalRepoFor(await githubService.getRepoOrThrow());
-    } catch (error) {
-      logger.debug("prs.watch_project_repo_unavailable", { target, error: getErrorMessage(error) });
-      return null;
+    } catch (firstError) {
+      try {
+        projectRepo = canonicalRepoFor(await githubService.getRepoOrThrow());
+      } catch (error) {
+        const message = getErrorMessage(error);
+        logger.warn("prs.project_repo_unavailable", {
+          target,
+          firstError: getErrorMessage(firstError),
+          error: message,
+        });
+        if (options?.allowMissingRepo) return null;
+        throw new AdeExpectedError(
+          `Cannot verify PR ${target} against the project's GitHub repository: ${message}`,
+          "user",
+        );
+      }
     }
     if (named.owner && named.repo && repoRefKey(canonicalRepoFor({ owner: named.owner, name: named.repo })) !== repoRefKey(projectRepo)) {
       throw new Error(`PR ${target} is not on this project's repository (${projectRepo.owner}/${projectRepo.name}).`);
@@ -13083,7 +13099,9 @@ export function createPrService({
     // No row here: an open PR of this project's repository is watched by its
     // `gh:` id, and a `gh:` id whose PR has a row now names the row.
     // Stopping needs only the ids; arming an unmapped PR reads it first.
-    const coords = !pr && target && sessionId ? await projectPrCoords(target) : null;
+    const coords = !pr && target && sessionId
+      ? await projectPrCoords(target, { allowMissingRepo: mode === null })
+      : null;
     if (!pr && coords) pr = getLiveRowForRepoPr(coords.repoOwner, coords.repoName, coords.githubPrNumber);
     const unmapped = !pr && coords && mode !== null ? await readUnmappedWatchPr(coords) : null;
     if ((!pr && !coords) || (!pr && mode !== null && !unmapped) || !sessionId) {
@@ -13095,12 +13113,12 @@ export function createPrService({
     // A watch armed by `gh:` id before the PR got a row here is the same
     // watch: stopping or arming by the row ends it, so one PR never wakes a
     // chat twice.
-    const endEarlierGhWatch = (): PrChatWatchRecord | null => {
+    const endEarlierGhWatch = (preserveHeldState = false): PrChatWatchRecord | null => {
       const earlier = pr ? chatWatchStore.getForPair(watchGhIdForRow(pr), canonicalSessionId) : null;
       if (!earlier || earlier.stoppedAt) return null;
       const stopped = chatWatchStore.stop(earlier.id, "unwatched");
       emitPrEvent?.({ type: "pr-chat-watch-changed", sessionId: canonicalSessionId, prId: earlier.prId, watch: null });
-      return stopped;
+      return preserveHeldState && stopped ? { ...stopped, state: earlier.state } : stopped;
     };
     let record: PrChatWatchRecord | null;
     if (mode === null) {
@@ -13137,7 +13155,7 @@ export function createPrService({
         headSha: (pr ? pr.head_sha : unmapped!.headSha) ?? null,
         // What the `gh:` watch, or the watch a moved chat brought, already
         // told is not news here.
-        carry: endEarlierGhWatch() ?? (carried ? { ...carried, prId, sessionId: canonicalSessionId } : null),
+        carry: endEarlierGhWatch(true) ?? (carried ? { ...carried, prId, sessionId: canonicalSessionId } : null),
       });
       if (pr) markHotRefresh([pr.id]);
       markFeatureFound("pr-watch");

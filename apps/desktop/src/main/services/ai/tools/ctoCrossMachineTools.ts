@@ -382,7 +382,6 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
         ...(args.instanceId ? { instanceId: args.instanceId } : {}),
         ...(args.credentialId ? { credentialId: args.credentialId } : {}),
         surface: "work",
-        inheritedUnattended: true,
         sessionProfile: "workflow",
       },
       timeoutMs: REMOTE_CHAT_CREATE_TIMEOUT_MS,

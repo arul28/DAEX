@@ -38,10 +38,7 @@ import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { codexConfigApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import type { AgentChatCodexApprovalPolicy } from "../../../shared/types/chat";
 import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../../shared/cliLaunch";
-import { getModelById, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
-import { usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
-import { harnessPreflightEnv } from "../chat/harnessPresetLaunch";
-import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
+import { getModelById } from "../../../shared/modelRegistry";
 import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, type AutomationSourceLookup } from "./automationModelRoute";
 import type { CloudAccountSignIn } from "../../../../../account-directory/src/cloud/contract";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -1160,38 +1157,17 @@ async function normalizeDraft(args: {
   // Reject before saving, including agent steps that inherit the rule's model.
   // A bound session keeps its own login. The executing computer checks again
   // at turn start because its credentials can differ or change after save.
-  const checkModel = async (config: AutomationRuleDraft["modelConfig"], path: string, laneId?: string | null, provider?: string, instanceId?: string, cliProvider?: string) => {
-    if (!config || (!config.modelId && !provider)) return;
+  const checkModel = (config: AutomationRuleDraft["modelConfig"], path: string, cliProvider?: string) => {
     try {
-      const route = resolveAutomationModelRoute(config, cliProvider);
-      const targetProvider = cliProvider || (route
-        ? resolveProviderGroupForModel(route.descriptor)
-        : usesClaudeCode(config.modelId)
-          ? "claude"
-          : usesCodex(config.modelId)
-            ? "codex"
-            : provider);
-      if (targetProvider !== "claude" && targetProvider !== "codex") return;
-      const targetLane = laneId || execution.targetLaneId;
-      // Trigger values are available only at dispatch.
-      const root = targetLane && /\{\{[\s\S]*?\}\}/.test(targetLane)
-        ? args.projectRoot
-        : resolveAutomationCwdBase(args.projectRoot, args.laneService, targetLane);
-      const message = await unattendedSubscriptionTurnRefusal(
-        targetProvider,
-        harnessPreflightEnv(targetProvider, route?.env, instanceId),
-        root,
-        { codexConfigToml: route?.codexConfigToml },
-      );
-      if (message) issues.push({ level: "error", path, code: "subscription_not_allowed", message });
+      if (config?.modelId) resolveAutomationModelRoute(config, cliProvider);
     } catch (error) {
       issues.push({ level: "error", path, message: getErrorMessage(error) });
     }
   };
   let cloudKeys: ReturnType<ReadCloudKeys> | undefined;
-  const checkCloudModel = async (config: AutomationRuleDraft["modelConfig"], path: string, destination: "home" | "lane", launchProvider?: string) => {
+  const checkCloudModel = async (config: AutomationRuleDraft["modelConfig"], path: string, destination: "home" | "lane", launchProvider?: string, cli = false) => {
     try {
-      const provider = resolveCloudAutomationModelRoute(config, destination, launchProvider)?.keyProvider;
+      const provider = resolveCloudAutomationModelRoute(config, destination, launchProvider, cli)?.keyProvider;
       // A missing key must not stop someone pausing a rule.
       if (!provider || args.draft.enabled === false) return;
       cloudKeys ??= args.readCloudKeys?.().catch(() => null);
@@ -1212,19 +1188,17 @@ async function normalizeDraft(args: {
   if (execution.kind === "agent-session") {
     if (!execution.session?.chatSessionId) {
       if (args.cloudHome || requestedCloud) await checkCloudModel(args.draft.modelConfig, "modelConfig.modelId", args.cloudHome ? "home" : "lane");
-      else await checkModel(args.draft.modelConfig, "modelConfig.modelId");
+      else checkModel(args.draft.modelConfig, "modelConfig.modelId");
     }
   } else {
     for (const [index, action] of normalizedActions.entries()) {
       if (action.type === "agent-session") {
-        await checkModel(action.modelConfig ?? args.draft.modelConfig, `actions[${index}].modelConfig.modelId`, action.targetLaneId);
+        checkModel(action.modelConfig ?? args.draft.modelConfig, `actions[${index}].modelConfig.modelId`);
       } else if (action.type === "ade-action" && action.adeAction) {
         const { domain, action: name, args: payload } = action.adeAction;
         const chat = automationChatAction(domain, name, payload, args.automationSource);
-        if (chat?.cloud) await checkCloudModel(chat.config, `actions[${index}].adeAction.args`, "lane", chat.provider);
-        else if (chat && !chat.fork) await checkModel(chat.config, `actions[${index}].adeAction.args`, chat.laneId, chat.provider, chat.instanceId, chat.cliProvider);
-      } else if (action.type === "handoff" && action.targetModelId && action.handoffMode !== "fork") {
-        await checkModel({ modelId: action.targetModelId }, `actions[${index}].targetModelId`, action.targetLaneId);
+        if (chat?.cloud) await checkCloudModel(chat.config, `actions[${index}].adeAction.args`, "lane", chat.provider, chat.cli);
+        else if (chat && !chat.fork) checkModel(chat.config, `actions[${index}].adeAction.args`, chat.cliProvider);
       }
     }
   }

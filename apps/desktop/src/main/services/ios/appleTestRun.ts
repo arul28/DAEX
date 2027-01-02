@@ -26,6 +26,10 @@ import { createDetachedChildTeardown } from "./xcodebuildProcess";
 
 const APPLE_TEST_RUN_DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const APPLE_TEST_RUN_MAX_TIMEOUT_MS = 2 * 60 * 60_000;
+/** Silence limit while starting (0% output) or booting/launching the simulator test runner. */
+const APPLE_TEST_RUN_STARTUP_STALL_MS = 5 * 60_000;
+/** Silence limit while compiling or executing tests before treating xcodebuild as stalled. */
+const APPLE_TEST_RUN_ACTIVE_STALL_MS = 10 * 60_000;
 /** After xcodebuild exits, the run ends when no new line comes for this long. */
 const LEFT_OUTPUT_QUIET_MS = 2_000;
 /** The longest wait for more output after xcodebuild exits. */
@@ -680,6 +684,50 @@ function swiftTestingTotal(output: string): { executed: number; failed: number; 
  * `--only` takes `Target/Class/test` (`MyAppTests/LoginTests/testValid`), the
  * form the failure list prints.
  */
+export type AppleTestRunPhase = "starting" | "compiling" | "booting" | "running tests";
+
+/**
+ * Infer the current `xcodebuild test` lifecycle phase from streamed output lines
+ * so a stall watchdog can report where xcodebuild hung (starting / compiling /
+ * booting / running tests).
+ */
+export function detectXcodebuildTestPhase(
+  line: string,
+  current: AppleTestRunPhase,
+  buildOnly = false,
+): AppleTestRunPhase {
+  const trimmed = line.trim();
+  if (!trimmed) return current;
+  if (
+    /^Test (?:Suite|Case|case) '/.test(trimmed)
+    || /^[◇✔✘]\s+(?:Test|Suite)\b/u.test(trimmed)
+  ) {
+    return "running tests";
+  }
+  if (current !== "running tests" && !buildOnly) {
+    if (
+      /^\*\* BUILD SUCCEEDED \*\*$/.test(trimmed)
+      || /\b(?:Testing started|Waiting to run|IDETestOperationsObserver|CoreSimulator|Booting simulator|Launching test|Installing test)\b/i.test(trimmed)
+    ) {
+      return "booting";
+    }
+  }
+  if (current === "starting") {
+    if (
+      /\b(?:CompileSwift|SwiftCompile|CompileC|CompileMetalFile|Ld|CodeSign|PhaseScriptExecution|Resolve Package Graph|Build target|ComputeTargetDependencyGraph|CreateBuildDescription|Planning build|Showing All Messages|Building for)\b/i.test(trimmed)
+      || /^=== BUILD TARGET\b/.test(trimmed)
+    ) {
+      return "compiling";
+    }
+  }
+  return current;
+}
+
+function formatStallDuration(ms: number): string {
+  if (ms >= 60_000) return `${Math.max(1, Math.round(ms / 60_000))} min`;
+  return `${Math.max(1, Math.round(ms / 1_000))}s`;
+}
+
 export function testRunFailureReason(output: string, run: {
   exitCode: number | null;
   timedOut: boolean;
@@ -690,11 +738,29 @@ export function testRunFailureReason(output: string, run: {
   lastActiveTest?: string | null;
   buildOnly: boolean;
   onlyTesting: readonly string[];
+  stalled?: boolean;
+  phase?: AppleTestRunPhase;
+  stallQuietMs?: number;
+  receivedOutput?: boolean;
 }): string | null {
+  if (run.stalled) {
+    const quiet = formatStallDuration(run.stallQuietMs ?? APPLE_TEST_RUN_STARTUP_STALL_MS);
+    const phase = run.phase ?? "starting";
+    if (phase === "running tests" && run.lastActiveTest) {
+      return `xcodebuild stalled while running tests (no output for ${quiet}; last active test: ${run.lastActiveTest}).`;
+    }
+    if (run.receivedOutput === false) {
+      return `xcodebuild stalled during ${phase} with no output for ${quiet} (0% output).`;
+    }
+    return `xcodebuild stalled during ${phase} (no output for ${quiet}).`;
+  }
   if (run.timedOut) {
     const min = Math.round(run.timeoutMs / 60_000);
-    return run.lastActiveTest
-      ? `xcodebuild timed out after ${min} min while running ${run.lastActiveTest}.`
+    if (run.lastActiveTest) {
+      return `xcodebuild timed out after ${min} min while running ${run.lastActiveTest}.`;
+    }
+    return run.phase
+      ? `xcodebuild timed out after ${min} min during ${run.phase}.`
       : `xcodebuild timed out after ${min} min.`;
   }
   const only = run.onlyTesting.map((id) => id.trim()).filter(Boolean);
@@ -709,11 +775,14 @@ export function testRunFailureReason(output: string, run: {
       return `codesign failed due to macOS extended attributes (resource fork, Finder information, or similar detritus not allowed). ${CODESIGN_DETRITUS_NEXT_ACTION}`;
     }
     // xcodebuild's own `xcodebuild: error: …` first (a bad scheme or
-    // -only-testing target), then a compiler or linker `error:`.
+    // -only-testing target), then real file:line[:col] compiler diagnostics
+    // before falling back to generic `error: ` (which can match Swift `error:`
+    // argument labels like `handle(error: err)`).
     const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     const own = lines.find((line) => /^xcodebuild: error:/i.test(line));
-    const compile = lines.find((line) => /(?:^|\s|:)error: /.test(line) && !/^Test Case/.test(line));
-    const line = own ?? compile ?? null;
+    const compilerDiagnostic = lines.find((line) => /^.+?:\d+(?::\d+)?: error: /.test(line));
+    const genericError = lines.find((line) => /(?:^|\s|:)error: /.test(line) && !/^Test Case/.test(line));
+    const line = own ?? compilerDiagnostic ?? genericError ?? null;
     if (line) return line.replace(/^xcodebuild: error:\s*/i, "");
     if ((run.testsExecuted ?? 0) > 0) return "The test run failed after its tests ran; the log has the details.";
     return `xcodebuild exited ${run.exitCode ?? "without a code"} before any test ran; the log has the details.${onlyHint}`;
@@ -760,6 +829,10 @@ export async function runXcodebuildTests(input: {
   platform?: NodeJS.Platform;
   signal?: AbortSignal;
   onTeardownPending?: (done: Promise<void>) => void;
+  /** Called right after xcodebuild finishes cleanly (with no pending process teardown, before `.xcresult` parsing & log summarization) so callers can release cross-lane build locks early. */
+  onXcodebuildFinished?: () => void;
+  /** Optional silence-watchdog override in ms (primarily for deterministic testing). */
+  stallTimeoutMs?: number;
 }): Promise<AppleTestRunOutcome> {
   if (input.signal?.aborted) {
     throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
@@ -788,11 +861,36 @@ export async function runXcodebuildTests(input: {
   );
   const startedAt = Date.now();
   const ownGroup = (input.platform ?? process.platform) !== "win32";
-  const executeAttempt = async (): Promise<{ exitCode: number | null; timedOut: boolean; output: string }> => {
+  const executeAttempt = async (): Promise<{
+    exitCode: number | null;
+    timedOut: boolean;
+    stalled: boolean;
+    teardownPending: boolean;
+    phase: AppleTestRunPhase;
+    stallQuietMs: number;
+    receivedOutput: boolean;
+    output: string;
+  }> => {
     if (input.signal?.aborted) {
       throw abortErrorFromSignal(input.signal, "xcodebuild test was aborted.");
     }
     let timedOut = false;
+    let stalled = false;
+    let teardownPending = false;
+    let phase: AppleTestRunPhase = "starting";
+    let receivedOutput = false;
+    let lastOutputAt = Date.now();
+    let stallQuietMs = 0;
+    let pendingLine = "";
+    const buildOnly = input.testArgs.buildOnly === true;
+    const stallLimitForPhase = (currentPhase: AppleTestRunPhase): number => {
+      if (typeof input.stallTimeoutMs === "number" && Number.isFinite(input.stallTimeoutMs) && input.stallTimeoutMs > 0) {
+        return input.stallTimeoutMs;
+      }
+      return currentPhase === "starting" || currentPhase === "booting"
+        ? APPLE_TEST_RUN_STARTUP_STALL_MS
+        : APPLE_TEST_RUN_ACTIVE_STALL_MS;
+    };
     const log = fs.createWriteStream(logPath);
     const child = input.spawnProcess("xcodebuild", argv, {
       cwd: input.projectRoot,
@@ -826,8 +924,23 @@ export async function runXcodebuildTests(input: {
       exited = true;
       readOn();
     });
+    let armStallTimer = (): void => {};
     // A slow disk holds xcodebuild up instead of filling the brain's memory.
     const keep = (chunk: Buffer): void => {
+      if (chunk.length > 0) {
+        receivedOutput = true;
+        lastOutputAt = Date.now();
+        const combined = pendingLine + chunk.toString("utf8");
+        const lines = combined.split(/\r?\n/);
+        pendingLine = (lines.pop() ?? "").slice(-4_096);
+        for (const line of lines) {
+          phase = detectXcodebuildTestPhase(line, phase, buildOnly);
+        }
+        if (pendingLine) {
+          phase = detectXcodebuildTestPhase(pendingLine, phase, buildOnly);
+        }
+        if (!exited) armStallTimer();
+      }
       if (log.write(chunk) || log.destroyed || exited) return;
       child.stdout?.pause();
       child.stderr?.pause();
@@ -836,6 +949,7 @@ export async function runXcodebuildTests(input: {
     try {
       exitCode = await new Promise<number | null>((resolve, reject) => {
         let killTimer: NodeJS.Timeout | undefined;
+        let stallTimer: NodeJS.Timeout | undefined;
         let aborted = false;
         const onAbort = (): void => {
           if (aborted) return;
@@ -848,8 +962,47 @@ export async function runXcodebuildTests(input: {
         };
         const stopTimers = (): void => {
           clearTimeout(limitTimer);
+          clearTimeout(stallTimer);
           clearTimeout(killTimer);
           input.signal?.removeEventListener("abort", onAbort);
+        };
+        const triggerStop = (isStall: boolean): void => {
+          // xcodebuild itself is done: its own result counts.
+          if (aborted || timedOut || watch.stopWaiting()) return;
+          timedOut = true;
+          if (isStall) {
+            stalled = true;
+            stallQuietMs = Math.max(Date.now() - lastOutputAt, stallLimitForPhase(phase));
+            input.logger?.warn?.("apple.tests.stalled", {
+              scheme: input.scheme,
+              deviceUdid: input.device.udid,
+              phase,
+              quietMs: stallQuietMs,
+              receivedOutput,
+            });
+          }
+          clearTimeout(limitTimer);
+          clearTimeout(stallTimer);
+          teardown.signal("SIGTERM");
+          killTimer = setTimeout(() => {
+            teardown.signal("SIGKILL");
+            killTimer = setTimeout(() => {
+              // The child has not exited after SIGKILL: register bounded
+              // teardown confirmation so callers hold build/test locks until
+              // the process group exits.
+              teardownPending = true;
+              input.onTeardownPending?.(teardown.abort({ graceMs: 0 }));
+              watch.endNow();
+            }, KILLED_OUTPUT_WAIT_MS);
+          }, STOP_GRACE_MS);
+        };
+        armStallTimer = (): void => {
+          clearTimeout(stallTimer);
+          if (aborted || timedOut || exited) return;
+          const limit = stallLimitForPhase(phase);
+          if (limit >= timeoutMs) return;
+          stallTimer = setTimeout(() => triggerStop(true), limit);
+          stallTimer.unref?.();
         };
         const watch = watchCommandEnd(child, {
           quietMs: LEFT_OUTPUT_QUIET_MS,
@@ -866,21 +1019,13 @@ export async function runXcodebuildTests(input: {
             stopTimers();
             if (aborted) return;
             // What ignored the polite stop goes now. A run that ended by itself kills nothing.
-            if (timedOut) teardown.signal("SIGKILL");
-            teardown.dispose();
+            if (timedOut && !teardownPending) teardown.signal("SIGKILL");
+            if (!teardownPending) teardown.dispose();
             resolve(code);
           },
         });
-        const limitTimer = setTimeout(() => {
-          // xcodebuild itself is done: its own result counts.
-          if (aborted || watch.stopWaiting()) return;
-          timedOut = true;
-          teardown.signal("SIGTERM");
-          killTimer = setTimeout(() => {
-            teardown.signal("SIGKILL");
-            killTimer = setTimeout(() => watch.endNow(), KILLED_OUTPUT_WAIT_MS);
-          }, STOP_GRACE_MS);
-        }, timeoutMs);
+        const limitTimer = setTimeout(() => triggerStop(false), timeoutMs);
+        armStallTimer();
         input.signal?.addEventListener("abort", onAbort, { once: true });
       });
     } finally {
@@ -894,7 +1039,7 @@ export async function runXcodebuildTests(input: {
       }
     }
     const output = await fs.promises.readFile(logPath, "utf8").catch(() => "");
-    return { exitCode, timedOut, output };
+    return { exitCode, timedOut, stalled, teardownPending, phase, stallQuietMs, receivedOutput, output };
   };
 
   let attempt = await executeAttempt();
@@ -953,7 +1098,12 @@ export async function runXcodebuildTests(input: {
       attempt = await executeAttempt();
     }
   }
-  const { exitCode, timedOut, output } = attempt;
+  // xcodebuild has exited cleanly: allow callers to release cross-lane build locks
+  // before `.xcresult` parsing & log summarization (never while teardown is pending).
+  if (!attempt.teardownPending) {
+    input.onXcodebuildFinished?.();
+  }
+  const { exitCode, timedOut, stalled, phase, stallQuietMs, receivedOutput, output } = attempt;
   const savedBundlePath = fs.existsSync(resultBundlePath) ? resultBundlePath : null;
   const bundle = savedBundlePath && input.testArgs.buildOnly !== true ? await readXcresultTestSummary(savedBundlePath) : null;
   const summary = summarizeXcodebuildTestLog(output, { timedOut, timeoutMs }, bundle);
@@ -971,18 +1121,23 @@ export async function runXcodebuildTests(input: {
     lastActiveTest: summary.lastActiveTest,
     buildOnly: input.testArgs.buildOnly === true,
     onlyTesting: input.testArgs.onlyTesting ?? [],
+    stalled,
+    phase,
+    stallQuietMs,
+    receivedOutput,
   });
   // xcodebuild's "** TEST SUCCEEDED **" and exit 0 for a run that ran no
   // test would contradict the verdict: the summary and exit code say it too.
   const verdictSummary = reason === null
     ? summary.summary
     : `${summary.summary.replace(/^\s*\*\* TEST SUCCEEDED \*\*\s*$/gmu, "").trimEnd()}\n** NOT PASSED: ${reason} **`.trim();
-  return {
+  const outcome: AppleTestRunOutcome & { buildOnly?: boolean } = {
     passed: reason === null,
     reason,
     exitCode: reason !== null && exitCode === 0 ? 1 : exitCode,
     xcodebuildExitCode: exitCode,
     timedOut,
+    ...(input.testArgs.buildOnly === true ? { buildOnly: true } : {}),
     deviceUdid: input.device.udid,
     deviceName: input.device.name,
     scheme: input.scheme,
@@ -994,4 +1149,5 @@ export async function runXcodebuildTests(input: {
     summary: verdictSummary,
     durationMs: Date.now() - startedAt,
   };
+  return outcome;
 }

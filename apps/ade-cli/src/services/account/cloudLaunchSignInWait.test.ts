@@ -1043,7 +1043,7 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
       return result;
     });
     if (scenario === "same") {
-      expect(started[0]?.cli).toMatchObject({ credentialId: "default", inheritedUnattended: true, cloudKeyVersion: KEY_VERSION });
+      expect(started[0]?.cli).toMatchObject({ credentialId: "default", cloudKeyVersion: KEY_VERSION });
     } else expect(started).toHaveLength(0);
   });
 

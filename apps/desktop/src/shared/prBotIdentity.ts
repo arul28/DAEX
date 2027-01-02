@@ -52,6 +52,8 @@ type KnownBot = {
 const KNOWN_BOTS: readonly KnownBot[] = [
   // Agent reviewers
   { kind: "coderabbit", displayName: "CodeRabbit", role: "agent-reviewer", brandColor: "#FF570A", logins: ["coderabbitai", "coderabbit"] },
+  { kind: "cursor", displayName: "Cursor Bugbot", role: "agent-reviewer", brandColor: "#E5E5E5", logins: ["cursor", "cursor-bot", "bugbot", "cursor-bugbot"] },
+  { kind: "heydeer", displayName: "HeyDeer", role: "agent-reviewer", brandColor: "#F59E0B", logins: ["heydeer", "heydeer-bot"] },
   { kind: "devin", displayName: "Devin", role: "agent-reviewer", brandColor: "#3B82F6", logins: ["devin-ai-integration", "devin-ai", "devin"] },
   { kind: "greptile", displayName: "Greptile", role: "agent-reviewer", brandColor: "#22C55E", logins: ["greptile-apps", "greptileai", "greptile"] },
   { kind: "seer", displayName: "Seer", role: "agent-reviewer", brandColor: "#A78BFA", logins: ["seer-by-sentry"] },

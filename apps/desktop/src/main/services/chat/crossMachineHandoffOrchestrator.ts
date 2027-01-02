@@ -64,8 +64,9 @@ import {
   type PermissionLevel,
 } from "../../../shared/permissionLadder";
 import { isRemoteRuntimeConnectionError, isRuntimeTransportTimeoutError, errorMessage } from "../../../shared/runtimeErrors";
-import type {
-  AgentChatCrossMachineDestinationPreflightResult,
+import {
+  providerSupportsCrossMachineHandoffFork,
+  type AgentChatCrossMachineDestinationPreflightResult,
   AgentChatCrossMachineBatchMoveArgs,
   AgentChatCrossMachineBatchMoveContext,
   AgentChatCrossMachineBatchMoveRecord,
@@ -203,7 +204,6 @@ export type CrossMachineHandoffSource = {
   githubUserId?: number;
   credentialId?: string | null;
   instanceId?: string | null;
-  inheritedUnattended?: true;
   sessionId: string;
   isWorkChat: boolean;
   turnActive: boolean;
@@ -808,9 +808,26 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         "The person just declined moving this chat. Don't ask again for a couple of minutes; ask them in the chat if it matters.",
       );
     }
+    const continuationPrompt = args.continuationPrompt?.trim() || null;
+    if (continuationPrompt && continuationPrompt.length > 4_000) {
+      throw new AdeExpectedError("Keep the continuation note under 4,000 characters.", "user");
+    }
     assertCliKeepsModel(source, args.targetModelId);
     const targetModelId = args.targetModelId?.trim() || source.modelId?.trim();
     if (!targetModelId) throw new Error("Pick the model the other machine should continue with.");
+    const mode: "brief" | "fork" = args.mode === "fork" ? "fork" : "brief";
+    if (mode === "fork" && !source.cliToolType && source.provider) {
+      const targetDescriptor = getModelById(targetModelId) ?? resolveModelAlias(targetModelId);
+      const targetProvider = targetDescriptor ? resolveProviderGroupForModel(targetDescriptor) : null;
+      if (targetProvider === source.provider && !providerSupportsCrossMachineHandoffFork(source.provider)) {
+        throw new AdeExpectedError(
+          source.provider === "droid"
+            ? "Droid sessions aren't portable between machines yet. Use a brief handoff instead."
+            : "This chat's provider can't fork history. Send a brief instead.",
+          "user",
+        );
+      }
+    }
     const connectionPresetId = moveConnection(source, targetModelId) ? source.presetId! : undefined;
     // An agent's move never chooses its own permissions (whatever the caller
     // passed is dropped): it runs at the source chat's level, in the target
@@ -821,7 +838,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
     const machine = await resolveMachine(args.machine ?? "");
     const includeChanges = args.includeChanges === true;
 
-    requireMovable(await deps.inspectSource(sourceSessionId), { includeChanges, label: "This chat" });
+    const movable = requireMovable(await deps.inspectSource(sourceSessionId), { includeChanges, label: "This chat" });
     // The machine lookup and git checks above were awaits; a turn may have
     // ended (or started) meanwhile. Decide from the chat as it is now, or a
     // move saved as `pending` after its turn already ended would never run.
@@ -844,6 +861,41 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       : current.turnActive
         ? "pending"
         : "sending";
+    // Validate destination fork capability at queue time (`--when-turn-ends`)
+    // so an unsupported fork fails immediately instead of waiting until the
+    // turn ends.
+    if (mode === "fork" && state !== "sending") {
+      const transport = deps.transport();
+      if (transport) {
+        const preflight = await callPreflight(transport, {
+          machine: machine.machineKey,
+          originUrl: movable.originUrl,
+          clone: args.clone === true,
+          preview: true,
+          args: {
+            targetModelId,
+            ...crossMachinePreflightRoute({
+              presetId: connectionPresetId ?? null,
+              connectionKeyVersion: source.connectionKeyVersion,
+              githubUserId: source.githubUserId,
+            }),
+            sourceBranchRef: movable.branchRef,
+            sourceHeadSha: movable.headSha,
+            mode: "fork",
+            sourceProvider: source.provider ?? undefined,
+            ...(includeChanges ? { hasGitBundle: true } : {}),
+            ...(source.cliToolType ? { cliToolType: source.cliToolType } : {}),
+          },
+        });
+        if (preflight.forkHandoffSupport?.supported !== true) {
+          throw new AdeExpectedError(
+            preflight.forkHandoffSupport?.reason
+              ?? `${machine.name} needs a ${BRAND.NAME} update to take a full-history fork. Send a brief instead.`,
+            "user",
+          );
+        }
+      }
+    }
     // The person wrote while the checks ran: a queued move would ignore it.
     if (state !== "sending" && watch.newMessage) {
       throw new Error("You sent a new message, so the chat stayed here.");
@@ -865,7 +917,7 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         checkpoint: null,
         targetMachineKey: machine.machineKey,
         targetMachineName: machine.name,
-        mode: args.mode === "fork" ? "fork" : "brief",
+        mode,
         targetModelId,
         includeChanges,
         requestedBy: caller.requestedBy,
@@ -895,8 +947,8 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
         ...(connectionPresetId ? { connectionPresetId } : {}),
         targetModelId,
         machine: machine.machineKey,
-        mode: args.mode === "fork" ? "fork" : "brief",
-        continuationPrompt: args.continuationPrompt?.trim() || null,
+        mode,
+        continuationPrompt,
         includeChanges,
         clone: args.clone === true,
         queued: state !== "sending",
@@ -1095,7 +1147,6 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       args: {
         targetModelId: prepared.capsule.target.targetModelId,
         ...crossMachinePreflightRoute(prepared.capsule.route),
-        inheritedUnattended: prepared.capsule.source.inheritedUnattended,
         sourceBranchRef: prepared.capsule.source.branchRef,
         sourceHeadSha: prepared.capsule.source.headSha,
         mode: persisted.record.mode,
@@ -1613,7 +1664,6 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       args: {
         targetModelId,
         ...(keepRoute ? crossMachinePreflightRoute(source) : {}),
-        inheritedUnattended: source.inheritedUnattended,
         sourceBranchRef: inspection.branchRef,
         sourceHeadSha: inspection.headSha,
         mode: args.mode === "fork" ? "fork" : "brief",

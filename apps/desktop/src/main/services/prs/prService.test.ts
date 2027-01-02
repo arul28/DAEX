@@ -5975,7 +5975,7 @@ describe("PR Watch news that waited for a busy chat", () => {
         expect(watcher.nextDeadlineAt()).toBe(now + 60_000);
         githubDown = false;
         await pass();
-        expect(told).toEqual([["Finding open", "Finding person-moved", "lint", "someone removed it by hand"]]);
+        expect(told).toEqual([["Finding moved", "Finding open", "Finding person-moved", "lint", "someone removed it by hand"]]);
         expect(watcher.nextDeadlineAt()).toBeNull();
         await pass();
         expect(told).toHaveLength(1);

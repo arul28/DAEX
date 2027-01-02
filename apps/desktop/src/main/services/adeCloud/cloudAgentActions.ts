@@ -90,7 +90,6 @@ import {
   permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel,
 } from "../../../shared/permissionLadder";
 import { clampLaunchProfilePermissionMode, isLaunchProfile } from "../../../shared/cliLaunch";
-import { unattendedCloudCliRefusal } from "../../../shared/cloudSignIns";
 import { readRequestedWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
 import { withAgentMadeLead, withoutLeadConfig } from "../../../shared/lead";
 import { getErrorMessage } from "../shared/utils";
@@ -202,8 +201,6 @@ export type CloudChatApprovals = {
   isTrackedCli?(sessionId: string): Promise<boolean>;
   /** Any automation runs the chat, also one that an agent saved, or the chat can't be read. */
   runsInAutomation(chatSessionId: string): Promise<boolean>;
-  /** Includes descendants with no automation of their own. Never grants spending authority. */
-  unattendedCaller?(chatSessionId: string): Promise<boolean>;
   /** The chat is a subagent's (ADE started it under another chat). Unset where the chat service can't tell. */
   isSubagentChat?: (chatSessionId: string) => Promise<boolean>;
   /**
@@ -612,6 +609,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       deviceWork?: CloudDeviceWork | null;
       /** The computer runs already, with the person's yes to it: only where `deviceWork` runs is still theirs to say. */
       running?: boolean;
+      /**
+       * Pre-approved by an explicit human-typed `@cloud:<os>` mention in this
+       * chat/lane (e.g. `@cloud:linux?size=medium` or `@cloud:mac`). Only
+       * honored for `action: "spend"` from a live chat agent (never deletes,
+       * resizes, MCP, CLI, or automation).
+       */
+      mentionPreApproved?: { token: string } | null;
     },
     stillWanted?: () => void,
   ): Promise<{ maker: CloudAgentMaker | null; choice: "confirm" | "alternative" }> => {
@@ -727,6 +731,13 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           ...(normalizedProjectOrigin ? { projectAliases: deps.repositoryAddresses?.(normalizedProjectOrigin) } : {}),
         })
       : null;
+    const preApprovedByMention = card.action === "spend"
+      && card.tierChange !== true
+      && card.mentionPreApproved != null
+      && !viaAdeMcp
+      && !viaCli
+      && !automation
+      && Boolean(chatSessionId && approvals);
     if (work && picks) {
       stillWanted?.();
       await pauseAdeToolDeadline(() => picks.authorize({
@@ -737,7 +748,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         why: work.why ?? null,
         // Its own card asks about the price (only when starting/waking); here a pick of another place stops it.
         ...(work.asksItself && !card.running ? { approved: true } : { paid: !card.running }),
-        alwaysAllowed: async () => matchedAlwaysAllow != null && cloudUnattendedHoursBlock(await readAccount()) === null,
+        alwaysAllowed: async () => (matchedAlwaysAllow != null || preApprovedByMention) && cloudUnattendedHoursBlock(await readAccount()) === null,
       }));
       if (card.running || !work.asksItself) return { maker, choice: "confirm" };
     }
@@ -745,7 +756,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     // full-auto chat, an automation, the terminal CLI, an outside app.
     const actsAlone = externalCaller || automation || level === "full-auto";
     let limitNotice: string | null = null;
-    if (matchedAlwaysAllow || actsAlone) {
+    if (matchedAlwaysAllow || preApprovedByMention || actsAlone) {
       const where = viaAdeMcp
         ? `this app connected through ${BRAND.NAME} MCP`
         : viaCli
@@ -766,7 +777,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       // What only the person decides: [the line in the chat, what the agent reads]. Null: it may go ahead.
       const personDecides = ((): [string, string] | null => {
-        if (matchedAlwaysAllow) return null;
+        if (matchedAlwaysAllow || preApprovedByMention) return null;
         if (card.action === "person_only") return ["only you can decide it.", `Only the person can decide it (Settings › ${BRAND.CLOUD_NAME}).`];
         // An automation never stops to ask: credits and the plan's computers are its caps.
         if (automation && (card.newMachine || card.macStart || card.phoneStart)) return null;
@@ -792,6 +803,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             const rule = describeCloudAlwaysAllowRule(matchedAlwaysAllow);
             // The person's own saved yes, named as theirs: what ran, which rule, and where to change it.
             notice(`${card.title}: done using your standing approval (${rule.title} · ${rule.osLabel}), so ${BRAND.NAME} didn't ask.${card.usesHours === false ? "" : " It uses credits while it runs."} Change it in Settings › ${BRAND.CLOUD_NAME}.`);
+          } else if (preApprovedByMention && card.mentionPreApproved) {
+            notice(`${card.title}: done using your ${card.mentionPreApproved.token} mention, so ${BRAND.NAME} didn't ask.${card.usesHours === false ? "" : " It uses credits while it runs."}`);
           } else {
             notice(`${BRAND.NAME} approved "${card.title}" for ${where}.`);
           }
@@ -1480,7 +1493,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const byAutomation = approval.by === "agent" && (approval.automation
         || (chatSessionId != null && asked.kind !== "lane" && deps.approvals != null
           && await deps.approvals.runsInAutomation(chatSessionId)));
-      const unattended = byAutomation || Boolean(chatSessionId && asked.kind !== "lane" && await deps.approvals?.unattendedCaller?.(chatSessionId));
       const cli = asked.kind === "cli" ? asked.cli ?? { permissionMode: "default" as const } : undefined;
       const cliGroup = cli ? readRequestedWorkGroup(cli.workGroup) : undefined;
       const createWorkGroup = !cli && asked.chat?.create
@@ -1493,11 +1505,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         ...(cli ? { cli: {
           ...withCallerCliAccess(asked.provider, cli, callerLevel, chatSessionId),
           workGroup: cliGroup,
-          ...(unattended ? { inheritedUnattended: true as const } : {}),
         } } : {}),
         ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: {
           ...withCallerAccess(createWorkGroup.create, callerLevel),
-          ...(unattended ? { inheritedUnattended: true as const } : {}),
         } } } : {}),
         cloud: { ...cloudSizeFields(size), sizeChoice: sizeDefaulted ? "default" : "picked", ...(mac ? { os: "mac" as const } : {}) },
         // Who makes the lane, from the runtime's word on the caller, never the
@@ -1552,10 +1562,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       const problem = saved ? null : cloudLaneLaunchStartRefusal({ args: launch, originUrl: startArgs.originUrl })?.message ?? null;
       if (problem) throw new AdeExpectedError(problem, "user");
-      if (!saved && unattended && launch.kind === "cli") {
-        const refusal = unattendedCloudCliRefusal(launch.provider, launch.cli);
-        if (refusal) throw new AdeExpectedError(refusal, "user");
-      }
       const personMessage = approval.by === "person" && !startsLaneOnly && Boolean(saved?.prompt?.text?.trim() || launch.prompt?.trim() || launch.attachments?.length);
       const account = await (saved ? retryCheck : newComputerCheck)(startSize, startsMac ? "mac" : null, personMessage);
       await outsideAgentCheck(approval, account);

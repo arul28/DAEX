@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   sameWorkspaceEntry,
@@ -16,16 +17,24 @@ import { parseWorkspacePath, validateWorkspaceEntry } from "./workspaceApplyPath
 import { createWorkspaceIndex, isPrivateFilePath, isWorkspacePathAllowed } from "./workspaceIndex";
 
 type Files = Map<string, WorkspaceEntry>;
-type LocalOptions = { root: string; stateDir: string; policy?: WorkspacePolicy; onDirty?: () => void };
+type LocalOptions = { root: string; stateDir: string; policy?: WorkspacePolicy; onDirty?: () => void; machineLabel?: string };
 
 // A linked worktree has its own index and operation markers. Reading those
 // directly avoids spawning Git for every watcher wake or healthy no-op scan.
-const gitOperations = ["index.lock", "HEAD.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"];
+// Active rebases always create `rebase-merge` or `rebase-apply`; a leftover
+// `REBASE_HEAD` alone without either directory is stale and must not pause sync.
+const gitOperations = ["index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"];
 
-function checkGitState(root: string) {
+function checkGitState(root: string, machineLabel?: string) {
   const dir = resolveGitMetadataDirectory(root);
-  if (dir && gitOperations.some((name) => fs.existsSync(path.join(dir, name)))) {
-    throw Object.assign(new Error("Workspace sync is paused until the Git operation finishes."), { code: "workspace_git_busy" });
+  if (!dir) return;
+  const marker = gitOperations.find((name) => fs.existsSync(path.join(dir, name)));
+  if (marker) {
+    const machine = (machineLabel ?? "").trim() || os.hostname() || "this machine";
+    throw Object.assign(
+      new Error(`Workspace sync is paused until the Git operation finishes (${marker} on ${machine}).`),
+      { code: "workspace_git_busy", gitMarker: marker, machineLabel: machine },
+    );
   }
 }
 
@@ -33,9 +42,9 @@ export function createLocalWorkspacePeer(options: LocalOptions): WorkspacePeer {
   const index = createWorkspaceIndex(options);
   return {
     async scan(since, scanOptions) {
-      checkGitState(options.root);
+      checkGitState(options.root, options.machineLabel);
       const delta = await index.scan(since, scanOptions);
-      checkGitState(options.root);
+      checkGitState(options.root, options.machineLabel);
       return delta;
     },
     close: index.close,
@@ -46,7 +55,7 @@ export function createLocalWorkspacePeer(options: LocalOptions): WorkspacePeer {
     apply: async (changes, read) => {
       let result: { applied: string[]; stale: string[] } | undefined;
       try {
-        checkGitState(options.root);
+        checkGitState(options.root, options.machineLabel);
         result = await applyWorkspaceChanges({ ...options, changes, read });
         return result;
       } finally {

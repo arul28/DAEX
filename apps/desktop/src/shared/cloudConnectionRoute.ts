@@ -4,7 +4,7 @@ import { parseOpenCodeSelection, type ConnectionSelection } from "./connectionPr
 import { decodeConnectionRoute, isConnectionRoute, type DirectConnectionRoute } from "./connectionRoute";
 import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId, isOpenCodeHouseProvider } from "./opencodeProviders";
 import { isFreeModelId } from "./freeModels";
-import { cloudLaunchIsUnattended } from "./cloudSignIns";
+import { cloudLaunchIsAutomated } from "./cloudSignIns";
 
 export const CLOUD_CONNECTION_MISMATCH = "This API key doesn't match the selected harness or model. Choose the connection again.";
 
@@ -49,7 +49,7 @@ export function allowsAutomaticCloudKey(request: CloudServerLaunchRequest): bool
   const creator = launch?.createdBy as { kind?: unknown } | undefined;
   return request.kind === "chat" && !!chat && ["claude", "codex", "antigravity", "grok"].includes(chat.provider)
     && !request.cli && !cli && !saved && !chat.switchedFrom && !request.disableAutomaticApiKey
-    && (!request.madeBy || request.madeBy.kind === "person") && !cloudLaunchIsUnattended(request)
+    && (!request.madeBy || request.madeBy.kind === "person") && !cloudLaunchIsAutomated(request)
     && (!creator || creator.kind === "person") && !launch?.parentGrant && (!launch?.kind || launch.kind === "chat")
     && !create?.disableAutomaticApiKey && !create?.credentialId && !create?.preferApiKey
     && !create?.instanceId && !create?.presetId && !create?.presetSnapshot && !hasCloudConnection(request)

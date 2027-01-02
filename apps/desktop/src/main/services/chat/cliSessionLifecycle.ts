@@ -416,7 +416,6 @@ export function createCliSessionLifecycle(deps: CliSessionLifecycleDeps) {
       runtimeCliLaunch: {
         provider,
         permissionMode,
-        ...(metadata?.inheritedUnattended ? { inheritedUnattended: true } : {}),
         ...(args.initialPrompt?.trim() ? { initialPrompt: args.initialPrompt.trim() } : {}),
         ...(launch.fastMode === true && launch.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
         ...(launch.droidPermissionMode ? { droidPermissionMode: launch.droidPermissionMode } : {}),

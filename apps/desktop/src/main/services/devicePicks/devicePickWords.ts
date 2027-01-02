@@ -42,13 +42,11 @@ export function devicePickWaitingMessage(kind: DevicePickKind, told: boolean): s
 }
 
 export function devicePickNoMessage(kind: DevicePickKind): string {
-  const retry = kind === "ios" || kind === "android"
-    ? ` Only if they explicitly ask to retry, check daex devices current and use daex devices use "${kind}@<same approved personal computer>" --retry. Never reopen the picker on a failed retry.` : "";
-  return `The person said No to "${DEVICE_PICK_QUESTION[kind]}". Don't do ${DEVICE_PICK_NOUN[kind]} on any computer, and don't ask again until they choose a place or ask to retry.${retry} Carry on with the rest, and say in one line what you left out.`;
+  return `The person declined "${DEVICE_PICK_QUESTION[kind]}" for now. Skip ${DEVICE_PICK_NOUN[kind]} for this turn without reopening the card, carry on with the rest of the task, and mention in one line that they can pick a computer anytime in the Tools pane or tell you which computer to use in their next message.`;
 }
 
 export function devicePickClosedMessage(kind: DevicePickKind): string {
-  return `The person closed the card "${DEVICE_PICK_QUESTION[kind]}" without an answer. Nothing ran. Reuse a prior valid choice only if DAEX allows it without new approval. Otherwise leave ${DEVICE_PICK_NOUN[kind]} undone, say what remains and continue other work. Don't reopen the card or ask again in chat.`;
+  return `The person closed "${DEVICE_PICK_QUESTION[kind]}" without picking. Nothing ran. Reuse an existing valid choice only if ${BRAND.NAME} allows it without new approval; otherwise skip ${DEVICE_PICK_NOUN[kind]} for this turn without reopening the card, continue other work, and let them know they can choose a computer anytime in the Tools pane or tell you in their next message.`;
 }
 
 /** Nothing to ask: no computer can do it, and none can be set up for it. */

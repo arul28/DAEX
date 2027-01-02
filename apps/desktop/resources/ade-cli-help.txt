@@ -392,10 +392,12 @@ Git
     $ daex git redo --lane <lane>                   Restore the last undone HEAD
     $ daex git sync --lane <lane> --rebase --base main
                                                     Sync the lane with its base branch
-    $ daex git stage --lane <lane> src/file.ts      Stage one file
+    $ daex git stage --lane <lane> <file> [file ...] Stage one or more files (infers session lane if omitted)
     $ daex git stage-all --lane <lane>              Stage all current changes
     $ daex git unstage --lane <lane> src/file.ts    Unstage one file
-    $ daex git commit --lane <lane> -m <message>    Commit, adding Refs <issue-id> on linked Linear lanes
+    $ daex git commit --lane <lane> -m <message>    Stage all changes by default and commit (adds Refs <issue-id> on linked Linear lanes)
+    $ daex git commit --lane <lane> --no-stage-all -m <message>
+                                                    Commit only already-staged files (disable default stage-all)
     $ daex git push --lane <lane> --set-upstream    Push through DAEX
     $ daex git push --lane <lane> --force-with-lease Force-push through DAEX with lease
     $ daex git branches --lane <lane> --text        List branches with last-commit metadata
@@ -1322,10 +1324,10 @@ Automations
   Agents: create one only when the person asks for it. A saved automation runs
   without asking and can start cloud computers.
 
-  Billing guard: an automation, including one run with --cloud, can't use a Claude
-  or ChatGPT/Codex subscription. Its run is refused and names the fix. Give the rule
-  a model on an API key or another provider (daex harness routes --text), and check
-  a subscription's limits with daex usage limits --text.
+  An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
+  plan included. Check a plan's limits with daex usage limits --text. On DAEX Cloud
+  an automation runs in a chat, and plans work only in CLI sessions there, so
+  give a rule run with --cloud an API key or another provider's model.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -1714,8 +1716,8 @@ DAEX secrets
     $ daex secrets list --text                      List secret names and metadata
     $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
     $ daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe login --api-key "$STRIPE_API_KEY"'
-    $ daex secrets exec --stdin -- node -           Forward piped text locally (up to 1,000,000 UTF-8 bytes)
-                                                    Automatic for regular files or a standalone - in the command
+    $ cat x | daex secrets exec --stdin -- cmd      Forward piped stdin locally (up to 1,000,000 UTF-8 bytes);
+                                                    pass --stdin for piped commands (automatic for redirected files or standalone -)
     $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only. Relative --cwd paths start in your current working directory.
     $ daex secrets set STRIPE_API_KEY --value sk_... Save for this project, on every computer
     $ daex secrets set TOKEN --value local --storage device  This computer only
@@ -2649,6 +2651,7 @@ DAEX browser
     $ daex browser observe --tab <tab-id> --map
     $ daex browser trace --tab <tab-id> --text
     $ daex browser click --tab <tab-id> --x 120 --y 420
+    $ daex browser right-click --tab <tab-id> --selector <css>  Right-click (same as click --button right)
     $ daex browser click --tab <tab-id> --selector "button[type=submit]"
     $ daex browser click --tab <tab-id> --text-match "Sign in"
     $ daex browser click --tab <tab-id> --handle obs-...:e:1

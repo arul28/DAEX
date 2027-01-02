@@ -92,7 +92,7 @@ export function describeAdeCloudComputer(): string | null {
   const fullComputer = isFull
     ? ` This is a full computer (KVM and Docker): it can run a Windows VM (free 90-day trial) to test a Windows build (**daex-cloud**, \`references/windows-vm.md\`). Offer it when Windows testing would help and no Windows machine is online, and start one only after the person says yes: it takes about 25 minutes the first time, 13–21 GB of disk, and credits while it runs.`
     : "";
-  return `**DAEX Cloud:** you run on this lane's own DAEX Cloud computer (Linux, ${memoryGb} GB memory). When memory runs out, DAEX's memory guard stops the biggest process and a DAEX note says so; "Killed" or exit 137 alone can also be a timeout. After that note: ${cloudMemoryKillResizeHint(memoryGb, isFull ? "vm" : "default")} For more disk, \`daex cloud resize --free <GB> --reason "…"\` grows it with no card, up to its size's maximum (the computer restarts).${fullComputer} Details: **daex-cloud**.`;
+  return `**DAEX Cloud:** you run on this lane's own DAEX Cloud computer (Linux, ${memoryGb} GB memory). \`/tmp\` is wiped on restart, and there is no passwordless \`sudo\` or \`apt\` (install tools in user space under \`$HOME\`). When memory runs out, DAEX's memory guard stops the biggest process and a DAEX note says so; "Killed" or exit 137 alone can also be a timeout. After that note: ${cloudMemoryKillResizeHint(memoryGb, isFull ? "vm" : "default")} For more disk, \`daex cloud resize --free <GB> --reason "…"\` grows it with no card, up to its size's maximum (the computer restarts).${fullComputer} Details: **daex-cloud**.`;
 }
 
 /** The cloud Mac line for a tracked CLI session's guidance (`buildTrackedCliLaunchCommand`'s `machineGuidance`); null anywhere else. */
