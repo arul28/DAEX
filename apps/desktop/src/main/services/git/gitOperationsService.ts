@@ -114,25 +114,34 @@ function localBranchNameForConfig(ref: string): string {
   return ref.trim().replace(/^refs\/heads\//, "");
 }
 
-function upstreamTracksDifferentBranch(upstream: string | null, branchRef: string): boolean {
+/**
+ * True when `upstream` points at a base branch on `origin` (for example after
+ * `git switch -c feat origin/main`), rather than the branch's own remote ref or
+ * an intentional cross-remote / custom upstream mapping (e.g. `fork/review`).
+ */
+function upstreamTracksOriginBaseBranch(upstream: string | null, branchRef: string, baseRef: string): boolean {
   if (!upstream) return false;
   const trimmed = upstream.trim();
   const normalizedBranch = localBranchNameForConfig(branchRef);
   if (!normalizedBranch) return false;
+  let remote: string | null = null;
+  let remoteBranch: string | null = null;
   if (trimmed.startsWith("refs/remotes/")) {
     const rest = trimmed.slice("refs/remotes/".length);
     const slash = rest.indexOf("/");
     if (slash < 1) return false;
-    return rest.slice(slash + 1) !== normalizedBranch;
+    remote = rest.slice(0, slash);
+    remoteBranch = rest.slice(slash + 1);
+  } else if (!trimmed.startsWith("refs/")) {
+    const slash = trimmed.indexOf("/");
+    if (slash >= 1) {
+      remote = trimmed.slice(0, slash);
+      remoteBranch = trimmed.slice(slash + 1);
+    }
   }
-  if (trimmed.startsWith("refs/heads/")) {
-    return trimmed.slice("refs/heads/".length) !== normalizedBranch;
-  }
-  const slash = trimmed.indexOf("/");
-  if (slash >= 1) {
-    return trimmed.slice(slash + 1) !== normalizedBranch;
-  }
-  return false;
+  if (remote !== "origin" || !remoteBranch || remoteBranch === normalizedBranch) return false;
+  const normalizedBase = localBranchNameFromRemoteRef(baseRef);
+  return remoteBranch === normalizedBase || remoteBranch === "main" || remoteBranch === "master";
 }
 
 function configuredUpstreamRef(remote: string, mergeRef: string): string | null {
@@ -863,7 +872,12 @@ export function createGitOperationsService({
     return false;
   };
 
-  const maybeFetchAndSync = async (lane: LaneInfo, mode: GitSyncMode, requestedBase: string): Promise<void> => {
+  const maybeFetchAndSync = async (
+    lane: LaneInfo,
+    mode: GitSyncMode,
+    requestedBase: string,
+    failOnConflict = false,
+  ): Promise<void> => {
     const dirty = await isWorktreeDirty(lane.worktreePath);
     if (dirty) {
       throw new AdeExpectedError("Lane has uncommitted changes. Commit or stash before sync.", "user");
@@ -935,7 +949,8 @@ export function createGitOperationsService({
       const conflictedFiles = await readUnresolvedConflictFiles("rebase");
       if (conflictedFiles.length > 0) {
         logger.info("git.sync_rebase_conflict", { laneRef: lane.branchRef, baseRef, conflictedFiles });
-        throwConflictError("rebase", conflictedFiles);
+        if (failOnConflict) throwConflictError("rebase", conflictedFiles);
+        return;
       }
       throw new Error((res.stderr || res.stdout).trim() || "Failed to rebase");
     }
@@ -947,7 +962,8 @@ export function createGitOperationsService({
     const conflictedFiles = await readUnresolvedConflictFiles("merge");
     if (conflictedFiles.length > 0) {
       logger.info("git.sync_merge_conflict", { laneRef: lane.branchRef, baseRef, conflictedFiles });
-      throwConflictError("merge", conflictedFiles);
+      if (failOnConflict) throwConflictError("merge", conflictedFiles);
+      return;
     }
     throw new Error((res.stderr || res.stdout).trim() || "Failed to merge");
   };
@@ -1965,7 +1981,7 @@ export function createGitOperationsService({
         metadata: { mode, baseRefOverride: args.baseRef ?? null },
         fn: async (lane) => {
           const targetBase = args.baseRef?.trim() || lane.baseRef;
-          await maybeFetchAndSync(lane, mode, targetBase);
+          await maybeFetchAndSync(lane, mode, targetBase, args.failOnConflict === true);
         }
       });
       return action;
@@ -2079,9 +2095,10 @@ export function createGitOperationsService({
           // a terminal can change. With none checked out (a rebase, a commit) it is the lane's own.
           const head = await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 10_000 });
           const branchRef = head.exitCode === 0 ? localBranchNameForConfig(head.stdout) : lane.branchRef;
-          // If the branch tracks a base branch (e.g. `origin/main` from `git switch -c feat origin/main`),
+          // If the branch tracks a base branch on `origin` (e.g. `origin/main` from `git switch -c feat origin/main`),
           // plain `git push` fails under `push.default = simple`; push and set upstream to `origin/<branchRef>`.
-          const uploaded = upstream !== null && !upstreamTracksDifferentBranch(upstream, branchRef);
+          // Preserve intentional non-base or non-origin upstreams (e.g. `fork/review`).
+          const uploaded = upstream !== null && !upstreamTracksOriginBaseBranch(upstream, branchRef, lane.baseRef);
           const cmd = uploaded ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", branchRef];
           if (forceWithLease) cmd.push("--force-with-lease");
           const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: branchRef });

@@ -4662,13 +4662,18 @@ async function resolveLaneRefForTool(
       );
     }
   }
-  const byPrefix = lanes.filter((lane) => lane.id.toLowerCase().startsWith(needle));
-  if (byPrefix.length === 1) return byPrefix[0]!.id;
-  if (byPrefix.length > 1) {
-    throw new JsonRpcError(
-      JsonRpcErrorCode.invalidParams,
-      `${byPrefix.length} lanes match id prefix "${trimmed}": ${byPrefix.map((lane) => `${lane.name || lane.id} (${lane.id})`).join(", ")}. Pass a longer id prefix or full lane id.`,
-    );
+  // Only match unique lane-id prefixes of at least 6 hex/UUID characters on
+  // active (non-archived) lanes so short/mistyped `--lane` refs never hit an
+  // unintended or archived lane.
+  if (needle.length >= 6 && /^[0-9a-f-]+$/i.test(needle)) {
+    const byPrefix = lanes.filter((lane) => !lane.archivedAt && lane.id.toLowerCase().startsWith(needle));
+    if (byPrefix.length === 1) return byPrefix[0]!.id;
+    if (byPrefix.length > 1) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        `${byPrefix.length} lanes match id prefix "${trimmed}": ${byPrefix.map((lane) => `${lane.name || lane.id} (${lane.id})`).join(", ")}. Pass a longer id prefix or full lane id.`,
+      );
+    }
   }
   if (lanes.length === 0) {
     throw new JsonRpcError(
@@ -5022,13 +5027,21 @@ function ensurePtyTargetAuthorized(
   if (ptyId && !running && isDispose) {
     // If an exited/closed session still records this ptyId and belongs to another
     // caller, keep refusing; otherwise the PTY has already exited (or is still
-    // tearing down in `stoppingPtys`). When `confirmProcessExit` is requested,
-    // pass through to `disposeWithExitReceipt` so exit confirmation and the
-    // `processTreeExited` receipt are preserved; otherwise return a clean no-op.
+    // tearing down in `stoppingPtys`). Never return a silent already-exited
+    // success if `sessionId` still points to a live terminal, or when
+    // `confirmProcessExit` needs `disposeWithExitReceipt`.
     const exited = listPtySessionsForAuthorization(runtime, { openOnly: false, limit: null })
       .find((entry) => entry.ptyId === ptyId) ?? null;
     if (exited && !isPtySessionAuthorized(runtime, session, exited)) {
       ptyAccessDenied(method, session);
+    }
+    const sessionStillLive = Boolean(
+      sessionTarget?.ptyId && findPtySessionByPtyId(runtime, sessionTarget.ptyId),
+    );
+    if (sessionStillLive) {
+      // Do not falsely claim the live session closed; forward to `ptyService`
+      // so the caller's authorized live session is handled authoritatively.
+      return true;
     }
     return ptyArgs.confirmProcessExit === true;
   }

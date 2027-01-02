@@ -11948,6 +11948,7 @@ function buildGitPlan(args: string[]): CliPlan {
           withLane({
             ...(mode ? { mode } : {}),
             ...(baseRef ? { baseRef } : {}),
+            failOnConflict: true,
           }),
         ),
       ],
@@ -12523,6 +12524,7 @@ async function resolveCliProofGithubToken(owner: string | null): Promise<string 
 function proofIntoPrBodySteps(options: {
   pr: (values: JsonObject) => string;
   ids?: string[];
+  expectedBodyText?: string;
   explicitProjectRoot?: string | null;
   optional?: boolean;
 }): InvocationStep[] {
@@ -12623,6 +12625,8 @@ function proofIntoPrBodySteps(options: {
             pr: options.pr(values),
             ...roots(),
             env: uploadPlan.env,
+            ...(options.ids?.length ? { expectedProofIds: options.ids } : {}),
+            ...(options.expectedBodyText ? { expectedBodyText: options.expectedBodyText } : {}),
             ...(hostedUrls ? { hostedUrls } : {}),
             artifacts: listed.map(publishableArtifact),
           });
@@ -13064,6 +13068,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
               return url;
             },
             ids: citedProof,
+            expectedBodyText: asString(createArgs.body) ?? undefined,
             explicitProjectRoot,
             optional: true,
           })
@@ -13205,6 +13210,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
               return ref;
             },
             ids: citedProof,
+            expectedBodyText: body,
             explicitProjectRoot,
             optional: true,
           })
@@ -13260,7 +13266,9 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
     }
     const named = prId ?? firstPositional(args);
     // A leftover flag may be a mistyped PR selector, so it never means "all".
-    if (effectiveSub === "unwatch" && named == null && args.length === 0) {
+    // Likewise, bare `prs watch --stop` without a PR target must refuse rather
+    // than silently clearing every watch.
+    if (effectiveSub === "unwatch" && !stopFlag && named == null && args.length === 0) {
       return unwatchAllChatPrsPlan(requireValue(sessionId, "sessionId (--chat, or run from a tracked agent shell)"));
     }
     const target = requireValue(
@@ -41658,13 +41666,14 @@ async function runServe(
           && cloudKeepAwakeModule?.isPersonalChatWrite(asString(request.params.action)) === true)
         || request.method === "machines.deliverWake"
       );
-      // During the idle sleep's last look (before its ask), lift the freeze before
-      // the door so legitimate work goes ahead. Outside an idle freeze, defer
-      // `keepAwake.noteUse` until after `handler(request)` succeeds so rejected
-      // validation/policy/unknown-model calls never reset the idle clock.
+      // During the idle sleep's last look (before its ask), lift only the
+      // pre-ask freeze before the door so legitimate work goes ahead, while
+      // deferring `keepAwake.noteUse` until after `handler(request)` succeeds
+      // so refused/rejected calls never reset the idle clock.
       const shouldNoteUse = useKind === "work" || toolWork;
-      const idleFrozenBeforeDoor = shouldNoteUse && cloudFreezeHolds("idle");
-      if (idleFrozenBeforeDoor) void keepAwake.noteUse(rpcUseName(request.method, request.params));
+      if (shouldNoteUse && cloudFreezeHolds("idle")) {
+        keepAwake.liftIdleFreezeBeforeAsk?.();
+      }
       if (remoteWork || toolWrite || personalWrite) {
         // The server deletes this computer next, or it goes to sleep and asked for it already
         // (`cloudDeleteFreeze.ts`): work that came now would be lost with it, or land after the
@@ -41721,7 +41730,7 @@ async function runServe(
         if (useKind === "work" || useKind === "typing" || toolWork) {
           noteRemoteInteraction();
         }
-        if (shouldNoteUse && !idleFrozenBeforeDoor) {
+        if (shouldNoteUse) {
           void keepAwake.noteUse(rpcUseName(request.method, request.params));
         }
         return result;

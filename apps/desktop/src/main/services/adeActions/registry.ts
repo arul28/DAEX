@@ -7879,12 +7879,13 @@ export function getAdeActionDomainServices(
         if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");
         const trustedInputOrigin = parseSessionInputOrigin(inputOrigin);
         const text = (args.expandMentions || args.attachments?.length) && runtime.agentChatService
-          ? await runtime.agentChatService.expandCliContinuation({
-            ...args,
-            trustedPersonInput: Boolean(trustedInputOrigin),
-          })
+          ? await runtime.agentChatService.expandCliContinuation(args)
           : args.text;
-        return runtime.ptyService.sendToSession({ ...args, text }, undefined, trustedInputOrigin ? "desktop" : undefined);
+        const result = await runtime.ptyService.sendToSession({ ...args, text }, undefined, trustedInputOrigin ? "desktop" : undefined);
+        if (trustedInputOrigin && (args.expandMentions || args.attachments?.length) && args.text.includes("@cloud:")) {
+          runtime.agentChatService?.recordCliPersonCloudMentions?.({ sessionId: args.sessionId, text: args.text });
+        }
+        return result;
       },
       createAuthTerminal: (args: unknown) => createAuthTerminal(runtime.ptyService, args),
       dispose(args: PtyDisposeArgs) {

@@ -958,7 +958,7 @@ describe("gitOperationsService repository operations", () => {
         return { exitCode: 0, stdout: "", stderr: "" };
       });
 
-      await expect(service.sync({ laneId: "lane-1", mode: "rebase" })).rejects.toMatchObject({
+      await expect(service.sync({ laneId: "lane-1", mode: "rebase", failOnConflict: true })).rejects.toMatchObject({
         code: "git_rebase_conflict",
         conflictKind: "rebase",
         conflictedFiles: ["a.ts", "b.ts"],
@@ -1002,6 +1002,24 @@ describe("gitOperationsService repository operations", () => {
 
       await service.push({ laneId: "lane-1" });
       expect(pushCommands).toEqual([["push", "--porcelain", "-u", "origin", "feat/my-branch"]]);
+
+      // Intentional custom/non-origin tracking (e.g. fork/review) must preserve plain `git push`.
+      pushCommands.length = 0;
+      mockGit.runGit.mockImplementation(async (args: string[]) => {
+        if (args[0] === "rev-parse" && args.includes("@{upstream}")) {
+          return { exitCode: 0, stdout: "refs/remotes/fork/review\n", stderr: "" };
+        }
+        if (args[0] === "symbolic-ref" && args.includes("HEAD")) {
+          return { exitCode: 0, stdout: "refs/heads/feat/my-branch\n", stderr: "" };
+        }
+        if (args[0] === "push") {
+          pushCommands.push(args);
+          return { exitCode: 0, stdout: "To https://github.com/fork/repo.git\n \trefs/heads/feat/my-branch:refs/heads/review\tabc..def\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      });
+      await service.push({ laneId: "lane-1" });
+      expect(pushCommands).toEqual([["push", "--porcelain"]]);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

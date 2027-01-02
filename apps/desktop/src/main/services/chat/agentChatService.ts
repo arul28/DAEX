@@ -116546,36 +116546,28 @@ ${schedule.prompt}`
       }
       return result;
     },
-    expandCliContinuation: async ({ sessionId, text, attachments, trustedPersonInput = false }: {
+    expandCliContinuation: async ({ sessionId, text, attachments }: {
       sessionId: string;
       text: string;
       attachments?: AgentChatFileRef[];
-      /** Must be set true only by host-verified human input channels (never agent/automation actions). */
-      trustedPersonInput?: boolean;
     }) => {
       if (attachments?.length) {
         const row = agentCliActions.target(sessionId, "continue");
         if (!row) throw new AdeExpectedError("This CLI session is unavailable.", "user");
-        if (trustedPersonInput && text?.includes("@cloud:") && isTrackedAgentCliSession(sessionId)) {
-          recordCloudMentionPreApprovals({
-            chatSessionId: sessionId,
-            laneId: sessionService.get(sessionId)?.laneId ?? null,
-            projectRoot,
-            text,
-          });
-        }
         return agentCliActions.promptText(row, { sessionId, text, attachments });
       }
       if (!text?.includes("@") || !isTrackedAgentCliSession(sessionId)) return text;
-      if (trustedPersonInput) {
-        recordCloudMentionPreApprovals({
-          chatSessionId: sessionId,
-          laneId: sessionService.get(sessionId)?.laneId ?? null,
-          projectRoot,
-          text,
-        });
-      }
       return (await chatMentionService.applyChatMentionExpansion({ sessionId, text })).text;
+    },
+    /** Commit `@cloud:` pre-approvals only after a host-verified human CLI message is accepted. */
+    recordCliPersonCloudMentions: ({ sessionId, text }: { sessionId: string; text: string }) => {
+      if (!text?.includes("@cloud:") || !isTrackedAgentCliSession(sessionId)) return;
+      recordCloudMentionPreApprovals({
+        chatSessionId: sessionId,
+        laneId: sessionService.get(sessionId)?.laneId ?? null,
+        projectRoot,
+        text,
+      });
     },
     // Args only: a check never comes from outside this service.
     createScheduledWork: (args: AgentChatCreateScheduledWorkArgs) => createScheduledWork(args),

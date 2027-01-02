@@ -660,7 +660,7 @@ describe("acpScratchDirs OS seam and sweep safety", () => {
   it("scopes short macOS scratch roots per UID well under the 104-byte AF_UNIX sun_path limit", () => {
     expect(acpScratchRoot("darwin", 501)).toBe("/tmp/ade-501");
     expect(acpScratchRoot("darwin", 502)).toBe("/tmp/ade-502");
-    expect(acpScratchRoot("darwin", undefined)).toBe("/tmp/ade-u");
+    expect(acpScratchRoot("darwin", null)).toBe("/tmp/ade-u");
 
     const dir = allocateAcpScratchDir("antigravity", "darwin", 501);
     expect(dir).toMatch(/^\/tmp\/ade-501\/\d+-[a-z0-9]{1,3}-[0-9a-f]{6}$/);

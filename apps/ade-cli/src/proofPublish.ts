@@ -471,6 +471,10 @@ export function publishProofIntoPullRequestBody(args: {
   env: NodeJS.ProcessEnv;
   /** Pre-uploaded hosted URLs (`artifactId -> https://...`), bypassing `gh --attach`. */
   hostedUrls?: ReadonlyMap<string, string>;
+  /** Proof ids expected to appear in the PR body right after `prs create`/`prs body`. */
+  expectedProofIds?: readonly string[];
+  /** Body text just written by `prs create`/`prs body`, to reject stale read-after-write replicas. */
+  expectedBodyText?: string;
   run?: typeof spawnSync;
   retryDelaysMs?: readonly number[];
   sleep?: (ms: number) => void;
@@ -484,6 +488,8 @@ export function publishProofIntoPullRequestBody(args: {
     projectRoot: args.projectRoot,
     repo: args.repo,
     env,
+    expectedProofIds: args.expectedProofIds,
+    expectedBodyText: args.expectedBodyText,
     run,
     retryDelaysMs: args.retryDelaysMs,
     sleep: args.sleep,
@@ -594,6 +600,8 @@ export function readPullRequestBody(
     projectRoot?: string;
     repo?: string | null;
     env?: NodeJS.ProcessEnv;
+    expectedProofIds?: readonly string[];
+    expectedBodyText?: string;
     run?: typeof spawnSync;
     retryDelaysMs?: readonly number[];
     sleep?: (ms: number) => void;
@@ -622,8 +630,22 @@ export function readPullRequestBody(
     return { url, body: typeof parsed.body === "string" ? parsed.body : "" };
   };
 
+  const expected = options.expectedProofIds?.filter(Boolean) ?? [];
+  const expectedText = options.expectedBodyText?.replace(/\r\n/g, "\n").trim() ?? "";
+  const hasExpectedBody = (body: string): boolean => {
+    if (expectedText && !body.replace(/\r\n/g, "\n").includes(expectedText)) {
+      return false;
+    }
+    const cited = prBodyProofIds(body);
+    if (expected.length > 0) {
+      const citedSet = new Set(cited);
+      return expected.every((id) => citedSet.has(id));
+    }
+    return cited.length > 0 || prBodyHasUploadedProof(body);
+  };
+
   let current = readOnce();
-  if (prBodyProofIds(current.body).length > 0 || prBodyHasUploadedProof(current.body)) {
+  if (hasExpectedBody(current.body)) {
     return current;
   }
   // Right after `prs body` updates the PR description, GitHub's read replicas
@@ -633,9 +655,14 @@ export function readPullRequestBody(
   for (const delayMs of delays) {
     sleep(delayMs);
     current = readOnce();
-    if (prBodyProofIds(current.body).length > 0 || prBodyHasUploadedProof(current.body)) {
+    if (hasExpectedBody(current.body)) {
       return current;
     }
+  }
+  if (expectedText && !current.body.replace(/\r\n/g, "\n").includes(expectedText)) {
+    throw new ProofPublishError(
+      "GitHub returned a stale PR description after update; retry with `daex proof publish --pr <pr> --in-body` once the description updates.",
+    );
   }
   return current;
 }

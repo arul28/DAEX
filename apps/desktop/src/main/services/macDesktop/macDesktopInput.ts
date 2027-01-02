@@ -1072,17 +1072,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
 
   // ── A scout asks before it buys (`shared/purchaseGuard.ts`) ──────────────
 
-  const BROWSER_WINDOW_BUNDLE_RE = /\b(?:chrome|chromium|brave|edgemac|msedge|edge|arc|vivaldi|opera|safari|firefox|orion|zen|browser)\b/i;
-  const BROWSER_WINDOW_APP_RE = /\b(?:google chrome|chromium|brave|microsoft edge|arc|vivaldi|opera|safari|firefox|orion|zen|browser)\b/i;
   const CHECKOUT_CONTEXT_RE = /\b(?:check[\s-]?out|purchase|shopping\s*cart|your\s*cart|cart|billing|payment|pay\s+now|place\s+(?:your\s+)?order|order\s+(?:summary|review|confirmation|total)|buy\s+now|subscribe|subscription\s+checkout|checkout\.stripe\.com)\b|\/(?:checkout|cart|billing|payment)(?:[/?#]|$)/iu;
-
-  const isBrowserWindow = (window: MacDesktopWindow | null | undefined): boolean => {
-    if (!window) return false;
-    return Boolean(
-      (window.bundleId && BROWSER_WINDOW_BUNDLE_RE.test(window.bundleId))
-      || (window.appName && BROWSER_WINDOW_APP_RE.test(window.appName)),
-    );
-  };
 
   const windowAtPoint = (
     windows: readonly MacDesktopWindow[],
@@ -1152,14 +1142,22 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       : null) ?? windowAtPoint(seen?.windows ?? [], point, explicitWindowId);
     const page = windowText(laneId, targetWindow?.id ?? hits[0]?.windowId ?? explicitWindowId ?? null);
     const hitLabels = hits.flatMap(namesOf);
-    const direct = purchaseStepFor({ labels: [...hitLabels, text], where: page.where ?? targetWindow?.title ?? null, text: page.text });
+    const directContext = [targetWindow?.title, page.where, page.text].filter(Boolean).join(" ");
+    const directPaymentContext = takesPayment(directContext) || CHECKOUT_CONTEXT_RE.test(directContext);
+    const direct = purchaseStepFor({
+      labels: [...hitLabels, text],
+      where: page.where ?? targetWindow?.title ?? null,
+      text: page.text,
+      ...(directPaymentContext ? { paymentFields: true } : {}),
+    });
     if (direct) return direct;
-    // Fail closed for coordinate clicks in browsers (e.g. Chromium with no AX
-    // tree, or only coarse container AX nodes like AXWebArea/AXGroup at the
-    // clicked point) when the window title, URL, or observed page text signals
-    // a checkout/purchase/cart/billing context. Check BOTH the geometric window
-    // at `point` and any caller-supplied `explicitWindowId` so a spoofed
-    // non-browser `windowId` cannot bypass the guard.
+    // Fail closed for coordinate clicks (browsers, Electron apps, or native
+    // checkout windows with no AX tree or only coarse container AX nodes like
+    // AXWebArea/AXGroup at the clicked point) when the window title, URL, or
+    // observed page text signals a checkout/purchase/cart/billing context.
+    // Check BOTH the geometric window at `point` and any caller-supplied
+    // `explicitWindowId` so a spoofed non-checkout `windowId` cannot bypass
+    // the guard.
     if (!target.element && !wanted && point) {
       const windows = seen?.windows ?? [];
       const pointWindow = windowAtPoint(windows, point, null);
@@ -1170,19 +1168,28 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       for (const candidateWindow of [pointWindow, targetWindow, explicitWindow]) {
         if (!candidateWindow || seenWindowIds.has(candidateWindow.id)) continue;
         seenWindowIds.add(candidateWindow.id);
-        if (!isBrowserWindow(candidateWindow)) continue;
-        const windowHits = hits.filter((element) => element.windowId == null || element.windowId === candidateWindow.id);
-        if (windowHits.some((element) => pressable(element) && namesOf(element).length > 0)) continue;
         const candidatePage = candidateWindow.id === targetWindow?.id ? page : windowText(laneId, candidateWindow.id);
         const contextText = [candidateWindow.title, candidatePage.where, candidatePage.text].filter(Boolean).join(" ");
-        if (takesPayment(contextText) || CHECKOUT_CONTEXT_RE.test(contextText)) {
-          return purchaseStepFor({
-            labels: [`Purchase click (${Math.round(point.x)}, ${Math.round(point.y)})`],
+        const isCheckoutContext = takesPayment(contextText) || CHECKOUT_CONTEXT_RE.test(contextText);
+        if (!isCheckoutContext) continue;
+        const windowHits = hits.filter((element) => element.windowId == null || element.windowId === candidateWindow.id);
+        const namedPressables = windowHits.filter((element) => pressable(element) && namesOf(element).length > 0);
+        if (namedPressables.length > 0) {
+          const namedCheck = purchaseStepFor({
+            labels: namedPressables.flatMap(namesOf),
             where: candidateWindow.title ?? candidatePage.where ?? candidateWindow.appName ?? null,
             text: contextText,
             paymentFields: true,
           });
+          if (namedCheck) return namedCheck;
+          continue;
         }
+        return purchaseStepFor({
+          labels: [`Purchase click (${Math.round(point.x)}, ${Math.round(point.y)})`],
+          where: candidateWindow.title ?? candidatePage.where ?? candidateWindow.appName ?? null,
+          text: contextText,
+          paymentFields: true,
+        });
       }
     }
     return null;
