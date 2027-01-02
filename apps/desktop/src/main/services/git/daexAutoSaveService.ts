@@ -76,16 +76,22 @@ const autoSaveStageDiagnostics = new WeakMap<Error, { op: AutoSaveStageOp; cause
 
 function classifyAutoSaveStageFailure(result: Pick<GitRunResult, "timedOut" | "stderr" | "stdout">): AutoSaveStageCause {
   if (result.timedOut) return "timeout";
-  const text = `${result.stderr}\n${result.stdout}`;
-  if (/git working directory not found:|unable to read current working directory/i.test(text)) return "worktree_missing";
-  if (/unable to create ['"][^'"]*\.lock['"]|another git process seems to be running/i.test(text)) return "index_lock";
-  if (/no space left on device|disk quota exceeded|\bENOSPC\b/i.test(text)) return "disk_full";
-  if (/permission denied|operation not permitted|access is denied|device or resource busy|text file busy|\b(?:EACCES|EPERM)\b/i.test(text)) return "permission";
-  if (/did not match any files|no such file or directory|does not exist|cannot stat|unable to stat/i.test(text)) return "missing_path";
-  if (/external filter .* failed|clean filter .* failed|filter-process/i.test(text)) return "filter_failed";
-  if (/(?:LF|CRLF) would be replaced by (?:CRLF|LF)/i.test(text)) return "line_ending";
-  if (/invalid path|filename too long|file name too long|\bENAMETOOLONG\b/i.test(text)) return "invalid_path";
-  if (/unsupported file type|is beyond a symbolic link|cannot be added|unable to index file/i.test(text)) return "unindexable_file";
+  // Normalize CRLF so line-anchored checks work identically on Windows and POSIX,
+  // and use horizontal whitespace (`[ \t]`) so `/m` never backtracks across newlines.
+  const text = `${result.stderr}\n${result.stdout}`.replaceAll("\r\n", "\n");
+  if (/^(?:git working directory not found:|fatal:[ \t]+unable to read current working directory:)/im.test(text)) return "worktree_missing";
+  // Match Git's line-structured diagnostics before OS errno suffixes so a filename
+  // containing words like "permission denied" or "ENOSPC" cannot hijack the cause.
+  if (/^(?:fatal|error):[ \t]+(?:LF|CRLF) would be replaced by (?:CRLF|LF)\b/im.test(text)) return "line_ending";
+  if (/^(?:fatal|error):[ \t]+unable to create ['"][^\r\n]+?\.lock['"]:[ \t]*file exists\b|^[ \t]*another git process seems to be running\b/im.test(text)) return "index_lock";
+  if (/^(?:fatal|error):[ \t]+(?:(?:read from |cannot (?:fork to run|feed the input to) )?external filter [^\r\n]+|[^ \t\r\n][^\r\n]*:[ \t]+clean filter '[^'\r\n]+' failed[ \t]*$)/im.test(text)) return "filter_failed";
+  if (/^(?:fatal|error):[ \t]+invalid path\b/im.test(text)) return "invalid_path";
+  if (/^fatal:[ \t]+pathspec [^\r\n]+ did not match any files\b/im.test(text)) return "missing_path";
+  if (/:[ \t]*(?:no space left on device|disk quota exceeded|ENOSPC)\.?[ \t]*$|^ENOSPC:/im.test(text)) return "disk_full";
+  if (/:[ \t]*(?:permission denied|operation not permitted|access is denied|device or resource busy|text file busy|EACCES|EPERM)\.?[ \t]*$|^(?:EACCES|EPERM):|^(?:fatal|error):[ \t]+insufficient permission for adding an object to repository database\b/im.test(text)) return "permission";
+  if (/:[ \t]*(?:file ?name too long|ENAMETOOLONG)\.?[ \t]*$|^ENAMETOOLONG:/im.test(text)) return "invalid_path";
+  if (/:[ \t]*(?:no such file or directory|does not exist)\.?[ \t]*$/im.test(text)) return "missing_path";
+  if (/:[ \t]*unsupported file type\.?[ \t]*$|^(?:fatal|error):[ \t]+(?:unsupported file type\b|unable to index file\b|[^ \t\r\n][^\r\n]* (?:is beyond a symbolic link|cannot be added)\b)/im.test(text)) return "unindexable_file";
   return "other";
 }
 

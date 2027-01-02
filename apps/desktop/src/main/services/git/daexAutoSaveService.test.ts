@@ -272,6 +272,61 @@ it("classifies auto_save stage failures into closed op/cause tags without leakin
         expectedCause: "missing_path",
       },
       {
+        name: "object-db-permission",
+        matchCmd: (args) => args.includes("add") && args.includes("--pathspec-from-file=-"),
+        result: {
+          exitCode: 128,
+          stdout: "",
+          stderr: "error: insufficient permission for adding an object to repository database .git/objects\nerror: unable to index file 'private-obj.txt'",
+        },
+        expectedOp: "add",
+        expectedCause: "permission",
+      },
+      {
+        name: "line-ending-not-hijacked-by-filename",
+        matchCmd: (args) => args.includes("add") && args.includes("--pathspec-from-file=-"),
+        result: {
+          exitCode: 128,
+          stdout: "",
+          stderr: "fatal: LF would be replaced by CRLF in private permission denied.txt",
+        },
+        expectedOp: "add",
+        expectedCause: "line_ending",
+      },
+      {
+        name: "clean-filter-failed",
+        matchCmd: (args) => args.includes("add") && args.includes("--pathspec-from-file=-"),
+        result: {
+          exitCode: 128,
+          stdout: "",
+          stderr: "fatal: private/large.bin: clean filter 'lfs' failed\r\n",
+        },
+        expectedOp: "add",
+        expectedCause: "filter_failed",
+      },
+      {
+        name: "lock-create-disk-full",
+        matchCmd: (args) => args.includes("add") && args.includes("--pathspec-from-file=-"),
+        result: {
+          exitCode: 128,
+          stdout: "",
+          stderr: "fatal: Unable to create '/tmp/private/daex-autosave-idx-123.lock': No space left on device\r\n",
+        },
+        expectedOp: "add",
+        expectedCause: "disk_full",
+      },
+      {
+        name: "lock-create-permission",
+        matchCmd: (args) => args.includes("add") && args.includes("--pathspec-from-file=-"),
+        result: {
+          exitCode: 128,
+          stdout: "",
+          stderr: "fatal: Unable to create '/tmp/private/daex-autosave-idx-123.lock': Permission denied",
+        },
+        expectedOp: "add",
+        expectedCause: "permission",
+      },
+      {
         name: "index-lock-on-remove",
         matchCmd: (args) => args[0] === "update-index" && args.includes("--force-remove"),
         result: {
