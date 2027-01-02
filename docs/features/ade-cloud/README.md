@@ -3207,8 +3207,10 @@ containing edits is never a source for a new repository snapshot.
   text (the desktop, or a paired phone or browser), once for each message and
   from when they typed it, because an agent's shell can send a message with no
   mark. In memory only: after a restart, for an edited queued message, and for
-  the first prompt of a new cloud lane, the question asks. Quotes, code, and text from an agent, an automation, a guest or an
-  outside app never count. It beats an older "no" for
+  the first prompt of a new cloud lane, the question asks. Quotes, code, and
+  text from an agent, an automation, a guest or an outside app never count. A
+  CLI message that carries picked page, app or simulator content counts no tag,
+  because nothing marks where that content ends. It beats an older "no" for
   that chat and leaves the "no" saved; a newer "no" beats it, and so does an
   answer the account can't confirm. It closes an open question whose
   start it covers, and the agent runs its command again. Plan mode and credit limits still

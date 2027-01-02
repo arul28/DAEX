@@ -159,27 +159,59 @@ export const CLOUD_MENTION_MAX_PER_MESSAGE = 4;
 /** A computer a tag asks for. `size: null` on Linux: no size named, so the account's default one. */
 export type CloudTagAsk = { os: CloudMentionOs; size: CloudSizeId | null; token: string };
 
+/** The first line of picked page, app or simulator content, on every client. Nothing marks where it ends. */
+const PICKED_CONTEXT = / context attached by the user\./;
+
+/**
+ * Inline code out of one paragraph. A backtick with no partner can't be told
+ * apart from a real one: then everything from the paragraph's first backtick goes.
+ */
+function withoutInlineCode(paragraph: string): { text: string; unpaired: boolean } {
+  const runs = [...paragraph.matchAll(/`+/g)];
+  let text = "";
+  let at = 0;
+  for (let open = 0; open < runs.length; open++) {
+    let close = open + 1;
+    while (close < runs.length && runs[close]![0].length !== runs[open]![0].length) close++;
+    if (close >= runs.length) return { text: paragraph.slice(0, runs[0]!.index), unpaired: true };
+    text += `${paragraph.slice(at, runs[open]!.index)} `;
+    at = runs[close]!.index! + runs[close]![0].length;
+    open = close;
+  }
+  return { text: text + paragraph.slice(at), unpaired: false };
+}
+
 /**
  * The person's own words in a message: without what they quoted (an earlier
  * answer, a review comment's quote, `>` lines), what an `@` mention or an
- * attached issue brought in, and code. In doubt it is a quote: then DAEX asks.
+ * attached issue brought in, attached file names, and code. In doubt it is a
+ * quote: then DAEX asks.
  */
 function withoutQuotes(text: string): string {
+  if (PICKED_CONTEXT.test(text)) return "";
   const lines: string[] = [];
   let fence = "";
-  for (const line of text.replace(/<(ade-chat-context|ade-mention|quote|untrusted-data)\b[^>]{0,2000}>[\s\S]*?(?:<\/\1>|$)/gi, "\n").split(/\r?\n/)) {
+  for (const line of text.replace(/<(ade-chat-context|ade-mention|quote|untrusted-data)\b[^>]{0,2000}>[\s\S]*?(?:<\/\1>|$)/gi, "\n\n").split(/\r?\n/)) {
     const lead = /^(?:\s|>|[-*+]\s|\d{1,9}[.)]\s)*/.exec(line)![0];
     const rest = line.slice(lead.length);
     const mark = /^(?:`{3,}|~{3,})/.exec(rest)?.[0] ?? "";
     if (fence) {
       if (mark[0] === fence[0] && mark.length >= fence.length && !rest.slice(mark.length).trim()) fence = "";
     } else if (mark) fence = mark;
-    else if (!lead.includes(">") && (lead.trim() || !/^(?: {4}|\t)/.test(line))) lines.push(line);
+    else if (!lead.includes(">") && (lead.trim() || !/^(?: {4}|\t)/.test(line)) && !/^\d+\. (?:Image file|Image URL|File): /.test(line)) {
+      lines.push(line);
+      continue;
+    }
+    // What was left out ends the paragraph, so a backtick can't pair across it.
+    lines.push("");
   }
-  return lines.join("\n")
-    .replace(/(?<!`)(`+)(?!`)[\s\S]{0,4000}?(?<!`)\1(?!`)/g, " ")
-    // A backtick with no partner: what it starts can't be told.
-    .replace(/^.*`.*$/gm, "");
+  const own: string[] = [];
+  for (const paragraph of lines.join("\n").split(/\n\s*\n/)) {
+    const { text: words, unpaired } = withoutInlineCode(paragraph);
+    own.push(words);
+    if (unpaired) break;
+  }
+  return own.join("\n\n");
 }
 
 /** The cloud computers the person tagged in their own words. A tag with a size DAEX doesn't know asks for nothing. */
