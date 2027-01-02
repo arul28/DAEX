@@ -48,9 +48,9 @@ The rules for every tab:
 
 **What the account syncs**
 
-- In [Settings › Providers › API keys](./features/onboarding-and-settings/README.md#account-api-connections), people choose agents and models for each key. New hosted keys generally include DAEX Cloud. Per-computer switches govern new chats. A Cloud chat can use a key the person selects or confirms as the default. A Cloud Claude or Codex subscription runs in a CLI session. Qwen on DAEX Cloud uses a DashScope API key.
+- In [Settings › Providers › API keys](./features/onboarding-and-settings/README.md#account-api-connections), people choose agents and models for each key. New hosted keys generally include DAEX Cloud. Per-computer switches govern new chats. A Cloud chat can use a key the person selects or confirms as the default. A Claude or ChatGPT subscription, connected once, runs in Cloud chats and CLI sessions. Qwen on DAEX Cloud uses a DashScope API key.
 - Passwords and secrets (the vault). Any agent on any computer can use them. A browser never reads a secret value. Web Passwords says: "Open DAEX desktop or the iPhone to see and change Passwords. Agents on every computer, DAEX Cloud too, still use them."
-- Eligible provider sign-ins (Claude Code, Codex and Antigravity sign in per computer).
+- Eligible provider sign-ins (Claude Code, Codex and Antigravity sign in per computer; Claude and ChatGPT can also be connected once for DAEX Cloud).
 - Launch defaults, quick slots and what may always start on DAEX Cloud.
 - A small account lane index (name, branch, machine, PR number), used only where something else names a lane (PR rows, notifications, CTO messages, search).
 - A tip that offers to import a lane's `.env` into DAEX secrets.

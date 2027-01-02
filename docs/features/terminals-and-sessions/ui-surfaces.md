@@ -28,6 +28,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | `renderer/state/crossMachineLanes.ts`, `renderer/state/cloudRestingRows.ts` | The cross-machine union and resting DAEX Cloud rows. |
 | `renderer/state/workGroupWrites.ts` | Workstream Group changes: one queue for each chat over every open tab, the hold over older reads, and the rollback to what each chat's computer confirmed. A computer that has not answered after 2 minutes no longer blocks the next change. A change on a chat that still starts waits in `chatLaunchStore` and goes out once, from one open tab of that project, when the chat's computer lists it. |
 | `useChatLaunchCliDriver.ts` | Finishes brain-owned new-lane CLI launches parked at `awaiting-client`. |
+| `components/chat/launch/chatLaunchSynthetic.ts`, `CliLaunchSetupSurface.tsx` | A starting CLI session, on any computer, is a normal session row from the send on, with its setup in the pane. The row keeps its id when the real session lands. |
 | `importSessions/`, `apps/desktop/src/shared/externalSessionPolicy.ts` | Import dialog and the one import policy ([external-session-import.md](./external-session-import.md)). |
 | `components/work/workShortcuts.ts`, `WorkShortcutSheet.tsx` | Work chords; contract in `docs/design/keyboard.md`. |
 | `renderer/lib/sessionListCache.ts`, `renderer/lib/chatSessionEvents.ts`, `renderer/lib/firstLoadRetry.ts` | List cache, chat-created announcements, first-load retry. |

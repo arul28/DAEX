@@ -10,12 +10,15 @@ import { MachineConnectError, sameMachineKey } from "../../../../../shared/machi
 import { THIS_MACHINE_ID } from "../../../../../shared/machineIdentity";
 import { machineScopePin } from "../../../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../../../shared/types";
+import { isPlanProvider, savedPlanRuns } from "../../../../../shared/providerPlans";
 import { isProviderInstanceProvider, providerAccountCanTakeChats, type ProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { useTicker } from "../../../../lib/ticker";
 import { invalidateAiDiscoveryCache } from "../../../../lib/aiDiscoveryCache";
 import { connectMachine } from "../../../../lib/machineConnect";
 import { plainErrorText } from "../../../../lib/plainError";
+import { useProviderPlan } from "../../../../lib/providerPlanSwitch";
 import { isWebClientMode } from "../../../../lib/webClientMode";
+import { CloudPlanConnection } from "../../../chat/CloudPlanConnection";
 import { useAdeCloudEnabled } from "../../../../state/cloudAccess";
 import { cloudLaneLifeAvailable } from "../../../cloudLane/cloudLaneActions";
 import { useCloudLanesWithoutComputer } from "../../../cloudLane/cloudLaneStores";
@@ -149,6 +152,7 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin, InS
   onLanePin: (pin: OpenProjectBinding, connected: boolean) => void;
 }) {
   const name = provider === "claude" ? "Claude" : provider === "codex" ? "Codex" : label;
+  const planSaved = savedPlanRuns(useProviderPlan(provider));
   const isAntigravity = provider === "antigravity";
   const isCopilot = provider === "copilot";
   const cloudCopilot = useCopilotAccounts({ pin: null, enabled: isCopilot });
@@ -240,7 +244,9 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin, InS
   const moving = lanes.rows.filter((lane) => ![awake, asleep, gone].some((group) => group.includes(lane)));
   return (
     <div className="ade-pv-cloud-lanes">
-      {/* Copilot shares GitHub accounts and its token across Cloud. Other sign-ins belong to the computer rows below. */}
+      {/* A Claude or ChatGPT subscription signs in once for every Cloud computer. Copilot shares GitHub accounts
+          and its token across Cloud. Other sign-ins belong to the computer rows below. */}
+      {isPlanProvider(provider) ? <CloudPlanConnection provider={provider} /> : null}
       {provider === "opencode" ? (
         <>
           <OpenCodeCloudKeys />
@@ -269,7 +275,7 @@ export function CloudComputerList({ provider, label, lanes, keys, onLanePin, InS
         <div className="kit-card ade-pv-machine-note">
           {lanes.loading ? "Checking cloud computers…" : lanes.error ? (
             <>{lanes.error} <button type="button" className="kit-btn" onClick={lanes.refresh}>Try again</button></>
-          ) : isCopilot
+          ) : isCopilot || planSaved
             ? "No cloud computers yet."
             : `No cloud computers yet. When you start ${/^[aeiou]/iu.test(name) ? "an" : "a"} ${name} lane on ${BRAND.CLOUD_NAME}, you sign in there.`}
         </div>

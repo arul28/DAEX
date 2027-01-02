@@ -1,4 +1,6 @@
 import { normalizeCompactionSettings } from "../../../../desktop/src/shared/compactionSettings";
+import { refreshProviderPlan } from "../../../../desktop/src/main/services/adeCloud/providerPlanSwitch";
+import { PLAN_PROVIDERS } from "../../../../desktop/src/shared/providerPlans";
 import { isProviderInstanceProvider } from "../../../../desktop/src/shared/types/providerInstances";
 import { getMachineProviderLoginRunner } from "../../../../desktop/src/main/services/providerAccounts/machineProviderLoginRunner";
 import { refreshProviderAccounts } from "../../../../desktop/src/main/services/providerAccounts/refreshProviderAccounts";
@@ -70,6 +72,14 @@ export function buildProviderInstancesDomainService(
           // list below still returns them, marked not signed in.
         });
       }
+      // A sign-in saved or removed elsewhere shows in this Cloud computer's list. One read covers
+      // both providers and is kept for 30 seconds; await each provider's apply pass before listing.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const targets = provider ? [provider] : [...PLAN_PROVIDERS];
+      await Promise.race([
+        Promise.all(targets.map((target) => refreshProviderPlan(target))),
+        new Promise((resolve) => { timer = setTimeout(resolve, 2_500); }),
+      ]).finally(() => clearTimeout(timer));
       return { instances: withAccountUsage(store.list(provider)) };
     },
     create(args: unknown) {

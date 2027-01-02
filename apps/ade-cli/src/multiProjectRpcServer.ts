@@ -4248,6 +4248,8 @@ export function createMultiProjectRpcRequestHandler(
           // The chat launch kinds this brain runs. An ADE Cloud hand-off of a
           // CLI or lane launch is refused by a brain that doesn't list it.
           chatLaunchKinds: [...CHAT_LAUNCH_KINDS],
+          // Claude and ChatGPT subscriptions saved for every DAEX Cloud computer (`providerPlanSwitch.ts`).
+          cloudProviderPlans: true,
           machineProjects: {
             browseDirectories: true,
             getDetail: true,

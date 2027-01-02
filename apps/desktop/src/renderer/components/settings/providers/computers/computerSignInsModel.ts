@@ -29,6 +29,7 @@ import {
   type ProviderLoginStatus,
 } from "../../../../../shared/types/providerLogins";
 import { cloudChoiceKey } from "../../../../../shared/providerLoginsCloudSetting";
+import { isPlanProvider, planNeedsSignIn, savedPlanRuns, type PlanProvider, type ProviderPlanRow } from "../../../../../shared/providerPlans";
 import { formatPiProviderLabel } from "../../../../../shared/modelRegistry";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine } from "../../../../../shared/whereScope";
 import { BRAND } from "../../../../../shared/brand";
@@ -48,6 +49,8 @@ export type SignInComputer = {
   machineKey: string | null;
   /** For its tile; "unknown" when nothing says. */
   platform: "mac" | "windows" | "linux" | "unknown";
+  /** DAEX Cloud only: the Claude and ChatGPT subscriptions saved for every Cloud computer (`useProviderPlans`). */
+  plans?: Readonly<Record<PlanProvider, Omit<ProviderPlanRow, "id">>>;
 };
 
 /** What asking one computer gave. DAEX Cloud is never asked. */
@@ -283,6 +286,8 @@ export function linkedAccountTarget(
 
 const SAVED_KEY: HeldAccount = { id: "saved-key", kind: "key", name: "Saved API key", group: null, keys: [], ...cameBy("From your account"), note: null };
 
+const SAVED_PLAN: HeldAccount = { id: "saved-plan", kind: "login", name: "Subscription for all Cloud computers", group: null, keys: [], ...cameBy("Saved for all Cloud computers"), note: null };
+
 function gap(kind: ComputerGap["kind"], label: string, detail: string | null = null, note: string | null = null): ComputerGap {
   return { kind, label, detail, note };
 }
@@ -318,11 +323,14 @@ function unaskedRow(
 function cloudRow(provider: ProviderLoginProvider, computer: SignInComputer, account: ProviderLoginStatus | null, names: Names): ComputerRow {
   const row = (held: HeldAccount[], why: ComputerGap | null): ComputerRow => ({ computer, held, gap: why, lastKnown: false });
   if (!account) return row([], gap("checking", "Checking"));
-  if (provider === "claude" || provider === "antigravity") return row([], gap("none", "Sign in on each Cloud computer"));
-  if (provider === "codex") {
+  if (provider === "antigravity") return row([], gap("none", "Sign in on each Cloud computer"));
+  if (isPlanProvider(provider)) {
+    const plan = computer.plans?.[provider];
+    if (savedPlanRuns(plan)) return row([SAVED_PLAN], null);
+    const signIn = gap("none", !plan?.enabled ? "Sign in on each Cloud computer" : planNeedsSignIn(plan) ? "Sign-in ended" : "Sign in once for all Cloud computers");
     const savedKey = Object.entries(account.cloud.inUse).some(([place, key]) =>
       key === "key" && (place === provider || place.startsWith(`${provider}:`)));
-    return savedKey ? row([SAVED_KEY], null) : row([], gap("none", "Sign in on each Cloud computer"));
+    return savedKey ? row([SAVED_KEY], null) : row([], signIn);
   }
   if (!account.cloud.enabled) return row([], gap("none", "Sign-ins turned off"));
   const savedKey = Object.entries(account.cloud.inUse).some(([place, key]) =>

@@ -1850,12 +1850,7 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
         || (isCloudSub && (payer.block?.kind == .mode || payer.block?.kind == .cliOnly))
       guard blockOk else { return false }
       if place?.isCloud == true, place?.fleetKey == nil, payer.kind == .account,
-         let signIns = cloudSignIns, !signIns.unknown, !signIns.carried.isEmpty {
-        let carriedEnabled = signIns.carriedOn?.enabled ?? true
-        let providerCarried = carriedEnabled
-          && ((signIns.carriedOn?.providers[payer.harness.rawValue] ?? signIns.carried[payer.harness.rawValue]) == true)
-        guard providerCarried else { return false }
-      }
+         cloudSignIns?.newComputerSignsIn(payer.harness.rawValue, selectionId: payer.selection.id) == false { return false }
       return option.isAvailable || payer.kind == .key || payer.kind == .api || isCloudSub
     }()
 
@@ -2049,9 +2044,9 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
     if supportsConnections, place.signedIn, !place.waiting, !payers.reading,
        let key = place.machineKey, place == payers.place, saved.loaded {
       for harness in ConnectionHarness.allCases {
-        // On DAEX Cloud, Claude & Codex subscriptions launch via CLI (`daex new cli`),
-        // so read their CLI payer view to unblock subscription accounts while keeping
-        // all other blocks (disabled, signed out, checking) enforced.
+        // On DAEX Cloud a Claude or Codex subscription always runs in the CLI, and in Chat
+        // only while its plan is on. An agent can use either, so read the CLI payer view:
+        // it keeps every other block (disabled, signed out, checking).
         let useCliView = place.isCloud && (harness == .claude || harness == .codex)
         guard let view = payers.harness(harness, cli: useCliView) else { continue }
         let target = ConnectionTarget(machineKey: key, harness: harness)
@@ -2066,11 +2061,7 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
             // On resting/new DAEX Cloud without a live host account read, verify
             // the provider sign-in is actually carried and enabled on Cloud.
             if place.isCloud, place.fleetKey == nil, payer.kind == .account,
-               let signIns = cloudSignIns, !signIns.unknown, !signIns.carried.isEmpty {
-              let carriedEnabled = signIns.carriedOn?.enabled ?? true
-              let providerCarried = carriedEnabled && ((signIns.carriedOn?.providers[harness.rawValue] ?? signIns.carried[harness.rawValue]) == true)
-              guard providerCarried else { continue }
-            }
+               cloudSignIns?.newComputerSignsIn(harness.rawValue, selectionId: payer.selection.id) == false { continue }
             let route = payer.selection.source.hasPrefix("custom:") ? "Custom API" : payer.sourceLabel
             let isCloudAccountSub = place.isCloud && payer.kind == .account && (harness == .claude || harness == .codex)
             let availability: Availability = (payer.kind == .key || payer.kind == .api) ? .apiKey : .ready

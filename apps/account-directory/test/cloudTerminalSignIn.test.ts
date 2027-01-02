@@ -8,7 +8,7 @@ import { CLOUD_CLI_CLAIM_HEADER, CLOUD_LAUNCH_SIGN_IN_INTERRUPTED, CLOUD_LAUNCH_
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
 import { failUnjoinedLaunches } from "../src/cloud/launches";
 import { createCloudProvider } from "../src/cloud/provider";
-import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness } from "./cloudAccountHarness";
+import { buildCloudHarness, INSTANCE, MINUTE, NOW, OWNER, seedAccount, seedComputer, type Harness } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
 describe("Claude CLI launch sign-in", () => {
@@ -71,7 +71,152 @@ describe("Claude CLI launch sign-in", () => {
     });
   }
 
-  it.each(["claude", "codex", "antigravity"])("checks %s key consent before allocating a computer", async provider => {
+  it("keeps Claude setup separate from API keys and returns only status on save and removal", async () => {
+    const route = "/cloud/sign-ins/claude-setup";
+    const token = "sk-ant-oat01-" + "x".repeat(48);
+    let items: Record<string, unknown>[] = [];
+    Object.assign(harness.env, { PUSH_RELAY_URL: "https://relay.test", ACTIVITY_RELAY: {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input));
+        if (pathname === "/attention/account/settings") return Response.json({ settings: [] });
+        if (pathname === "/attention/account/vault/keys") return Response.json({}, { status: 404 });
+        if (pathname === "/attention/account/vault" && init?.method === "PUT") items = JSON.parse(String(init.body)).items;
+        if (pathname === "/attention/account/vault/all/integration/cloud-claude-setup-v1" && init?.method === "DELETE") items = [];
+        return Response.json({ ok: true, items, truncated: false });
+      },
+    } });
+    expect((await harness.send(OWNER, "PUT", route, { key: "not-an-oauth-token" })).status).toBe(400);
+    expect(items).toHaveLength(0);
+    const response = await harness.send(OWNER, "PUT", route, { key: token });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { signIns: Record<string, unknown>[] };
+    expect(JSON.stringify(body)).not.toContain(token);
+    expect(body.signIns).toContainEqual(expect.objectContaining({ id: "claude-setup", enabled: true, saved: true, providers: [] }));
+    expect(items).toMatchObject([{ kind: "integration", key: "cloud-claude-setup-v1", where: { mode: "only", machines: ["__ade_cloud__"] } }]);
+    // Switched off: no new token, and the saved one can still be removed.
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+    expect((await harness.send(OWNER, "PUT", route, { key: token })).status).toBe(410);
+    const listed = await (await harness.send(OWNER, "GET", "/cloud/sign-ins")).json() as { signIns: Record<string, unknown>[] };
+    expect(listed.signIns).toContainEqual(expect.objectContaining({ id: "claude-setup", enabled: false, saved: true }));
+    const removed = await harness.send(OWNER, "DELETE", route);
+    expect(removed.status).toBe(200);
+    expect(items).toHaveLength(0);
+  });
+
+  it("keeps added Claude accounts apart from the main one, Cloud-only and off with the switch", async () => {
+    const token = (letter: string) => "sk-ant-oat01-" + letter.repeat(48);
+    const route = (id: string) => "/cloud/sign-ins/" + id;
+    const vault = new Map<string, Record<string, any>>();
+    Object.assign(harness.env, { PUSH_RELAY_URL: "https://relay.test", ACTIVITY_RELAY: {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input));
+        if (pathname === "/attention/account/settings") return Response.json({ settings: [] });
+        if (pathname === "/attention/account/vault/keys") return Response.json({}, { status: 404 });
+        const key = decodeURIComponent(pathname.split("/attention/account/vault/all/integration/")[1] ?? "");
+        if (key && init?.method === "DELETE") vault.delete(key);
+        if (key) return Response.json({ ok: true, item: vault.get(key) ?? null });
+        if (init?.method === "PUT") for (const item of JSON.parse(String(init.body)).items) vault.set(item.key, item);
+        return Response.json({ ok: true, items: [...vault.values()], truncated: false });
+      },
+    } });
+    const send = async (method: string, id: string, body?: Record<string, unknown>) => {
+      const response = await harness.send(OWNER, method, id ? route(id) : "/cloud/sign-ins", body);
+      const text = await response.text();
+      expect(text).not.toContain("sk-ant-oat01-");
+      return { status: response.status, row: (JSON.parse(text).signIns ?? []).find((row: { id: string }) => row.id === "claude-setup") };
+    };
+    const work = "claude-cloud-ab12cd34";
+    const workKey = "cloud-claude-setup-v1." + work;
+    expect((await send("PUT", work, { key: token("a") })).status, "a new account needs a name").toBe(400);
+    expect((await send("PUT", "claude-cloud-nope", { key: token("a"), name: "Work" })).status).toBe(404);
+    expect(vault.size).toBe(0);
+    const added = await send("PUT", work, { key: token("a"), name: "Work" });
+    expect(added.row).toMatchObject({ saved: false, accounts: [{ id: work, name: "Work" }] });
+    expect(vault.get(workKey)?.where).toEqual({ mode: "only", machines: ["__ade_cloud__"] });
+    // A new token keeps the name.
+    await send("PUT", work, { key: token("b") });
+    expect(vault.get(workKey)?.value).toContain(token("b"));
+    expect((await send("GET", "")).row.accounts).toMatchObject([{ id: work, name: "Work" }]);
+    for (let n = 0; n < 8; n += 1) expect((await send("PUT", "claude-cloud-0000000" + n, { key: token("c"), name: "Extra " + n })).status).toBe(200);
+    expect((await send("PUT", "claude-cloud-00000009", { key: token("c"), name: "Too many" })).status).toBe(400);
+    expect((await send("PUT", work, { key: token("d") })).status, "the limit does not stop a replacement").toBe(200);
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+    expect((await send("PUT", work, { key: token("e") })).status).toBe(410);
+    expect((await send("DELETE", work)).row.accounts).toHaveLength(8);
+    expect(vault.has(workKey)).toBe(false);
+  });
+
+  it.each([
+    ["claude", "claude-opus-5", "anthropic", "CLOUD_CLAUDE_SUBSCRIPTION"],
+    ["codex", "gpt-5.5", "openai", "CLOUD_CODEX_SUBSCRIPTION"],
+  ] as const)("admits a %s subscription in a Cloud chat while its switch is on, also for an automation", async (provider, modelId, vendor, flag) => {
+    const body = {
+      launchId: "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21", kind: "chat", sizeId: "medium", project: request.project,
+      lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "New chat" },
+      chat: { provider, modelId, permissions: "default", prompt: "Hi" },
+    };
+    const start = (over = {}) => harness.send(OWNER, "POST", "/cloud/launches", { ...body, ...over });
+    const automation = { madeBy: { kind: "agent", agent: "automation" } };
+    cloudKeyFixture(vendor, false);
+    // The other provider's switch says nothing about this one.
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: undefined, CLOUD_CODEX_SUBSCRIPTION: undefined, [flag]: "0" });
+    expect(await (await start()).json()).toMatchObject({ error: { code: "cli_only" } });
+    expect(await (await start(automation)).json()).toMatchObject({ error: { code: "cli_only" } });
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0", CLOUD_CODEX_SUBSCRIPTION: "0", [flag]: undefined });
+    const made = { id: "subscribedbox01", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+    harness.net.instances.set(made.id, made);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
+    expect((await start(automation)).status).toBe(201);
+  });
+
+  it("offers a plan only once the channel's promoted image meets its provider_plans floor, and turns back off on rollback", async () => {
+    // The server goes live at the merge; new computers run the last release until promote-template.mjs --move promotes a newer build.
+    harness.exec("delete from cloud_settings where key = 'provider_plans_ready_stable'");
+    harness.exec("delete from cloud_settings where key = 'template_version'");
+    for (const [key, value] of [["template_version_stable", "ade@60"], ["template_version_beta", "ade@70"]]) harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    cloudKeyFixture("anthropic", false);
+    const offered = async () => ((await (await harness.send(OWNER, "GET", "/cloud/sign-ins")).json()) as { signIns: { id: string; enabled?: boolean }[] })
+      .signIns.filter((row) => row.id === "claude-setup" || row.id === "codex-plan").map((row) => row.enabled);
+    const start = () => harness.send(OWNER, "POST", "/cloud/launches", {
+      launchId: "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21", kind: "chat", sizeId: "medium", project: request.project,
+      lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "New chat" },
+      chat: { provider: "claude", modelId: "claude-opus-5", permissions: "default", prompt: "Hi" },
+    });
+    // A client /booted report (e.g. via ADE_MIN_VERSION) cannot flip the fleet-wide channel floor.
+    seedComputer(harness, { template_version: "ade@60" });
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.200", features: ["chat_queue", "provider_plans"] })).status).toBe(200);
+    expect(await offered(), "boot reports never flip a channel before promotion").toEqual([false, false]);
+    expect(await (await start()).json()).toMatchObject({ error: { code: "cli_only" } });
+
+    // Beta promotion writes provider_plans_ready_beta = ade@70.
+    harness.insert("cloud_settings", { key: "provider_plans_ready_beta", value: "ade@70", updated_at: NOW });
+    expect(await offered(), "Beta promotion says nothing about a Stable account").toEqual([false, false]);
+    harness.exec("insert or replace into account_update_tracks values (?, 'beta', ?)", OWNER, NOW);
+    expect(await offered()).toEqual([true, true]);
+    // Rolling Beta back to ade@69 below the ade@70 floor turns plans back off automatically.
+    harness.exec("update cloud_settings set value = 'ade@69' where key = 'template_version_beta'");
+    expect(await offered()).toEqual([false, false]);
+    harness.exec("update cloud_settings set value = 'ade@71' where key = 'template_version_beta'");
+    expect(await offered()).toEqual([true, true]);
+
+    // Stable promotion turns plans on for Stable accounts; moving Stable back below its floor turns them off.
+    harness.exec("update account_update_tracks set track = 'stable' where user_id = ?", OWNER);
+    harness.insert("cloud_settings", { key: "provider_plans_ready_stable", value: "ade@61", updated_at: NOW });
+    expect(await offered(), "Stable ade@60 is still below floor ade@61").toEqual([false, false]);
+    harness.exec("update cloud_settings set value = 'ade@61' where key = 'template_version_stable'");
+    expect(await offered()).toEqual([true, true]);
+    // A Beta account follows Beta's floor, even while Stable is ready.
+    harness.exec("update account_update_tracks set track = 'beta' where user_id = ?", OWNER);
+    harness.exec("update cloud_settings set value = 'ade@69' where key = 'template_version_beta'");
+    expect(await offered(), "Beta rolled back below ade@70 turns plans off for Beta accounts even when Stable is ready").toEqual([false, false]);
+    harness.exec("update account_update_tracks set track = 'stable' where user_id = ?", OWNER);
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+    expect(await offered(), "the switch still wins").toEqual([false, true]);
+  });
+
+  it.each(["claude", "codex", "antigravity"])("with the plans off, checks %s key consent before allocating a computer", async provider => {
+    // Plans off: both go back to the CLI-only rule.
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0", CLOUD_CODEX_SUBSCRIPTION: "0" });
     const vendor = provider === "codex" ? "openai" : provider === "antigravity" ? "antigravity-gemini" : "anthropic";
     const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const body = {
@@ -1001,6 +1146,7 @@ describe("Claude CLI launch sign-in", () => {
   });
 
   it.each(["claude", "codex", "antigravity", "grok"] as const)("checks the %s key and preserves explicit billing on a waiting chat switch", async provider => {
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0", CLOUD_CODEX_SUBSCRIPTION: "0" });
     const chatId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const chatPath = "/cloud/launches/" + chatId;
     const made = { id: "chatbox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
@@ -1050,15 +1196,14 @@ describe("Claude CLI launch sign-in", () => {
     expect(switched.status).toBe(200);
     expect(await switched.json()).toMatchObject({ request: { chat: { ...choice, credentialId: "default", cloudKeyVersion: "vault:" + keyRevision } } });
     // Switching back from explicit key to subscription on the same model must clear key billing fields instead of short-circuiting as a no-op.
-    if (provider === "antigravity" || provider === "grok") {
-      const backToSub = await change(false);
-      expect(backToSub.status).toBe(200);
-      const bodyAfter = await backToSub.json() as { request: { chat: Record<string, unknown> } };
-      expect(bodyAfter.request.chat).toMatchObject(choice);
-      expect(bodyAfter.request.chat).not.toHaveProperty("credentialId");
-      expect(bodyAfter.request.chat).not.toHaveProperty("cloudKeyVersion");
-      expect(bodyAfter.request.chat).not.toHaveProperty("automaticCloudKey");
-    }
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: undefined, CLOUD_CODEX_SUBSCRIPTION: undefined });
+    const backToSub = await change(false);
+    expect(backToSub.status).toBe(200);
+    const bodyAfter = await backToSub.json() as { request: { chat: Record<string, unknown> } };
+    expect(bodyAfter.request.chat).toMatchObject(choice);
+    expect(bodyAfter.request.chat).not.toHaveProperty("credentialId");
+    expect(bodyAfter.request.chat).not.toHaveProperty("cloudKeyVersion");
+    expect(bodyAfter.request.chat).not.toHaveProperty("automaticCloudKey");
   });
 
   it("switches Claude models on a lane CLI without ending its terminal wait", async () => {

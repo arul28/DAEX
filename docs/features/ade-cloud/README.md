@@ -689,9 +689,9 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 
 A send to a chat whose computer was deleted starts a server launch with
 `continueChat { machineKey, chatId, kind }` on the same lane and branch; the chat
-continues in the same row. The host checks the provider route again. A Claude
-or ChatGPT/Codex subscription requires a CLI session on DAEX Cloud, even for a
-saved chat. A continue never picks a saved API key on its own (the Cloud-chat
+continues in the same row. The host checks the provider route again, and a
+subscription needs its [plan switch](#claude-and-chatgpt-subscriptions-on-daex-cloud)
+on, even for a saved chat. A continue never picks a saved API key on its own (the Cloud-chat
 setting does not apply to a restore or a continue).
 Claude, Codex and OpenCode chats restore a native capsule (`forkCapsules.ts`)
 when it covers the saved transcript’s newest turn (`capsuleOlderThanTranscript`).
@@ -790,20 +790,96 @@ Only the native Anthropic, OpenAI and Gemini keys have a separate
   without waking a computer. See [agent routing](../chat/agent-routing.md#api-connections)
   for formats and the limits on native OpenCode selections.
 
-### Claude and Codex subscriptions on DAEX Cloud: CLI only
+### Claude and ChatGPT subscriptions on DAEX Cloud
 
-A Claude subscription (Claude Code) or a ChatGPT/Codex subscription runs on DAEX
-Cloud only in a **CLI session**. DAEX enforces this at launch and before sending.
-The host refuses a subscription SDK chat there
-(`can only run in a CLI session`, from `cloudBootLaunch.ts`), on a new chat, a
-saved chat, a send, an automation or a Scout. A refusal does not switch the
-chat to an API route by itself.
+A Claude subscription (Claude Code) and a ChatGPT subscription (Codex) run in
+Cloud Chat and in the CLI, for a chat, an automation or a Scout. The person
+signs in once for every Cloud computer, or on one computer only.
+
+**The switches.** One account server var per provider decides, with no release:
+`CLOUD_CLAUDE_SUBSCRIPTION` and `CLOUD_CODEX_SUBSCRIPTION` (`shared/providerPlans.ts`).
+Unset is on, once the Cloud image knows the plans (below). `0` is off: see [While a switch is off](#while-a-plan-switch-is-off).
+Clients read each switch and what is saved from `GET /cloud/sign-ins` (rows
+`claude-setup` and `codex-plan`: `enabled`, `saved`, `needsSignIn`, `accounts`).
+A Cloud computer reads the same rows before a start (`providerPlanSwitch.ts`,
+kept 30 s; a failed read keeps the last answer). No row, or no answer yet, is off.
+
+**Release order.** A merge puts the account server live at once, while a new
+Cloud computer still runs the last release, which refuses these chats. So the
+server also waits for the image (`cloud/planSwitch.ts`): `enabled` stays false
+until `promote-template.mjs --move` promotes a Cloud image that knows the plans,
+writing the floor image name to `provider_plans_ready_stable` or
+`provider_plans_ready_beta` in `cloud_settings` (`ON CONFLICT DO NOTHING`), and
+compares the channel's live template build against that floor. An account on Beta
+counts either one; any other account needs Stable. Rolling a channel back below
+that floor with `--move-back` turns the switch off automatically (or set the vars
+to `0` to override).
+
+**Signing in.** The launch's sign-in step, a chat's sign-in card, the product
+tour, Settings › DAEX Cloud and each provider's DAEX Cloud page
+offer the same two ways (`CloudPlanConnection.tsx`, iPhone `CloudSignInSteps.swift`):
+
+- **All Cloud computers.** Claude: a token from `claude setup-token`, pasted once.
+  Codex: a code the person types at ChatGPT (OpenAI's device sign-in).
+- **Only this computer.** The private terminal (`claude auth login`, or
+  `codex login --device-auth`). The login stays on that computer.
+
+A computer's own working login, a picked API key or a custom route comes first.
+
+**More accounts.** Settings adds up to nine more per provider. One id,
+`claude-cloud-<8>` or `codex-cloud-<8>`, is the sign-in route, where the server
+keeps it, and the account on every Cloud computer. `syncSavedPlans`
+(`providerInstanceStore.ts`) adds, renames and removes them there after each read
+of the switch. A removed account keeps its folder, and one with a login of its own
+stays. A start on an account that isn't there fails. It never uses another one.
+The person names a Claude account (a setup token can't say whose it is). A Codex
+account shows its ChatGPT email, and the same ChatGPT account is never saved twice.
+
+**Claude: where the token is.** The vault item is
+`integration/cloud-claude-setup-v1` (an added account's id follows a dot). The
+push relay gives it to Cloud computers only. Status answers say whether it is
+saved, never its value. It reaches one Claude process's environment at start
+(`CLAUDE_CODE_OAUTH_TOKEN`), in Chat and the CLI (`cloudClaudeSetup.ts`,
+`ptyService.ts`). Claude Code shows its theme and login screens on a new computer
+even with a token, so `setCloudClaudeFirstRun` marks the first run as done in that
+account's `.claude.json`, and takes back only its own mark when the token is gone.
+A setup token lasts one year.
+
+**Codex: one renewer.** ChatGPT replaces the refresh token each time it is used,
+so two computers that share one sign each other out. Only the account directory
+holds and renews it (`src/codexPlan/`, table `codex_plans`, encrypted). A
+registered Cloud computer gets the short-lived access token
+(`POST /cloud/sign-ins/:id/token`) and never the refresh token.
+`cloudCodexPlan.ts` writes it to the account's `CODEX_HOME/auth.json` in the form
+Codex has for a host that supplies tokens, marked `daex-cloud-managed`, and
+replaces it before it ends. A running Codex reads the file again when ChatGPT
+refuses its token. A login made on the computer is never touched, and only a marked
+file is ever removed. When ChatGPT ends the sign-in, the row says `needsSignIn`, and
+each screen asks the person to connect it again.
+
+**Disconnect** in Settings removes what is saved. Each Cloud computer drops it on
+its next read; the next start there asks for a sign-in.
+
+#### While a plan switch is off
+
+That provider works as before the switch existed:
+
+- Its subscription runs on DAEX Cloud only in a **CLI session**, and each computer
+  signs in by itself. The host refuses a subscription SDK chat (`can only run in a
+  CLI session`, `cloudBootLaunch.ts`), on a new chat, a saved chat, a send, an
+  automation or a Scout. A refusal does not switch the chat to an API route.
+- The server refuses a new sign-in for all computers. No computer uses a saved
+  one, a saved ChatGPT sign-in is not renewed, and added accounts leave each
+  computer. Settings still offers **Disconnect**. Turning it on again brings
+  back what was saved.
+- A chat there shows the recovery strip: Switch to CLI, Use API key, Run locally +
+  Cloud, Switch model.
 
 **Routes on DAEX Cloud**
 
 | Route | Runs as | Notes |
 |---|---|---|
-| Claude Code or Codex CLI on the person's plan | CLI session on the cloud computer | Signs in through the private terminal (`claude auth login`, or `codex login --device-auth`), on that computer only. The plan's own limits apply. |
+| Claude or ChatGPT subscription | Chat or CLI (CLI only while its switch is off) | Saved once for every Cloud computer, or signed in on that computer only. The plan's own limits apply. |
 | Saved native key (Anthropic, OpenAI, Gemini) | Chat or CLI | Provider bills API use separately. Saving a key never picks it for a launch or a Scout. Pick a key for a specific chat or turn on **Use this key for new Cloud chats** (off by default, per key). |
 | Account API connection | Chat or supported CLI | The picker supplies a specific model and key revision. API use is billed by the selected provider. |
 | Other model (DAEX Free Model, OpenCode Zen free model, another provider) | Chat | Free models follow the consent rules in [A new chat with nothing signed in](#a-new-chat-with-nothing-signed-in). |
@@ -814,19 +890,20 @@ chat to an API route by itself.
 **Eligibility: manual vs automatic**
 
 - **Manual (the composer, a chat the person is starting or continuing).** A new
-  DAEX Cloud chat on a plan sign-in shows the recovery strip before anything is
-  sent: Switch to CLI, Use API key, Run locally + Cloud, Switch model. Nothing
-  is chosen for the person.
+  DAEX Cloud chat on a subscription starts at once when it is saved for every
+  Cloud computer. Otherwise the launch waits at the sign-in step. Nothing is
+  chosen for the person.
 - **Automatic free default (the composer only).** A new DAEX Cloud chat with
-  nothing signed in (no sign-in that reaches DAEX Cloud and no saved DAEX Cloud
-  key) starts on the DAEX Free Model, as described above. No other automatic
+  nothing signed in (no sign-in that reaches DAEX Cloud, no saved subscription
+  and no saved DAEX Cloud key) starts on the DAEX Free Model, as described above. No other automatic
   model choice applies to a new composer chat.
 - **Launches that name their model** (an automation, an outside agent, the CLI,
   a queued message, a continued saved chat) run the model they name. The
-  automatic free default does not apply to them. A chat on a subscription there is
-  refused with a notice, whoever started it, a Cloud Scout and an automation's
-  chat included. A CLI session runs on the plan, whoever started it (see
+  automatic free default does not apply to them. A subscription runs them, whoever
+  started the work, a Cloud Scout and an automation included (see
   [Models and sign-ins](../automations/guardrails.md#models-and-sign-ins)).
+  Nobody is there to sign in for those, so their settings ask the person to
+  connect the subscription for every Cloud computer first.
 - **The sign-in step's "Start with … instead"** moves a launch to a free model
   only when the person clicks it (`POST /cloud/launches/:id/free-model`).
 - **Saved native keys (`useForCloudChats`).** A saved OpenAI, Anthropic or Gemini
@@ -861,10 +938,13 @@ chat to an API route by itself.
 
 **Agent limitations**
 
-- An SDK chat on a subscription is refused on a cloud computer, a Scout's and an
-  automation's included. Use a CLI session, a non-subscription route, or another
-  model. A Scout is never a CLI session.
-- That check (`ai/apiBilledRoute.ts`) reads the computer's environment and the
+- `daex providers status --json` says what a subscription can do on a computer:
+  `cloudWorker` is `chat_or_cli`, or `cli_only` while its switch is off, and
+  `cloudPlan` lists the accounts saved for every Cloud computer. A Scout is never a
+  CLI session, so while a switch is off it needs a key or another model.
+- An agent never asks for, reads or pastes a setup token or a ChatGPT code. The
+  person signs in on DAEX's own screens.
+- The refusal while a switch is off (`ai/apiBilledRoute.ts`) reads the computer's environment and the
   Claude and Codex config and auth. A saved model name alone does not prove an
   API key is in use.
 - `invalid_api_key` means the provider refused a saved key. DAEX marks it
@@ -2839,7 +2919,7 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   its own computer (`ai/providerOwnSignOut.ts`). "Switch account" moves a
   working login aside and puts it back when the new sign-in does not finish
   (`agentCliLoginSetAside.ts`); capture does not read that as a sign-out.
-  Claude, Codex, Antigravity and Muse sign in once on each computer. The list queues
+  Claude, Codex, Antigravity and Muse sign in once on each of the person's own computers. The list queues
   one sign-in per checked computer (`signInQueue.tsx`). A sign-in from before
   this choice stays where it was (`WHERE_AS_BEFORE_KEY`). Codex logins are
   `NEVER_DOWN` and never copied into the account vault (`retireCodexCopies`
@@ -2852,21 +2932,22 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   DAEX Cloud, the person runs `claude auth login` in a private terminal.
   The `authOnly` session stays out of agent tools and saved transcripts.
   DAEX never carries that login through the account vault.
-  DAEX Cloud runs a Claude subscription in the CLI only. The host refuses
-  subscription SDK chats. Choose **Run locally + Cloud** to keep the chat on
-  your own computer and offload work, or switch models. An Anthropic API key
+  A setup token the person saves for DAEX Cloud is a separate credential
+  ([Claude and ChatGPT subscriptions](#claude-and-chatgpt-subscriptions-on-daex-cloud)).
+  **Run locally + Cloud** keeps the chat on your own computer and offloads work.
+  An Anthropic API key
   runs on the cloud host only when the person picks it or turns on its Cloud-chat
   setting.
-- **Codex** also signs in separately on each computer. On a remote computer or
-  DAEX Cloud, the person finishes `codex login --device-auth` in a private
+- **Codex** signs in on the target computer too. There the person finishes `codex login --device-auth` in a private
   `auth-pty-*` terminal (file-store homes stage `codex login --device-auth` in
   a private auth home so existing config does not interfere; OS keyring/`auto`
   homes run in the account's own home only when no saved keyring login exists,
   refusing when an existing keyring login would be revoked), or saves an
-  `OPENAI_API_KEY`. DAEX never carries ChatGPT/Codex logins through the account
-  vault. DAEX Cloud runs a ChatGPT/Codex subscription in the CLI only;
-  subscription SDK chats are refused. A saved OpenAI API key runs a Codex SDK chat
-  there only when the person picks it or turns on its Cloud-chat setting.
+  `OPENAI_API_KEY`. DAEX never carries a Codex login from a computer through the
+  account vault. The ChatGPT sign-in for every Cloud computer is a separate one,
+  made with a code and held by the account directory
+  ([Claude and ChatGPT subscriptions](#claude-and-chatgpt-subscriptions-on-daex-cloud)).
+  A saved OpenAI API key runs a Codex SDK chat there only when the person picks it or turns on its Cloud-chat setting.
 - **Antigravity** keeps the Google login on the computer that runs agy.
   Local Desktop uses `agy login` with a browser loopback. Remote Desktop,
   hosted Web, iOS and DAEX Cloud use a link and pasted code (`url_paste`).
@@ -2914,8 +2995,8 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`url_paste`, advertised with `antigravityRemote=1`), or save a Gemini API
   key. Checking status leaves sleeping computers asleep. Waking a computer
   to sign in requires a separate action.
-  Claude and Codex sign in through the private terminal sheet at CLI launch
-  (Codex can also use a saved OpenAI API key). Muse signs in on the computer
+  Claude and Codex connect once for every Cloud computer, or sign in on one
+  through the private terminal sheet (both can also use a saved API key). Muse signs in on the computer
   itself. For Copilot, choose a GitHub account enabled for DAEX Cloud or a
   fine-grained PAT. A custom provider route uses its own credentials.
 - A card per account picks the freshest usable copy (`cloudPlacePicks`).

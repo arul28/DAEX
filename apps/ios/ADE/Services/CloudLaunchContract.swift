@@ -503,6 +503,74 @@ struct CloudModelCatalog: Decodable, Equatable {
   static let pending = CloudModelCatalog(version: nil, providers: [])
 }
 
+/// A subscription saved once for every Cloud computer (desktop `PlanProvider`
+/// in `shared/providerPlans.ts`). The account server has one switch for each.
+/// Unread, or from an older server, it is off: the subscription runs in the CLI
+/// only and each computer signs in by itself.
+enum CloudPlanProvider: String, CaseIterable, Identifiable {
+  case claude, codex
+
+  var id: String { rawValue }
+  /// The main account's row in the sign-in list.
+  var mainId: String { self == .claude ? "claude-setup" : "codex-plan" }
+  /// "Claude" or "ChatGPT": who the person signs in to.
+  var accountName: String { self == .claude ? "Claude" : "ChatGPT" }
+
+  /// The saved account that signs in this account of a Cloud computer: the
+  /// main one for the computer's own account, or the added one with the same
+  /// id. Nil for an account someone made on that computer.
+  func savedId(for instanceId: String?) -> String? {
+    guard let instanceId, instanceId != rawValue else { return mainId }
+    return CloudPlanAccount.provider(of: instanceId) == self ? instanceId : nil
+  }
+}
+
+/// An added Claude or ChatGPT account (desktop `PlanAccount`). Its id is also
+/// the account's id on every Cloud computer. `name`: what the person called it
+/// (Claude), or its ChatGPT email.
+struct CloudPlanAccount: Decodable, Equatable, Identifiable {
+  let id: String
+  let name: String
+  /// ChatGPT ended the sign-in: nothing runs on it until the person signs in again.
+  let needsSignIn: Bool
+
+  private enum CodingKeys: String, CodingKey { case id, name, needsSignIn }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(String.self, forKey: .id)
+    name = c.lenient(String.self, forKey: .name) ?? ""
+    needsSignIn = c.lenient(Bool.self, forKey: .needsSignIn) ?? false
+  }
+
+  /// The main account and the ones a person adds (`MAX_PLAN_ACCOUNTS`).
+  static let limit = 10
+  static func provider(of id: String) -> CloudPlanProvider? {
+    CloudPlanProvider.allCases.first { id.range(of: "\\A\($0.rawValue)-cloud-[a-z0-9]{8}\\z", options: .regularExpression) != nil }
+  }
+  static func newId(_ provider: CloudPlanProvider) -> String {
+    "\(provider.rawValue)-cloud-" + String((0..<8).map { _ in "abcdefghijklmnopqrstuvwxyz0123456789".randomElement()! })
+  }
+}
+
+/// A ChatGPT sign-in for every Cloud computer, asked for by this phone
+/// (`CodexPlanSignIn`): the person types `userCode` at `verificationUrl`.
+struct CodexPlanSignIn: Decodable, Equatable {
+  let signInId: String
+  let userCode: String
+  let verificationUrl: String
+  let intervalSec: Double
+}
+
+/// What came of it (`CodexPlanSignInStatus`). `accountId` with `done`: the
+/// account that now holds the sign-in, which is another one when that ChatGPT
+/// account was already saved.
+struct CodexPlanSignInStatus: Decodable, Equatable {
+  let state: String
+  let accountId: String?
+  let message: String?
+}
+
 /// One sign-in the account vault keeps for ADE Cloud. Never its value.
 struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   let id: String
@@ -523,6 +591,13 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   let eligibleForAutomaticUse: Bool?
   /// The server's verdict: a chat that picks this key may run on it. Nil from an older server.
   let eligibleForExplicitUse: Bool?
+  /// Only on a subscription's row (`CloudPlanProvider`): the account server's switch for it.
+  let enabled: Bool?
+  /// Only there: the accounts added next to the main one.
+  let accounts: [CloudPlanAccount]
+  /// Only on `codex-plan`: the main account's ChatGPT email, and whether ChatGPT ended its sign-in.
+  let name: String?
+  let needsSignIn: Bool
 
   /// What this key can do for a new chat (see `keyState`).
   var keyState: CloudSignInKeyState {
@@ -535,7 +610,7 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, label, providers, keyName, keyUrl, saved, savedAt, keyVersion, useForCloudChats, rejectedAt, eligibleForAutomaticUse, eligibleForExplicitUse
+    case id, label, providers, keyName, keyUrl, saved, savedAt, keyVersion, useForCloudChats, rejectedAt, eligibleForAutomaticUse, eligibleForExplicitUse, enabled, accounts, name, needsSignIn
   }
 
   init(from decoder: Decoder) throws {
@@ -543,6 +618,11 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
     id = try c.decode(String.self, forKey: .id)
     label = c.lenient(String.self, forKey: .label) ?? id
     providers = c.lenient([String].self, forKey: .providers) ?? []
+    enabled = c.lenient(Bool.self, forKey: .enabled)
+    let planId = id
+    accounts = (c.lenient([CloudPlanAccount].self, forKey: .accounts) ?? []).filter { CloudPlanAccount.provider(of: $0.id)?.mainId == planId }
+    name = c.lenient(String.self, forKey: .name).flatMap { nonEmptyTrimmed($0) }
+    needsSignIn = c.lenient(Bool.self, forKey: .needsSignIn) ?? false
     keyName = c.lenient(String.self, forKey: .keyName) ?? "API key"
     keyUrl = c.lenient(String.self, forKey: .keyUrl)
     saved = c.lenient(Bool.self, forKey: .saved) ?? false
@@ -588,6 +668,37 @@ struct CloudKeyVersion: Equatable, Sendable {
 }
 
 extension CloudAccountSignIns {
+  func planRow(_ plan: CloudPlanProvider) -> CloudAccountSignIn? { signIns.first { $0.id == plan.mainId } }
+  /// The account server's switch. A server that leaves the row out reads as off.
+  func planOn(_ provider: String?) -> Bool {
+    provider.flatMap(CloudPlanProvider.init(rawValue:)).flatMap(planRow)?.enabled == true
+  }
+  /// Whether the main or an added account (`id`) is saved.
+  func planSaved(_ plan: CloudPlanProvider, id: String) -> Bool {
+    let row = planRow(plan)
+    return id == plan.mainId ? row?.saved == true : row?.accounts.contains { $0.id == id } == true
+  }
+  /// Whether a saved subscription can start a chat on a new Cloud computer
+  /// (`savedPlanRuns`): its switch is on and a saved sign-in still works.
+  func planRuns(_ plan: CloudPlanProvider) -> Bool {
+    guard let row = planRow(plan), row.enabled == true else { return false }
+    return (row.saved && !row.needsSignIn) || row.accounts.contains { !$0.needsSignIn }
+  }
+
+  /// Whether a new Cloud computer starts signed in to this account. True when
+  /// the account server doesn't say.
+  func newComputerSignsIn(_ provider: String, selectionId: String) -> Bool {
+    guard !unknown, !carried.isEmpty else { return true }
+    if let plan = CloudPlanProvider(rawValue: provider), planOn(provider),
+       let saved = plan.savedId(for: String(selectionId.dropFirst("account:".count))), planSaved(plan, id: saved) {
+      let row = planRow(plan)
+      let ended = saved == plan.mainId ? row?.needsSignIn == true : row?.accounts.first { $0.id == saved }?.needsSignIn == true
+      if !ended { return true }
+    }
+    guard carriedOn?.enabled ?? true else { return false }
+    return (carriedOn?.providers[provider] ?? carried[provider]) == true
+  }
+
   /// A fresh explicit choice must name exactly one usable credential revision.
   func launchKeyVersion(_ id: String) -> CloudKeyVersion? {
     guard !unknown, ["claude", "codex", "antigravity", "grok"].contains(id) else { return nil }
@@ -794,13 +905,25 @@ extension CloudServerClient {
     try decode(CloudAccountSignIns.self, from: try await send("GET", "cloud/sign-ins"))
   }
 
-  func saveAccountSignIn(_ signInId: String, key: String) async throws -> CloudAccountSignIns {
-    let data = try JSONSerialization.data(withJSONObject: ["key": key])
+  func saveAccountSignIn(_ signInId: String, key: String, name: String? = nil) async throws -> CloudAccountSignIns {
+    var body = ["key": key]
+    if let name { body["name"] = name }
+    let data = try JSONSerialization.data(withJSONObject: body)
     return try decode(CloudAccountSignIns.self, from: try await send("PUT", "cloud/sign-ins/\(segment(signInId))", body: data))
   }
 
   func removeAccountSignIn(_ signInId: String) async throws -> CloudAccountSignIns {
     try decode(CloudAccountSignIns.self, from: try await send("DELETE", "cloud/sign-ins/\(segment(signInId))"))
+  }
+
+  /// The code to type at ChatGPT for the account `accountId`. Asked again while
+  /// it is open, the same code comes back.
+  func startCodexPlanSignIn(_ accountId: String) async throws -> CodexPlanSignIn {
+    try decode(CodexPlanSignIn.self, from: try await send("POST", "cloud/sign-ins/\(segment(accountId))/sign-in"))
+  }
+
+  func readCodexPlanSignIn(_ accountId: String, signInId: String) async throws -> CodexPlanSignInStatus {
+    try decode(CodexPlanSignInStatus.self, from: try await send("POST", "cloud/sign-ins/\(segment(accountId))/sign-in/\(segment(signInId))"))
   }
 
   /// A code pasted from the provider's page, for a sign-in on the computer:

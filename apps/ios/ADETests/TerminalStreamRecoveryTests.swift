@@ -156,7 +156,7 @@ final class TerminalStreamRecoveryTests: XCTestCase {
     XCTAssertFalse(session.controller.hasExited)
   }
 
-  func testCodexTerminalSignInErrorAndCliHelpers() {
+  @MainActor func testCodexTerminalSignInErrorAndCliHelpers() {
     let legacyErr = NSError(domain: "ADE", code: 1, userInfo: [NSLocalizedDescriptionKey: "Choose a Claude account on this computer."])
     XCTAssertTrue(translateAuthTerminalStartError(provider: "codex", error: legacyErr, fallback: "fail").contains("older"))
     XCTAssertEqual(

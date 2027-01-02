@@ -1,3 +1,5 @@
+import { planAccountIdFor, useProviderPlan } from "../../lib/providerPlanSwitch";
+import { CloudPlanConnection } from "./CloudPlanConnection";
 /**
  * The sign-in card: a chat whose provider is signed out on the chat's machine.
  *
@@ -630,6 +632,7 @@ export type ProviderSignInNeed = {
  */
 export function ProviderSignInComposer({
   need,
+  cloudSubscription = false,
   pin,
   runsHere,
   machineName,
@@ -640,6 +643,7 @@ export function ProviderSignInComposer({
   onOpenSettings,
 }: {
   need: ProviderSignInNeed;
+  cloudSubscription?: boolean;
   /** The chat's machine; null is the tab's own machine. */
   pin: OpenProjectBinding | null;
   /** The chat runs on the computer in front of the person. */
@@ -654,6 +658,7 @@ export function ProviderSignInComposer({
   onOpenSettings: () => void;
 }) {
   const spec = providerSignInSpec(need.provider) ?? { label: need.provider, via: need.provider, kind: "settings" as const };
+  const plan = useProviderPlan(need.provider);
   const computerName = useCloudComputerName({ pin }, machineName);
   // The machine inside a sentence or the chip: "this computer" for the local
   // one (never its stored "This computer"), else its own name.
@@ -769,6 +774,10 @@ export function ProviderSignInComposer({
   const target = need.reason === "failed-turn" ? need.signInTarget?.trim() || null : null;
   // "Again" only where a sign-in is known to have expired (a named target).
   // A failed turn is also what a computer that was never signed in reports.
+  // One sign-in for every Cloud computer, unless this chat's account was signed in on the computer itself.
+  const planAccount = planAccountIdFor(need.provider, instanceId);
+  const planHeld = planAccount !== null && (planAccount === instanceId ? plan.accounts.some((row) => row.id === planAccount) : plan.saved);
+  const cloudChoice = plan.enabled && cloudSubscription && !target && planAccount !== null && (!accountEmail || planHeld);
   const heading = target ? `Sign in to ${target} again` : `Sign in to ${spec.label}`;
   const startLabel = spec.via ? `Continue with ${spec.via}` : `Sign in to ${spec.label}`;
   const reason = keySaved && need.provider === "grok"
@@ -924,7 +933,9 @@ export function ProviderSignInComposer({
           </span>
         ) : null}
 
-        {stage === "form" || stage === "failed" ? (
+        {cloudChoice && stage === "form" ? (
+          <CloudPlanConnection provider={terminalProvider} account={instanceId} computer={computerName} place={pin?.key} signIn={begin} busy={terminalOpen} onSaved={onSignedIn} />
+        ) : stage === "form" || stage === "failed" ? (
           <div className="ade-psc-footer">
             {/* A provider set up in Settings has that as its main button. */}
             {spec.kind !== "settings" ? (

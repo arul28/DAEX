@@ -30,6 +30,7 @@
  * while MacBook is off (the takeover).
  */
 import { BRAND } from "../shared/brand";
+import { PLAN_PROVIDERS, planAccountProvider, type PlanAccount, type PlanProvider, type ProviderPlanRow } from "../shared/providerPlans";
 import type { CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type {
   ProviderLoginApplied,
@@ -443,7 +444,65 @@ export function applyBrowserMockProviderLogins(ade: any): void {
   const savedList = () => (["codex", "antigravity", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
     .map((id) => ({ id, saved: state.saved.has(id), savedAt: state.saved.has(id) ? Date.now() - 5 * DAY : null }));
   const signInListeners = new Set<() => void>();
-  const signInStatus = (): CloudSignInStatus => ({ saved: savedList(), unknown: false });
+  type PlanRow = ProviderPlanRow & { saved: boolean; savedAt: number | null; accounts: PlanAccount[] };
+  // Plans saved for every Cloud computer: `?mockCloudClaude=` and `?mockCloudCodex=` take `off`
+  // (the server switch), `saved`, `two` accounts or, for Codex, `ended`. `?mockCodexSignIn=wait`
+  // keeps the code on screen, `fail` refuses it, `same` signs in to an account already saved.
+  // `?mockCloudKeys=manual`, `default` (new Cloud chats use it), `rejected` or `unknown`: saved Anthropic and OpenAI keys.
+  const keyMode = new URLSearchParams(window.location.search).get("mockCloudKeys");
+  const keyRows = keyMode ? PLAN_PROVIDERS.map((id) => ({
+    id, saved: true, keyVersion: "a".repeat(32), rejectedAt: keyMode === "rejected" ? new Date().toISOString() : null,
+    useForCloudChats: keyMode === "default", eligibleForExplicitUse: keyMode !== "unknown", eligibleForAutomaticUse: keyMode === "default",
+  })) : [];
+  const plan = (provider: PlanProvider): PlanRow => {
+    const mode = new URLSearchParams(window.location.search).get(provider === "claude" ? "mockCloudClaude" : "mockCloudCodex");
+    const has = mode === "saved" || mode === "two" || mode === "off" || mode === "ended";
+    const ended = mode === "ended" ? { needsSignIn: true } : {};
+    const name = provider === "codex" ? { name: "alex@example.com" } : {};
+    return { id: provider === "claude" ? "claude-setup" : "codex-plan", enabled: mode !== "off", saved: has, savedAt: has ? Date.now() - 9 * DAY : null, ...(has ? { ...name, ...ended } : {}),
+      accounts: mode === "two" ? [{ id: `${provider}-cloud-work1234`, name: provider === "codex" ? "alex@work.example" : "Work", savedAt: Date.now() - 2 * DAY }] : [] };
+  };
+  const plans = { claude: plan("claude"), codex: plan("codex") };
+  const notePlan = (id: string, saved: boolean, name?: string) => {
+    for (const provider of ["claude", "codex"] as const) {
+      const row = plans[provider];
+      const shown = name ?? (provider === "codex" ? "alex@example.com" : undefined);
+      if (row.id === id) plans[provider] = { id, enabled: row.enabled, accounts: row.accounts, saved, savedAt: saved ? Date.now() : null, ...(saved && shown ? { name: shown } : {}) };
+      if (planAccountProvider(id) !== provider) continue;
+      const held = row.accounts.find((account) => account.id === id);
+      plans[provider] = { ...row, accounts: [
+        ...row.accounts.filter((account) => account.id !== id),
+        ...(saved ? [{ id, name: name ?? held?.name ?? (provider === "codex" ? "sam@example.com" : "Claude"), savedAt: Date.now() }] : []),
+      ] };
+    }
+  };
+  const readAccountCall = ade.adeCloud?.accountCall;
+  let codeReads = 0;
+  ade.adeCloud = { ...ade.adeCloud, accountCall: async (call: { call: string; accountId?: string }) => {
+    const mode = new URLSearchParams(window.location.search).get("mockCodexSignIn");
+    if (call.call === "codexSignInStart") {
+      codeReads = 0;
+      await wait(500);
+      return { ok: true, result: { signInId: "a".repeat(32), userCode: "WXYZ-12345", verificationUrl: "https://auth.openai.com/codex/device", expiresAt: Date.now() + 900_000, intervalSec: 2 } };
+    }
+    if (call.call === "codexSignInStatus") {
+      codeReads += 1;
+      if (mode === "wait" || codeReads < 3) return { ok: true, result: { state: "waiting" } };
+      if (mode === "fail") return { ok: true, result: { state: "failed", message: "ChatGPT didn't finish the sign-in. Start the sign-in again to get a new code." } };
+      const accountId = mode === "same" ? "codex-plan" : call.accountId!;
+      notePlan(accountId, true);
+      signInChanged();
+      return { ok: true, result: { state: "done", accountId } };
+    }
+    return await readAccountCall?.(call) ?? { ok: false, code: "unavailable", status: 404, message: "Not in the preview." };
+  } };
+  const signInStatus = (): CloudSignInStatus => ({
+    saved: [
+      ...savedList(),
+      ...Object.values(plans).flatMap(({ id, saved, accounts }) => [{ id: id as CloudSignInId, saved, savedAt: null }, ...accounts.map((account) => ({ id: account.id as CloudSignInId, saved: true, savedAt: account.savedAt }))]),
+    ],
+    unknown: false,
+  });
   /** A window's action changed the cloud sign-ins: every window hears it (main sends this after each action). */
   const signInChanged = () => {
     for (const listener of signInListeners) listener();
@@ -460,15 +519,17 @@ export function applyBrowserMockProviderLogins(ade: any): void {
     }),
     onStatusChanged: () => () => undefined,
     cloudSignInStatus: async () => signInStatus(),
+    providerKeys: async () => [...Object.values(plans), ...keyRows],
     onCloudSignInChanged: (cb: () => void) => {
       signInListeners.add(cb);
       return () => signInListeners.delete(cb);
     },
-    cloudSignInSaveKey: async (id: CloudSignInId) => {
+    cloudSignInSaveKey: async (id: CloudSignInId, _key: string, name?: string) => {
       // The key itself is never kept or logged; only that one was saved.
       console.info(`[browser mock] cloud.cloudSignInSaveKey ${id}`);
       await wait(300);
       state.saved.add(id);
+      notePlan(id, true, name);
       signInChanged();
       return signInStatus();
     },
@@ -476,6 +537,7 @@ export function applyBrowserMockProviderLogins(ade: any): void {
       console.info(`[browser mock] cloud.cloudSignInRemove ${id}`);
       await wait(300);
       state.saved.delete(id);
+      notePlan(id, false);
       signInChanged();
       for (const [place, key] of Object.entries(state.inUse)) {
         if (key === "key" && (place === id || (id === "openrouter" && place === "opencode"))) {
@@ -484,7 +546,11 @@ export function applyBrowserMockProviderLogins(ade: any): void {
         }
       }
       changed();
-      return signInStatus();
+      const result = signInStatus();
+      if (planAccountProvider(id) !== null && !result.saved.some((row) => row.id === id)) {
+        result.saved.push({ id, saved: false, savedAt: null });
+      }
+      return result;
     },
   };
   ade.cloudAccess = {

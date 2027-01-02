@@ -272,12 +272,12 @@ const ROWS: CarryRow[] = [
   {
     provider: "claude",
     carry: "never",
-    message: `${BRAND.NAME} never copies Claude's own login. ${BRAND.CLOUD_NAME} needs a separate sign-in on each computer.`,
+    message: `${BRAND.NAME} never copies Claude's own login to another computer.`,
   },
   {
     provider: "codex",
     carry: "never",
-    message: `${BRAND.NAME} never copies Codex's own login. ${BRAND.CLOUD_NAME} needs a separate sign-in on each computer.`,
+    message: `${BRAND.NAME} never copies Codex's own login to another computer.`,
   },
   {
     provider: "opencode",

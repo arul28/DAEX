@@ -1,3 +1,5 @@
+import { cloudClaudeAccountName, isClaudeSetupToken } from "../../../shared/cloudClaude";
+import { isCodexPlanId, parseCloudPlanSignInId, PLAN_PROVIDERS, providerPlanRow, providerPlanSaved } from "../../../shared/providerPlans";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";
@@ -635,9 +637,10 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!answer || answer.unknown || account().getStatus().userId !== owner) return null;
-    return answer.signIns.filter(row => row.id === "claude" || row.id === "codex" || row.id === "antigravity" || row.id === "grok")
-      .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }) =>
-        ({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
+    const plans = new Set(PLAN_PROVIDERS.map(provider => providerPlanRow(answer.signIns, provider)));
+    return answer.signIns.filter(row => plans.has(row) || row.id === "claude" || row.id === "codex" || row.id === "antigravity" || row.id === "grok")
+      .map(({ id, saved, savedAt, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse, enabled, name, needsSignIn, accounts }) =>
+        ({ enabled, savedAt, name, needsSignIn, accounts, id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
   });
   // The models a chat on ADE Cloud can run, for the composer's picker while
   // ADE Cloud is the destination: no computer of the person's own needs to be
@@ -649,6 +652,25 @@ export function registerCloudIpc(args: {
   for (const [channel, action, toArgs] of cloudSignInHandlers) {
     ipcMain.handle(channel, async (event, arg?: Record<string, unknown>): Promise<CloudSignInStatus | null> => {
       if (!isTrustedAdeRendererSenderOrWarn(event, logger, channel)) return null;
+      // A plan is saved on the account server, not in this computer's brain. A ChatGPT sign-in is made with a code (`accountCalls.ts`), never saved here.
+      const planId = parseCloudPlanSignInId(arg?.id);
+      if (planId && (channel === IPC.cloudSignInSaveKey || channel === IPC.cloudSignInRemove)) {
+        const remove = channel === IPC.cloudSignInRemove;
+        const trimmedKey = typeof arg?.key === "string" ? arg.key.trim() : "";
+        if (!remove) {
+          if (isCodexPlanId(planId)) throw new AdeExpectedError("Connect ChatGPT using the sign-in code flow.", "user");
+          if (!isClaudeSetupToken(trimmedKey)) throw new AdeExpectedError("Use the token printed by claude setup-token.", "user");
+        }
+        const owner = account().getStatus().userId;
+        if (!owner) return null;
+        const api = accountApi();
+        const result = remove ? await api.removeAccountSignIn(planId)
+          : await api.saveAccountSignIn(planId, trimmedKey, cloudClaudeAccountName(arg?.name) ?? undefined);
+        if (account().getStatus().userId !== owner) return null;
+        sendToAllWindows(IPC.cloudSignInChanged);
+        const savedAs = providerPlanSaved(result.signIns, planId);
+        return { unknown: result.unknown, saved: savedAs === undefined ? [] : [{ id: planId, saved: savedAs, savedAt: null }] };
+      }
       return await cloudSignIn(action, toArgs(arg));
     });
   }

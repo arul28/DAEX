@@ -36,6 +36,7 @@ import { useThisComputerColorKey } from "../../machines/machineFacts";
 import { useAccountMachineNames } from "../cloud/useAccountMachineNames";
 import { machinePlatform } from "../../../remoteTargets/MachineIdentity";
 import { rendererRuntimeTarget } from "../../../../lib/platform";
+import { useProviderPlans } from "../../../../lib/providerPlanSwitch";
 import { computerLabel, originNames, type ComputerRead, type SignInComputer } from "./computerSignInsModel";
 
 type Target = { computer: SignInComputer; pin: OpenProjectBinding | null; read: "ask" | "offline" | "unreachable" };
@@ -105,6 +106,7 @@ export function useComputerSignIns({
 }): ComputerSignIns {
   const { machines, machineNames, thisMachineName } = useSettingsMachines();
   const cloudOn = useAdeCloudEnabled();
+  const plans = useProviderPlans();
   const { snapshot } = useRemoteConnectionSnapshot(enabled);
   const thisKey = useThisComputerColorKey();
   const accountNames = useAccountMachineNames();
@@ -178,8 +180,8 @@ export function useComputerSignIns({
   const computers = useMemo<SignInComputer[]>(() => {
     const own = targets.map((target) => target.computer);
     if (onlyMachineId || !cloudOn) return own;
-    return [...own, { id: ADE_CLOUD_PLACE_ID, name: BRAND.CLOUD_NAME, kind: "cloud", online: true, lastSeenAt: null, machineKey: null, platform: "linux" }];
-  }, [cloudOn, onlyMachineId, targets]);
+    return [...own, { id: ADE_CLOUD_PLACE_ID, name: BRAND.CLOUD_NAME, kind: "cloud", online: true, lastSeenAt: null, machineKey: null, platform: "linux", plans }];
+  }, [cloudOn, onlyMachineId, plans, targets]);
 
   // ── Reads ──
   const [answers, setAnswers] = useState<ReadonlyMap<string, Answer>>(new Map());

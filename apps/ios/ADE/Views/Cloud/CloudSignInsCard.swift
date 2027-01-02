@@ -99,19 +99,22 @@ struct CloudSignInsCard: View {
   }
 
   var body: some View {
-    let tiles = store.signIns.map(providerCloudTiles) ?? []
+    // A subscription saved for every Cloud computer has its own row above.
+    let tiles = (store.signIns.map(providerCloudTiles) ?? []).filter { !$0.byPlan }
     let ready = tiles.filter { $0.state == .signedIn }
     let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer }
-    let readyCount = ready.count + (githubReady ? 1 : 0)
+    let runningPlans = CloudPlanProvider.allCases.filter { CloudPlan.runs($0) }
+    let readyCount = ready.count + runningPlans.count + (githubReady ? 1 : 0)
     ADEKitCard(title: "Sign-ins on \(Brand.cloudName)", symbol: "key", count: readyCount == 0 ? nil : "\(readyCount)", flush: true) {
       VStack(alignment: .leading, spacing: 0) {
+        CloudPlanConnections(syncService: store.syncService)
         CloudGitHubSignInRow(syncService: store.syncService, status: store.signIns)
         if let status = store.signIns {
           ADESettingsHairline()
           if !status.cloud.enabled {
-            note("Your AI provider sign-ins aren't shared with \(Brand.cloudName). Each cloud computer asks you to sign in on it.")
+            note(CloudPlan.sharingOff("Your AI provider sign-ins aren't shared with \(Brand.cloudName). Each cloud computer asks you to sign in on it."))
           } else {
-            note(ready.isEmpty
+            note(ready.isEmpty && runningPlans.isEmpty
               ? "No AI provider sign-in reaches \(Brand.cloudName) yet. Sign in to a provider on any of your computers and it reaches your cloud computers."
               : "Your cloud computers sign in with these accounts. A sign-in on any of your computers reaches them in about a minute.")
             ForEach(ready) { tile in
@@ -156,7 +159,7 @@ struct CloudSignInsCard: View {
             title: "Share my sign-ins with \(Brand.cloudName)",
             hint: status.cloud.enabled
               ? "AI provider sign-ins from your computers. GitHub is managed in Integrations."
-              : "Off: sign in to AI providers on each cloud computer. GitHub is in Integrations."
+              : CloudPlan.sharingOff("Off: sign in to AI providers on each cloud computer. GitHub is in Integrations.")
           ) {
             Toggle("", isOn: Binding(
               get: { status.cloud.enabled },

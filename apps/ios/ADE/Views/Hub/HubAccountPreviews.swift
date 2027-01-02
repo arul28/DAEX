@@ -153,7 +153,8 @@ enum HubAccountPreviewData {
       AccountService.shared.seedPreviewMachines(machines(online: false))
       store.seedPreview(projects: projects, display: display, phase: .offline, lastSuccessAt: Date().addingTimeInterval(-3_600))
     default:
-      if state == "cloud" { seedCloud() }
+      if state == "cloud" || state == "cloud-plans" { seedCloud() }
+      if state == "cloud-plans" { seedCloudPlans() }
       AccountService.shared.seedPreviewMachines(pairedTestMachine)
       store.seedPreview(
         projects: projects.map { project in
@@ -175,6 +176,23 @@ enum HubAccountPreviewData {
   private static func seedCloud() {
     _ = CloudPreviews.view("duo-cloud-v3-pro-on-sizes-mac")
     AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.catalog, catalogError: nil, entries: [])
+  }
+
+  /// Demo Claude and ChatGPT subscriptions saved for every Cloud computer (`-adeLiveAccountFixture cloud-plans`).
+  @MainActor
+  private static func seedCloudPlans() {
+    let json = #"""
+    {"signIns":[
+      {"id":"claude-setup","providers":[],"enabled":true,"saved":true,"savedAt":1790812800000,
+       "accounts":[{"id":"claude-cloud-work1234","name":"Work","savedAt":1790812900000}]},
+      {"id":"codex-plan","providers":[],"enabled":true,"saved":true,"name":"alex@example.com","savedAt":1790812800000,
+       "accounts":[{"id":"codex-cloud-work1234","name":"alex@work.example","savedAt":1790812900000}]}
+    ],"unknown":false,"carried":{"claude":false,"codex":false}}
+    """#
+    if let signIns = try? JSONDecoder().decode(CloudAccountSignIns.self, from: Data(json.utf8)) {
+      AccountCloudLaunchStore.shared.noteAccountSignIns(signIns, readAt: AccountCloudLaunchStore.shared.signInsStamp())
+    }
+    GitHubAccountConnection.shared.seedPreview(state: .connected(login: "sam-rivera"))
   }
 
   /// `real-shape`: an account the size of a real one. 20 projects on 5

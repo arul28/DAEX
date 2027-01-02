@@ -355,6 +355,7 @@ describe("DAEX Scouts: cloud launch and release lifecycle", () => {
       prompt: "Ship the fix",
       switchedFrom: { provider: "claude", modelId: "claude-sonnet-5-6" },
     });
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
     // Switching an SDK chat must not bypass the Claude CLI requirement.
     expect((await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, { provider: "claude", modelId: "claude-opus-5" })).status).toBe(400);
     const secondSwitch = await harness.send(OWNER, "POST", `/cloud/launches/${SWITCH_LAUNCH}/model`, {

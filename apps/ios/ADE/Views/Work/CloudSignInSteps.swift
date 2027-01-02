@@ -1,6 +1,552 @@
 import SwiftUI
 import UIKit
 
+/// The account's Claude and ChatGPT subscriptions for every Cloud computer
+/// (`CloudPlanProvider`), as the screens read them. The account server decides.
+@MainActor enum CloudPlan {
+  private static var saved: CloudAccountSignIns? { AccountCloudLaunchStore.shared.planSignIns }
+
+  /// Whether this provider's subscription runs in Cloud Chat, and one sign-in can serve every Cloud computer.
+  static func isOn(_ provider: String?) -> Bool { saved?.planOn(provider) == true }
+  /// Whether a saved sign-in can start a Cloud chat now.
+  static func runs(_ plan: CloudPlanProvider) -> Bool { isOn(plan.rawValue) && saved?.planRuns(plan) == true }
+  /// Whether ChatGPT ended the only sign-ins saved.
+  static func ended(_ plan: CloudPlanProvider) -> Bool { holds(plan) && !runs(plan) && isOn(plan.rawValue) }
+  /// Whether anything is saved, also while the switch is off.
+  static func holds(_ plan: CloudPlanProvider) -> Bool { saved?.planRow(plan)?.saved == true || !accounts(plan).isEmpty }
+  /// The accounts added next to the main one.
+  static func accounts(_ plan: CloudPlanProvider) -> [CloudPlanAccount] { saved?.planRow(plan)?.accounts ?? [] }
+  /// The account a chat moves to for "Use subscription": the main one while it works, else an added one.
+  static func chatAccount(_ plan: CloudPlanProvider) -> String {
+    guard let row = saved?.planRow(plan), !row.saved || row.needsSignIn else { return plan.rawValue }
+    return row.accounts.first { !$0.needsSignIn }?.id ?? plan.rawValue
+  }
+  /// The sharing switch does not cover a subscription saved for every Cloud computer, so its Off line says what does.
+  static func sharingOff(_ line: String) -> String {
+    let names = CloudPlanProvider.allCases.filter { runs($0) }.map(\.accountName)
+    return names.isEmpty ? line
+      : "\(line) Your \(names.joined(separator: " and ")) sign-in saved for all Cloud computers still works there until you disconnect it."
+  }
+  /// Settings keeps Disconnect for a saved sign-in while the switch is off.
+  static func showsInSettings(_ plan: CloudPlanProvider) -> Bool { isOn(plan.rawValue) || holds(plan) }
+
+  /// The plan that can sign this account of a Cloud computer in, or nil: the
+  /// switch is off, or someone made that account on the computer itself.
+  static func offered(_ provider: String?, instanceId: String?) -> CloudPlanProvider? {
+    guard isOn(provider), let plan = provider.flatMap(CloudPlanProvider.init(rawValue:)), plan.savedId(for: instanceId) != nil else { return nil }
+    return plan
+  }
+
+  /// What a job that runs without the person says about the subscription.
+  static func unattendedLine(_ plan: CloudPlanProvider) -> String {
+    if runs(plan) { return "Runs on your \(plan.accountName) subscription." }
+    return ended(plan)
+      ? "\(plan.accountName) ended your sign-in. Connect it again so this can run without you."
+      : "Connect \(plan.accountName) once for all your Cloud computers, so this can run without you."
+  }
+}
+
+/// Every subscription's connection, for a settings card. Empty while both switches are off and nothing is saved.
+struct CloudPlanConnections: View {
+  let syncService: SyncService
+  @ObservedObject private var launches = AccountCloudLaunchStore.shared
+
+  var body: some View {
+    // The stack is there with no rows too, so the first open reads whether there are any.
+    VStack(alignment: .leading, spacing: 0) {
+      ForEach(CloudPlanProvider.allCases.filter { CloudPlan.showsInSettings($0) }) { plan in
+        CloudPlanConnection(plan: plan, syncService: syncService).padding(14)
+        ADESettingsHairline()
+      }
+    }
+    .task { await launches.loadCatalogIfNeeded(using: syncService) }
+  }
+}
+
+/// One subscription's connection on its own sheet, for a notice that asks for it.
+struct CloudPlanSheet: View {
+  let plan: CloudPlanProvider
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      ADESettingsPage(title: "\(plan.accountName) on \(Brand.cloudName)") {
+        CloudPlanConnection(plan: plan, syncService: SyncMenuSafePublisher.shared.service) { dismiss() }
+          .adeKitCard()
+      }
+      .toolbar {
+        ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+      }
+    }
+  }
+}
+
+/// Signs a Claude or ChatGPT subscription in for every Cloud computer, and
+/// lists what is saved. Nothing here is sent through a chat message.
+struct CloudPlanConnection: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  let plan: CloudPlanProvider
+  let syncService: SyncService
+  var inChat = false
+  /// In a chat: the account it uses on its computer.
+  var instanceId: String? = nil
+  var onSaved: @MainActor () async -> Void = {}
+  @ObservedObject private var launches = AccountCloudLaunchStore.shared
+  @State private var editing = false
+  @State private var removing = false
+  /// The account the form or the Disconnect question is about. Nil: the main one.
+  @State private var picked: Target?
+  @State private var adding = false
+  /// Kept until it is used, so a code step closed and opened again shows the same code.
+  @State private var newId = ""
+  @State private var name = ""
+  @State private var token = ""
+  @State private var saving = false
+  @State private var notice: String?
+  @State private var error: String?
+  @State private var submitted = false
+  @State private var dismissed = false
+  @State private var copiedCommand = false
+
+  private struct Target: Equatable, Identifiable {
+    var id: String
+    var name: String
+    var needsSignIn = false
+  }
+
+  private var isCodex: Bool { plan == .codex }
+  private var row: CloudAccountSignIn? { launches.planSignIns?.planRow(plan) }
+  private var main: Target { Target(id: plan.mainId, name: row?.name ?? plan.accountName, needsSignIn: row?.needsSignIn == true) }
+  private var target: Target { picked ?? main }
+  private var saved: Bool { row?.saved == true }
+  private var locked: Bool { !CloudPlan.isOn(plan.rawValue) }
+  private var unreadable: Bool { launches.planSignIns == nil && (launches.accountSignIns?.unknown == true || launches.signInsError != nil) }
+  private var added: [CloudPlanAccount] { row?.accounts ?? [] }
+  private var listed: [Target] {
+    (saved ? [main] : []) + added.map { Target(id: $0.id, name: $0.name, needsSignIn: $0.needsSignIn) }
+  }
+  /// A single Claude token has no name to list. A ChatGPT account has its email.
+  private var showsList: Bool { !added.isEmpty || (isCodex && saved) }
+  /// The saved account this chat's sign-in would use.
+  private var chatTarget: Target {
+    let id = plan.savedId(for: instanceId) ?? plan.mainId
+    return listed.first { $0.id == id } ?? Target(id: id, name: plan.accountName)
+  }
+  private var heldForChat: Bool { listed.contains { $0.id == chatTarget.id } }
+
+  /// An address is never read out on a shared screen.
+  private func shown(_ account: Target) -> String {
+    guard streamerMode, let index = listed.firstIndex(where: { $0.id == account.id }) else { return account.name }
+    return "\(plan.accountName) account \(index + 1)"
+  }
+
+  private var statusLine: String {
+    if unreadable { return "Couldn’t check your saved sign-ins." }
+    if locked {
+      return isCodex
+        ? "Saved ChatGPT sign-ins are off right now. Sign in on each Cloud computer."
+        : "Setup tokens are off right now. Sign in on each Cloud computer."
+    }
+    if listed.isEmpty { return "Sign in once for every Cloud computer." }
+    return CloudPlan.runs(plan) ? "On all your Cloud computers" : "Sign in again to use it on your Cloud computers."
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if !inChat {
+        HStack(spacing: 9) {
+          WorkProviderLogo(provider: plan.rawValue, tint: providerTint(plan.rawValue), size: 22)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("\(plan.accountName) subscription").font(.subheadline.weight(.semibold))
+            Text(statusLine).font(.caption).foregroundStyle(.secondary)
+          }
+        }
+      }
+      if submitted {
+        Label(isCodex ? "ChatGPT connected. Waiting for Codex…" : "Token saved. Waiting for Claude Code…", systemImage: "checkmark.circle")
+      } else if editing {
+        Button("Back", systemImage: "chevron.left") { reset() }
+        if isCodex {
+          CodexPlanCodeStep(accountId: target.id, syncService: syncService) { await finishCodex($0) }
+        } else {
+          claudeForm
+        }
+      } else if unreadable {
+        Text("Couldn’t read your sign-ins.").font(.caption).foregroundStyle(ADEColor.danger)
+        Button("Try again") {
+          Task {
+            launches.signInsMayHaveChanged()
+            await launches.loadCatalogIfNeeded(using: syncService)
+          }
+        }.buttonStyle(ADEKitButtonStyle())
+      } else if inChat {
+        Button { edit(chatTarget) } label: {
+          Label(heldForChat ? (isCodex ? "Sign in to ChatGPT again" : "Replace Cloud setup token") : "All my \(Brand.cloudName) computers", systemImage: "cloud")
+        }.buttonStyle(ADEKitButtonStyle(prominent: false))
+        if let url = URL(string: isCodex ? "https://chatgpt.com" : "https://claude.ai/login") {
+          Link("New to \(plan.accountName)? Create an account ↗", destination: url).font(.footnote)
+        }
+        Text("Set up once for future Cloud computers. Your personal sign-ins stay separate.")
+          .font(.caption).foregroundStyle(.secondary)
+      } else if showsList {
+        ForEach(listed) { account in accountRow(account) }
+        if !locked { addButton }
+      } else {
+        if !locked {
+          Button { edit(nil) } label: {
+            Label(saved ? "Replace Cloud setup token" : "Connect", systemImage: "cloud")
+          }.buttonStyle(ADEKitButtonStyle(prominent: !saved))
+        }
+        if saved {
+          if !locked { addButton }
+          Button("Disconnect", role: .destructive) {
+            picked = nil
+            removing = true
+          }
+        }
+      }
+      if let notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
+      if let error { Text(error).font(.caption).foregroundStyle(ADEColor.danger) }
+    }
+    .disabled(saving)
+    .alert("Disconnect \(shown(target)) from \(Brand.cloudName)?", isPresented: $removing) {
+      Button("Cancel", role: .cancel) {}
+      Button("Disconnect", role: .destructive) { Task { await update(remove: true) } }
+    } message: {
+      Text(isCodex
+        ? "Codex signs out of this account on every Cloud computer. Sign-ins you made on a computer stay connected."
+        : "New chats won't use this token. Separate computer sign-ins stay connected.")
+    }
+    .task { await launches.loadCatalogIfNeeded(using: syncService) }
+    .onChange(of: launches.accountGeneration) { _, _ in
+      reset()
+      newId = ""
+      submitted = false
+    }
+    .onAppear { dismissed = false }
+    .onDisappear {
+      token = ""
+      dismissed = true
+    }
+  }
+
+  private func accountRow(_ account: Target) -> some View {
+    HStack {
+      VStack(alignment: .leading, spacing: 1) {
+        Text(shown(account)).font(.subheadline).lineLimit(1).truncationMode(.middle)
+        if account.needsSignIn {
+          Text("Sign-in ended").font(.caption).foregroundStyle(ADEColor.warning)
+        } else if account.id == plan.mainId, listed.count > 1 {
+          Text("Default").font(.caption).foregroundStyle(.secondary)
+        }
+      }
+      Spacer()
+      Menu {
+        if !locked {
+          Button(isCodex ? "Sign in again" : "Replace token", systemImage: "arrow.triangle.2.circlepath") { edit(account) }
+        }
+        Button("Disconnect", systemImage: "trash", role: .destructive) {
+          picked = account
+          removing = true
+        }
+      } label: {
+        Image(systemName: "ellipsis").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+      }
+      .accessibilityLabel("\(shown(account)) options")
+    }
+  }
+
+  @ViewBuilder private var claudeForm: some View {
+    if adding {
+      Text("1   Name this account").font(.subheadline.weight(.semibold))
+      TextField("Work", text: $name).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+    } else if target.id != plan.mainId {
+      Text("Replace \(shown(target))’s token").font(.subheadline.weight(.semibold))
+    }
+    Text("\(adding ? 2 : 1)   Run this in Terminal on your computer").font(.subheadline.weight(.semibold))
+    HStack {
+      Text("claude setup-token").font(.caption.monospaced()).textSelection(.enabled)
+      Spacer()
+      Button {
+        UIPasteboard.general.string = "claude setup-token"
+        copiedCommand = true
+        Task {
+          try? await Task.sleep(for: .seconds(1.5))
+          copiedCommand = false
+        }
+      } label: {
+        Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
+          .frame(minWidth: 44, minHeight: 44)
+          .contentShape(Rectangle())
+      }
+      .accessibilityLabel(copiedCommand ? "Copied" : "Copy")
+    }
+    Text(target.id == plan.mainId ? "Sign in through your browser. Copy the token from Terminal." : "Sign in with this Claude account in your browser. Copy the token from Terminal.")
+      .font(.caption).foregroundStyle(.secondary)
+    Text("\(adding ? 3 : 2)   Paste your setup token").font(.subheadline.weight(.semibold))
+    SecureField("Setup token", text: $token)
+      .textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
+      .privacySensitive()
+    Text("Encrypted for \(Brand.cloudName) only. Never added to messages.")
+      .font(.caption).foregroundStyle(.secondary)
+    Button(saving ? "Saving…" : inChat ? "Connect and continue" : "Save for Cloud") {
+      Task { await update(remove: false) }
+    }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(token.isEmpty || (adding && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+    if inChat {
+      DisclosureGroup("Finish on my computer") {
+        Text("Open Settings → \(Brand.cloudName) → Claude subscription on your computer. Return to this chat after connecting.")
+          .font(.caption).foregroundStyle(.secondary)
+      }.font(.footnote)
+    }
+  }
+
+  @ViewBuilder private var addButton: some View {
+    if !saved {
+      Button("Connect your main account", systemImage: "plus") { edit(nil) }
+    } else if added.count < CloudPlanAccount.limit - 1 {
+      Button("Add another account", systemImage: "plus") {
+        if newId.isEmpty { newId = CloudPlanAccount.newId(plan) }
+        edit(Target(id: newId, name: ""), adding: true)
+      }
+    }
+  }
+
+  private func edit(_ account: Target?, adding: Bool = false) {
+    reset()
+    picked = account
+    self.adding = adding
+    editing = true
+  }
+
+  private func reset() {
+    editing = false
+    adding = false
+    picked = nil
+    name = ""
+    token = ""
+    notice = nil
+    error = nil
+    copiedCommand = false
+  }
+
+  /// ChatGPT said yes and the account server holds the sign-in, as `savedAs`.
+  @MainActor private func finishCodex(_ savedAs: String) async {
+    let asked = target.id
+    let already = savedAs != asked
+    if savedAs == newId { newId = "" }
+    reset()
+    if already {
+      notice = inChat
+        ? "This ChatGPT account was already connected. Its sign-in is renewed. To use it here, choose it in the model picker."
+        : "This ChatGPT account was already connected. Its sign-in is renewed."
+    }
+    submitted = inChat && !already
+    guard !dismissed, !(inChat && already) else { return }
+    await onSaved()
+  }
+
+  /// Saves a Claude token or disconnects an account.
+  @MainActor private func update(remove: Bool) async {
+    guard !saving else { return }
+    let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard remove || value.range(of: "^sk-ant-oat01-[A-Za-z0-9_-]{32,4096}$", options: .regularExpression) != nil else {
+      error = "Paste the whole token from claude setup-token."
+      return
+    }
+    let target = target
+    let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard remove || !adding || (1...40).contains(label.utf16.count) else {
+      error = "Give this account a name of up to 40 characters."
+      return
+    }
+    let owner = AccountService.shared.currentPairingAuthorization
+    let stamp = launches.signInsStamp()
+    saving = true
+    token = ""
+    error = nil
+    defer { saving = false }
+    do {
+      guard let client = await syncService.cloudServerClient(), owner == AccountService.shared.currentPairingAuthorization else {
+        error = "Sign in to \(Brand.name) again."
+        return
+      }
+      let reply = try await (remove ? client.removeAccountSignIn(target.id) : client.saveAccountSignIn(target.id, key: value, name: adding ? label : nil))
+      guard owner == AccountService.shared.currentPairingAuthorization else { return }
+      guard !reply.unknown, reply.planSaved(plan, id: target.id) == !remove else {
+        error = "Couldn’t verify the change. Try again."
+        return
+      }
+      launches.noteAccountSignIns(reply, savedAt: stamp)
+      if target.id == newId { newId = "" }
+      reset()
+      picked = nil
+      guard !remove else { return }
+      submitted = inChat
+      // "Not now" during the save keeps the token but must not send the waiting message.
+      guard !dismissed else { return }
+      await onSaved()
+    } catch {
+      // The token is never part of the report.
+      CrashReporting.capture(error, context: ["operation": remove ? "cloud_plan_remove" : "cloud_plan_save", "provider": plan.rawValue])
+      self.error = "Couldn’t save this change. Check your connection and try again."
+    }
+  }
+}
+
+/// A code for ChatGPT's page, asked for when the step opens and read until
+/// ChatGPT answers. The account server keeps the sign-in: no login is on this phone.
+private struct CodexPlanCodeStep: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  let accountId: String
+  let syncService: SyncService
+  let onDone: @MainActor (String) async -> Void
+  @Environment(\.openURL) private var openURL
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var code: CodexPlanSignIn?
+  @State private var problem: String?
+  @State private var attempt = 0
+  @State private var sleepTask: Task<Void, Never>?
+  @State private var copiedCode = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      if let problem {
+        Text(problem).font(.footnote).foregroundStyle(ADEColor.danger)
+        Button("Get a new code") { attempt += 1 }.buttonStyle(ADEKitButtonStyle())
+      } else if let code {
+        Text("1   Copy this code").font(.subheadline.weight(.semibold))
+        HStack {
+          Text(streamerMode ? StreamerMode.hidden : code.userCode)
+            .font(.title3.weight(.semibold).monospaced())
+            .streamerSelection(streamerMode, value: code.userCode, label: "Copy code")
+            .accessibilityLabel(streamerMode ? "Code hidden" : "Sign-in code \(code.userCode)")
+          Spacer()
+          Button {
+            UIPasteboard.general.string = code.userCode
+            copiedCode = true
+            Task {
+              try? await Task.sleep(for: .seconds(1.5))
+              copiedCode = false
+            }
+          } label: {
+            Image(systemName: copiedCode ? "checkmark" : "doc.on.doc")
+              .frame(minWidth: 44, minHeight: 44)
+              .contentShape(Rectangle())
+          }
+          .accessibilityLabel(copiedCode ? "Copied" : "Copy the code")
+        }
+        Text("2   Enter it on ChatGPT’s page").font(.subheadline.weight(.semibold))
+        if let url = URL(string: code.verificationUrl) {
+          Button("Open ChatGPT", systemImage: "arrow.up.right.square") { openURL(url) }
+            .buttonStyle(ADEKitButtonStyle(prominent: true))
+        }
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.mini)
+          Text("This finishes by itself when you come back.").font(.caption).foregroundStyle(.secondary)
+        }
+        Text("ChatGPT refuses the code? Turn on device code sign-in for Codex in ChatGPT › Settings › Security. In a workspace, an admin may have to allow it.")
+          .font(.caption).foregroundStyle(.secondary)
+      } else {
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.mini)
+          Text("Getting a code from ChatGPT…").font(.caption).foregroundStyle(.secondary)
+        }
+      }
+    }
+    .task(id: "\(accountId)|\(attempt)") { await run() }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .active { sleepTask?.cancel() }
+    }
+    .onDisappear { sleepTask?.cancel() }
+  }
+
+  /// Only a refusal of this sign-in ends it, not a busy server or a dropped link.
+  private static func canAskAgain(_ failure: CloudServerClient.Failure) -> Bool {
+    switch failure {
+    case .unauthorized: false
+    case .unreadable, .transport: true
+    case .refused(let code, _, _): code == "rate_limited" || code == "try_again"
+    case .server(let status, _): ![400, 401, 403, 404, 409, 410].contains(status)
+    default: false
+    }
+  }
+
+  @MainActor private func run() async {
+    code = nil
+    problem = nil
+    copiedCode = false
+    let owner = AccountService.shared.currentPairingAuthorization
+    let launches = AccountCloudLaunchStore.shared
+    do {
+      guard let client = await syncService.cloudServerClient() else {
+        problem = "Sign in to \(Brand.name) again."
+        return
+      }
+      let started = try await client.startCodexPlanSignIn(accountId)
+      try Task.checkCancellation()
+      guard owner == AccountService.shared.currentPairingAuthorization else { return }
+      code = started
+      var backoff = 0
+      while true {
+        let waitSeconds = min(30.0, max(2.0, started.intervalSec) * Double(1 << backoff))
+        let wait = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(waitSeconds)) }
+        sleepTask = wait
+        await withTaskCancellationHandler {
+          await wait.value
+        } onCancel: {
+          wait.cancel()
+        }
+        sleepTask = nil
+        try Task.checkCancellation()
+        guard owner == AccountService.shared.currentPairingAuthorization else { return }
+        let status: CodexPlanSignInStatus
+        do {
+          status = try await client.readCodexPlanSignIn(accountId, signInId: started.signInId)
+          backoff = 0
+        } catch let failure as CloudServerClient.Failure where Self.canAskAgain(failure) {
+          // No answer yet, as after the phone slept: back off and try again.
+          backoff = min(backoff + 1, 4)
+          continue
+        }
+        guard owner == AccountService.shared.currentPairingAuthorization else { return }
+        switch status.state {
+        case "waiting": continue
+        case "done":
+          let stamp = launches.signInsStamp()
+          do {
+            let rows = try await client.accountSignIns()
+            guard owner == AccountService.shared.currentPairingAuthorization else { return }
+            launches.noteAccountSignIns(rows, savedAt: stamp)
+          } catch {
+            CrashReporting.capture(error, context: ["operation": "codex_plan_refresh_after_sign_in"])
+            guard owner == AccountService.shared.currentPairingAuthorization else { return }
+            launches.signInsMayHaveChanged()
+            await launches.loadCatalogIfNeeded(using: syncService)
+          }
+          guard owner == AccountService.shared.currentPairingAuthorization else { return }
+          await onDone(status.accountId ?? accountId)
+          return
+        default:
+          code = nil
+          problem = status.message ?? "This code has expired."
+          return
+        }
+      }
+    } catch is CancellationError {
+      return
+    } catch {
+      guard !Task.isCancelled else { return }
+      let hadCode = code != nil
+      code = nil
+      if hadCode, let failure = error as? CloudServerClient.Failure, failure == .noAccess {
+        problem = "This code has expired."
+      } else {
+        problem = cloudServerFailureMessage(error)
+      }
+    }
+  }
+}
+
 // The provider sign-in step a DAEX Cloud launch or a woken chat waits on,
 // and the words around it. Showing it never wakes a computer.
 
@@ -23,7 +569,7 @@ struct ClaudeSignInCard<Content: View>: View {
         Spacer(minLength: 0)
         if let onClose {
           Button(action: onClose) {
-            Image(systemName: "xmark").font(.caption.bold()).frame(width: 30, height: 30)
+            Image(systemName: "xmark").font(.caption.bold()).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
           }
           .accessibilityLabel("Not now")
         }
@@ -207,6 +753,7 @@ struct CloudSignInStepDetail: View {
   @State private var showTerminal = false
   @State private var connecting = false
   @State private var verified = false
+  @State private var copiedDeviceCode = false
   private var isTerminal: Bool { signIn.kind == "terminal" || signIn.provider == "claude" || signIn.provider == "codex" }
   private var terminalProvider: String { signIn.provider == "codex" ? "codex" : "claude" }
   private var terminalLabel: String { terminalProvider == "codex" ? "Codex" : "Claude" }
@@ -267,17 +814,24 @@ struct CloudSignInStepDetail: View {
           if signIn.kind == "device", let code = signIn.userCode {
             HStack(spacing: 8) {
               Text(streamerMode ? StreamerMode.hidden : code)
-                .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                .font(.headline.weight(.semibold).monospaced())
                 .foregroundStyle(ADEColor.textPrimary)
                 .streamerSelection(streamerMode, value: code, label: "Copy code")
                 .accessibilityLabel(streamerMode ? "Code hidden" : "Sign-in code \(code)")
               Button {
                 UIPasteboard.general.string = code
+                copiedDeviceCode = true
+                Task {
+                  try? await Task.sleep(for: .seconds(1.5))
+                  copiedDeviceCode = false
+                }
               } label: {
-                Image(systemName: "doc.on.doc")
+                Image(systemName: copiedDeviceCode ? "checkmark" : "doc.on.doc")
+                  .frame(minWidth: 44, minHeight: 44)
+                  .contentShape(Rectangle())
               }
               .buttonStyle(ADEKitButtonStyle())
-              .accessibilityLabel("Copy the code")
+              .accessibilityLabel(copiedDeviceCode ? "Copied" : "Copy the code")
             }
           }
         }
@@ -308,7 +862,7 @@ struct CloudSignInStepDetail: View {
             SecureField(isKey ? "API key" : "Code from the page", text: $value)
               .textInputAutocapitalization(.never)
               .autocorrectionDisabled()
-              .font(.system(size: 14))
+              .font(.subheadline)
               .padding(.horizontal, 10)
               .frame(minHeight: 36)
               .background(ADEColor.recessedBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -406,7 +960,7 @@ struct CloudSignInStepDetail: View {
     if launchId != nil, let providers = launches.catalog?.providers {
       Menu("Switch model") {
         ForEach(providers, id: \.provider) { provider in
-          let needsKey = !isCli && (provider.provider == "claude" || provider.provider == "codex")
+          let needsKey = !isCli && CloudPlanProvider(rawValue: provider.provider) != nil && !CloudPlan.isOn(provider.provider)
           let version = launches.launchKeyVersion(provider.provider)
           let eligible = !isCli && version != nil
           let models = provider.models.filter {
@@ -420,12 +974,25 @@ struct CloudSignInStepDetail: View {
             Menu(provider.label) {
               ForEach(models, id: \.id) { model in
                 Button(model.displayName) {
-                  // Claude and Codex run on the key here; a Gemini model runs on it only when it is the keyed one. Either way it asks first.
+                  // With their plan off, Claude and Codex run on the key here; a Gemini model runs on it only when it is the keyed one. Either way it asks first.
                   let useKey = needsKey || model.credentialId == "default"
                   guard !useKey || version != nil else { return }
                   let next = Choice(provider: provider.provider, modelId: model.id, label: model.displayName,
                                     expectedCloudKeyVersion: useKey ? version : nil)
                   if useKey { billingChoice = next } else { switchModel(next) }
+                }
+              }
+            }
+          }
+        }
+        // With a plan on, its models above run on it. The saved key stays a separate, confirmed choice.
+        ForEach(CloudPlanProvider.allCases) { plan in
+          if !isCli, CloudPlan.isOn(plan.rawValue), let version = launches.launchKeyVersion(plan.rawValue),
+             let keyed = providers.first(where: { $0.provider == plan.rawValue }), !keyed.models.isEmpty {
+            Menu("\(keyed.label) on my API key") {
+              ForEach(keyed.models, id: \.id) { model in
+                Button(model.displayName) {
+                  billingChoice = Choice(provider: plan.rawValue, modelId: model.id, label: model.displayName, expectedCloudKeyVersion: version)
                 }
               }
             }
@@ -463,7 +1030,7 @@ struct CloudSignInStepDetail: View {
       } catch {
         guard token == attempt else { return }
         freeModelError = cloudServerFailureMessage(error)
-        if choice.provider == "antigravity", choice.expectedCloudKeyVersion != nil {
+        if choice.expectedCloudKeyVersion != nil {
           launches.signInsMayHaveChanged()
           await launches.loadCatalogIfNeeded(using: syncService)
         }
@@ -487,6 +1054,9 @@ struct CloudSignInStepDetail: View {
     return sponsored.tracking == CloudSponsoredTracking.authorized
   }
 
+  /// The subscription one sign-in can connect for every Cloud computer, this one included.
+  private var cloudPlan: CloudPlanProvider? { CloudPlan.offered(terminalProvider, instanceId: signIn.providerInstanceId) }
+
   private var terminalStep: some View {
     VStack(alignment: .leading, spacing: 8) {
       if let sentence = paidChargeSentence {
@@ -495,8 +1065,9 @@ struct CloudSignInStepDetail: View {
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
+      if cloudPlan != nil { Text("Where should \(terminalLabel) stay signed in?").font(.subheadline.weight(.semibold)) }
       HStack {
-        Button(connecting ? "Connecting…" : "Sign in to \(terminalLabel)") {
+        Button(connecting ? "Connecting…" : cloudPlan != nil ? "Only this computer" : "Sign in to \(terminalLabel)") {
           guard let instanceId else { return }
           connecting = true
           error = nil
@@ -514,6 +1085,10 @@ struct CloudSignInStepDetail: View {
         .disabled(connecting || freeModelBusy || instanceId == nil)
         Spacer(minLength: 4)
         switchMenu
+      }
+      if let cloudPlan {
+        CloudPlanConnection(plan: cloudPlan, syncService: syncService, inChat: true, instanceId: signIn.providerInstanceId, onSaved: onDone)
+          .id([instanceId, launchId, signIn.providerInstanceId, String(launches.accountGeneration)])
       }
       if let error { line(error, tone: ADEColor.danger) }
     }
@@ -589,7 +1164,7 @@ struct CloudSignInStepDetail: View {
 
   private func line(_ text: String, muted: Bool = false, tone: Color? = nil) -> some View {
     Text(text)
-      .font(.system(size: muted ? 11.5 : 12.5))
+      .font(muted ? .caption : .footnote)
       .foregroundStyle(tone ?? (muted ? ADEColor.textMuted : ADEColor.textSecondary))
       .fixedSize(horizontal: false, vertical: true)
   }

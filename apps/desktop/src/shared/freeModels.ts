@@ -15,6 +15,7 @@ import { BRAND } from "./brand";
 import { ADE_FREE_DEFAULT_MODEL_IDS, ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelByAlias, adeFreeUsageNow } from "./adeFreeModels";
 import { modelOnlyRunsInOpenCode } from "./harnessRoutes";
 import { getFreeModelDefaultIds } from "./modelRegistry";
+import { PLAN_PROVIDERS, providerPlanMainId, savedPlanRuns } from "./providerPlans";
 import type { CloudFreeModelsUsage } from "./adeCloud";
 import type { CloudSignInStatus } from "./cloudSignIns";
 import type { ProviderLoginStatus } from "./types/providerLogins";
@@ -172,7 +173,8 @@ export function pickFreeDefaultModelId(
  * sources (`cloudSignInFactsOfAccount`, `cloudSignInFactsOfSignIns`), never
  * from a computer, which may not exist yet or may be asleep.
  * - `signInsEnabled`: DAEX Cloud's sign-ins are not all switched off.
- * - `savedKey`: a DAEX Cloud key is saved.
+ * - `savedKey`: a DAEX Cloud key, or a Claude or ChatGPT subscription for
+ *   every Cloud computer (`providerPlans.ts`), is saved.
  * - `signInOn`: a sign-in carried from a computer reaches DAEX Cloud (its
  *   own DAEX Cloud switch on).
  */
@@ -199,11 +201,13 @@ export function cloudNothingSignedIn(facts: CloudSignInFacts | null): boolean | 
 export function cloudSignInFactsOfAccount(
   status: Pick<ProviderLoginStatus, "cloud" | "signIns"> | null,
   saved: CloudSignInStatus["saved"] | null,
+  plans?: CloudSignInStatus["plans"],
 ): CloudSignInFacts | null {
   if (!status || !saved) return null;
   return {
     signInsEnabled: status.cloud.enabled,
-    savedKey: saved.some((entry) => entry.saved),
+    savedKey: saved.some((entry) => entry.saved)
+      || plans?.some((plan) => plan.enabled && plan.accounts.some((account) => !account.needsSignIn)) === true,
     signInOn: status.signIns.some((signIn) => signIn.onForCloud),
   };
 }
@@ -219,7 +223,7 @@ export function cloudSignInFactsOfSignIns(answer: CloudAccountSignInsWithCarried
   const on = answer.carriedOn;
   return {
     signInsEnabled: on ? on.enabled : true,
-    savedKey: answer.signIns.some((entry) => entry.saved),
+    savedKey: answer.signIns.some((entry) => PLAN_PROVIDERS.some((provider) => providerPlanMainId(provider) === entry.id) ? savedPlanRuns(entry) : entry.saved),
     signInOn: Object.values(on ? on.providers : answer.carried).some((value) => value === true),
   };
 }

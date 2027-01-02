@@ -251,6 +251,11 @@ async function test(build, minVersion, expectVersion) {
 
     await untilBrain(id);
     lap("brain_answers", start);
+    const runtimeStatus = await exec(id, "timeout 20 ade runtime status --json 2>/dev/null");
+    let runtimeBody = null;
+    try { runtimeBody = JSON.parse(runtimeStatus.stdout); } catch { /* not JSON */ }
+    const plansReady = runtimeStatus.exit_code === 0 && runtimeBody?.cloudProviderPlans === true;
+    console.log(`cloud provider plans: ${plansReady ? "yes" : "no"}`);
     if (minVersion) {
       const installed = await exec(id, "tail -n 40 /home/node/.ade/logs/brain-entrypoint.log | grep -E 'installing|starting the brain'; /home/node/.ade/bin/ade --version");
       console.log(`first-start install:\n${installed.stdout.trim()}`);
@@ -291,7 +296,7 @@ async function test(build, minVersion, expectVersion) {
     await verifyFile(id, path, token);
     console.log("file survived stop and start");
 
-    return { timings, version };
+    return { timings, version, plansReady };
   } finally {
     clearTimeout(timeout);
     process.removeListener("SIGINT", interrupted);
@@ -303,10 +308,11 @@ async function test(build, minVersion, expectVersion) {
 function setVersion(env, build, channel, releaseVersion, options) {
   const database = DATABASES[env];
   if (!database) fail("--env must be production, development or local.");
-  const { entries, cleared } = settingsOfMove(build, channel, releaseVersion, options);
+  const { entries, once = [], cleared } = settingsOfMove(build, channel, releaseVersion, options);
   const now = Date.now();
   const sql = [
     ...entries.map(([name, value]) => `INSERT INTO cloud_settings (key, value, updated_at) VALUES ('${name}', '${value}', ${now}) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;`),
+    ...once.map(([name, value]) => `INSERT INTO cloud_settings (key, value, updated_at) VALUES ('${name}', '${value}', ${now}) ON CONFLICT(key) DO NOTHING;`),
     ...cleared.map((name) => `DELETE FROM cloud_settings WHERE key = '${name}';`),
   ].join(" ");
   const location = env === "local" ? "--local" : "--remote";
@@ -337,16 +343,18 @@ if (args.moveBack != null) {
   if (args.build == null) fail("give a build number, or --move-back N.");
   if (args.move && !args.env) fail("--move needs --env.");
   let version;
+  let plansReady = false;
   try {
     const result = await test(args.build, args.minVersion, args.expectVersion);
     version = result.version;
-    console.log(JSON.stringify({ template: `${TEMPLATE}@${args.build}`, version, passed: true, timings_ms: result.timings }, null, 2));
+    plansReady = result.plansReady === true;
+    console.log(JSON.stringify({ template: `${TEMPLATE}@${args.build}`, version, cloudProviderPlans: plansReady, passed: true, timings_ms: result.timings }, null, 2));
   } catch (error) {
     fail(`${TEMPLATE}@${args.build} failed: ${error.message}`);
   }
   if (args.move) {
     // What the computer really ran, too: a build of a prerelease never becomes stable.
     if (args.channel === "stable" && isPrerelease(version)) fail(`${TEMPLATE}@${args.build} runs ${version}, a prerelease; stable never moves to one.`);
-    setVersion(args.env, args.build, args.channel, args.expectVersion ?? version);
+    setVersion(args.env, args.build, args.channel, args.expectVersion ?? version, { plansReady });
   }
 }

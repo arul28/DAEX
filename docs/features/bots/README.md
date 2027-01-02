@@ -11,12 +11,14 @@ one when the person asks it to in that chat.
 A scout is not a lane or a subagent. Those are throwaway work for one task; a
 scout stays until the person deletes it, and only the person can.
 
-A Scout on the person's own computer follows Chat: it uses the same sign-in as
-an interactive chat there. A Cloud Scout needs a route that does not use a Claude
-or ChatGPT/Codex subscription, which means an Anthropic or OpenAI API key, Bedrock,
-Vertex AI, a custom provider or another provider's model. On DAEX Cloud a
-subscription runs only in a CLI session, and a Scout is never a CLI session
-([Claude and Codex subscriptions on DAEX Cloud](../ade-cloud/README.md#claude-and-codex-subscriptions-on-daex-cloud-cli-only)).
+A Scout follows Chat: it uses the same sign-in as an interactive chat on its
+computer. A Cloud Scout runs on a Claude or ChatGPT subscription the person
+connected for every Cloud computer, or on an API key picked for it. Its settings
+ask for one when neither is there. While that subscription's switch is off, a
+Cloud Scout needs a key, Bedrock, Vertex AI, a custom provider or another
+provider's model, because the plan then runs only in a CLI session and a Scout
+is never one
+([Claude and ChatGPT subscriptions on DAEX Cloud](../ade-cloud/README.md#claude-and-chatgpt-subscriptions-on-daex-cloud)).
 Chats and CLI sessions a Scout starts follow the computer they run on
 ([Models and sign-ins](../automations/guardrails.md#models-and-sign-ins)).
 

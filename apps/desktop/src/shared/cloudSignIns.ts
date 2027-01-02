@@ -1,11 +1,13 @@
-/** Cloud API keys may follow the account. Claude signs in separately on each computer. */
+/** The sign-ins the account keeps for DAEX Cloud: API keys here, subscriptions in `providerPlans.ts`. */
 import { CLAUDE_PASS_KEY_PREFIX, type ProviderLoginProvider } from "./types/providerLogins";
 import { BRAND } from "./brand";
+import type { PlanAccount, PlanAccountId, ProviderPlanSummary } from "./providerPlans";
 import { DAEX_CLOUD_WHERE_KEY, intersectWhereScopes, type WhereScope } from "./whereScope";
 
 /**
- * The sentence for a Claude or Codex subscription that Cloud Chat (an SDK
- * route) cannot run: those run only in a CLI session on Cloud.
+ * The sentence for a Claude or Codex subscription in Cloud Chat (an SDK route)
+ * while its switch is off (`providerPlans.ts`): it then runs only in a CLI
+ * session on Cloud.
  */
 export function cliOnlySubscriptionSentence(provider: string): string {
   return provider === "codex"
@@ -34,7 +36,7 @@ export function cloudLaunchIsAutomated(request: {
 
 /** Cloud key ids, plus "claude" for legacy refusal and removal only. */
 export type CloudSignInId =
-  "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+  PlanAccountId | "claude-setup" | "codex-plan" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 
 export type CloudSignInSpec = {
   id: CloudSignInId;
@@ -62,9 +64,8 @@ export const CLOUD_SIGN_INS: readonly CloudSignInSpec[] = [
     env: "OPENAI_API_KEY",
     keyName: "OpenAI API key",
     keyUrl: "https://platform.openai.com/api-keys",
-    // A ChatGPT sign-in can't be copied: each machine refreshes it, and
-    // OpenAI then refuses the copies ("refresh token was already used").
-    note: "Billed to your OpenAI API account. A ChatGPT sign-in can't be shared between machines, so sign in on the machine to use your plan.",
+    // The ChatGPT plan is a separate row (`providerPlans.ts`).
+    note: "Billed to your OpenAI API account, not your ChatGPT plan.",
   },
   {
     id: "antigravity",
@@ -168,7 +169,7 @@ export const CLAUDE_PASS_VAULT_KIND = "provider_login";
 /** The single Claude item of older versions (kind `integration`); removed on request. */
 export const LEGACY_CLAUDE_SIGN_IN_KEY = "cloud-claude-token";
 
-export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Sign in to Claude Code on each computer.";
+export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Update DAEX, then sign in to Claude again.";
 export const CODEX_LOGIN_CARRY_RETIRED = "Codex logins are no longer shared across computers. Sign in to Codex on each computer.";
 export const OPENCODE_LOGIN_CARRY_RETIRED = "OpenCode logins are no longer shared across computers. Sign in to OpenCode on each computer.";
 export const ANTIGRAVITY_LOGIN_CARRY_RETIRED = "Antigravity logins are no longer shared across computers. Sign in to Antigravity on each computer.";
@@ -326,21 +327,24 @@ export function cleanCloudCloudKey(raw: unknown, id: string): { ok: true; key: s
 }
 
 /** A pasted key's stored value. */
-export type StoredCloudSignIn = { v: 1; token: string; savedAt: number };
+export type StoredCloudSignIn = { v: 1; token: string; savedAt: number; name?: string };
 
-export function encodeCloudSignIn(token: string, savedAt: number): string {
-  const stored: StoredCloudSignIn = { v: 1, token, savedAt };
+export function encodeCloudSignIn(token: string, savedAt: number, name?: string): string {
+  const stored: StoredCloudSignIn = { v: 1, token, savedAt, ...(name ? { name } : {}) };
   return JSON.stringify(stored);
 }
 
-/** A stored key and its save time. Never throws. */
-export function parseCloudSignIn(raw: unknown, accept: (token: string) => boolean = () => true): { token: string; savedAt: number | null } | null {
+/** A stored key, its save time and the name a person gave it. Never throws. */
+export function parseCloudSignIn(raw: unknown, accept: (token: string) => boolean = () => true): { token: string; savedAt: number | null; name?: string } | null {
   if (typeof raw !== "string" || !raw) return null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown> | null;
     if (parsed?.v !== 1 || typeof parsed.token !== "string" || !parsed.token || !accept(parsed.token)) return null;
     const at = parsed.savedAt ?? parsed.renewedAt ?? parsed.createdAt;
-    return { token: parsed.token, savedAt: typeof at === "number" && Number.isFinite(at) ? at : null };
+    return {
+      token: parsed.token, savedAt: typeof at === "number" && Number.isFinite(at) ? at : null,
+      ...(typeof parsed.name === "string" && parsed.name ? { name: parsed.name } : {}),
+    };
   } catch {
     return null;
   }
@@ -370,6 +374,8 @@ export type CloudSignInStatus = {
   saved: Array<{ id: CloudSignInId; saved: boolean; savedAt: number | null }>;
   /** The account could not be read, so `saved` is unknown. */
   unknown: boolean;
+  /** Whether Claude and ChatGPT plans run in Cloud Chat, and what is saved for every Cloud computer. Absent when the account server didn't say. */
+  plans?: ProviderPlanSummary[];
 };
 
 /** Account server's selected Cloud slot. No credential value or label crosses IPC. */
@@ -381,4 +387,10 @@ export type CloudProviderKeySummary = {
   useForCloudChats?: boolean;
   eligibleForExplicitUse?: boolean;
   eligibleForAutomaticUse?: boolean;
+  /** Only on `claude-setup` and `codex-plan` (`CloudAccountSignIn`). */
+  enabled?: boolean;
+  accounts?: PlanAccount[];
+  savedAt?: number | null;
+  name?: string;
+  needsSignIn?: boolean;
 };

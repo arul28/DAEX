@@ -213,7 +213,7 @@ export function AgentStepEditor({
               modelsFromAccount: true, skipRuntimeCatalogFilter: true,
               availableModelIds: cloudModelIds, constrainToAvailableModelIds: cloudModelIds.length > 0,
             } : runtimePin ? { runtimePin } : {})}
-            // On a computer the plan works, so the key notes show only for a job on a key.
+            // On a computer its own sign-in works, so the key notes show only for a job on a key.
             automationKeys={home !== "cloud" && !isCloudChatPin(home) && keysInUse.length === 0 ? null : {
               home,
               keysInUse,

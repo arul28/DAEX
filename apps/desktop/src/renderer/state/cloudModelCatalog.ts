@@ -3,6 +3,7 @@ import type { CloudModelCatalog } from "../../shared/accountCloudLaunches";
 import { connectionModelName, hasTestedApiKey, type ApiConnection } from "../../shared/apiConnections";
 import { encodeOpenCodeRegistryId, listCuratedModelDescriptors } from "../../shared/modelRegistry";
 import { whereAllowsMachine } from "../../shared/whereScope";
+import { savedPlanNow } from "../lib/providerPlanSwitch";
 import { rememberAccountModels } from "../components/shared/ModelPicker/modelCatalog";
 import { clearAccountModelDescriptors } from "../components/shared/ModelPicker/runtimeCatalogCache";
 import { isAdeAvailable } from "../lib/adeAvailability";
@@ -163,14 +164,14 @@ export function defaultCloudModel(catalog: CloudModelCatalog | null): CloudModel
     const provider = catalog.providers.find((entry) => entry.provider === last.provider);
     if (provider?.models.some((model) => model.id === last.modelId)) return last;
   }
-  // Providers that sign in directly on the cloud computer (device code or pasted
-  // code) come first; a key or desktop sign-in needs a step before. `"terminal"`
-  // providers (Claude/Codex) are deliberately excluded here because callers such
-  // as `useUpstreamLaunchSetup` launch Cloud `chat` sessions, whereas Claude and
-  // Codex subscriptions only run in Cloud CLI sessions.
-  const first = catalog.providers.find(
-    (entry) => entry.remoteSignIn === "device" || entry.remoteSignIn === "url_paste",
-  ) ?? catalog.providers[0];
+  // A Claude or ChatGPT subscription saved for every Cloud computer starts at
+  // once. Then the providers that sign in on the cloud computer with a device
+  // code or a pasted code; a key or desktop sign-in needs a step before.
+  // `"terminal"` (Claude and Codex, nothing saved) comes last: while the plan
+  // switch is off, such a sign-in can't run a chat there at all.
+  const first = catalog.providers.find((entry) => savedPlanNow(entry.provider))
+    ?? catalog.providers.find((entry) => entry.remoteSignIn === "device" || entry.remoteSignIn === "url_paste")
+    ?? catalog.providers[0];
   // The default only when the list has it: the picker shows and sends the same model.
   const modelId = (first?.models.some((model) => model.id === first.defaultModelId) ? first.defaultModelId : null)
     ?? first?.models[0]?.id

@@ -1,3 +1,6 @@
+import { Link as CloudSettingsLink } from "react-router-dom";
+import { settingsRouteFor as cloudRouteFor } from "../../../../../shared/settingsManifest";
+import { useProviderPlan } from "../../../../lib/providerPlanSwitch";
 /**
  * Settings → Agents & Models → Claude Code / Codex CLI → Accounts.
  *
@@ -184,6 +187,7 @@ function ProviderAccountsView({
   onFocusHandled = null,
   routing = true,
 }: AccountsPanelProps & { accounts: ReturnType<typeof useMachineAccounts>; machineKeys?: ProviderKeyState | null; onSignInChanged?: () => void }) {
+  const cloudPlan = useProviderPlan(provider);
   const machineFirst = machineKeys !== null;
   const inCloudLane = machineKeys?.place.kind === "cloud-computer";
   const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce, snapshot } = accounts;
@@ -636,7 +640,7 @@ function ProviderAccountsView({
     const id = accountConnectionId(instance.id);
     return {
       id, off: !connections.enabled(id),
-      label: instance.nickname ?? (providerInstanceHasAccount(instance) ? providerAccountDisplayName(instance)
+      label: instance.nickname ?? (providerInstanceHasAccount(instance) || instance.cloudToken ? providerAccountDisplayName(instance)
         : `${instance.apiKeyLogin ? "API key" : "Login token"} set outside ${BRAND.NAME}`),
     };
   });
@@ -710,7 +714,9 @@ function ProviderAccountsView({
             current={currentId === null ? null : currentId === keyId ? { source: machineKeys!.spec.store, id: currentId, ...storedVersion } : { source: ACCOUNT_SOURCE[provider].id, id: currentId }}
             savedLabel={sources.flatMap((source) => source.options).find((option) => option.id === connections.savedDefault?.id)?.label ?? null} />
         ) : null}
-        {inCloudLane ? (
+        {inCloudLane && cloudPlan.enabled ? (
+          <CloudSettingsLink className="ade-pv-signcard-note" to={cloudRouteFor("integrations.ade-cloud-sign-ins")}>Manage {provider === "claude" ? "Claude" : "ChatGPT"} for all {BRAND.CLOUD_NAME} computers →</CloudSettingsLink>
+        ) : inCloudLane ? (
           <span className="ade-pv-signcard-note">
             {`On ${BRAND.CLOUD_NAME}, ${provider === "claude" ? "Claude" : "ChatGPT"} subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.`}
           </span>
@@ -904,14 +910,14 @@ function ProviderAccountsView({
               const row = instance.apiKeyLogin ? environmentKeys[0] : undefined;
               const inUse = !conflictingDefault && outsideInUse(instance);
               const connectionId = accountConnectionId(instance.id);
-              const name = instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name;
+              const name = instance.cloudToken ? instance.label : instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name;
               return (
-                <EnvironmentKeyCard key={instance.id} inUse={inUse} detectedOnCloud={inCloudLane && instance.apiKeyLogin}
+                <EnvironmentKeyCard key={instance.id} inUse={inUse} fromAccount={instance.cloudToken === true} detectedOnCloud={inCloudLane && instance.apiKeyLogin}
                   off={!connections.enabled(connectionId)}
                   control={<ConnectionSwitch connections={connections} id={connectionId} name={name} />}
                   note={<ConnectionOffNote connections={connections} id={connectionId} />}
                   name={name}
-                  envVar={instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
+                  envVar={instance.cloudToken ? null : instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
                   tail={row?.maskedTail ?? null}
                   onSelect={instance.isDefault && !settings.preferApiKey && !choice?.smartBalance && !apiDefault ? null : () => void selectAccount(instance)}
                   blockedReason={choice?.smartBalance ? "Turn off Smart balance to use this login for new chats." : null} />

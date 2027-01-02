@@ -117,7 +117,10 @@ struct BotMovePage: View {
       }
 
       if cloudRoute != .open {
-        BotCloudKeyNotice(route: cloudRoute, disabled: busy, isFixture: model.isFixture) { useKeyThere = true }
+        BotCloudKeyNotice(
+          route: cloudRoute, disabled: busy, isFixture: model.isFixture,
+          onUseSubscription: useKeyThere && bot.brain?.useApiKey != true ? { useKeyThere = false } : nil
+        ) { useKeyThere = true }
       }
 
       if bot.home?.isCloud == true {

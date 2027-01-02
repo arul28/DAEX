@@ -1,4 +1,5 @@
 import { BRAND } from "../../../desktop/src/shared/brand";
+import { planAccountProvider, type PlanAccount, type PlanAccountId } from "../../../desktop/src/shared/providerPlans";
 import { parseOpenCodeSelection, type ConnectionSelection } from "../../../desktop/src/shared/connectionPreferences";
 import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../desktop/src/shared/connectionRoute";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
@@ -2538,6 +2539,8 @@ export type CloudChatRowSettings = Partial<Record<CloudChatRowTextSetting, strin
   connectionKeyVersion?: string;
   /** Account key selection only. Never copy a secret or a device-specific credential id. */
   credentialId?: "default" | null;
+  /** An added Claude or ChatGPT account (`providerPlans.ts`): every Cloud computer has it under this id. */
+  cloudAccount?: string;
   /** A device-only key must be reselected on the destination. */
   requiresLocalKey?: true;
   fastMode?: boolean;
@@ -2602,6 +2605,11 @@ export function cloudChatRowSettingsOf(value: unknown, row?: { provider?: unknow
     // A direct model can contain spaces. Preserve the exact validated name
     // even when it isn't a token in the regular registry.
     else if (record.modelId != null) settings.modelId = direct.model;
+  }
+  const cloudAccount = record.cloudAccount ?? record.instanceId;
+  const accountProvider = planAccountProvider(cloudAccount);
+  if (accountProvider && (!provider || provider === accountProvider) && !record.presetId && !record.credentialId) {
+    settings.cloudAccount = cloudAccount as string;
   }
   if (typeof record.fastMode === "boolean") settings.fastMode = record.fastMode;
   if (record.fastTier === "ultrafast" || record.fastTier === null) settings.fastTier = record.fastTier;
@@ -3256,6 +3264,8 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * inventories under `.git/daex-snapshot-deps` and validates `ADE_SNAPSHOT_LOCKFILE_HASH`
  * against the inventory SHA-256; older images without it keep lockfile-only
  * fingerprints so they never loop on snapshot refresh during rollout.
+ * `provider_plans`: it runs a Claude or ChatGPT subscription in Cloud Chat and
+ * reads the sign-in saved for every computer (`planSwitch.ts`).
  * A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
@@ -3263,7 +3273,8 @@ export const CLOUD_COMPUTER_COMMANDS = {
 /** This reader verifies a direct connection before launching or delivering a message. */
 export const CLOUD_CONNECTION_FEATURE = "direct_connections";
 export const CLOUD_SNAPSHOT_DEPS_FEATURE = "snapshot_deps";
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move", CLOUD_CONNECTION_FEATURE, CLOUD_SNAPSHOT_DEPS_FEATURE] as const;
+export const CLOUD_PROVIDER_PLANS_FEATURE = "provider_plans";
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move", CLOUD_CONNECTION_FEATURE, CLOUD_SNAPSHOT_DEPS_FEATURE, CLOUD_PROVIDER_PLANS_FEATURE] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -5217,7 +5228,7 @@ export type CloudLaunchStagesUpdate = {
 export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
-export type CloudAccountSignInId = "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+export type CloudAccountSignInId = PlanAccountId | "claude-setup" | "codex-plan" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 export type CloudRemoteSignInRow = {
   provider: string;
   label: string;
@@ -5411,13 +5422,21 @@ export type CloudAccountSignIn = {
   label: string;
   /** The providers it signs in. */
   providers: string[];
-  method: "key";
+  /** `device`: a sign-in on the provider's own page (Codex). */
+  method: "key" | "device";
   /** What the key is called where the person makes it, and where that is. */
   keyName: string;
   keyUrl: string | null;
   saved: boolean;
   /** When it was saved (epoch ms), when known. */
   savedAt: number | null;
+  /** Only on `claude-setup` and `codex-plan` (`providerPlans.ts`): whether the subscription runs in Cloud Chat and the saved sign-in is used. */
+  enabled?: boolean;
+  /** Only on those two: the accounts added beside the main one, which `saved` is about. */
+  accounts?: PlanAccount[];
+  /** Only on `codex-plan`: the main account's email, and whether ChatGPT ended its sign-in. */
+  name?: string;
+  needsSignIn?: boolean;
 };
 /**
  * `GET /cloud/sign-ins`, and the answer to a save or a removal. `unknown`:

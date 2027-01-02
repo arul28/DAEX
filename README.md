@@ -98,7 +98,7 @@ You can skip the account. DAEX still works on that one machine, but you can't re
 Open **Settings → Providers**. DAEX downloads each agent the first time a computer needs it.
 
 - Pick a [DAEX Free Model](https://daex.dev/free) or a free OpenCode Zen model without an AI account.
-- Sign in to your agent on the computer that will run it. Claude Code, Codex and Antigravity sign in separately on each computer. On DAEX Cloud, Claude and ChatGPT subscriptions work in CLI sessions only.
+- Sign in to your agent on the computer that will run it. Claude Code, Codex and Antigravity sign in separately on each of your computers. For DAEX Cloud, connect your Claude or ChatGPT subscription once and every Cloud computer can use it.
 - Choose **API keys → Add API key**, then select the provider, key, agents and models. In a new chat, open the model picker to choose an account or key. Your API provider bills usage separately from DAEX Cloud computer time.
 
 New hosted keys normally include your computers and DAEX Cloud. Saving a key alone does not make it the Cloud default. See [Pick an agent](https://daex.dev/docs/agents/pick-an-agent) for supported APIs, computer access and Cloud billing.

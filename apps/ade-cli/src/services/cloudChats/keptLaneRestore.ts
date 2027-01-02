@@ -727,6 +727,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
               ...(settings?.connectionKeyVersion ? { connectionKeyVersion: settings.connectionKeyVersion } : {}),
               presetId: settings?.presetId ?? portable?.presetId ?? undefined,
               credentialId: settings?.credentialId ?? portable?.credentialId ?? undefined,
+              cloudAccount: settings?.cloudAccount,
               requiresLocalKey: settings?.requiresLocalKey,
             };
             requireSavedChatPreflight(route, model, await project.preflightChat(model, route));

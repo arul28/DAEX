@@ -15738,8 +15738,8 @@ const adeBridge = {
     /** The models a chat on ADE Cloud can run: account-level, no pin. */
     modelCatalog: (): Promise<CloudModelCatalog | null> => ipcRenderer.invoke(IPC.cloudModelCatalog),
     cloudSignInStatus: (): Promise<CloudSignInStatus | null> => ipcRenderer.invoke(IPC.cloudSignInStatus),
-    cloudSignInSaveKey: (id: CloudSignInId, key: string): Promise<CloudSignInStatus | null> =>
-      ipcRenderer.invoke(IPC.cloudSignInSaveKey, { id, key }),
+    cloudSignInSaveKey: (id: CloudSignInId, key: string, name?: string): Promise<CloudSignInStatus | null> =>
+      ipcRenderer.invoke(IPC.cloudSignInSaveKey, { id, key, name }),
     cloudSignInRemove: (id: CloudSignInId): Promise<CloudSignInStatus | null> =>
       ipcRenderer.invoke(IPC.cloudSignInRemove, { id }),
     onCloudSignInChanged: (cb: () => void): (() => void) => {

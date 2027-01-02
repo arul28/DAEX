@@ -31,6 +31,8 @@ import {
 } from "../lib/account";
 import { signedOutOfAccount } from "../components/settings/providers/keys/useAccountProviderKeys";
 import { isAdeAvailable } from "../lib/adeAvailability";
+import { PLAN_PROVIDERS } from "../../shared/providerPlans";
+import { refreshProviderPlans, useProviderPlans } from "../lib/providerPlanSwitch";
 import type { CloudKeyStatus } from "../lib/readCloudKeys";
 import { useStreamerMode } from "../lib/streamerMode";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
@@ -152,7 +154,7 @@ function pickerAccount(row: ProviderInstance): PickerAccount {
   return {
     id: row.id,
     label: providerAccountDisplayName(row),
-    ...(localAccess ? { detail: row.apiKeyLogin ? "Local API key" : "Environment login" }
+    ...(localAccess && !row.cloudToken ? { detail: row.apiKeyLogin ? "Local API key" : "Environment login" }
       : row.account?.plan ? { detail: row.account.plan } : {}),
     ...(row.isDefault ? { isDefault: true } : {}),
     signedIn: Boolean(row.signedIn || localAccess) && row.loginBroken !== true,
@@ -245,6 +247,7 @@ export function useLaunchConnections({
     preferences, connections, nativeKeys: nativeKeySources, loading, loaded, error, refresh: refreshPreferences,
   } = useConnectionPreferences();
   const owner = useAccountScope();
+  const plans = useProviderPlans();
   const hasConsoleKey = connections.some(row => row.openCodeConsole);
   // Mentions can open without the picker, even on a local computer. Only
   // prefetch for saved Console keys. The picker also loads the missing plans.
@@ -423,8 +426,17 @@ export function useLaunchConnections({
     };
     for (const provider of ACCOUNT_PROVIDERS) {
       const rows = machine?.accounts[provider];
-      // A new DAEX Cloud computer has one sign-in for each provider, the account's own.
-      if (cloud && !readsMachine) accounts[provider] = [{ id: provider, label: provider === "claude" ? "Claude" : "ChatGPT", isDefault: true }];
+      // A new DAEX Cloud computer has one sign-in for each provider, the account's own, and the accounts added to it (`providerPlans.ts`).
+      if (cloud && !readsMachine) {
+        const plan = plans[provider];
+        const name = plan.enabled && plan.name ? (streamerMode ? "Account 1" : plan.name) : null;
+        accounts[provider] = [
+          { id: provider, label: name ?? (provider === "claude" ? "Claude" : "ChatGPT"), isDefault: true, ...(plan.enabled && plan.needsSignIn ? { signedIn: false } : {}) },
+          ...(plan.enabled ? plan.accounts.map((row, index) => ({
+            id: row.id, label: streamerMode ? `Account ${index + 2}` : row.name, ...(row.needsSignIn ? { signedIn: false } : {}),
+          })) : []),
+        ];
+      }
       // A copy of another account's login is not one more choice.
       else if (rows) {
         accounts[provider] = rows
@@ -446,7 +458,7 @@ export function useLaunchConnections({
     const choices = buildPickerConnections({
       machineKey, keptSeparate, ...(needsKeptSeparate ? { retryKeptSeparate } : {}),
       mode, preferences, connections, nativeKeySources, accounts, nativeKeys, active: activeRef.current, existingChat,
-      waiting, supportsConnectionRoutes,
+      waiting, supportsConnectionRoutes, plansInChat: PLAN_PROVIDERS.filter((provider) => plans[provider].enabled),
       ...(waiting || (loading && !loaded) ? { loading: true } : {}),
       ...(error ? { error } : {}),
     });
@@ -467,14 +479,15 @@ export function useLaunchConnections({
     return choices;
     // The two keys stand for `cloudKeys` and `active`, which are new objects on each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeKey, cloud, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, hasConsoleKey, keptSeparate, listing, listingError, load, loaded, loading, machine, machineKey, mode, nativeKeySources, needsKeptSeparate, preferences, readKey, readsMachine, retryConsoleCatalog, retryKeptSeparate, streamerMode, supportsConnectionRoutes, waiting]);
+  }, [activeKey, cloud, plans, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, hasConsoleKey, keptSeparate, listing, listingError, load, loaded, loading, machine, machineKey, mode, nativeKeySources, needsKeptSeparate, preferences, readKey, readsMachine, retryConsoleCatalog, retryKeptSeparate, streamerMode, supportsConnectionRoutes, waiting]);
 
   const refresh = useCallback(() => {
     refreshPreferences();
     load(true);
+    if (cloud || !plans.claude.known || !plans.codex.known) void refreshProviderPlans().catch(() => undefined);
     if (needsKeptSeparate) loadAccountMachines(true);
     if (hasConsoleKey && (listingError || !catalog)) retryConsoleCatalog();
-  }, [catalog, hasConsoleKey, listingError, load, loadAccountMachines, needsKeptSeparate, refreshPreferences, retryConsoleCatalog]);
+  }, [catalog, cloud, hasConsoleKey, listingError, load, loadAccountMachines, needsKeptSeparate, plans.claude.known, plans.codex.known, refreshPreferences, retryConsoleCatalog]);
   const grokKey = useMemo<LaunchConnections["grokKey"]>(() => {
     if (!enabled) return { status: "unavailable", version: null, tail: null };
     if (cloud) {

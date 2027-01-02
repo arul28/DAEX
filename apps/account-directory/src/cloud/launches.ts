@@ -1,3 +1,4 @@
+import { planRunsInCloudChat } from "./planSwitch";
 import { cliOnlySubscriptionSentence, cloudLaunchIsAutomated } from "../../../desktop/src/shared/cloudSignIns";
 import { allowsAutomaticCloudKey, cloudLaunchConnection, cloudConnectionPreset, hasCloudConnection, needsCloudConsoleKey, CLOUD_CONNECTION_MISMATCH, type CloudConnectionRoute } from "../../../desktop/src/shared/cloudConnectionRoute";
 import { isConnectionRoute } from "../../../desktop/src/shared/connectionRoute";
@@ -1447,7 +1448,7 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, parsed: Parsed
   // Check the original selection before the retry claims or releases the old
   // computer. A later boot rechecks the same revision before the opening turn.
   if (changedLaunchConnection(row, parsed)) return fail("key_unavailable", CLOUD_CONNECTION_MISMATCH, 409);
-  const routeRefusal = await cloudChatStartRefusal(keepSelectedLaunchRoute(row, parsed), deps, true);
+  const routeRefusal = await cloudChatStartRefusal(env, userId, keepSelectedLaunchRoute(row, parsed), deps, true);
   if (routeRefusal) return routeRefusal;
   // A computer the person used stays theirs: the Retry makes a new one beside it, so the plan's limits count both.
   const keep = row.instance_id != null && await ownedComputer(env, userId, row.instance_id) != null && await launchComputerInUse(env, row, deps.now);
@@ -1556,7 +1557,7 @@ async function nativeCloudKeyRefusal(
     : "This key is off or the default changed. Check Cloud access in Providers.", 400);
 }
 
-async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRouteDeps, retry: boolean) {
+async function cloudChatStartRefusal(env: CloudEnv, userId: string, parsed: ParsedLaunchRequest, deps: LaunchRouteDeps, retry: boolean) {
   const chat = parsed.chat;
   if (chat?.automaticCloudKey && (!allowsAutomaticCloudKey(parsed) || !isCloudKeyVersion(chat.expectedCloudKeyVersion)
     || (retry && chat.cloudKeyVersion !== chat.expectedCloudKeyVersion))) {
@@ -1641,6 +1642,7 @@ async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRo
     }
     return null;
   }
+  if (!explicit && !chat.expectedCloudKeyVersion && !chat.cloudKeyVersion && await planRunsInCloudChat(env, userId, provider, deps.now)) return null;
   return explicit
     ? fail("key_unavailable", "The chosen API key is unavailable on DAEX Cloud. Check its computers, test it or replace it in Providers.", 400)
     : fail("cli_only", cliOnlySubscriptionSentence(provider), 400);
@@ -1710,7 +1712,7 @@ export async function startServerLaunch(
   // restartFailedLaunch has already put a Retry back in "making".
   if (!existing || existing.state === "draft" || hasCloudConnection(parsed) || parsed.chat?.automaticCloudKey
     || (options.restarted && (parsed.chat?.credentialId || parsed.chat?.cloudKeyVersion || parsed.cli?.cloudKeyVersion))) {
-    const routeRefusal = await cloudChatStartRefusal(parsed, deps, !!options.retry || !!options.restarted);
+    const routeRefusal = await cloudChatStartRefusal(env, userId, parsed, deps, !!options.retry || !!options.restarted);
     if (routeRefusal) return routeRefusal;
   }
   if (!deps.provider) return fail("unavailable", "DAEX Cloud can't make a computer right now. Try again soon.", 503);
@@ -3820,7 +3822,9 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     return fail("invalid_model", "Choose a supported Chat model to use this key.", 400);
   }
   let cloudKeyVersion: string | undefined;
-  if (!stored.cli && (nextProvider === "claude" || nextProvider === "codex" || (explicit && (nextProvider === "antigravity" || nextProvider === "grok")))) {
+  const planProvider = nextProvider === "claude" || nextProvider === "codex";
+  if (!stored.cli && ((planProvider && (explicit || !await planRunsInCloudChat(env, row.user_id, nextProvider, deps.now)))
+    || (explicit && (nextProvider === "antigravity" || nextProvider === "grok")))) {
     if (!explicit) return fail("cli_only", cliOnlySubscriptionSentence(nextProvider), 400);
     cloudKeyVersion = await deps.cloudKeyVersion?.(nextProvider, true).catch(() => undefined);
     if (cloudKeyVersion) {

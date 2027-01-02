@@ -4628,7 +4628,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   // The account vault's ADE Cloud sign-ins, for the web (status only), and the model list: no provider needed.
   if (path === CLOUD_PATHS.signIns || path.startsWith(`${CLOUD_PATHS.signIns}/`)) {
     if (!await takeRequest(env, caller.userId, "vault_reads", now)) return tooManyRequests();
-    return routeAccountSignIns(request, path, env, now);
+    return routeAccountSignIns(request, path, env, caller.userId, now, waitUntil);
   }
   // Account data and integrations with no computer; no provider needed.
   if (path === CLOUD_EDGE_PATHS.limits) return routeCloudAlwaysAllow(request, env);

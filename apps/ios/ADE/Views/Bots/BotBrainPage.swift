@@ -110,7 +110,10 @@ struct BotGeneralPage: View {
             route: route,
             unsavedModel: refusedPick.map { workKnownModelDisplayName($0.modelId) ?? prettyWorkChatModelName($0.modelId) },
             disabled: !canChange && !model.isFixture,
-            isFixture: model.isFixture
+            isFixture: model.isFixture,
+            onUseSubscription: brain.useApiKey == true ? {
+              Task { await save(Pick(modelId: modelId, reasoning: savedEffort, provider: provider), useKey: false) }
+            } : nil
           ) {
             let pick = refusedPick ?? Pick(modelId: modelId, reasoning: savedEffort, provider: provider)
             Task { await save(pick, useKey: true) }
@@ -267,12 +270,12 @@ struct BotGeneralPage: View {
   }
 }
 
-// MARK: - The API key on DAEX Cloud
+// MARK: - What a scout runs on, on DAEX Cloud
 
-/// One line under a scout's model on DAEX Cloud, with at most one action: use
-/// the account's key, add or replace it in Provider settings, or check again.
-/// Picking another model is the model row's own tap. Nothing picks the key but
-/// the person's tap on "Use API key".
+/// One line under a scout's model on DAEX Cloud, with at most one action:
+/// connect the subscription, use the account's key, add or replace it in
+/// Provider settings, or check again. Picking another model is the model row's
+/// own tap. Nothing picks the key but the person's tap on "Use API key".
 struct BotCloudKeyNotice: View {
   let route: BotCloudRoute
   /// The picked model that wasn't saved, when the notice is about it.
@@ -280,17 +283,31 @@ struct BotCloudKeyNotice: View {
   var disabled = false
   /// Preview screens read nothing.
   var isFixture = false
+  /// Back from the key to the subscription. Offered only while its plan is on.
+  var onUseSubscription: (() -> Void)? = nil
   let onUseKey: () -> Void
+  @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @State private var checking = true
   @State private var settingsOpen = false
+  @State private var connecting: CloudPlanProvider?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       switch route {
       case .open:
         EmptyView()
+      case .onPlan(let plan):
+        if CloudPlan.runs(plan) {
+          ADESettingsNotice(message: CloudPlan.unattendedLine(plan), tone: .ok)
+        } else if checking && !isFixture {
+          ADESettingsNotice(message: "Checking your \(plan.accountName) subscription…", tone: .neutral)
+        } else {
+          ADESettingsNotice(message: CloudPlan.unattendedLine(plan), actionTitle: "Connect \(plan.accountName)", action: { connecting = plan })
+        }
       case .onKey(let provider):
-        ADESettingsNotice(message: "Uses your \(provider.keyVendor) API key, billed separately.", tone: .ok)
+        let back = subscriptionAction(provider)
+        ADESettingsNotice(message: "Uses your \(provider.keyVendor) API key, billed separately.", tone: .ok,
+                          actionTitle: back == nil ? nil : "Use subscription", action: back)
       case .offersKey:
         ADESettingsNotice(message: message, actionTitle: "Use API key", action: onUseKey)
       case .blocked(let provider, .unknown):
@@ -298,9 +315,21 @@ struct BotCloudKeyNotice: View {
           ADESettingsNotice(message: "Checking your \(provider.keyVendor) API key…", tone: .neutral)
         } else {
           ADESettingsNotice(message: message, actionTitle: "Check again", action: { Task { await check() } })
+          if let back = subscriptionAction(provider) {
+            Button("Use subscription", action: back)
+              .font(.footnote.weight(.medium))
+              .padding(.horizontal, 14)
+              .padding(.bottom, 8)
+          }
         }
-      case .blocked:
+      case .blocked(let provider, _):
         ADESettingsNotice(message: message, actionTitle: "Provider settings", action: { settingsOpen = true })
+        if let back = subscriptionAction(provider) {
+          Button("Use subscription", action: back)
+            .font(.footnote.weight(.medium))
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+        }
       }
     }
     .disabled(disabled)
@@ -310,6 +339,11 @@ struct BotCloudKeyNotice: View {
         SettingsProvidersPage(syncService: SyncMenuSafePublisher.shared.service)
       }
     }
+    .sheet(item: $connecting, onDismiss: { Task { await check() } }) { CloudPlanSheet(plan: $0) }
+  }
+
+  private func subscriptionAction(_ provider: BotNativeProvider) -> (() -> Void)? {
+    CloudPlan.isOn(provider.rawValue) ? onUseSubscription : nil
   }
 
   private var message: String {

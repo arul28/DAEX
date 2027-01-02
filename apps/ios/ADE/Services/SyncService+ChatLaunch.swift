@@ -134,6 +134,7 @@ extension SyncService {
       machineKey: cloud ? ADECloudMachine.id : key, keptSeparate: keptSeparate,
       connections: store.connections, preferences: store.preferences, loaded: store.loaded,
       cloudSignIns: cloud ? AccountCloudLaunchStore.shared.currentAccountSignIns : nil,
+      cloudPlanOn: cloud && CloudPlan.isOn(provider),
       signedIn: account.identity != nil, nativeKeys: store.nativeKeys
     ) {
       throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: issue])

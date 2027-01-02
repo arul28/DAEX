@@ -7,12 +7,14 @@
  *
  * The rows are the P7 design's state table: T1–T12 for carried providers,
  * F1–F5 for fallback providers, C1–C2 for the providers that keep their
- * accounts on each computer (Claude, Codex, Antigravity, OpenCode).
+ * accounts on each computer (Claude, Codex, Antigravity, OpenCode), and C3 for
+ * a Claude or ChatGPT subscription saved for every Cloud computer.
  */
 import {
   type CloudSignInStatus,
   cloudSignInKeyFor,
 } from "../../../../../shared/cloudSignIns";
+import { isPlanProvider, PLAN_PROVIDERS, planNeedsSignIn, savedPlanRuns, type PlanProvider, type ProviderPlanRow } from "../../../../../shared/providerPlans";
 import type { AiSettingsStatus } from "../../../../../shared/types";
 import { ADE_CLOUD_NAME } from "../../../../../shared/adeCloudMachine";
 import { isAdeCloudComputer } from "../../../../state/adeCloudLaneIndex";
@@ -34,7 +36,13 @@ import { loginUsability } from "../../../../../shared/savedLoginUsability";
 
 /** "Sign-ins from your computers reach …": the one sentence under the title. */
 export const ADE_CLOUD_REACH_LINE = "Sign-ins from your computers reach each cloud computer in about a minute.";
-export const ADE_CLOUD_OFF_BANNER = `Sign-ins are off for ${BRAND.CLOUD_NAME}. Cloud chats sign in on each cloud computer.`;
+/** The sharing switch does not cover a plan saved for every Cloud computer, so this names the ones that still work. */
+export function adeCloudOffBanner(plans: Readonly<Record<PlanProvider, Omit<ProviderPlanRow, "id">>>): string {
+  const names = PLAN_PROVIDERS.filter((provider) => savedPlanRuns(plans[provider])).map((provider) => (provider === "claude" ? "Claude" : "ChatGPT"));
+  return names.length
+    ? `Sign-ins from your computers are off for ${BRAND.CLOUD_NAME}. Only the ${names.join(" and ")} sign-in saved for all Cloud computers still works there.`
+    : `Sign-ins are off for ${BRAND.CLOUD_NAME}. Cloud chats sign in on each cloud computer.`;
+}
 
 /** A sign-in that ends within this many days warns on its tile (T12). */
 const ENDS_SOON_DAYS = 3;
@@ -142,6 +150,8 @@ export type AdeCloudTileInput = {
   cloud: AdeCloudCloudPart;
   /** The saved ADE Cloud keys (`cloud.cloudSignInStatus`); null before the read. */
   saved: CloudSignInStatus["saved"] | null;
+  /** Claude and Codex: the plan switch and what is saved (`useProviderPlan`). */
+  plan?: Omit<ProviderPlanRow, "id">;
   now: number;
 };
 
@@ -339,9 +349,12 @@ function fallbackTile(input: AdeCloudTileInput): Omit<AdeCloudTile, "provider"> 
   }
 }
 
-export const CLAUDE_CLOUD_SIGN_IN = "Signs in on each cloud computer";
-export const CODEX_CLOUD_SIGN_IN = "Signs in on each cloud computer";
-export const ANTIGRAVITY_CLOUD_SIGN_IN = "Signs in on each cloud computer";
+/** Antigravity, and Claude and Codex while their plan switch is off. */
+export const PER_COMPUTER_SIGN_IN = "Signs in on each cloud computer";
+/** Claude and Codex with the plan switch on (`providerPlans.ts`). */
+export const PLAN_CLOUD_OFFER = "Sign in once for every cloud computer";
+export const PLAN_CLOUD_SAVED = "On all your cloud computers";
+const PLAN_CLOUD_ENDED = "Sign-in ended. Connect it again";
 const OPENCODE_CLOUD_SIGN_IN = "Zen Free needs no sign-in. Accounts stay on each cloud computer";
 const OPENCODE_CLOUD_KEY_SAVED = "OpenRouter key saved. Accounts stay on each cloud computer";
 
@@ -354,16 +367,16 @@ export function isPerComputerTile(tile: Pick<AdeCloudTile, "row">): boolean {
 export function adeCloudTile(input: AdeCloudTileInput): AdeCloudTile {
   const { provider, account } = input;
   const decide = (): Omit<AdeCloudTile, "provider"> => {
-    if (provider === "claude") {
-      return { row: "C1", state: "unknown", chipLabel: CLAUDE_CLOUD_SIGN_IN, chipTone: undefined, facts: [], action: null };
-    }
-    if (provider === "codex") {
-      if (hasSavedKey("codex", input.saved)) return savedKeyTile("C2");
-      return { row: "C1", state: "unknown", chipLabel: CODEX_CLOUD_SIGN_IN, chipTone: undefined, facts: [], action: null };
+    if (isPlanProvider(provider)) {
+      const { plan } = input;
+      if (savedPlanRuns(plan)) return { row: "C3", state: "connected", chipLabel: PLAN_CLOUD_SAVED, chipTone: undefined, facts: [], action: null };
+      if (provider === "codex" && hasSavedKey("codex", input.saved)) return savedKeyTile("C2");
+      const label = !plan?.enabled ? PER_COMPUTER_SIGN_IN : planNeedsSignIn(plan) ? PLAN_CLOUD_ENDED : PLAN_CLOUD_OFFER;
+      return { row: "C1", state: "unknown", chipLabel: label, chipTone: undefined, facts: [], action: null };
     }
     if (provider === "antigravity") {
       if (hasSavedKey("antigravity", input.saved)) return savedKeyTile("C2");
-      return { row: "C1", state: "unknown", chipLabel: ANTIGRAVITY_CLOUD_SIGN_IN, chipTone: undefined, facts: [], action: null };
+      return { row: "C1", state: "unknown", chipLabel: PER_COMPUTER_SIGN_IN, chipTone: undefined, facts: [], action: null };
     }
     if (provider === "opencode") {
       // The switch for shared sign-ins and the logins an older version shared say nothing about it.
