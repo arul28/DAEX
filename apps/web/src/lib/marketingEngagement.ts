@@ -15,18 +15,35 @@ import {
   type MarketingScreen,
   type MarketingSection,
 } from "./marketingAnalytics";
-import { captureMarketingDemo, captureMarketingPageLeft, captureMarketingSection } from "./marketingAnalyticsBrowser";
+import {
+  captureMarketingDemo,
+  captureMarketingPageLeft,
+  captureMarketingSection,
+  isMarketingAnalyticsEnabled,
+  onMarketingAnalyticsPreferenceChange,
+} from "./marketingAnalyticsBrowser";
 
 const TICK_MS = 1_000;
 /** With no input for this long, the visitor is counted as away. */
 const IDLE_MS = 30_000;
-const INPUT_EVENTS = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart", "scroll"] as const;
+/** Not `scroll`: the page scrolls by itself too, and a person's scroll starts with one of these. */
+const INPUT_EVENTS = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart"] as const;
 
-let lastInputAt = 0;
+/** The visitor's last own input on this page load, kept across its pages: the click that opened a page counts on it. */
+let lastInputAt = -Infinity;
+let lastPointer = "";
 let demoFrame: Window | null = null;
 let demoClicks = 0;
 
-const noteInput = () => {
+const noteInput = (event: Event) => {
+  if (!event.isTrusted) return;
+  if (event.type === "pointermove") {
+    // A page that moves under a still mouse also sends these.
+    const { screenX, screenY } = event as PointerEvent;
+    const pointer = `${screenX},${screenY}`;
+    if (pointer === lastPointer) return;
+    lastPointer = pointer;
+  }
   lastInputAt = Date.now();
 };
 
@@ -69,17 +86,32 @@ function sectionInView(): MarketingSection | null {
 export function trackMarketingPage(screen: MarketingScreen): () => void {
   if (isMarketingLinkScreen(screen)) return () => {};
   const page = marketingCurrentUrl(window.location.href);
-  const pageView = Math.random().toString(36).slice(2, 12);
+  const newPageView = () => Math.random().toString(36).slice(2, 12);
   const seen = new Set<MarketingSection>();
   const demoTabs = new Set<string>();
-  const demoClicksBefore = demoClicks;
+  let on = isMarketingAnalyticsEnabled();
+  let pageView = newPageView();
+  let demoClicksBefore = demoClicks;
   let demoClicksChecked = demoClicks;
   let activeSeconds = 0;
   let furthest = 0;
   let scrollPercent = 0;
   let lastSection: MarketingSection | null = null;
   let sent = "";
-  noteInput();
+
+  /** Turned off or on, here or in another tab: nothing from before counts, and a later yes is a new page view. */
+  const onPreference = (enabled: boolean) => {
+    if (enabled === on) return;
+    on = enabled;
+    pageView = newPageView();
+    seen.clear();
+    demoTabs.clear();
+    demoClicksBefore = demoClicksChecked = demoClicks;
+    activeSeconds = furthest = scrollPercent = 0;
+    lastSection = null;
+    sent = "";
+    lastInputAt = -Infinity;
+  };
 
   // Measured against the page's latest height: a page still loading is short, and would read as fully scrolled.
   const readScroll = () => {
@@ -89,7 +121,7 @@ export function trackMarketingPage(screen: MarketingScreen): () => void {
   };
 
   const tick = () => {
-    if (document.visibilityState !== "visible") return;
+    if (!on || document.visibilityState !== "visible") return;
     readScroll();
     if (Date.now() - lastInputAt < IDLE_MS) activeSeconds += TICK_MS / 1_000;
     // Seen on two checks in a row: stopped at, not flown past.
@@ -118,6 +150,7 @@ export function trackMarketingPage(screen: MarketingScreen): () => void {
 
   /** Sent when the page is hidden, and again only if the visitor came back and did more. */
   const report = () => {
+    if (!on) return;
     readDemo();
     const clicks = demoClicks - demoClicksBefore;
     const state = `${activeSeconds}:${Math.round(scrollPercent)}:${clicks}`;
@@ -132,8 +165,10 @@ export function trackMarketingPage(screen: MarketingScreen): () => void {
   for (const type of INPUT_EVENTS) window.addEventListener(type, noteInput, { capture: true, passive: true });
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("pagehide", report);
+  const offPreference = onMarketingAnalyticsPreferenceChange(onPreference);
   const timer = window.setInterval(tick, TICK_MS);
   return () => {
+    offPreference();
     window.clearInterval(timer);
     for (const type of INPUT_EVENTS) window.removeEventListener(type, noteInput, { capture: true });
     document.removeEventListener("visibilitychange", onVisibility);

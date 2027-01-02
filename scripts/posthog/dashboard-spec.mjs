@@ -126,6 +126,8 @@ export const PROPERTIES = Object.freeze({
   DEMO_TAB: "demo_tab",
   DESTINATION: "destination",
   ACTIVE_SECONDS: "active_seconds",
+  SCROLL_PERCENT: "scroll_percent",
+  PAGE_VIEW: "page_view",
   FEATURE: "feature",
   ACTION: "action",
   OUTCOME: "outcome",
@@ -244,7 +246,6 @@ export const PROPERTIES = Object.freeze({
   CHECKLIST_STEP: "checklist_step",
   PROJECT_COUNT_BUCKET: "project_count_bucket",
   FREE_GITHUB_GATE_MODE: "free_github_gate_mode",
-  DESTINATION: "destination",
   CHECKOUT_MODE: "checkout_mode",
   WAIT_MS: "wait_ms",
   STORAGE_KIND: "storage_kind",
@@ -920,14 +921,31 @@ function sampleExperimentTable() {
   ) group by arm, follow_up order by follow_up, arm`);
 }
 
+/** A page view reports a running total each time its tab is hidden (`marketingEngagement.ts`): the highest is the final one. */
+function activeTimeTable() {
+  return hogqlTable(`select screen, count() as page_views,
+    round(median(seconds)) as active_seconds, round(median(scrolled)) as scroll_percent
+  from (
+    select properties.${PROPERTIES.PAGE_VIEW} as page_view, any(properties.screen) as screen,
+      max(toFloat(properties.${PROPERTIES.ACTIVE_SECONDS})) as seconds, max(toFloat(properties.${PROPERTIES.SCROLL_PERCENT})) as scrolled
+    from events where event = '${EVENTS.MARKETING_PAGE_LEFT}' and {filters}
+      and timestamp >= now() - interval 30 day and isNotNull(properties.${PROPERTIES.PAGE_VIEW})
+    group by page_view
+  ) group by screen order by page_views desc`);
+}
+
 /** Site buttons that start a download or open DAEX Web, wherever they sit on the page. */
 const SITE_START_LABELS = Object.freeze([
-  "cloud_signup", "open_web_client", "get_started_free",
+  "cloud_signup", "open_web_client", "get_started_free", "choose_plan_free",
   "download_for_mac", "download_for_windows", "download_for_linux", "download_for_ios",
   "download_on_iphone", "download_on_android",
 ]);
 
 const INSTANT_PROJECT = `event = '${EVENTS.FEATURE_USED}' and properties.feature = 'home' and properties.action = 'instant_project_created' and properties.outcome = 'completed'`;
+
+/** A project made from the prompt, opened, or already there on a later Home: the same for every group of a test. */
+const PROJECT_MADE = `(${INSTANT_PROJECT}) or event = '${EVENTS.PROJECT_OPENED}'
+    or (${HOME} and properties.action = 'home_landing_seen' and toString(properties.has_projects) = 'true')`;
 
 function promptBoxTestTable() {
   const exposure = `event = '${EVENTS.MARKETING_PROMPT_BOX}' and properties.action = 'seen' and properties.home_box_group in ('box', 'classic')`;
@@ -950,10 +968,10 @@ function promptBoxTestTable() {
         minIf(timestamp, ${exposure}) as seen_at,
         groupArrayIf(timestamp, ${press}) as presses,
         groupArrayIf(timestamp, ${SIGNUP}) as signups,
-        groupArrayIf(timestamp, ${INSTANT_PROJECT}) as projects,
+        groupArrayIf(timestamp, ${PROJECT_MADE}) as projects,
         arraySort(groupArrayIf(timestamp, ${USER_TURN})) as runs
       from events where {filters} and timestamp >= now() - interval 30 day
-        and event in (${hogqlList([EVENTS.MARKETING_PROMPT_BOX, EVENTS.MARKETING_CTA_CLICKED, EVENTS.SIGNED_UP, EVENTS.FEATURE_USED, EVENTS.AI_GENERATION])})
+        and event in (${hogqlList([EVENTS.MARKETING_PROMPT_BOX, EVENTS.MARKETING_CTA_CLICKED, EVENTS.SIGNED_UP, EVENTS.FEATURE_USED, EVENTS.PROJECT_OPENED, EVENTS.AI_GENERATION])})
       group by person_id having countIf(${exposure}) > 0
     ) where seen_at <= now() - interval 72 hour
   ) group by arm order by arm`);
@@ -987,9 +1005,6 @@ function promptBoxFunnel(group) {
 /** The app's first-page test (`home/homeFirstPage.ts`), from a first empty Home to a second day. */
 function firstPageTestTable() {
   const exposure = `${EMPTY_HOME} and properties.first_page_group in ('new', 'classic')`;
-  // Read the same way for both groups: a project made from the prompt, opened, or already there on a later Home.
-  const project = `(${INSTANT_PROJECT}) or event = '${EVENTS.PROJECT_OPENED}'
-    or (${HOME} and properties.action = 'home_landing_seen' and toString(properties.has_projects) = 'true')`;
   const within = (times) => `arrayExists(t -> t >= landed and t < landed + interval 48 hour, ${times})`;
   const ran = "first_run >= landed and first_run < landed + interval 48 hour";
   return hogqlTable(`select arm, count() as landed_people,
@@ -1004,7 +1019,7 @@ function firstPageTestTable() {
       select argMinIf(properties.first_page_group, timestamp, ${exposure}) as arm,
         minIf(timestamp, ${exposure}) as landed,
         groupArrayIf(timestamp, ${ATTEMPT}) as attempts,
-        groupArrayIf(timestamp, ${project}) as projects,
+        groupArrayIf(timestamp, ${PROJECT_MADE}) as projects,
         arraySort(groupArrayIf(timestamp, ${USER_TURN})) as runs
       from events where {filters} and timestamp >= now() - interval 30 day
         and event in (${hogqlList([EVENTS.FEATURE_USED, EVENTS.PROJECT_OPENED, EVENTS.AI_GENERATION])})
@@ -1595,14 +1610,8 @@ export const dashboardSpec = Object.freeze({
         insight(
           "marketing-active-time",
           "Typical active seconds by page",
-          "Median active seconds (the visitor moved, scrolled or typed in the last 30 seconds) each time a page was hidden or left, over 30 days. A visitor who comes back to the tab reports again, so read it as a guide.",
-          trends({
-            series: [eventNode(EVENTS.MARKETING_PAGE_LEFT, "Active seconds", { math: "median", mathProperty: PROPERTIES.ACTIVE_SECONDS })],
-            dateFrom: "-30d",
-            interval: "month",
-            display: "ActionsBarValue",
-            breakdown: PROPERTIES.SCREEN,
-          }),
+          "Median active seconds (the visitor moved, pressed or typed in the last 30 seconds) for one view of a page, over 30 days. A view reports each time its tab is hidden; only its highest total counts.",
+          activeTimeTable(),
         ),
         insight(
           "marketing-errors-by-kind",

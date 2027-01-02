@@ -27,7 +27,7 @@ export function useRateComparison(screen: MarketingScreen) {
     }
   }
   const toggle = pricing.withAds?.ads && (
-    <div className="switcher" role="group" aria-label="Compare cloud rates">
+    <div className="switcher" role="group" aria-label="Compare cloud rates" data-ade-analytics-quiet>
       <button aria-pressed={view.withAds} onClick={() => choose(true)}>
         With ads <small>−{pricing.withAds.ads.discountPct}%</small>
       </button>

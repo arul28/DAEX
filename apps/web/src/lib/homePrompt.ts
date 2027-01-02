@@ -24,7 +24,7 @@ export type HomePromptDraft = { prompt: string; model: string | null; computer: 
 
 const EMPTY: HomePromptDraft = { prompt: "", model: null, computer: null };
 const DRAFT_KEY = "daex.home-prompt.v1";
-/** This tab's prompt after it was handed over: only the Back button brings it back. */
+/** This tab's prompt after it was handed over: Back brings it back, and so does a page that never left (`handOffUndone`). */
 const SENT_KEY = "daex.home-prompt-sent.v1";
 /** Longer text than DAEX Web takes stays in the box, but a huge paste is not kept. */
 const KEEP_MAX_CHARS = 5 * SITE_PROMPT_MAX_CHARS;
@@ -76,9 +76,11 @@ function write(storage: () => Storage, key: string, value: HomePromptDraft | nul
 const local = () => window.localStorage;
 const session = () => window.sessionStorage;
 
-function cameBack(): boolean {
+/** Back from DAEX Web, or DAEX Web never opened: the page was reloaded, or went on to another of this site's pages. */
+function handOffUndone(): boolean {
   const entry = performance.getEntriesByType?.("navigation")[0] as PerformanceNavigationTiming | undefined;
-  return entry?.type === "back_forward";
+  if (entry?.type === "back_forward" || entry?.type === "reload") return true;
+  return document.referrer.startsWith(`${window.location.origin}/`);
 }
 
 /** The draft kept in this browser, read once a page load and then kept in memory across pages. */
@@ -87,7 +89,7 @@ export function homePromptDraft(): HomePromptDraft {
   const sent = read(session, SENT_KEY);
   write(session, SENT_KEY, null);
   draft = read(local, DRAFT_KEY);
-  if (!draft && sent && cameBack()) {
+  if (!draft && sent && handOffUndone()) {
     draft = sent;
     write(local, DRAFT_KEY, sent);
   }
@@ -114,6 +116,13 @@ function onPageShow(event: PageTransitionEvent): void {
   write(session, SENT_KEY, null);
   write(local, DRAFT_KEY, handedOver);
   handedOver = null;
+}
+
+/** The page did not leave after all, or the visitor went elsewhere on this site: the words are a draft again. */
+export function cancelHomePromptHandOff(): void {
+  handedOver = null;
+  window.removeEventListener("pagehide", onPageHide);
+  window.removeEventListener("pageshow", onPageShow);
 }
 
 /** DAEX Web told this site that this browser is signed in, so the site asks for no sign-in. */
@@ -147,18 +156,27 @@ function webAppHref(): string {
   return url.toString();
 }
 
-/** Opens DAEX Web in this tab with the prompt. False when there is nothing it could take. */
-export function openWebAppWithPrompt(choice: Omit<SitePrompt, "id">): boolean {
+/**
+ * Opens DAEX Web in this tab with the prompt. False when there is nothing it
+ * could take. A null `computer` stays out of the link, and DAEX Web uses its own.
+ */
+export function openWebAppWithPrompt(choice: Omit<SitePrompt, "id" | "computer"> & { computer: SitePromptComputer | null }): boolean {
   const prompt = parseSitePrompt({ ...choice, id: promptId() });
   if (!prompt) return false;
-  handedOver = homePromptDraft();
-  window.addEventListener("pagehide", onPageHide);
-  window.addEventListener("pageshow", onPageShow);
+  // Offline, DAEX Web cannot open: the words stay a draft.
+  if (navigator.onLine) {
+    handedOver = homePromptDraft();
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
+  }
   try {
     if (!window.localStorage.getItem(OPENED_APP_KEY)) window.localStorage.setItem(OPENED_APP_KEY, "opened");
   } catch {
     // Only remembers that the web app was opened from here.
   }
-  window.location.assign(`${webAppHref()}#${sitePromptHash(prompt)}`);
+  const { computer: _unknown, ...withoutComputer } = prompt;
+  // DAEX Web reads the link with `parseSitePrompt`, which fills in a computer that is not there.
+  const sent = choice.computer ? prompt : (withoutComputer as SitePrompt);
+  window.location.assign(`${webAppHref()}#${sitePromptHash(sent)}`);
   return true;
 }

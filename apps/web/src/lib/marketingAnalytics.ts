@@ -232,9 +232,10 @@ export type MarketingPromptScreen = Extract<MarketingScreen, "home" | "product_f
  */
 export type MarketingPromptStep = {
   action: "started" | "model_chosen" | "computer_chosen" | "submitted" | "sign_in_seen" | "sign_in_closed" | "sign_in_chosen" | "handed_off";
-  /** A free model's alias; "none" where the visitor's country has no free models. */
+  /** A free model's alias; "none" where the visitor's country has no free models, or while that is not known. */
   model: string;
-  computer: "linux" | "mac";
+  /** "none" while the account server has not said which computers it offers. */
+  computer: "linux" | "mac" | "none";
   promptLength: number;
   /** `signed_in`: DAEX Web already had this browser signed in. `web_card`: the popup could not load, so DAEX Web asks. */
   signIn?: "google" | "github" | "apple" | "email" | "signed_in" | "web_card";
@@ -293,7 +294,7 @@ export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
     [MARKETING_ANALYTICS_EVENTS.LINK_CLICKED]: 3,
     [MARKETING_ANALYTICS_EVENTS.DEMO_USED]: 2,
     [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 3,
-    [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 6,
+    [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 18,
     [MARKETING_ANALYTICS_EVENTS.ERROR]: 1,
     [MARKETING_ANALYTICS_EVENTS.ANALYTICS_BUDGET]: 1,
   },
@@ -306,7 +307,8 @@ export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
     [MARKETING_ANALYTICS_EVENTS.LINK_CLICKED]: 1_500,
     [MARKETING_ANALYTICS_EVENTS.DEMO_USED]: 30_000,
     [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 1_500,
-    [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 1_000,
+    // Each report of a page view replaces the last one, so none is a duplicate.
+    [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 0,
     [MARKETING_ANALYTICS_EVENTS.ERROR]: 60_000,
     [MARKETING_ANALYTICS_EVENTS.ANALYTICS_BUDGET]: 86_400_000,
   },
@@ -851,7 +853,7 @@ export class MarketingAnalytics {
         scroll_percent: Math.round(engagement.scrollPercent),
         demo_clicks: engagement.demoClicks,
       },
-      screen,
+      engagement.pageView,
     );
   }
 

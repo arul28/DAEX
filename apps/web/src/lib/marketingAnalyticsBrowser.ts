@@ -523,10 +523,12 @@ export function installMarketingAnalyticsPreferenceApi(): void {
 /**
  * X ads conversions follow the same rules as the PostHog events: only while
  * analytics is on (`safePreferenceRead`, the `ade.analytics.enabled.v1`
- * opt-out and the bot check) and only once the visit is a person's.
+ * opt-out and the bot check) and only once the visit is a person's. Never for
+ * a browser that sends Global Privacy Control.
  */
 function xConversionsAllowed(): boolean {
-  return safePreferenceRead() && isMarketingVisitorVerified();
+  const { globalPrivacyControl } = navigator as Navigator & { globalPrivacyControl?: boolean };
+  return globalPrivacyControl !== true && safePreferenceRead() && isMarketingVisitorVerified();
 }
 
 /**

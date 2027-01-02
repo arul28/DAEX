@@ -5,8 +5,8 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 import { SITE_PROMPT_MAX_CHARS, type SitePromptComputer, type SitePromptSignIn } from "../../../../desktop/src/shared/sitePrompt";
 import { cn } from "../../lib/cn";
 import { ALL_PLAN_MODELS, type SiteFreeModel } from "../../lib/freeModels";
-import { useHomeBoxGroup } from "../../lib/homeBox";
-import { homePromptDraft, keepHomePromptDraft, openWebAppWithPrompt, signedInOnWebApp } from "../../lib/homePrompt";
+import { homeBoxGroup, PRERENDERING } from "../../lib/homeBox";
+import { cancelHomePromptHandOff, homePromptDraft, keepHomePromptDraft, openWebAppWithPrompt, signedInOnWebApp } from "../../lib/homePrompt";
 import type { MarketingPromptScreen, MarketingPromptStep } from "../../lib/marketingAnalytics";
 import { captureMarketingPromptBox, captureMarketingPromptExposure } from "../../lib/marketingAnalyticsBrowser";
 import { useSiteOffer } from "../../lib/siteOffer";
@@ -103,7 +103,9 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
   const box = useRef<HTMLTextAreaElement>(null);
   const send = useRef<HTMLButtonElement>(null);
   const typed = useRef(false);
+  /** A press is on its way, or the popup is up: React's state is a frame late for a second press. */
   const busy = useRef(false);
+  const popup = useRef(false);
   const [ready, setReady] = useState(false);
   const [length, setLength] = useState(0);
   const [modelPick, setModelPick] = useState<string | null>(null);
@@ -113,14 +115,22 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
   const [signingIn, setSigningIn] = useState(false);
   const [leaving, setLeaving] = useState<SitePromptSignIn | "direct" | null>(null);
 
-  // DAEX Free Models and the free Linux run only where the account server says ads do. No answer: no claim.
+  // DAEX Free Models and the free Linux run only where the account server says ads do. Until it
+  // answers, or without an answer: no picker, no claim, and DAEX Web starts on its own choices.
   const freeHere = offer.v3 && offer.ads !== null;
-  const modelsHere = !offer.v3 || offer.ads !== null;
-  const macOpen = !offer.v3 || offer.mac;
-  const model = ALL_PLAN_MODELS.find((entry) => entry.id === modelPick) ?? DEFAULT_MODEL;
+  const macOpen = offer.v3 && offer.mac;
+  const picked = ALL_PLAN_MODELS.find((entry) => entry.id === modelPick);
+  const model = picked ?? DEFAULT_MODEL;
   const wanted = computerPick ?? page.computer;
-  const computer = wanted === "mac" && !macOpen ? "linux" : wanted;
+  const computer = !offer.v3 ? null : wanted === "mac" && !macOpen ? "linux" : wanted;
+  // Without an answer a Mac is still asked for, as on /ios-apps: DAEX Web says so if this account has none.
+  const toOpen = computer ?? (wanted === "mac" ? "mac" : null);
   const over = length - SITE_PROMPT_MAX_CHARS;
+
+  const showPopup = useCallback((open: boolean) => {
+    popup.current = open;
+    setSigningIn(open);
+  }, []);
 
   const fit = useCallback(() => {
     const node = box.current;
@@ -150,23 +160,31 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
       if (!event.persisted) return;
       busy.current = false;
       setLeaving(null);
-      setSigningIn(false);
+      showPopup(false);
     };
     window.addEventListener("pageshow", back);
     return () => window.removeEventListener("pageshow", back);
-  }, []);
+  }, [showPopup]);
+
+  // Another page of this site: a hand-off that never left must not take the draft with it later.
+  useEffect(() => cancelHomePromptHandOff, []);
+
+  // After the popup is gone: while it is open, nothing behind it can take the focus.
+  useEffect(() => {
+    if (signingIn) return () => send.current?.focus({ preventScroll: true });
+  }, [signingIn]);
 
   useEffect(() => {
     if (!leaving) return;
-    const timer = window.setTimeout(() => { busy.current = false; setLeaving(null); }, LEAVE_WAIT_MS);
+    const timer = window.setTimeout(() => { cancelHomePromptHandOff(); busy.current = false; setLeaving(null); }, LEAVE_WAIT_MS);
     return () => window.clearTimeout(timer);
   }, [leaving]);
 
   const track = (action: MarketingPromptStep["action"], over: Partial<MarketingPromptStep> = {}) =>
     captureMarketingPromptBox({
       action,
-      model: modelsHere ? model.id : "none",
-      computer,
+      model: freeHere ? model.id : "none",
+      computer: computer ?? "none",
       promptLength: box.current?.value.trim().length ?? 0,
       ...over,
     }, screen);
@@ -181,18 +199,18 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
     busy.current = true;
     setLeaving(signIn ?? "direct");
     // No model for the page's own default: DAEX Web starts on its own first choice.
-    if (openWebAppWithPrompt({ prompt: box.current?.value ?? "", model: modelsHere ? modelPick && model.id : null, computer, signIn })) {
+    if (openWebAppWithPrompt({ prompt: box.current?.value ?? "", model: freeHere && picked ? picked.id : null, computer: toOpen, signIn })) {
       track("handed_off", { signIn: method });
       return;
     }
     busy.current = false;
     setLeaving(null);
-    setSigningIn(false);
+    showPopup(false);
   };
 
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (busy.current || signingIn) return;
+    if (busy.current || popup.current) return;
     if (length === 0 || over > 0) return box.current?.focus();
     busy.current = true;
     setMenu(null);
@@ -203,10 +221,10 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
     // The visitor moved to another page while the popup loaded.
     if (!box.current) return;
     if (!next || typeof HTMLDialogElement === "undefined") return leave(null, "web_card");
+    showPopup(true);
     busy.current = false;
     setLeaving(null);
     setLoaded(next);
-    setSigningIn(true);
     track("sign_in_seen");
   };
 
@@ -221,6 +239,7 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
           autoComplete="off"
           aria-label={page.placeholder.replace("…", "")}
           aria-invalid={over > 0}
+          aria-describedby={over > 0 ? "hero-prompt-limit" : undefined}
           placeholder={page.placeholder}
           onChange={(event) => {
             const value = event.target.value;
@@ -243,7 +262,7 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
           className="block min-h-[68px] w-full resize-none bg-transparent px-5 pt-4 text-[16px] leading-relaxed text-white !outline-none placeholder:text-white/60"
         />
         <div className="flex items-center justify-between gap-3 px-3 pb-3">
-          {modelsHere ? (
+          {freeHere ? (
             <Picker label={`Model: ${model.name}`} open={menu === "model"} onOpen={openMenu("model")} face={<><ModelMark model={model} /><span className="truncate">{model.name}</span></>}>
               {loaded && (
                 <loaded.ModelMenu
@@ -253,8 +272,10 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
               )}
             </Picker>
           ) : <span />}
-          <div className="flex shrink-0 items-center gap-3">
-            {over > 0 && <span role="status" className="text-[12.5px] tabular-nums text-[#ffb4a8]">{over.toLocaleString("en-US")} too many</span>}
+          <div className="flex shrink-0 items-center">
+            <span id="hero-prompt-limit" role="status" className={cn("text-[12.5px] tabular-nums text-[#ffb4a8]", over > 0 && "mr-3")}>
+              {over > 0 && `${over.toLocaleString("en-US")} too many`}
+            </span>
             <button
               ref={send}
               type="submit"
@@ -279,7 +300,7 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
         <div className={cn("relative flex items-center gap-1", menu === "computer" ? "z-20" : "z-[9]")}>
           <span className="inline-flex h-9 items-center gap-2 whitespace-nowrap px-2 text-[13.5px] font-medium text-white/65"><FolderPlus aria-hidden className="h-4 w-4" /> New project</span>
           <span className="hidden h-9 items-center gap-2 whitespace-nowrap px-2 text-[13.5px] font-medium text-white/65 sm:inline-flex"><CloudMark className="h-[14px]" /> {BRAND.CLOUD_NAME}</span>
-          {macOpen ? (
+          {computer && (macOpen ? (
             <Picker label={`Computer: ${COMPUTERS[computer].name}`} open={menu === "computer"} onOpen={openMenu("computer")} face={<>{COMPUTERS[computer].icon}{COMPUTERS[computer].name}</>}>
               {loaded && (
                 <loaded.ComputerMenu
@@ -291,7 +312,7 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
             </Picker>
           ) : (
             <span className="inline-flex h-9 items-center gap-2 px-2 text-[13.5px] font-medium text-white/65">{COMPUTERS.linux.icon}{COMPUTERS.linux.name}</span>
-          )}
+          ))}
         </div>
       </div>
       {signingIn && loaded && (
@@ -306,8 +327,7 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
           onClose={(forced) => {
             if (busy.current && !forced) return;
             if (!busy.current) track("sign_in_closed");
-            setSigningIn(false);
-            send.current?.focus({ preventScroll: true });
+            showPopup(false);
           }}
         />
       )}
@@ -317,14 +337,12 @@ function HeroPrompt({ screen }: { screen: MarketingPromptScreen }) {
 
 /**
  * A hero's call to action: the prompt box, or `classic`, the page's own
- * buttons (`homeBox.ts`). The prerendered page holds both and CSS shows one
- * (`styles/redesign.css`).
+ * buttons (`homeBox.ts`). The prerendered page holds both, and CSS shows one
+ * (`styles/redesign.css`) until React starts with that one alone.
  */
 export function HeroPromptSlot({ screen, classic, className, classicClassName }: { screen: MarketingPromptScreen; classic: ReactNode; className?: string; classicClassName?: string }) {
-  const group = useHomeBoxGroup();
-  useEffect(() => {
-    if (group) captureMarketingPromptExposure(screen);
-  }, [group, screen]);
+  const group = PRERENDERING ? null : homeBoxGroup();
+  useEffect(() => captureMarketingPromptExposure(screen), [screen]);
   return (
     <>
       {group !== "box" && <div data-home-box="classic" className={classicClassName}>{classic}</div>}

@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Check, LoaderCircle, X } from "lucide-react";
 import twilight from "../../../../desktop/src/renderer/components/onboarding/twilight.webp";
-import { IN_APP_BROWSER_GOOGLE_HINT, isEmbeddedInAppBrowser } from "../../../../desktop/src/renderer/webclient/account/inAppBrowser";
+import { isEmbeddedInAppBrowser } from "../../../../desktop/src/renderer/webclient/account/inAppBrowser";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import type { SitePromptComputer, SitePromptSignIn } from "../../../../desktop/src/shared/sitePrompt";
 import { FREE_PLAN } from "../../lib/cloudPricing";
@@ -183,7 +183,7 @@ export function SignInDialog({ free, leaving, onClose, onPick }: { free: boolean
               </button>
             ))}
           </div>
-          {noGoogle && <p id="hero-no-google" className="mt-3 text-[12.5px] leading-snug text-white/70">{IN_APP_BROWSER_GOOGLE_HINT}</p>}
+          {noGoogle && <p id="hero-no-google" className="mt-3 text-[12.5px] leading-snug text-white/70">Google doesn’t work in this app’s browser. Use GitHub, Apple or email.</p>}
           <button
             type="button"
             disabled={leaving !== null}

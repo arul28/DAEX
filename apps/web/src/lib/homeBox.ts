@@ -6,21 +6,24 @@
  * `index.html` picks the group before first paint, keeps it in this browser
  * (`daex.home-box.v1`) and writes it on `<html data-home-box-group>`. The
  * prerendered page carries both heroes and CSS shows the picked one, so
- * nothing flashes or moves; React drops the other after it hydrates. Without
+ * nothing flashes or moves. `dropOtherHero` takes the other out just before
+ * React hydrates, so React never builds or starts a hero nobody sees. Without
  * storage or JavaScript it is `classic`. Off daex.dev, `?home_box=box` or
  * `classic` shows one without keeping it.
  */
-import { useSyncExternalStore } from "react";
-
 export type HomeBoxGroup = "box" | "classic";
 
+/** This browser's group, the same for the whole page load. */
 export function homeBoxGroup(): HomeBoxGroup {
   return document.documentElement.dataset.homeBoxGroup === "box" ? "box" : "classic";
 }
 
-const subscribe = () => () => {};
+/** The prerendered page draws both heroes. */
+export const PRERENDERING = typeof document === "undefined";
 
-/** This browser's group; null in the prerendered page and while it hydrates, which show both. */
-export function useHomeBoxGroup(): HomeBoxGroup | null {
-  return useSyncExternalStore(subscribe, homeBoxGroup, () => null);
+/** Takes the hero this browser does not show out of the prerendered page. Runs right before React hydrates it. */
+export function dropOtherHero(root: HTMLElement): void {
+  for (const hero of root.querySelectorAll<HTMLElement>("[data-home-box]")) {
+    if (hero.dataset.homeBox !== homeBoxGroup()) hero.remove();
+  }
 }

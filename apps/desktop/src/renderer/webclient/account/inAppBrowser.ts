@@ -9,6 +9,9 @@ export const IN_APP_BROWSER_GOOGLE_HINT =
 
 const EMBEDDED_WEBVIEW_UA =
   /(?:Twitter|(?:^|[\s(])X\/\d|\bFB(?:AN|AV)\b|\bInstagram\b|\bLinkedInApp\b)/i;
+/** Every iOS browser, and Apple's own web sheet, names itself after `AppleWebKit`; a bare web view inside an app does not. */
+const IOS_WEBKIT_UA = /\b(?:iPhone|iPad|iPod)\b.*\bAppleWebKit\b/i;
+const IOS_BROWSER_TOKEN = /\b(?:Safari|CriOS|FxiOS|EdgiOS|OPiOS)\b/i;
 const ANDROID_UA = /\bAndroid\b/i;
 const ANDROID_WEBVIEW_TOKEN = /;\s*wv\)/i;
 
@@ -17,11 +20,19 @@ function resolveUserAgent(userAgent?: string): string {
   return typeof navigator !== "undefined" ? (navigator.userAgent ?? "") : "";
 }
 
-/** True when the User-Agent belongs to an embedded in-app browser (X/Twitter, Facebook, Instagram, LinkedIn, Android WebView). */
+/** A web app opened from the iPhone's Home Screen: it has no Safari token either, and is no other app's browser. */
+function isHomeScreenWebApp(): boolean {
+  if (typeof window === "undefined") return false;
+  return (navigator as Navigator & { standalone?: boolean }).standalone === true
+    || window.matchMedia?.("(display-mode: standalone)").matches === true;
+}
+
+/** True when the User-Agent belongs to an embedded in-app browser (X/Twitter, Facebook, Instagram, LinkedIn, any other iOS or Android web view). */
 export function isEmbeddedInAppBrowser(userAgent?: string): boolean {
   const ua = resolveUserAgent(userAgent);
   if (!ua) return false;
   if (EMBEDDED_WEBVIEW_UA.test(ua)) return true;
+  if (IOS_WEBKIT_UA.test(ua) && !IOS_BROWSER_TOKEN.test(ua)) return !isHomeScreenWebApp();
   return ANDROID_UA.test(ua) && ANDROID_WEBVIEW_TOKEN.test(ua);
 }
 
