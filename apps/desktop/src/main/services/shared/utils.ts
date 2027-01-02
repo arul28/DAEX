@@ -532,6 +532,11 @@ export function resolveWithinAllowedRoots(
   let ownRootFailure: unknown = null;
   for (const [index, root] of allowedRoots.entries()) {
     const { real, error: rootError } = rootReals[index];
+    // A foreign UNC candidate would make the walk contact the remote host
+    // over SMB, so skip that root before any filesystem call on the candidate.
+    // Compare against each root separately so a root on the same share still
+    // accepts its own paths.
+    if (isForeignUncPath(root, candidate)) continue;
     const walk = walkWithinRoot(root, candidate);
     if (walk.failure === null) {
       if (real !== null && isWithinDir(real, walk.landed)) return walk.landed;

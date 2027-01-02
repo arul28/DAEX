@@ -34,6 +34,11 @@ export function fakeNetwork() {
   const realFetch = globalThis.fetch;
   const instances = new Map<string, FakeInstance>();
   const subscriptions = new Map<string, Row>();
+  /** Stripe's stored answers to idempotent POSTs: the key replays the first answer; 5xx are stored, 409 (in flight) is not. */
+  const idempotent = new Map<string, { status: number; body: Row | null }>();
+  /** Stripe Checkout sessions, newest last: built the way Stripe answers `POST /checkout/sessions`. */
+  const checkoutSessions: Row[] = [];
+  let checkoutSeq = 0;
   const calls: Call[] = [];
   /** The next matching call answers this instead, or throws it, once. */
   const once: Array<{ match: RegExp; reply: Response | Error }> = [];
@@ -50,7 +55,54 @@ export function fakeNetwork() {
   const reply = (body: unknown, status = 200) => new Response(body === null ? null : JSON.stringify(body), { status });
   const missing = () => reply({ error: { code: "not_found" } }, 404);
 
-  function answer(method: string, url: string, body: Row | null): Response {
+  function answer(method: string, url: string, body: Row | null, idempotencyKey: string | null = null): Response {
+    // Checkout sessions: list by customer (newest first), create with an
+    // idempotency key that replays its answer, and expire open ones.
+    if (method === "GET" && url.startsWith(`${STRIPE}/checkout/sessions?`)) {
+      const params = new URL(url).searchParams;
+      const customer = params.get("customer");
+      const status = params.get("status");
+      const limit = Number(params.get("limit") ?? "10");
+      const rows = [...checkoutSessions].reverse()
+        .filter((session) => (!customer || session.customer === customer) && (!status || session.status === status))
+        .slice(0, limit)
+        .map((session) => ({ ...session }));
+      return reply({ data: rows });
+    }
+    if (method === "POST" && url === `${STRIPE}/checkout/sessions`) {
+      // Stripe stores the answer under the idempotency key (a 5xx too; 409 is not stored).
+      const created = {
+        id: `cs_${String(checkoutSeq += 1)}`,
+        object: "checkout.session",
+        mode: body?.mode ?? "subscription",
+        customer: body?.customer ?? null,
+        client_reference_id: body?.client_reference_id ?? null,
+        success_url: body?.success_url ?? null,
+        cancel_url: body?.cancel_url ?? null,
+        metadata: Object.fromEntries(Object.entries(body ?? {}).filter(([name]) => name.startsWith("metadata["))
+          .map(([name, value]) => [name.slice("metadata[".length, -1), value])),
+        line_items: {
+          data: [{
+            price: {
+              id: body?.["line_items[0][price]"] ?? null,
+            },
+          }],
+        },
+        status: "open",
+        url: `https://checkout.stripe.test/${checkoutSeq}`,
+        expires_at: Math.floor(Date.now() / 1000) + 24 * 60 * 60,
+      };
+      checkoutSessions.push(created);
+      return reply(created);
+    }
+    if (method === "POST" && url.startsWith(`${STRIPE}/checkout/sessions/`) && url.endsWith("/expire")) {
+      const id = decodeURIComponent(url.slice(`${STRIPE}/checkout/sessions/`.length, -"/expire".length));
+      const session = checkoutSessions.find((entry) => entry.id === id);
+      if (!session) return reply({ error: { message: "no such checkout session" } }, 404);
+      session.status = "expired";
+      session.url = null;
+      return reply({ ...session });
+    }
     // A customer's subscriptions, newest first (the fake keeps them in the order set: last set is newest).
     if (method === "GET" && url.startsWith(`${STRIPE}/subscriptions?`)) {
       const customer = new URL(url).searchParams.get("customer");
@@ -126,15 +178,24 @@ export function fakeNetwork() {
   }
 
   const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const url = String(input instanceof Request ? input.url : input);
+    // A caller may hand in a `Request` whose headers the init does not repeat.
+    const request = input instanceof Request ? input : null;
+    const url = String(request ? request.url : input);
     if (![PROVIDER, SANDBOX, STRIPE, RESEND, CLERK].some((prefix) => url.startsWith(prefix))) return realFetch(input as RequestInfo, init);
-    const method = init?.method ?? "GET";
+    const method = init?.method ?? request?.method ?? "GET";
     // JSON to the provider, a form to Stripe.
     const body = typeof init?.body !== "string" ? null
       : init.body.startsWith("{") ? JSON.parse(init.body) as Row
       : Object.fromEntries(new URLSearchParams(init.body)) as Row;
-    calls.push({ method, url, body, idempotencyKey: new Headers(init?.headers).get("idempotency-key") });
+    const idempotencyKey = new Headers(init?.headers ?? request?.headers).get("idempotency-key");
+    calls.push({ method, url, body, idempotencyKey });
     const planned = once.findIndex((entry) => entry.match.test(`${method} ${url}`));
+    // Stripe remembers the first answer for an idempotency key (errors too).
+    const replayKey = method === "POST" && idempotencyKey ? idempotencyKey : null;
+    if (replayKey && idempotent.has(replayKey)) {
+      const stored = idempotent.get(replayKey)!;
+      return new Response(stored.body === null ? null : JSON.stringify(stored.body), { status: stored.status });
+    }
     let response: Response;
     if (planned !== -1) {
       const { reply: planReply } = once.splice(planned, 1)[0]!;
@@ -142,6 +203,10 @@ export function fakeNetwork() {
       response = planReply;
     } else {
       response = answer(method, url, body);
+    }
+    if (replayKey && (url.startsWith(STRIPE)) && response.status !== 409) {
+      const storedBody = response.body === null ? null : await response.clone().json().catch(() => null) as Row | null;
+      idempotent.set(replayKey, { status: response.status, body: storedBody });
     }
     const hook = after.findIndex((entry) => entry.match.test(`${method} ${url}`));
     if (hook !== -1) await after.splice(hook, 1)[0]!.run();

@@ -183,6 +183,10 @@ export async function verifyAttentionBearerToken(
       issuer: config.issuer,
       algorithms: ["RS256"],
       clockTolerance: 5,
+      // Parity with account-directory (`callerToken.ts`) and webhook-relay
+      // (`auth.ts`): jose only checks `exp` when present, so a token with no
+      // `exp` would otherwise never age out.
+      requiredClaims: ["exp"],
     });
     const subject = typeof payload.sub === "string" ? payload.sub.trim() : "";
     if (!subject || subject.length > 256) return null;

@@ -20,6 +20,7 @@ import {
   safeJsonParse,
   isWithinDir,
   resolvePathWithinRoot,
+  resolveWithinAllowedRoots,
   withUserPath,
   toOptionalString,
   normalizeRelative,
@@ -330,6 +331,29 @@ describe("resolvePathWithinRoot", () => {
     } finally {
       Object.defineProperty(process, "platform", platform);
       for (const call of calls) call.mockRestore();
+    }
+  });
+
+  it("on Windows skips a foreign UNC candidate before walking every root", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const share = "\\\\unreachable-host\\share\\x.txt";
+    const realpathNative = vi.spyOn(fs.realpathSync, "native").mockImplementation(() => {
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    });
+    const realpath = vi.spyOn(fs, "realpathSync");
+    const lstat = vi.spyOn(fs, "lstatSync");
+    const readlink = vi.spyOn(fs, "readlinkSync");
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    try {
+      expect(() => resolveWithinAllowedRoots(["C:\\projects\\repo", "C:\\projects\\other"], share, "outside")).toThrow("outside");
+      // The roots themselves are inspected, but the remote share never is.
+      for (const call of [realpathNative, realpath, lstat, readlink]) {
+        const candidateCalls = call.mock.calls.filter((args) => String(args[0]).includes("unreachable-host"));
+        expect(candidateCalls).toEqual([]);
+      }
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      for (const call of [realpathNative, realpath, lstat, readlink]) call.mockRestore();
     }
   });
 

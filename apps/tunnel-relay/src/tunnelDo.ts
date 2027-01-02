@@ -91,6 +91,14 @@ const MAX_BUFFERED_PIPE_BYTES = 4 * 1024 * 1024;
 const MAX_BUFFERED_PIPE_BYTES_PER_OBJECT = 16 * 1024 * 1024;
 /** Maximum byte size of a single forwarded WebSocket frame on an established tunnel (16 MiB). */
 const MAX_ESTABLISHED_FRAME_BYTES = 16 * 1024 * 1024;
+/**
+ * Maximum byte size of a control-socket text frame. The JSON is parsed whole in
+ * the Durable Object, so anything larger could exhaust its memory; this matches
+ * the established-frame cap and leaves room for the largest legitimate control
+ * message (an Expo bundle chunk is ~256 KB; a CLI MCP `http_res` is capped at
+ * 4M characters, at most 12 MiB in UTF-8).
+ */
+const MAX_CONTROL_FRAME_BYTES = 16 * 1024 * 1024;
 /** Maximum request body size for `POST /machines/:key/claim` (secret is 32-128 chars). */
 const MAX_CLAIM_BODY_BYTES = 4 * 1024;
 const CLOSE_MESSAGE_TOO_BIG = 1009;
@@ -166,6 +174,8 @@ function frameBytesOverLimit(message: string | ArrayBuffer, limit: number): numb
   if (typeof message !== "string") {
     return message.byteLength > limit ? message.byteLength : null;
   }
+  // Each UTF-16 code unit is at least one UTF-8 byte, so the code-unit length is already a lower bound.
+  if (message.length > limit) return message.length;
   if (message.length * 3 <= limit) return null;
   const exact = textEncoder.encode(message).byteLength;
   return exact > limit ? exact : null;
@@ -1154,6 +1164,15 @@ export class TunnelDurableObject implements DurableObject {
       // without waking this object. The JSON ping branch remains only for old
       // hosts; unknown types stay ignored for forward/backward compatibility.
       if (typeof message === "string") {
+        const oversizedControl = frameBytesOverLimit(message, MAX_CONTROL_FRAME_BYTES);
+        if (oversizedControl !== null) {
+          logTunnel("frame_too_large", { role: "control", bytes: oversizedControl, correlationId: att.correlationId ?? null });
+          // Settle pending MCP and Expo requests now; the host may never finish the close.
+          failMcpForControl(this.mcp, ws);
+          failExpoForControl(this.expo, ws);
+          this.safeClose(ws, CLOSE_MESSAGE_TOO_BIG, "frame exceeds relay limit");
+          return;
+        }
         try {
           const parsed = JSON.parse(message) as {
             t?: unknown;
