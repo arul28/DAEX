@@ -92,6 +92,8 @@ export type GithubDirectRepository = {
   private: boolean;
   defaultBranch: string | null;
   pushedAt: string | null;
+  /** Read-only on GitHub. Left out by an older DAEX. */
+  archived?: boolean;
   htmlUrl: string | null;
   permissions: { pull: boolean; push: boolean; admin: boolean } | null;
 };

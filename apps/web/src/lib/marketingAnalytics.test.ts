@@ -12,6 +12,7 @@ import {
   marketingLandingProperties,
   normalizeMarketingScreen,
   readMarketingLanding,
+  marketingDemoTab,
   routeMarketingAnalyticsClick,
   type PostHogCapturePayload,
   type StorageLike,
@@ -102,8 +103,34 @@ test("routes an annotated browser CTA once without duplicating its feature event
   assert.equal(routeMarketingAnalyticsClick(annotatedTarget, "/", {
     captureCta: (label, screen, position) => captured.push(`cta:${label}:${screen}:${position}`),
     captureFeature: (feature, screen) => captured.push(`feature:${feature}:${screen}`),
+    captureLink: () => captured.push("link"),
   }), "cta");
   assert.deepEqual(captured, ["cta:download_for_mac:home:hero"]);
+});
+
+test("an unnamed link sends a closed destination word, and nothing from the link pages", () => {
+  const sent: string[] = [];
+  const captures = {
+    captureCta: () => assert.fail("not a CTA"),
+    captureFeature: () => assert.fail("not a feature"),
+    captureLink: (...args: unknown[]) => sent.push(args.join(":")),
+  };
+  const link = (href: string) => ({
+    closest: (selector: string) => selector === "a[href], button, summary"
+      ? { getAttribute: (name: string) => (name === "href" ? href : null) }
+      : selector === "[data-ade-analytics-section]" ? { getAttribute: () => "cloud" } : null,
+  });
+  const click = (href: string, pathname = "/") =>
+    routeMarketingAnalyticsClick(link(href), pathname, captures, `https://daex.dev${pathname}`);
+
+  for (const href of ["/pricing?code=SECRET", "/invite/ABCD2345", "#SECRET", "https://github.com/SECRET/repo", "https://app.daex.dev/?t=SECRET", "https://example.com/SECRET", "mailto:SECRET@example.com"]) {
+    assert.equal(click(href), "link");
+  }
+  assert.deepEqual(sent, ["pricing", "invite", "same_page", "github", "web_app", "external", "external"].map((to) => `${to}:home:cloud`));
+  assert.equal(click("https://example.com/", "/open"), null);
+  assert.equal(click("/", "/invite/ABCD2345"), null);
+  assert.equal(marketingDemoTab("#/work?sessionId=SECRET"), "work");
+  assert.equal(marketingDemoTab("#/SECRET"), null);
 });
 
 test("manual payload contains only anonymous allowlisted properties", () => {

@@ -76,6 +76,18 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   (`webAccountCloudApi`) backed by `accountClient.cloudApiTransport()`, kept
   out of `account/client.ts` so signed-out startup never pulls `cloudApiClient`
   or the full cloud contract.
+- `lib/sitePromptArrival.ts`: a prompt typed on daex.dev, which arrives after
+  the `#` (`shared/sitePrompt.ts`). `main.tsx` takes it off the address first.
+  Only a page that daex.dev itself opened (`document.referrer`) may start its
+  sign-in (within 10 minutes) and send it (within 24 hours) by itself; any
+  other link only fills Home's box. It waits up to 7 days, belongs to the
+  first account that signs in, goes with a sign-out, and is claimed once for
+  all tabs. It always starts a new project, and a trusted one goes before any
+  link, plan or GitHub return kept from earlier. `components/home/useSitePrompt.ts`
+  puts it and its picks in Home's box and presses the box's own Send; a press
+  before the picks are in waits for them. The DAEX Free Models question comes
+  on Home, before the project is made. Never its words in analytics, logs or
+  errors: `shared/sentry/scrub.ts` takes `daex_build=` out of every report.
 - `shell/webRoutes.ts`, `pendingTarget.ts`, `linkStash.ts`,
   `ownedLinkResolution.ts`, `WebOwnedLinkBanner.tsx`, `cloudPlanLink.ts`,
   `githubCloudLink.ts`, `WebCloudPlanLink.tsx`: deeplinks and post-OAuth

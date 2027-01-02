@@ -108,7 +108,7 @@ export function ScoutsShowcase() {
   const motion = !useReducedMotion();
 
   return (
-    <Sheet tone="char" id="scouts">
+    <Sheet tone="char" id="scouts" section="scouts">
       <div aria-hidden className="dx-sheet-bg">
         <HeroSky />
         <div className="absolute inset-0 bg-[linear-gradient(180deg,rgba(17,15,26,0.72)_0%,rgba(30,20,70,0.32)_50%,rgba(17,15,26,0.22)_100%)]" />

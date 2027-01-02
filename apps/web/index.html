@@ -153,12 +153,38 @@
             var link = event.target instanceof Element && event.target.closest('a[href^="https://app.ade-app.dev"]');
             if (!link || event.button > 1) return;
             try {
-              localStorage.setItem(OPENED_APP, "true");
+              // "true" means DAEX Web said this browser is signed in (the hero's box reads it, `src/lib/homePrompt.ts`).
+              if (!localStorage.getItem(OPENED_APP)) localStorage.setItem(OPENED_APP, "opened");
             } catch (e) {}
           };
           document.addEventListener("click", remember, true);
           document.addEventListener("auxclick", remember, true);
         } catch (e) {}
+      })();
+    </script>
+
+    <script>
+      // The prompt box test (`src/lib/homeBox.ts`): this browser's group, picked before first paint. Half get the box.
+      (function () {
+        try {
+          var root = document.documentElement;
+          if (root.dataset.leaving) return;
+          var KEY = "daex.home-box.v1";
+          var known = function (value) {
+            return value === "box" || value === "classic";
+          };
+          var group = /(^|\.)(daex|ade-app)\.dev$/.test(location.hostname) ? null : new URLSearchParams(location.search).get("home_box");
+          if (!known(group)) {
+            group = localStorage.getItem(KEY);
+            if (!known(group)) {
+              localStorage.setItem(KEY, Math.random() < 0.5 ? "box" : "classic");
+              group = localStorage.getItem(KEY);
+            }
+          }
+          if (known(group)) root.dataset.homeBoxGroup = group;
+        } catch (e) {
+          // Storage off: the page's own buttons.
+        }
       })();
     </script>
 

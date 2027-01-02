@@ -3,7 +3,7 @@ import { ArrowRight, Moon, Smartphone } from "lucide-react";
 import { useDocumentTitle } from "../../../lib/useDocumentTitle";
 import { useLivePricing } from "../../../lib/pricingView";
 import { SMALL_SIZE } from "../../../lib/cloudPricing";
-import { MARKETING_FEATURES } from "../../../lib/marketingAnalytics";
+import { MARKETING_FEATURES, MARKETING_SCREENS } from "../../../lib/marketingAnalytics";
 import { Container } from "../../../components/dx/Section";
 import { Reveal } from "../../../components/dx/Reveal";
 import { AppleMark, LinuxMark } from "../../../components/home/marks";
@@ -218,6 +218,7 @@ export function CloudPage() {
           </>
         }
         ctas={<CloudCtas />}
+        prompt={MARKETING_SCREENS.PRODUCT_CLOUD}
         mediaClass="w-[min(1080px,calc(100vw-40px))]"
         media={<HeroMedia />}
         below={<ScreenTiles />}

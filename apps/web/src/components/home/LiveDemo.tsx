@@ -3,6 +3,7 @@ import { MousePointer2 } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { watchMarketingFrameForHuman } from "../../lib/marketingAnalyticsBrowser";
+import { watchMarketingDemo } from "../../lib/marketingEngagement";
 
 /**
  * The real ADE app, running in the page. `/demo/` is the desktop renderer
@@ -71,6 +72,7 @@ export function LiveDemo({
     }
     const root = doc?.getElementById("root");
     watchMarketingFrameForHuman(app);
+    const stopTracking = watchMarketingDemo(app);
     setReady(false);
     setPointer(null);
     const events = new AbortController();
@@ -92,6 +94,7 @@ export function LiveDemo({
     const observer = new MutationObserver(check);
     stopWatching.current = () => {
       events.abort();
+      stopTracking();
       observer.disconnect();
     };
     if (root) observer.observe(root, { childList: true, subtree: true });

@@ -9,7 +9,13 @@ import {
   MARKETING_ERROR_KINDS,
   normalizeMarketingReplaySessionId,
   type MarketingErrorKind,
+  type MarketingDemoTab,
   type MarketingFeature,
+  type MarketingLinkDestination,
+  type MarketingPageEngagement,
+  type MarketingPromptScreen,
+  type MarketingPromptStep,
+  type MarketingSection,
   type MarketingCtaLabel,
   type MarketingCtaPosition,
   type MarketingScreen,
@@ -17,6 +23,7 @@ import {
   type PostHogCapturePayload,
   type StorageLike,
 } from "./marketingAnalytics";
+import { homeBoxGroup } from "./homeBox";
 import { hasXSiteVisitTag, isXDownloadCta, trackXDownload, trackXSiteVisit, warmXConversions } from "./xConversions";
 
 const PREFERENCE_STORAGE_KEY = "ade.analytics.enabled.v1";
@@ -363,6 +370,8 @@ function landingContext(): (() => Record<string, string>) | undefined {
     return {
       ...(firstTouch ?? {}),
       ...sessionLanding,
+      // The prompt box test's group, so every later step can be compared (`homeBox.ts`).
+      home_box_group: homeBoxGroup(),
       ...(page ? { $current_url: page.url, $host: page.host, $pathname: page.pathname } : {}),
       ...(userAgent ? { $raw_user_agent: userAgent } : {}),
     };
@@ -514,10 +523,12 @@ export function installMarketingAnalyticsPreferenceApi(): void {
 /**
  * X ads conversions follow the same rules as the PostHog events: only while
  * analytics is on (`safePreferenceRead`, the `ade.analytics.enabled.v1`
- * opt-out and the bot check) and only once the visit is a person's.
+ * opt-out and the bot check) and only once the visit is a person's. Never for
+ * a browser that sends Global Privacy Control.
  */
 function xConversionsAllowed(): boolean {
-  return safePreferenceRead() && isMarketingVisitorVerified();
+  const { globalPrivacyControl } = navigator as Navigator & { globalPrivacyControl?: boolean };
+  return globalPrivacyControl !== true && safePreferenceRead() && isMarketingVisitorVerified();
 }
 
 /**
@@ -597,6 +608,34 @@ export function captureMarketingCta(
 ): void {
   analytics?.captureCta(ctaLabel, screen, position);
   if (isXDownloadCta(ctaLabel)) sendXDownload();
+}
+
+export function captureMarketingSection(section: MarketingSection, screen: MarketingScreen): void {
+  analytics?.captureSection(section, screen);
+}
+
+export function captureMarketingLink(
+  destination: MarketingLinkDestination,
+  screen: MarketingScreen,
+  section: MarketingSection | null,
+): void {
+  analytics?.captureLink(destination, screen, section);
+}
+
+export function captureMarketingDemo(demoTab: MarketingDemoTab, screen: MarketingScreen): void {
+  analytics?.captureDemo(demoTab, screen);
+}
+
+export function captureMarketingPromptExposure(screen: MarketingPromptScreen): void {
+  analytics?.capturePromptExposure(screen);
+}
+
+export function captureMarketingPromptBox(step: MarketingPromptStep, screen: MarketingPromptScreen): void {
+  analytics?.capturePromptBox(step, screen);
+}
+
+export function captureMarketingPageLeft(screen: MarketingScreen, engagement: MarketingPageEngagement): void {
+  analytics?.capturePageLeft(screen, engagement);
 }
 
 export function captureMarketingError(errorKind: MarketingErrorKind): void {

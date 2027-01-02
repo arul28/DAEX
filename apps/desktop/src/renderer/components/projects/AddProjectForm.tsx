@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle, CircleNotch, Desktop, HardDrives, XCircle } from "@phosphor-icons/react";
+import type { AccountProjectView } from "../../../shared/accountProject";
 import type { RecentProjectSummary } from "../../../shared/types";
 import { extractError } from "../../lib/format";
 import { captureError } from "../../../shared/sentry/capture";
@@ -73,6 +74,8 @@ export type AddProjectFormProps = {
   onClose: () => void;
   /** Opens one copy of the project, once it is there. */
   onOpenProject: (target: CopyOpenTarget) => Promise<void>;
+  /** Takes the project added to the account, in place of opening its tab. */
+  onAdded?: (project: AccountProjectView) => void;
   /** True from Add until the add is done: it may still open a copy and close the host. */
   onBusyChange?: (busy: boolean) => void;
 };
@@ -196,6 +199,7 @@ export function AddProjectForm({
   onCancel,
   onClose,
   onOpenProject,
+  onAdded,
   onBusyChange,
 }: AddProjectFormProps) {
   const webMode = isWebClientMode();
@@ -254,7 +258,7 @@ export function AddProjectForm({
   const urlValid = isGitHubRepoUrl(repoUrl);
   const repoKey = urlValid ? repoKeyForUrl(repoUrl) : null;
   const folderName = urlValid ? repoNameForUrl(repoUrl) : "";
-  const { accountError, addingToAccount, canAddToAccount, addToAccount } = useAddToAccount({ folderName, onClose });
+  const { accountError, addingToAccount, canAddToAccount, addToAccount } = useAddToAccount({ folderName, onClose, onAdded });
   // Known signed out: the account cannot take the project, so the form puts
   // a copy on a computer and opens that. Unknown (still loading, or a client
   // that cannot say) counts as signed in; the add then says what went wrong.
@@ -669,9 +673,9 @@ export function AddProjectForm({
   useEffect(() => {
     onBusyChange?.(addPending);
   }, [addPending, onBusyChange]);
-  let addLabel = opensCopy ? "Add copy" : !showMachineChecklist ? "Open project" : "Add project";
+  let addLabel = opensCopy ? "Add copy" : !showMachineChecklist && !onAdded ? "Open project" : "Add project";
   if (connectingForAdd) addLabel = "Connecting...";
-  else if (addingToAccount) addLabel = "Opening...";
+  else if (addingToAccount) addLabel = onAdded ? "Adding..." : "Opening...";
   else if (waiting) addLabel = "Cloning...";
   else if (opensOnly) addLabel = "Open";
 

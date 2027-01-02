@@ -9,8 +9,14 @@ import { WebBootErrorBoundary } from "./shell/WebBootErrorBoundary";
 import { installScrollingIndicator } from "../lib/scrollingIndicator";
 import { installAnimationPhaseAlignment } from "../lib/animationPhaseAlignment";
 import { isAdeUnavailableError } from "../lib/adeAvailability";
+import { takeSitePromptFromAddress } from "../lib/sitePromptArrival";
 import { installStaleChunkReload, isChunkLoadFailure, withOptionalChunkImport } from "../lib/staleChunkReload";
 import { rememberSignupSourceFromUrl, resolveWebGravityRegion } from "./preConnectAnalytics";
+
+// A prompt typed on daex.dev arrives after the `#`. It leaves the address bar
+// before analytics, error reports or the router can read it.
+takeSitePromptFromAddress(true);
+window.addEventListener("hashchange", () => takeSitePromptFromAddress(false));
 
 // Mark web-client mode before any renderer module loads, so desktop-only chrome
 // (extra tabs, onboarding tour, native window controls, updater) hides cleanly.

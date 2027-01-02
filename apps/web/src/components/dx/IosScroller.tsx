@@ -262,7 +262,7 @@ export function IosScroller({ bare, className }: { bare?: boolean; className?: s
   );
 
   return (
-    <Sheet tone="paper" id="ios" className={className}>
+    <Sheet tone="paper" id="ios" section="ios" className={className}>
       <div ref={sectionRef} className={cn("relative", pinned && "dx-ios-pin")}>
         <div className={cn("relative", pinned && "sticky top-0 flex h-[100svh] flex-col justify-start overflow-clip pb-5 pt-[calc(var(--dx-nav-h)+24px)]")}>
           <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]">

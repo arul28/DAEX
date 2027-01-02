@@ -32,7 +32,7 @@ export function HomePricingStrip() {
   ];
 
   return (
-    <Sheet tone="paper" id="pricing">
+    <Sheet tone="paper" id="pricing" section="pricing">
       <Container className="py-[clamp(48px,5.5vw,80px)]">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between lg:gap-8">
           <SectionHead

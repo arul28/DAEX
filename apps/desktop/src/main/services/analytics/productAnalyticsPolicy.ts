@@ -56,7 +56,10 @@ import {
   GITHUB_AUTH_METHOD_VALUES,
   GITHUB_GH_EXPIRING_VALUES,
   GITHUB_WRITE_METHOD_VALUES,
+  HOME_CHECKLIST_STEPS,
   HOME_CHECKOUT_MODES,
+  HOME_FIRST_PAGE_CARDS,
+  HOME_FIRST_PAGE_GROUPS,
   HOME_LANDING_GATE_MODES,
   HOME_SAMPLE_PROMPT_GROUPS,
   HOME_SAMPLE_PROMPTS,
@@ -132,6 +135,24 @@ export const SEPARATE_ALLOWANCE_EVENTS: ReadonlySet<ProductAnalyticsEventName> =
   // facts about people share. Their own daily budgets below still bound them.
   "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
 ]);
+
+/**
+ * The steps that say whether someone got in and got going. A busy day's
+ * routine events must not use up their room, so these may go this far past
+ * the shared daily budget.
+ */
+export const KEY_STEP_DAILY_RESERVE = 40;
+const KEY_STEP_EVENTS: ReadonlySet<ProductAnalyticsEventName> = new Set([
+  "ade_app_installed", "ade_app_opened", "ade_activated",
+]);
+const KEY_STEP_ACTIONS: ReadonlySet<unknown> = new Set([
+  "sign_in", "provider_setup", "cloud_computer_create", "free_plan_github_connect", "ads_answered",
+  "home_prompt_attempted", "home_prompt_blocked", "home_prompt_sent", "instant_project_created",
+]);
+
+export function isKeyStep(event: ProductAnalyticsEventName, properties?: Record<string, unknown>): boolean {
+  return KEY_STEP_EVENTS.has(event) || (event === "ade_feature_used" && KEY_STEP_ACTIONS.has(properties?.action));
+}
 
 export const EVENT_DAILY_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   ade_app_installed: 1,
@@ -261,7 +282,7 @@ const STRING_PROPERTIES = new Set([
   "banner_id", "banner_action", "banner_tone",
   "page_id",
   "project_count_bucket", "free_github_gate_mode", "destination", "checkout_mode",
-  "sample_prompt_group", "sample_prompt",
+  "sample_prompt_group", "sample_prompt", "first_page_group", "first_page_card", "checklist_step",
   "storage_kind", "credential_source",
 ]);
 const NUMBER_PROPERTIES = new Set([
@@ -282,6 +303,7 @@ const BOOLEAN_PROPERTIES = new Set([
   "dev_brain_running", "replay_active", "layer_applied",
   "unchanged", "cached", "safety_blocked",
   "has_projects",
+  "site_prompt",
 ]);
 
 // Actions emitted only by daemon services (not user-mutation ledger rows) that
@@ -848,6 +870,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // created, and cloud chat auto-opened. Closed enums and numeric ms only.
   "home_landing_seen",
   "home_sample_prompt_used",
+  // The new first page: its cards, its "Get started" list, and a repository or folder added from it.
+  "home_card_pressed",
+  "home_checklist",
+  "home_code_import",
   "home_prompt_attempted",
   "home_prompt_blocked",
   "home_prompt_sent",
@@ -928,8 +954,8 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     // Which "What's new" page (`whatsNewAnalytics.ts`): the catalogue's closed ids.
     "page_id",
     // Focus Home funnel, Onboarding Tour trigger, Publish to GitHub, and Artifacts/Copy health.
-    "has_projects", "project_count_bucket", "free_github_gate_mode",
-    "sample_prompt_group", "sample_prompt",
+    "has_projects", "site_prompt", "project_count_bucket", "free_github_gate_mode",
+    "sample_prompt_group", "sample_prompt", "first_page_group", "first_page_card", "checklist_step",
     "destination", "checkout_mode", "wait_ms", "trigger",
     "storage_kind", "credential_source",
   ]),
@@ -1490,6 +1516,9 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   free_github_gate_mode: new Set<string>(HOME_LANDING_GATE_MODES),
   sample_prompt_group: new Set<string>(HOME_SAMPLE_PROMPT_GROUPS),
   sample_prompt: new Set<string>(HOME_SAMPLE_PROMPTS),
+  first_page_group: new Set<string>(HOME_FIRST_PAGE_GROUPS),
+  first_page_card: new Set<string>(HOME_FIRST_PAGE_CARDS),
+  checklist_step: new Set<string>(HOME_CHECKLIST_STEPS),
   destination: new Set<string>(HOME_PROMPT_DESTINATIONS),
   checkout_mode: new Set<string>(HOME_CHECKOUT_MODES),
   storage_kind: new Set<string>(PUBLISH_STORAGE_KINDS),
@@ -1541,7 +1570,8 @@ export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   // Voice call end reasons (`voice_conversation_ended`, feature "chat").
   "idle_timeout", "ceiling_timeout", "system_sleep", "voice", "user", "error", "other",
   // Focus Home prompt block & instant project failure reasons, plus Artifacts auto-save cap reasons.
-  "no_destination", "cloud_gate", "account_notice", "project_create_failed",
+  "no_destination", "cloud_gate", "account_notice", "project_create_failed", "git_missing", "initial_push_failed",
+  "project_open_failed", "launch_not_applied", "launch_mismatch", "send_blocked",
   "push_too_large", "file_too_large", "storage_quota",
 ]);
 

@@ -96,7 +96,7 @@ import {
   readStoredProjectRoute,
   removeStoredProjectRoute,
 } from "./projectRouteStorage";
-import { ProjectSidebarToggle } from "./projectSidebar/ProjectSidebarToggle";
+import { SIDEBAR_TOGGLE_SLIDES, SidebarToggleSlot } from "./projectSidebar/SidebarToggleSlot";
 import {
   PROJECT_SIDEBAR_TOGGLE_KEYBINDING,
   projectSidebarShortcutLabel,
@@ -1818,7 +1818,7 @@ export function TopBar({
     };
   }, [openConnections, webMode]);
 
-  // With no tab open, Home is already the new-project screen: a "New Tab" would only repeat it.
+  // With no tab open, Home is already the new-tab screen, so + adds a project instead.
   const nothingOpen = tabGroups.length === 0 && !isNewTabOpen && !personalChatsTabOpen && !browserTabOpen
     && !musicTabOpen && !upstreamTabOpen && laneShareTabCount === 0;
   const onEmptyHome = nothingOpen && !isSettingsTabOpen && !machineRouteActive && !accountRouteActive && !hubRouteActive;
@@ -1827,11 +1827,12 @@ export function TopBar({
     if (nothingOpen) {
       setStandaloneSettingsOpen(false);
       onNavigate?.("/work");
+      if (onEmptyHome) requestAddProject("project-add");
       return;
     }
     openNewTab();
     if (machineRouteActive || accountRouteActive || hubRouteActive) onNavigate?.("/work");
-  }, [accountRouteActive, hubRouteActive, isPressBlocked, nothingOpen, onNavigate, openNewTab, machineRouteActive, setStandaloneSettingsOpen]);
+  }, [accountRouteActive, hubRouteActive, isPressBlocked, nothingOpen, onEmptyHome, onNavigate, openNewTab, machineRouteActive, setStandaloneSettingsOpen]);
   // The batch launcher's model picker needs a way out of its empty Harnesses
   // tab. It routes through the same `onNavigate` the shell supplies, so a top
   // bar rendered without a router (tests) simply has no CTA.
@@ -2028,7 +2029,7 @@ export function TopBar({
     isSettingsTabOpen,
     isNewTabOpen,
   ].join("|");
-  const revealActiveTab = useProjectTabStripOverflow(tabStripRef, tabStripLayoutKey);
+  const { revealActiveTab, settleStrip } = useProjectTabStripOverflow(tabStripRef, tabStripLayoutKey);
 
   const confirmAndCloseRemoteTargetTabs = useCallback(
     async (
@@ -3073,12 +3074,17 @@ export function TopBar({
           </PagePictureContext.Provider>
         ) : null}
       </div>
-      {projectSurfaceVisible ? (
-        <ProjectSidebarToggle shortcut={sidebarToggleShortcut} locked={projectSidebarLocked} />
-      ) : null}
+      <SidebarToggleSlot
+        visible={projectSurfaceVisible}
+        shortcut={sidebarToggleShortcut}
+        locked={projectSidebarLocked}
+        tabStripRef={tabStripRef}
+        settleStrip={settleStrip}
+      />
 
       {/* Branding */}
       <AdeWordmark
+        {...SIDEBAR_TOGGLE_SLIDES}
         alt={BRAND.NAME}
         className="shrink-0 select-none"
         style={{ height: 20 }}
@@ -3091,13 +3097,13 @@ export function TopBar({
       <ChannelBadge />
 
       {/* Divider */}
-      <div className="ade-shell-header-divider h-3 w-px shrink-0" />
+      <div {...SIDEBAR_TOGGLE_SLIDES} className="ade-shell-header-divider h-3 w-px shrink-0" />
 
       {/* Project tabs, then the new-tab buttons pinned after them: the tabs
           shrink to their minimum width and then scroll sideways behind the
           buttons, so the buttons never leave the bar. Both containers stay
           draggable; only interactive elements opt out. */}
-      <div className="flex min-w-0 flex-1 items-center gap-1">
+      <div {...SIDEBAR_TOGGLE_SLIDES} className="flex min-w-0 flex-1 items-center gap-1">
         <div
           ref={tabStripRef}
           className={cn(
@@ -3546,7 +3552,7 @@ export function TopBar({
         <ProjectTabSearch />
 
         {/* Add project button */}
-        {onEmptyHome ? null : <button
+        <button
           type="button"
           data-tour="project.addProject"
           data-onboarding-anchor="new-tab"
@@ -3559,7 +3565,9 @@ export function TopBar({
           disabled={isPressBlocked}
           // The tooltip names the action; the glow and the count say other computers are online.
           title={
-            !webMode && remoteStatusCount > 0
+            onEmptyHome
+              ? "Add a project"
+              : !webMode && remoteStatusCount > 0
               ? `Open another project (${remoteStatusCount} other computer${remoteStatusCount === 1 ? "" : "s"} online)`
               : "Open another project"
           }
@@ -3578,7 +3586,7 @@ export function TopBar({
           }
         >
           <Plus size={12} weight="regular" />
-        </button>}
+        </button>
         {!webMode ? (
         <button
           type="button"

@@ -872,7 +872,7 @@ struct AccountConnectStatusToast: View {
 /// `PRIVACY_POLICY_VERSION` (`apps/desktop/src/shared/legalLinks.ts`) so the
 /// notice shows once again. Per device: a notice, not a consent.
 enum PrivacyPolicyNotice {
-  static let version = "2026-12-29"
+  static let version = "2027-01-02"
   static let changesURL = URL(string: "https://daex.dev/privacy#changes")!
   static let seenVersionKey = "ade.privacyPolicyNotice.seenVersion"
 
@@ -895,7 +895,7 @@ private struct PrivacyPolicyNoticeBanner: View {
     TopPromptBanner(
       systemImage: "checkmark.shield.fill",
       title: "We updated our Privacy Policy",
-      detail: "\(Brand.name) Free Models now start on in most of the US, and Antigravity sign-ins stay on each computer. See all changes.",
+      detail: "Our website, daex.dev, now counts which parts of a page people see and click. See all changes.",
       secondary: .init(title: "OK", accessibilityLabel: "Close the privacy policy notice", identifier: "privacy-notice-ok", action: onClose),
       primary: .init(title: "Read", accessibilityLabel: "Read what changed in the Privacy Policy", identifier: "privacy-notice-read", action: onRead)
     )

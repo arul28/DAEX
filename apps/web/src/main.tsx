@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "./app/App";
 import { preloadClientRoute } from "./app/SiteRoutes";
+import { dropOtherHero } from "./lib/homeBox";
 import "./styles/globals.css";
 
 // `index.html` sets `leaving` when it sends this visit to another address.
@@ -22,6 +23,7 @@ if (!document.documentElement.dataset.leaving) {
   if (root.dataset.prerendered === here) {
     if (here === "/") {
       enableScrollReveals();
+      dropOtherHero(root);
       ReactDOM.hydrateRoot(root, app);
     } else {
       // Preload the matched prerendered subpage chunk before hydrating so
@@ -29,6 +31,7 @@ if (!document.documentElement.dataset.leaving) {
       void preloadClientRoute(here)
         .then(() => {
           enableScrollReveals();
+          dropOtherHero(root);
           ReactDOM.hydrateRoot(root, app);
         })
         .catch((error: unknown) => {

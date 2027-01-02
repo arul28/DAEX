@@ -1,6 +1,8 @@
+import type { CSSProperties } from "react";
 import { motion } from "motion/react";
 import { attachmentLabelName, labelAttachments, parseAttachmentTokens } from "../../../shared/attachmentLabels";
 import type { AgentChatFileRef } from "../../../shared/types";
+import { Button } from "../ui/Button";
 import { cn } from "../ui/cn";
 import { ChipText } from "./ChipText";
 import { stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
@@ -14,9 +16,15 @@ import { CHAT_TRANSCRIPT_GLASS_CARD_CLASS, CHAT_USER_MESSAGE_CARD_STYLE } from "
 export function HomeSendCover({
   text,
   attachments,
+  appearance,
+  onBackToHome,
 }: {
   text: string;
   attachments: readonly AgentChatFileRef[];
+  /** The chat's own type size and spacing: the cover sits outside the transcript that sets them. */
+  appearance: CSSProperties;
+  /** Set once the chat is slow to open: gives the prompt back to Home. */
+  onBackToHome?: () => void;
 }) {
   const shown = stripPendingAttachmentTokens(text);
   // Files the text names with a chip render inline; the rest go under it.
@@ -27,7 +35,7 @@ export function HomeSendCover({
   return (
     <motion.div
       className="absolute inset-0 z-40 flex flex-col overflow-hidden"
-      style={{ background: "var(--chat-canvas-bg)" }}
+      style={{ ...appearance, background: "var(--chat-canvas-bg)" }}
       // No fade in: the draft page under it must never show.
       initial={false}
       exit={{ opacity: 0 }}
@@ -73,12 +81,14 @@ export function HomeSendCover({
             </div>
           </motion.div>
           <motion.div
-            className="mt-4 self-start text-[12px] text-muted-fg/55"
+            className={cn("mt-4 flex items-center gap-3 self-start text-[12px]", onBackToHome ? "text-muted-fg" : "text-muted-fg/55")}
+            role="status"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             transition={{ delay: 0.35, duration: 0.3 }}
           >
-            Starting chat…
+            {onBackToHome ? "Still opening your project…" : "Starting chat…"}
+            {onBackToHome ? <Button size="sm" variant="outline" casing="sentence" onClick={onBackToHome}>Back to Home</Button> : null}
           </motion.div>
         </div>
       </div>

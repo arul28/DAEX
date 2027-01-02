@@ -53,6 +53,8 @@ registerAccountOwnedCache("connection preferences", () => {
   writes = Promise.resolve();
   read = Promise.resolve();
   publish(initial());
+  // The same account can come back (a session that refreshed): its owner did not change, so no effect reads it again.
+  queueMicrotask(refreshIfStale);
 });
 
 async function request(operation: ApiConnectionOperation): Promise<ApiConnectionResult> {
@@ -104,6 +106,24 @@ export function refreshConnectionPreferences(): void {
 
 function refreshIfStale() {
   if (!snapshot.loading && Date.now() - fetchedAt > 15_000) refreshConnectionPreferences();
+}
+
+/** Whether the account has an API key of the person's own, from the read every other surface here shares. */
+export async function readHasAccountKey(): Promise<boolean> {
+  // A read runs only while someone listens.
+  const release = subscribe(() => undefined);
+  try {
+    refreshIfStale();
+    let joined: Promise<void>;
+    do {
+      joined = read;
+      await joined;
+    } while (joined !== read);
+    if (!snapshot.loaded) throw new Error("Couldn’t load API keys.");
+    return snapshot.connections.length > 0 || snapshot.nativeKeys.length > 0;
+  } finally {
+    release();
+  }
 }
 
 /** Show an acknowledged edit immediately. The next list supersedes it, even

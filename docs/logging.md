@@ -493,7 +493,9 @@ one transport of its own covers the way in, before any computer connects
 sign-in, no computer yet, the first computer picked, a DAEX Cloud chat started.
 It goes through `app.ade-app.dev/_t/batch/` (the Pages worker forwards that one
 path to PostHog), production only, under the same opt-out plus Do Not Track,
-20 events per browser a day, anonymous with no person profile until sign-in.
+20 events per browser a day (20 more for the key steps), anonymous with no
+person profile until sign-in. `web_sign_in` records the way pressed and, on a
+failure, a closed reason with the error's own name, never its message.
 
 The contract is `apps/desktop/src/shared/types/productAnalytics.ts`. Every
 event carries one `surface`: `desktop`, `mobile`, `cli`, `web` or `api` (older
@@ -1007,7 +1009,9 @@ Never versions (in feature payloads), URLs, ring notes, paths or raw errors.
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
 of 200 events per UTC day (`DEFAULT_DAILY_BUDGET`), tighter per-event budgets
 (`EVENT_DAILY_BUDGETS`) and per-minute caps, deduplication windows and bounded
-queues. `ade_analytics_budget` summarizes what was dropped. Opting out and back
+queues. Key steps (an install or open, a sign-in, a first prompt: `isKeyStep`) may
+go 40 past the day's budget, so routine events cannot crowd them out.
+`ade_analytics_budget` summarizes what was dropped. Opting out and back
 in never resets the daily quota.
 
 ### Server-side events (account directory)
@@ -1111,7 +1115,8 @@ name; the file itself is missing on testers' phones. `review_context` marks
 Apple's review farm: a model Apple does not sell (`iPhone99,…`), or DAEX Beta
 without TestFlight's receipt name on a phone where nobody signed in or connected
 a computer. Ceiling: 20 events per UTC day
-(`dailyEventLimit`), with tighter per-event limits. Host-recorded phone
+(`dailyEventLimit`), with tighter per-event limits. Key steps (opens, sign-ins,
+pairing, errors) have only their own limits. Host-recorded phone
 mutations appear in the `ade_*` namespace with `surface: mobile` under the
 machine's 200-event budget. `PrivacyInfo.xcprivacy` files declare the shipped
 privacy surface.
@@ -1122,8 +1127,13 @@ privacy surface.
 mounted by `MarketingAnalyticsBridge.tsx`. Default-on with a browser-local
 opt-out on `/privacy`. One saved on ade-app.dev moves to daex.dev only when a
 page still loads there (a signed-in `/`); ade-app.dev pages otherwise 301 to
-daex.dev, which cannot read it. Separate `ade_marketing_*` namespace, 40 events per
-browser per UTC day. The browser sends events directly to PostHog through the
+daex.dev, which cannot read it. Separate `ade_marketing_*` namespace, 111 events per
+browser per UTC day (the sum of the per-event caps in
+`MARKETING_ANALYTICS_LIMITS`, so page reading never crowds out a click).
+`marketingEngagement.ts` adds the home page sections a visitor stops at, active
+seconds, scroll depth and live-demo use; unnamed links report only a closed
+destination word, never an address or text. The link pages (`/open`, `/pair`,
+`/invite`) send none of these. The browser sends events directly to PostHog through the
 first-party `/_t/` path. The website Worker streams requests to the US ingestion
 and asset hosts, drops cookies and authorization, and never creates analytics
 events. Invocation logging is off to keep device codes and share URLs out of logs.
@@ -1285,7 +1295,8 @@ persisted in D1.
 
 **Zero-GitHub onboarding, Publish to GitHub, and project copy.** Desktop and
 hosted web emit closed `ade_feature_used` events under `home`
-(`home_landing_seen`, `home_sample_prompt_used`, `home_prompt_attempted`, `home_prompt_blocked`,
+(`home_landing_seen`, `home_sample_prompt_used`, `home_card_pressed`, `home_checklist`,
+`home_code_import`, `home_prompt_attempted`, `home_prompt_blocked`,
 `home_prompt_sent`, `instant_project_created`, `cloud_chat_auto_opened`),
 `projects` (`publish_started`, `publish_completed`, `publish_failed`,
 `project_copy`), and `artifacts` (`auto_save_skipped_file`,
@@ -1402,7 +1413,7 @@ Clients:
 - `apps/ios/ADE/Services/ProductAnalytics.swift`, `CrashReporting.swift`,
   `SessionReplay.swift`.
 - `apps/web/src/lib/marketingAnalytics.ts`, `marketingAnalyticsBrowser.ts`,
-  `marketingReplay.ts`, `components/MarketingAnalyticsBridge.tsx`.
+  `marketingEngagement.ts`, `marketingReplay.ts`, `components/MarketingAnalyticsBridge.tsx`.
 
 Servers and operations:
 

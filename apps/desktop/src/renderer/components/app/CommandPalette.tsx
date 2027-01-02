@@ -154,6 +154,7 @@ import { writeStoredProjectRoute } from "./projectRouteStorage";
 import { AddProjectWays } from "../projects/AddProjectWays";
 import { type CopyPlace } from "../projects/accountProjectCopies";
 import { AddProjectForm, openProjectCopy } from "../projects/AddProjectForm";
+import type { ChosenProject } from "../../state/addProjectRequest";
 import type { CopyOpenTarget } from "../projects/projectCopies";
 import { CreateProjectForm } from "../projects/CreateProjectForm";
 import { ProjectActionSuccess } from "../projects/ProjectActionSuccess";
@@ -289,12 +290,18 @@ export function CommandPalette({
   onOpenChange,
   intent = "default",
   repoUrl,
+  folderPath,
+  onChoose,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
   /** The repository that the "project-clone" intent starts with. */
   repoUrl?: string;
+  /** The folder on this computer that the "project-browse" intent starts on. */
+  folderPath?: string;
+  /** Takes the confirmed project in place of opening it. */
+  onChoose?: (project: ChosenProject) => void;
 }) {
   // The palette lists settings, so it has to agree with the settings page about
   // which ones exist. On web that depends on the open project — the manifest
@@ -322,6 +329,8 @@ export function CommandPalette({
       onOpenChange={onOpenChange}
       intent={intent}
       repoUrl={repoUrl}
+      folderPath={folderPath}
+      onChoose={onChoose}
       githubRepo={githubRepo}
       onExitComplete={handleExitComplete}
     />
@@ -333,6 +342,8 @@ function CommandPaletteBody({
   onOpenChange,
   intent = "default",
   repoUrl,
+  folderPath,
+  onChoose,
   githubRepo,
   onExitComplete,
 }: {
@@ -340,6 +351,8 @@ function CommandPaletteBody({
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
   repoUrl?: string;
+  folderPath?: string;
+  onChoose?: (project: ChosenProject) => void;
   githubRepo: boolean;
   onExitComplete: () => void;
 }) {
@@ -646,11 +659,11 @@ function CommandPaletteBody({
       location.kind === "remote" ? location.targetId : null,
     );
     const root = browseRootForLocation(location);
-    setBrowseInput(loadLastBrowsePath(locationKey) ?? defaultBrowseInput(root));
+    setBrowseInput((location.kind === "local" ? folderPath : null) ?? loadLastBrowsePath(locationKey) ?? defaultBrowseInput(root));
     setBrowseResult(null);
     setBrowseError(null);
     setBrowseSelectedIdx(0);
-  }, [activeProjectLocation, browseRootForLocation, commitShownPlace]);
+  }, [activeProjectLocation, browseRootForLocation, commitShownPlace, folderPath]);
 
   const startProjectAdd = useCallback(() => {
     folderCopiesRef.current = [];
@@ -1606,12 +1619,15 @@ function CommandPaletteBody({
     browseLocationKeyRef.current = browseLocationKey;
     const root = browseRootForLocation(activeProjectLocation);
     setBrowseInput(
-      loadLastBrowsePath(browseLocationKey) ?? defaultBrowseInput(root),
+      (activeProjectLocation.kind === "local" ? folderPath : null)
+        ?? loadLastBrowsePath(browseLocationKey)
+        ?? defaultBrowseInput(root),
     );
   }, [
     activeProjectLocation,
     browseLocationKey,
     browseRootForLocation,
+    folderPath,
     mode,
     open,
   ]);
@@ -2040,6 +2056,8 @@ function CommandPaletteBody({
             activeRemoteTargetId,
             remoteProject.projectId,
           );
+        } else if (onChoose) {
+          onChoose({ kind: "folder", rootPath: nextTarget });
         } else {
           await switchProjectToPath(nextTarget);
         }
@@ -2054,6 +2072,7 @@ function CommandPaletteBody({
     [
       activeRemoteTargetId,
       browseMachineName,
+      onChoose,
       onOpenChange,
       placeDisconnected,
       switchProjectToPath,
@@ -2695,7 +2714,12 @@ function CommandPaletteBody({
                         }
                         onCancel={() => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add"))}
                         onClose={() => onOpenChange(false)}
-                        onOpenProject={openProjectCopyHere}
+                        onOpenProject={async (target) => {
+                          // Signed out on the desktop: the clone is a folder here.
+                          if (onChoose && target.kind === "local") onChoose({ kind: "folder", rootPath: target.rootPath });
+                          else await openProjectCopyHere(target);
+                        }}
+                        onAdded={onChoose ? (project) => onChoose({ kind: "account", projectId: project.id }) : undefined}
                       />
                     ) : mode === "project-remote" ? (
                       <RemoteTargetList />

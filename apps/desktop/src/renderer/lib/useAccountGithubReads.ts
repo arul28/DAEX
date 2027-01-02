@@ -34,10 +34,10 @@ const IDLE: AccountGithubReadSnapshot<never> = { data: null, error: null, loadin
  * While `reads` is false it asks GitHub nothing and runs no timer, and still
  * gives the answer the window already has.
  */
-function useAccountGithubRead<O extends GithubDirectOp>(request: Extract<GithubDirectRequest, { op: O }> | null, reads = true) {
+function useAccountGithubRead<O extends GithubDirectOp>(request: Extract<GithubDirectRequest, { op: O }> | null, reads = true, timed = true) {
   const subscribe = useCallback(
-    (listener: () => void) => (request && reads ? store.subscribe(request, listener) : () => undefined),
-    [request, reads],
+    (listener: () => void) => (request && reads ? store.subscribe(request, listener, { timed }) : () => undefined),
+    [request, reads, timed],
   );
   const getSnapshot = useCallback(
     (): AccountGithubReadSnapshot<GithubDirectData[O]> => (request ? store.snapshot(request) : IDLE),
@@ -101,9 +101,10 @@ const REPOSITORIES_REQUEST = { op: "listRepositories" as const, params: { maxPag
 /**
  * The repositories the account's GitHub sign-in can see (one page), newest
  * push first: the Add a project step's one-tap chips. Off while `enabled` is false.
+ * `timed: false`: read once, not every minute, for a page that stays open.
  */
-export function useAccountGithubRepositories(enabled: boolean) {
-  const read = useAccountGithubRead<"listRepositories">(enabled ? REPOSITORIES_REQUEST : null);
+export function useAccountGithubRepositories(enabled: boolean, options: { timed?: boolean } = {}) {
+  const read = useAccountGithubRead<"listRepositories">(enabled ? REPOSITORIES_REQUEST : null, true, options.timed !== false);
   const repositories = useMemo(
     () => (read.data ?? []).slice().sort((a, b) => Date.parse(b.pushedAt ?? "") - Date.parse(a.pushedAt ?? "") || a.fullName.localeCompare(b.fullName)),
     [read.data],

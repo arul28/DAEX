@@ -549,6 +549,9 @@ export type AccountBridgePairMachineOptions = {
  */
 const PAIR_MACHINE_DEADLINE_MS = 25_000;
 
+/** Making a synced project, which often takes more than the 8 s default. Under the 30 s IPC ceiling. */
+const HOSTED_PROJECT_CREATE_TIMEOUT_MS = 25_000;
+
 function pairRouteLabel(kind: AccountMachineAdoptionRoute["kind"]): string {
   if (kind === "tailnet") return "Tailscale";
   if (kind === "lan") return "the local network";
@@ -992,7 +995,13 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
     projectRequest: async (path, body) => {
       if (!["/account/projects/hosted", "/account/surveys/offer", "/account/surveys/event"].includes(path)) throw new Error("Unknown account request.");
       const answer = await sendLaneShareDirectoryRequest(laneShareDirectoryAccess, resolveLaneShareDirectoryBase(laneShareDirectoryAccess),
-        { method: "POST", path, body: { ...body } });
+        {
+          method: "POST",
+          path,
+          body: { ...body },
+          // The server makes the repository while this waits, and finishes even when nobody listens.
+          ...(path === "/account/projects/hosted" ? { timeoutMs: HOSTED_PROJECT_CREATE_TIMEOUT_MS } : {}),
+        });
       if (answer.status < 200 || answer.status >= 300) {
         const errObj = (answer.body as { error?: { code?: unknown; message?: unknown } } | null)?.error;
         const message = typeof errObj?.message === "string" && errObj.message.trim()

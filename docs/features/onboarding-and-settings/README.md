@@ -175,7 +175,8 @@ Renderer components are under `renderer/components/`.
   starts, as a Work cloud tab does. Work's draft launch saves held files and
   copies files saved on another computer before it launches (a DAEX Cloud
   launch uploads them itself). One Home prompt is on its way at a time; one no
-  pane takes within a minute comes back on Home, and an account change drops
+  pane takes comes back on Home (after a minute if its new chat is not on
+  screen, after five if it is; only a chat on screen takes it), and an account change drops
   it. The
   destination pane covers its draft with the prompt as the chat's first
   message (`chat/HomeSendCover.tsx`) until the chat shows or the pane says why
@@ -1047,6 +1048,9 @@ agents’ own keys. Desktop and hosted web use `ApiConnectionEditor.tsx` from
 both this list and provider pages. On iPhone, `SettingsApiConnections.swift`
 and `ApiConnectionsStore.swift` manage account connections without a running
 computer. Managing an agent’s native key on iPhone needs a connected host.
+The model picker hides an agent’s own API key tab when no key is saved, unless
+a chat, a saved choice or the default still names that key. **Add API key**
+opens this page with that provider’s sheet already filled in.
 
 **Add API key** starts with provider search, then the key source, **Agents**
 and **Models**. iPhone groups agents and models on one screen. The selected
