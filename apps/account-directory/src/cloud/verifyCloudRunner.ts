@@ -75,7 +75,6 @@ import {
   type JobRow,
   type StepResult,
 } from "./jobs";
-import { templateDriveFor } from "./macDrives";
 import { isLiveSession, isoMs, macCall, macLabelPrefix, macSessionOf, readSession, waitTimeoutMs } from "./macNomac";
 import { MAC_RUN_MINUTES } from "./macProvider";
 import { macMode, macReaches } from "./macSwitch";
@@ -98,6 +97,7 @@ import { spendStatements } from "./unverifiedBackstop";
 import { accountOnBeta, channelTemplate, readUpdateTargets } from "./updates";
 import {
   CHARGE_ENDED_RUN_SQL,
+  MAX_CONCURRENT_VERIFY_RUNNERS_PER_ACCOUNT,
   checkVerifyAccountCredits,
   checkVerifyCloudEligibility,
   finalizeVerifyStepsSql,
@@ -871,6 +871,8 @@ async function unverifiedSpendStatementsForRunner(
 ): Promise<D1PreparedStatement[]> {
   try {
     const account = await loadAccount(env, runner.user_id, now);
+    // Never write raw deleted `user_id` rows back into `cloud_unverified_meters` after erasure (M1).
+    if (account.deleted_at != null) return [];
     if (!(await isUnverifiedFreeAccount(env, account))) return [];
     const size = runner.instance_type === "mac" ? { type: "mac", cpu: 6, memoryGb: 8 } : (sizeOfKey(runner.size_id) ?? { type: runner.instance_type, cpu: 2, memoryGb: 4 });
     const micros = computeCostMicrosFor(Math.max(0, now - runner.created_at), size);
@@ -1065,12 +1067,22 @@ export async function enqueueCloudVerifyRun(
   }
   const scope = JSON.stringify([config.filters.pathInclude, config.filters.pathExclude]);
   const steps = updateRunStepList(run.steps_json, "snapshot_boot", "running", now, "Provisioning zero-token Verify sandbox…");
+  // Atomically enforce BOTH per-repo maxConcurrentRuns AND account-wide Cloud sandbox cap (H1).
   const claimed = await env.DB.prepare(`
     update cloud_verify_runs
     set status = 'running', started_at = ?1, updated_at = ?1, scope_json = ?2, steps_json = ?3
     where run_id = ?4 and status = 'queued'
       and (select count(*) from cloud_verify_runs where user_id = ?5 and repo_key = ?6 and status = 'running') < ?7
-  `).bind(now, scope, steps, run.run_id, run.user_id, run.repo_key, config.computeConfig.maxConcurrentRuns).run();
+      and (
+        select count(*) from (
+          select run_id from cloud_verify_runs
+          where user_id = ?5 and status = 'running' and json_extract(target_json, '$.kind') = 'cloud'
+          union
+          select run_id from cloud_verify_runners
+          where user_id = ?5 and destroyed_at is null and state <> 'destroying'
+        )
+      ) < ?8
+  `).bind(now, scope, steps, run.run_id, run.user_id, run.repo_key, config.computeConfig.maxConcurrentRuns, MAX_CONCURRENT_VERIFY_RUNNERS_PER_ACCOUNT).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return { started: false, reason: "concurrency_limit" };
 
   const jobId = crypto.randomUUID();
@@ -1242,16 +1254,10 @@ async function stepProvision(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
   const expiresAt = startedAt + params.timeCapMinutes * 60_000 + VERIFY_RUNNER_GRACE_MS;
   const channel: CloudUpdateChannel = (await accountOnBeta(env, params.userId, ctx.now)) ? "beta" : "stable";
 
-  // Branch A: Cloud Mac disposable NoMac session (`require_drive: false`, zero-token).
+  // Branch A: Cloud Mac disposable NoMac session (`require_drive: false`, zero-token, no persistent label drive).
   if (params.shape.kind === "mac") {
     if (!env.NOMAC_API_KEY?.trim() || !(await macReaches(env, params.userId))) {
       await failVerifyRunInDb(env, params.userId, params.runId, "DAEX Cloud Mac is not available for this account.", ctx.now);
-      return { kind: "end", patch: { state: "done" } };
-    }
-    const templateDrive = await templateDriveFor(env, { channel });
-    if (!templateDrive) {
-      reportCloudFailure("cloud.verify_mac_template_unset", { runId: params.runId }, "cloud-mac");
-      await failVerifyRunInDb(env, params.userId, params.runId, "DAEX Cloud Mac template is not configured right now.", ctx.now);
       return { kind: "end", patch: { state: "done" } };
     }
     const macEnv: Record<string, string> = {
@@ -1278,10 +1284,10 @@ async function stepProvision(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
         reuse: false,
         require_drive: false,
         queue_seconds: 300,
-        access: { drive_from: templateDrive },
         limits: {
           max_duration_seconds: macMinutes * 60,
-          idle_timeout_seconds: macMinutes * 60,
+          // Clamp to NoMac's 3600s max idle timeout so timeCapMinutes 56..60 never 4xx (M2).
+          idle_timeout_seconds: Math.min(macMinutes * 60, 3_600),
           spend_cap_microunits: String(macMinutes * MAC_SPEND_CAP_MICROS_PER_MINUTE),
         },
       },
@@ -1864,10 +1870,14 @@ async function stepPreparePr(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
     if (pending.lease_until != null && pending.lease_until > ctx.now) {
       return { kind: "wait", delayMs: 5_000 };
     }
-    await env.DB.prepare(`
+    const cancelled = await env.DB.prepare(`
       update cloud_jobs set state = 'cancelled', step = ?1, error = 'Cancelled before untrusted PR checkout.', next_at = ?2, updated_at = ?2
       where job_id = ?3 and step = 'fork' and (lease_until is null or lease_until <= ?2)
     `).bind(UNDO_STEP, ctx.now, pending.job_id).run();
+    // If another worker leased `step='fork'` in between SELECT and UPDATE, wait rather than racing forkInstance (H2)!
+    if ((cancelled.meta?.changes ?? 0) !== 1) {
+      return { kind: "wait", delayMs: 5_000 };
+    }
   }
 
   // IRREVERSIBLE LATCH: mark untrusted_code_seen = 1 BEFORE minting PR token or fetching PR ref!
@@ -2215,21 +2225,24 @@ export async function sweepOrphanVerifyRunners(
           now,
         );
       }
-      const ok = await destroyRunnerRow(env, provider, row, now, `orphan_sweep:${reason}`);
+      const ok = await destroyRunnerRow(env, provider, row, now, `orphan_sweep:${reason}`, {
+        deleteRowOnConfirm: row.account_deleted_at != null,
+      });
       if (ok) d1Reaped += 1;
       continue;
     }
 
     // Active live async-driver runner: meter live credits and check provider liveness (B7).
+    // Do NOT bump `updated_at` here so `SILENT_RUNNER_MAX_MS` / `closeLost` still catches hung drivers (H3)!
     if (row.async_driver === 1 && row.run_target_json && row.run_started_at != null) {
       const target = JSON.parse(row.run_target_json) as VerifyMachineTarget;
       const accrued = verifyCreditsMilli(target, timeCapMs != null ? Math.min(elapsedMs, timeCapMs) : elapsedMs);
       await env.DB.batch([
         env.DB.prepare(`
           update cloud_verify_runs
-          set credits_milli = max(credits_milli, min(reserved_milli, ?1)), updated_at = ?2
-          where run_id = ?3 and user_id = ?4 and status = 'running'
-        `).bind(accrued, now, row.run_id, row.user_id),
+          set credits_milli = max(credits_milli, min(reserved_milli, ?1))
+          where run_id = ?2 and user_id = ?3 and status = 'running'
+        `).bind(accrued, row.run_id, row.user_id),
         ...settleVerifyRunCreditsStatements(env, row.user_id, row.run_id, now),
       ]);
       // Check liveness on provider.

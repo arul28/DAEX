@@ -734,7 +734,8 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
     expect(repoSnap?.snapshot_health).toBe("boot_failed");
     expect(repoSnap?.snapshot_detail).toContain("broken lockfile on main");
 
-    // 7. Stacked PR targeting non-default branch `feat/stack` NEVER refreshes shared snapshot or alters `snapshot_health` (B2).
+    // 7. Stacked PR targeting non-default branch `feat/stack` NEVER refreshes shared snapshot or alters `snapshot_health` (B2)
+    // AND direct `/snapshot-health` or `refreshSnapshotFromVerify` calls for a stacked-PR runner fail closed even while untrusted_code_seen=0 (H2).
     const forksBeforeStack = state.forks.length;
     state.onExec = async (_id, command) => {
       if (command.includes("DAEX_VERIFY_ZERO_TOKEN_OK=1")) return { exitCode: 0, stdout: "DAEX_VERIFY_ZERO_TOKEN_OK=1\n", stderr: "" };
@@ -744,11 +745,25 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
       if (command.includes("DAEX_VERIFY_CLEAN_INSTALL_OK=1")) return { exitCode: 0, stdout: "DAEX_VERIFY_POST_INSTALL_CLEAN=1\nDAEX_VERIFY_CLEAN_INSTALL_OK=1\n", stderr: "" };
       if (command.includes("DAEX_VERIFY_PR_FETCHED=")) return { exitCode: 0, stdout: `DAEX_VERIFY_PR_FETCHED=${sha("c")}\n`, stderr: "" };
       if (command.includes("DAEX_VERIFY_PR_CHECKOUT=")) return { exitCode: 0, stdout: "DAEX_VERIFY_PR_CHECKOUT=ok\n", stderr: "" };
-      return { exitCode: 0, stdout: "DAEX_VERIFY_ISOLATED_RUN_OK=1\n", stderr: "" };
+      return { exitCode: 0, stdout: "DAEX_VERIFY_DRIVER_PID=888\nDAEX_VERIFY_ISOLATED_RUN_OK=1\n", stderr: "" };
     };
-    await deliverEvent({ prNumber: 10, baseRef: "feat/stack", headSha: sha("c") }, NOW + 2_000);
+    const { runId: stackRunId } = await (await deliverEvent({ prNumber: 10, baseRef: "feat/stack", headSha: sha("c") }, NOW + 2_000)).json() as { runId: string };
     await driveJobs(10, () => NOW + 2_000);
     expect(state.forks.length).toBe(forksBeforeStack);
+    const stackRunner = await env.DB.prepare("select instance_id from cloud_verify_runners where run_id = ?").bind(stackRunId).first<{ instance_id: string }>();
+    // Even if untrusted_code_seen were 0 and caller lied branch="main", server refuses because run.base_ref !== repo.default_branch!
+    sql.exec(`update cloud_verify_runners set untrusted_code_seen = 0 where run_id = '${stackRunId}'`);
+    const spoofedStackRefresh = await refreshSnapshotFromVerify(env, {
+      userId: "user_a",
+      repo: "Kite/App",
+      at: { instanceId: stackRunner!.instance_id, branch: "main", defaultBranch: "main", clean: true, untrustedCodeSeen: false, lockfileChanged: true, commitsBehind: 10 },
+      policy: "piggyback_on_drift",
+      lastRefreshAt: null,
+      now: NOW + 2_500,
+    });
+    expect(spoofedStackRefresh.queued).toBe(false);
+    expect(spoofedStackRefresh.reason).toBe("not_default_branch");
+    sql.exec(`update cloud_verify_runners set untrusted_code_seen = 1, state = 'destroyed', destroyed_at = ${NOW + 2_500} where run_id = '${stackRunId}'`);
     const repoSnapAfterStack = await env.DB.prepare("select snapshot_health from cloud_verify_repos where repo_key = 'kite/app'")
       .first<{ snapshot_health: string }>();
     expect(repoSnapAfterStack?.snapshot_health).toBe("boot_failed");
@@ -933,13 +948,51 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
       reuse: false,
       require_drive: false,
     });
+    // Zero persistent label drive created on NoMac (`access.drive_from` omitted, M2) and idle_timeout_seconds <= 3600.
+    expect((macCreate?.body as Record<string, unknown>)?.access).toBeUndefined();
+    expect(((macCreate?.body as { limits?: { idle_timeout_seconds?: number } })?.limits?.idle_timeout_seconds ?? 9999)).toBeLessThanOrEqual(3600);
 
-    // 3. `timeCapMinutes` (4 min) hard cutoff in `sweepOrphanVerifyRunners` fails the run and destroys the disposable sandbox!
+    // 3a. Cron credit-metering on an async driver MUST NOT refresh `updated_at`, so a silent driver is reaped after 10 min (H3).
+    await sweepOrphanVerifyRunners(env, provider, NOW + 2 * MINUTE);
+    const afterMeter = await env.DB.prepare("select updated_at from cloud_verify_runs where run_id = ?").bind(macEv.runId).first<{ updated_at: number }>();
+    expect(afterMeter?.updated_at).toBe(NOW);
+
+    // 3b. `timeCapMinutes` (4 min) hard cutoff in `sweepOrphanVerifyRunners` fails the run and destroys the disposable sandbox!
     await sweepOrphanVerifyRunners(env, provider, NOW + 5 * MINUTE);
     const macDetail = await (await routeCall("GET", `/cloud/verify/runs/${macEv.runId}`, undefined, { at: NOW + 5 * MINUTE })).json() as VerifyRunDetail;
     expect(macDetail.run.status).toBe("failed");
     expect(macDetail.run.error).toContain("time cap");
     expect(nomacCalls.some((c) => c.method === "DELETE" && c.path.includes("/mac/sessions/"))).toBe(true);
+
+    // 3c. Account-wide Cloud Verify concurrency cap (4) holds atomically BEFORE provisioning inserts `cloud_verify_runners` (H1).
+    // Reset free-plan balance after the 20-credit Cloud Mac run above so credits don't gate this concurrency check.
+    sql.exec("update cloud_accounts set used_milli = 0 where user_id = 'user_a'");
+    await routeCall("PUT", "/cloud/verify/repos/Kite/App", {
+      computeConfig: { target: { kind: "cloud", shape: { kind: "linux", size: "small" } }, maxConcurrentRuns: 10, timeCapMinutes: 5, monthlyCreditCap: 500 },
+    });
+    // Start 6 simultaneous Cloud PR runs without driving provisioning jobs yet (cloud_verify_runners is empty!).
+    for (let pr = 30; pr < 36; pr += 1) {
+      await deliverEvent({ prNumber: pr, headSha: sha(String((pr % 9) + 1)), changedPaths: ["src/index.ts"] }, NOW + 6 * MINUTE);
+    }
+    const runningCloud = await env.DB.prepare(
+      "select count(*) as n from cloud_verify_runs where user_id = 'user_a' and status = 'running' and json_extract(target_json, '$.kind') = 'cloud'",
+    ).first<{ n: number }>();
+    expect(runningCloud?.n).toBe(4);
+    const queuedCloud = await env.DB.prepare(
+      "select count(*) as n from cloud_verify_runs where user_id = 'user_a' and status = 'queued' and pr_number >= 30",
+    ).first<{ n: number }>();
+    expect(queuedCloud?.n).toBe(2);
+    // Clean up those queued/running test rows before continuing to step 4.
+    sql.exec("delete from cloud_verify_runs where pr_number >= 30; delete from cloud_jobs where kind = 'verify_cloud_run'");
+    // Restore own_machine + cloudFallback config for step 4.
+    await routeCall("PUT", "/cloud/verify/repos/Kite/App", {
+      computeConfig: {
+        target: { kind: "own_machine", machineKey: "mac-1", cloudFallback: { kind: "linux", size: "small" } },
+        pathBasedMachines: [{ paths: ["apps/ios/**"], target: { kind: "cloud", shape: { kind: "mac" } } }],
+        timeCapMinutes: 4,
+        monthlyCreditCap: 500,
+      },
+    });
 
     // 4. Online personal machine stays `own_machine`, then promotes to `cloudFallback` if unclaimed after grace.
     sql.exec(`update machines set last_seen_at = ${NOW + 10 * MINUTE} where user_id = 'user_a' and machine_key = 'mac-1'`);

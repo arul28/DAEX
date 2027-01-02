@@ -638,9 +638,14 @@ export async function refreshSnapshotFromVerify(
 ): Promise<CloudRepoSnapshotRefreshResult> {
   // Path 1: Disposable zero-token Cloud Verify runner (`cloud_verify_runners`).
   const runner = await env.DB.prepare(`
-    select instance_id, user_id, repo_key, instance_type, base_template_version, channel, disk_gb, state, untrusted_code_seen, destroyed_at
-    from cloud_verify_runners
-    where instance_id = ? and user_id = ?
+    select vr.instance_id, vr.user_id, vr.repo_key, vr.instance_type, vr.base_template_version,
+           vr.channel, vr.disk_gb, vr.state, vr.untrusted_code_seen, vr.destroyed_at,
+           r.base_ref as run_base_ref,
+           rp.default_branch as repo_default_branch
+    from cloud_verify_runners vr
+    left join cloud_verify_runs r on r.run_id = vr.run_id
+    left join cloud_verify_repos rp on rp.user_id = vr.user_id and rp.repo_key = vr.repo_key
+    where vr.instance_id = ? and vr.user_id = ?
     limit 1
   `).bind(at.instanceId, userId).first<{
     instance_id: string;
@@ -653,6 +658,8 @@ export async function refreshSnapshotFromVerify(
     state: string;
     untrusted_code_seen: number;
     destroyed_at: number | null;
+    run_base_ref: string | null;
+    repo_default_branch: string | null;
   }>();
   if (runner) {
     if (runner.repo_key !== repo.toLowerCase()) return { queued: false, reason: "invalid_repo" };
@@ -660,9 +667,18 @@ export async function refreshSnapshotFromVerify(
     if (runner.destroyed_at != null || runner.state === "destroyed" || runner.state === "destroying") {
       return { queued: false, reason: "computer_not_found" };
     }
+    const authoritativeDefault = runner.repo_default_branch?.trim() || null;
+    if (!authoritativeDefault || runner.run_base_ref !== authoritativeDefault || at.branch !== authoritativeDefault) {
+      return { queued: false, reason: "not_default_branch" };
+    }
     const decision = verifyMayRefreshSnapshot(
       policy,
-      { ...at, untrustedCodeSeen: at.untrustedCodeSeen || runner.untrusted_code_seen === 1 },
+      {
+        ...at,
+        branch: runner.run_base_ref,
+        defaultBranch: authoritativeDefault,
+        untrustedCodeSeen: at.untrustedCodeSeen || runner.untrusted_code_seen === 1,
+      },
       { commitDrift: SNAPSHOT_REFRESH_COMMIT_DRIFT, lastRefreshAt, now },
     );
     if (!decision.run) return { queued: false, reason: decision.reason };

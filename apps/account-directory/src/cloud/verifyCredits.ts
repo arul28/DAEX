@@ -174,10 +174,17 @@ export async function checkVerifyCloudEligibility(
     return { ok: false, code: "unavailable", message: "DAEX Cloud can't start a Verify sandbox right now. Try again soon.", status: 503 };
   }
   if (options.checkConcurrency) {
-    const liveRunners = await env.DB.prepare(
-      "select count(*) as cnt from cloud_verify_runners where user_id = ? and destroyed_at is null and state <> 'destroying'",
-    ).bind(userId).first<{ cnt: number }>();
-    if ((liveRunners?.cnt ?? 0) >= MAX_CONCURRENT_VERIFY_RUNNERS_PER_ACCOUNT) {
+    // Count BOTH in-flight running Cloud runs (pre-provision) AND live non-destroying runner boxes (H1).
+    const liveCount = await env.DB.prepare(`
+      select count(*) as cnt from (
+        select run_id from cloud_verify_runs
+        where user_id = ?1 and status = 'running' and json_extract(target_json, '$.kind') = 'cloud'
+        union
+        select run_id from cloud_verify_runners
+        where user_id = ?1 and destroyed_at is null and state <> 'destroying'
+      )
+    `).bind(userId).first<{ cnt: number }>();
+    if ((liveCount?.cnt ?? 0) >= MAX_CONCURRENT_VERIFY_RUNNERS_PER_ACCOUNT) {
       return { ok: false, code: "verify_busy", message: "Too many Cloud Verify sandboxes are running on this account.", status: 429 };
     }
   }

@@ -762,7 +762,10 @@ async function reportSnapshot(env: VerifyEnv, userId: string, repo: string, body
   const saved = await savedRepo(env, userId, repo);
   if (!saved) return noRepo();
   const sha = typeof body.sha === "string" && VERIFY_SHA.test(body.sha) ? body.sha : null;
-  const at = piggybackOf(body.piggyback);
+  const rawAt = piggybackOf(body.piggyback);
+  // Pin defaultBranch to GitHub's authoritative `default_branch` on the repo row (H2); refuse piggyback if unknown.
+  const authoritativeDefault = saved.row.default_branch?.trim() || null;
+  const at = rawAt && authoritativeDefault ? { ...rawAt, defaultBranch: authoritativeDefault } : null;
   const snapshot = at && health !== "boot_failed" ? await refresh(at, saved.row.repo, saved.config, saved.row.snapshot_refreshed_at) : null;
   await env.DB.prepare("update cloud_verify_repos set snapshot_health = ?, snapshot_sha = ?, snapshot_detail = ?, snapshot_checked_at = ?, snapshot_refreshed_at = ? where user_id = ? and repo_key = ?")
     .bind(health, sha, clippedText(body.detail, 500), now, snapshot?.queued ? now : saved.row.snapshot_refreshed_at, userId, saved.row.repo_key).run();
