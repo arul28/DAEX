@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, CaretRight } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
-import { countOtherSummaryBugs } from "../../../../shared/verify/verifyGithubFormat";
+import { countOtherSummaryBugs, parseVerifyProofMediaFromComment } from "../../../../shared/verify/verifyGithubFormat";
 import { verifyRunRoute } from "../../../../shared/verify/verifyRoutes";
 import type { VerifyProofPolicy, VerifyRunDetail } from "../../../../shared/verify/verifyTypes";
 import { relativeWhen } from "../../../lib/format";
@@ -40,10 +40,48 @@ function verdictOfText(verdict: string, count: number): { label: string; tone: V
   return /not a clean result/.test(verdict) ? { label: "Incomplete", tone: "warn" } : { label: "Clean", tone: "ok" };
 }
 
+function stripVideoLines(markdown: string, videoUrls: ReadonlySet<string>): string {
+  if (!videoUrls.size) return markdown;
+  const out: string[] = [];
+  let openFenceLen = 0;
+  let removedPrev = false;
+  for (const line of markdown.split("\n")) {
+    const trimmed = line.trim();
+    const fence = /^(`{3,})/.exec(trimmed);
+    if (fence) {
+      const len = fence[1]!.length;
+      if (openFenceLen === 0) openFenceLen = len;
+      else if (len >= openFenceLen && /^`{3,}$/.test(trimmed)) openFenceLen = 0;
+      removedPrev = false;
+      out.push(line);
+      continue;
+    }
+    if (openFenceLen > 0) {
+      out.push(line);
+      continue;
+    }
+    const match = /^\[[^\]]*\]\((https:\/\/[^\s()<>"'\\]+)\)$/.exec(trimmed);
+    if (match && videoUrls.has(match[1]!)) {
+      removedPrev = true;
+      continue;
+    }
+    // Collapse only the orphaned blank line immediately following a stripped video link, never blank
+    // lines inside fenced reproduction scripts or user-authored markdown blocks.
+    if (removedPrev && !trimmed && out.length > 0 && !out[out.length - 1]!.trim()) {
+      continue;
+    }
+    removedPrev = false;
+    out.push(line);
+  }
+  return out.join("\n").trim();
+}
+
 function Summary({ marker, body, repo, timestamp }: PrVerifyCardProps) {
   const detail = usePostedVerifyRun(marker.runId);
   const { verdict, rest, count } = readSummary(body);
   const findings = detail ? reportedFindings(detail.findings, policyOf(detail, repo)) : [];
+  const fallbackVideos = !detail ? parseVerifyProofMediaFromComment(body).filter((entry) => entry.kind === "video") : [];
+  const fallbackVideoUrls = new Set(fallbackVideos.map((entry) => entry.url));
   // The comment lists every bug still open on the pull request. Some can be from an earlier review.
   // Every bug of this review counts as its own, one that is closed or that the settings hide by now too.
   const earlier = detail ? countOtherSummaryBugs(rest, detail.findings) : 0;
@@ -64,7 +102,17 @@ function Summary({ marker, body, repo, timestamp }: PrVerifyCardProps) {
         </span>
       </header>
       {findings.length ? <div className="vf-pr-findings">{findings.map((finding) => <VerifyFindingCard key={finding.id} compact finding={finding} run={detail!.run} onAnswered={(next) => patchPostedFinding(marker.runId, next)} />)}</div> : null}
-      {!detail && rest ? <div className="vf-pr-text"><Markdown repo={repo}>{rest}</Markdown></div> : null}
+      {!detail && rest ? <div className="vf-pr-text"><Markdown repo={repo}>{stripVideoLines(rest, fallbackVideoUrls)}</Markdown></div> : null}
+      {!detail && fallbackVideos.length ? (
+        <div className="vf-media">
+          {fallbackVideos.map((media, index) => (
+            <figure key={`${media.url}-${index}`}>
+              <video src={media.url} controls playsInline preload="metadata" aria-label={media.caption ?? "Recording"} />
+              {media.caption ? <figcaption>{media.caption}</figcaption> : null}
+            </figure>
+          ))}
+        </div>
+      ) : null}
       {earlier ? (
         <div className="vf-more vf-pr-text" data-open={whole || undefined}>
           <button type="button" aria-expanded={whole} onClick={() => setWhole(!whole)}><CaretRight size={11} weight="bold" aria-hidden />{earlier} more from earlier reviews</button>
@@ -80,6 +128,9 @@ function Finding({ marker, body, repo }: PrVerifyCardProps) {
   const detail = usePostedVerifyRun(marker.runId);
   if (marker.kind !== "finding") return null;
   const finding = detail?.findings.find((entry) => entry.id === marker.findingId);
+  const fallbackVideos = !detail || !finding ? parseVerifyProofMediaFromComment(body).filter((entry) => entry.kind === "video") : [];
+  const fallbackVideoUrls = new Set(fallbackVideos.map((entry) => entry.url));
+  const fallbackBody = stripVideoLines(body.replace(/\s*\[Open (?:Verify Run )?in DAEX\]\([^)\n]*\)\s*$/, ""), fallbackVideoUrls);
   return (
     <div className="vf-pr" data-inline>
       {detail && finding ? <VerifyFindingCard compact finding={finding} run={detail.run} onAnswered={(next) => patchPostedFinding(marker.runId, next)} /> : (
@@ -88,7 +139,17 @@ function Finding({ marker, body, repo }: PrVerifyCardProps) {
             <span className="vf-pill vf-tier" data-tone={marker.tier === "PROVEN" ? "crit" : "warn"} title={TIER_WORDS[marker.tier].hint}>{TIER_WORDS[marker.tier].label}<span className="sr-only">. {TIER_WORDS[marker.tier].hint}</span></span>
             <span className="vf-sev">{SEVERITY_WORDS[marker.severity].label}</span>
           </div>
-          <Markdown repo={repo}>{body.replace(/\s*\[Open (?:Verify Run )?in DAEX\]\([^)\n]*\)\s*$/, "")}</Markdown>
+          <Markdown repo={repo}>{fallbackBody}</Markdown>
+          {fallbackVideos.length ? (
+            <div className="vf-media">
+              {fallbackVideos.map((media) => (
+                <figure key={media.url}>
+                  <video src={media.url} controls playsInline preload="metadata" aria-label={media.caption ?? "Recording"} />
+                  {media.caption ? <figcaption>{media.caption}</figcaption> : null}
+                </figure>
+              ))}
+            </div>
+          ) : null}
         </>
       )}
       {detail ? <OpenRun runId={marker.runId} /> : null}

@@ -13,6 +13,26 @@ export const VERIFY_TRIGGER_PRESETS = ["every_pr", "ready_for_review", "manual_o
 export type VerifyTriggerPreset = (typeof VERIFY_TRIGGER_PRESETS)[number];
 export const VERIFY_PROOF_POLICIES = ["proven_only", "proven_and_verified"] as const;
 export type VerifyProofPolicy = (typeof VERIFY_PROOF_POLICIES)[number];
+export const VERIFY_PROOF_MODES = ["auto", "always", "code_only"] as const;
+export type VerifyProofMode = (typeof VERIFY_PROOF_MODES)[number];
+/** User-facing metadata for the 3-way visual proof mode selector. */
+export const VERIFY_PROOF_MODE_META: Readonly<Record<VerifyProofMode, { label: string; description: string; runsLonger: boolean }>> = {
+  auto: {
+    label: "Auto",
+    description: "Let Verify decide when booting the app and attaching screenshots or video adds real proof. Runs a little longer when visual proof is attached.",
+    runsLonger: true,
+  },
+  always: {
+    label: "Always with visual proof",
+    description: "Boot the app and attach live screenshot or video proof for UI changes. The machine and model will run a little longer.",
+    runsLonger: true,
+  },
+  code_only: {
+    label: "Code only (fastest)",
+    description: "Skip booting the app and visual proof. Fastest option.",
+    runsLonger: false,
+  },
+};
 export const VERIFY_CHECK_RUN_MODES = ["advisory", "blocking"] as const;
 export type VerifyCheckRunMode = (typeof VERIFY_CHECK_RUN_MODES)[number];
 export const VERIFY_FORK_POLICIES = ["skip", "code_only_no_secrets", "maintainer_trigger"] as const;
@@ -102,6 +122,7 @@ export type VerifyRepoConfig = {
   singleUpdatingSummary: boolean;
   commentOnCleanPr: boolean;
   proofPolicy: VerifyProofPolicy;
+  proofMode: VerifyProofMode;
   checkRunMode: VerifyCheckRunMode;
   filters: VerifyFilters;
   /** Null: the computer's own default model. Any model the person can chat with, their AI plans included. */
@@ -152,6 +173,7 @@ export function defaultVerifyRepoConfig(target: VerifyMachineTarget = { kind: "c
     singleUpdatingSummary: true,
     commentOnCleanPr: false,
     proofPolicy: "proven_and_verified",
+    proofMode: "auto",
     checkRunMode: "advisory",
     filters: {
       branches: [], targetBranches: [], ignoreDrafts: true, ignoreBots: true, labels: [], authors: [],
@@ -488,7 +510,7 @@ export type VerifyPublishRequest = {
   findings: VerifyFinding[];
   /** Bugs an earlier review saw fixed, whose threads may still be open. */
   fixedEarlier: string[];
-  config: Pick<VerifyRepoConfig, "proofPolicy" | "checkRunMode" | "commentOnCleanPr" | "singleUpdatingSummary" | "autoResolveFixedThreads">;
+  config: Pick<VerifyRepoConfig, "proofPolicy" | "checkRunMode" | "commentOnCleanPr" | "singleUpdatingSummary" | "autoResolveFixedThreads"> & Partial<Pick<VerifyRepoConfig, "proofMode">>;
   runLink: string;
 };
 export type VerifyPublishResult = { outcome: VerifyPublishOutcome; threads: Array<{ findingId: string; threadId: string }> };
@@ -605,6 +627,22 @@ export function parseVerifyRepoConfig(raw: unknown, base: VerifyRepoConfig = def
     const environment = fieldsOf(given.environmentConfig, "The environment");
     const secretNames = list(environment.verifySecretNames, "The secret names", VERIFY_LIMITS.secretNames).map((name) =>
       typeof name === "string" && SECRET_NAME.test(name) ? name : refuse("Save only the names of secrets here, never their values."));
+    const environmentConfig: VerifyEnvironmentConfig = {
+      mode: oneOf(environment.mode, VERIFY_ENVIRONMENT_MODES, base.environmentConfig.mode, "The environment"),
+      bootRecipe: environment.bootRecipe === undefined ? base.environmentConfig.bootRecipe : recipeOf(environment.bootRecipe),
+      verifyMd: environment.verifyMd === undefined ? base.environmentConfig.verifyMd : optionalText(environment.verifyMd, VERIFY_LIMITS.verifyMd, "VERIFY.md"),
+      readyCheckUrl: environment.readyCheckUrl === undefined ? base.environmentConfig.readyCheckUrl : readyUrlOf(environment.readyCheckUrl),
+      verifySecretNames: environment.verifySecretNames === undefined ? base.environmentConfig.verifySecretNames : [...new Set(secretNames)],
+      snapshotRefreshPolicy: oneOf(environment.snapshotRefreshPolicy, VERIFY_SNAPSHOT_REFRESH_POLICIES, base.environmentConfig.snapshotRefreshPolicy, "The snapshot refresh"),
+    };
+    // Backwards compatibility for pre-proofMode repositories: if a saved config omits `proofMode`
+    // while carrying a bootable app recipe explicitly switched to `environmentConfig.mode: "code_only"`,
+    // preserve `proofMode: "code_only"` so saving app settings does not silently re-enable app booting.
+    const legacyCodeOnlyApp = given.proofMode === undefined
+      && given.environmentConfig !== undefined
+      && environmentConfig.mode === "code_only"
+      && Boolean(environmentConfig.bootRecipe?.start && environmentConfig.bootRecipe?.port);
+    const defaultProofMode: VerifyProofMode = legacyCodeOnlyApp ? "code_only" : base.proofMode;
     return {
       ok: true,
       value: {
@@ -616,6 +654,7 @@ export function parseVerifyRepoConfig(raw: unknown, base: VerifyRepoConfig = def
         singleUpdatingSummary: flag(given.singleUpdatingSummary, base.singleUpdatingSummary, "One summary"),
         commentOnCleanPr: flag(given.commentOnCleanPr, base.commentOnCleanPr, "Comment on a clean pull request"),
         proofPolicy: oneOf(given.proofPolicy, VERIFY_PROOF_POLICIES, base.proofPolicy, "The proof policy"),
+        proofMode: oneOf(given.proofMode, VERIFY_PROOF_MODES, defaultProofMode, "The visual proof mode"),
         checkRunMode: oneOf(given.checkRunMode, VERIFY_CHECK_RUN_MODES, base.checkRunMode, "The check"),
         filters: {
           branches: words(filters.branches, "The branches", base.filters.branches),
@@ -642,14 +681,7 @@ export function parseVerifyRepoConfig(raw: unknown, base: VerifyRepoConfig = def
           monthlyCreditCap: compute.monthlyCreditCap === undefined ? base.computeConfig.monthlyCreditCap
             : compute.monthlyCreditCap === null ? null : whole(compute.monthlyCreditCap, VERIFY_LIMITS.monthlyCreditCap, 0, "The monthly credit cap"),
         },
-        environmentConfig: {
-          mode: oneOf(environment.mode, VERIFY_ENVIRONMENT_MODES, base.environmentConfig.mode, "The environment"),
-          bootRecipe: environment.bootRecipe === undefined ? base.environmentConfig.bootRecipe : recipeOf(environment.bootRecipe),
-          verifyMd: environment.verifyMd === undefined ? base.environmentConfig.verifyMd : optionalText(environment.verifyMd, VERIFY_LIMITS.verifyMd, "VERIFY.md"),
-          readyCheckUrl: environment.readyCheckUrl === undefined ? base.environmentConfig.readyCheckUrl : readyUrlOf(environment.readyCheckUrl),
-          verifySecretNames: environment.verifySecretNames === undefined ? base.environmentConfig.verifySecretNames : [...new Set(secretNames)],
-          snapshotRefreshPolicy: oneOf(environment.snapshotRefreshPolicy, VERIFY_SNAPSHOT_REFRESH_POLICIES, base.environmentConfig.snapshotRefreshPolicy, "The snapshot refresh"),
-        },
+        environmentConfig,
         customInstructions: given.customInstructions === undefined ? base.customInstructions : textOf(given.customInstructions, VERIFY_LIMITS.customInstructions, "The instructions"),
         memoryRules: given.memoryRules === undefined ? base.memoryRules : parseVerifyMemoryRules(given.memoryRules),
       },
@@ -671,19 +703,34 @@ export function verifyRepoPath(value: unknown): string | null {
 
 const clip = (value: unknown, max: number): string => (typeof value === "string" ? value.slice(0, max) : "");
 
-function mediaOf(value: unknown): VerifyProofMedia[] {
+/**
+ * Validates and normalizes untrusted proof media entries: HTTPS only, no credentials or
+ * Markdown-breaking characters in URLs, control characters stripped from captions, bounded count.
+ */
+export function sanitizeVerifyProofMedia(value: unknown, maxItems: number = VERIFY_LIMITS.proofMedia): VerifyProofMedia[] {
   if (!Array.isArray(value)) return [];
-  return value.flatMap((entry) => {
-    if (!isFields(entry) || (entry.kind !== "image" && entry.kind !== "video") || typeof entry.url !== "string" || entry.url.length > 1_000) return [];
+  const limit = Math.max(0, maxItems);
+  const seen = new Set<string>();
+  const kept: VerifyProofMedia[] = [];
+  for (const entry of value) {
+    if (kept.length >= limit) break;
+    if (!isFields(entry) || (entry.kind !== "image" && entry.kind !== "video") || typeof entry.url !== "string" || entry.url.length > 1_000) continue;
     try {
-      const url = new URL(entry.url);
+      const url = new URL(entry.url.trim());
       // The address goes into Markdown: a character that ends a link there is refused, not escaped.
-      if (url.protocol !== "https:" || url.username || /[\s()<>"'\\]/.test(url.href)) return [];
-      return [{ kind: entry.kind, url: url.href, ...(typeof entry.caption === "string" && entry.caption.trim() ? { caption: entry.caption.trim().slice(0, 200) } : {}) } as VerifyProofMedia];
+      if (url.protocol !== "https:" || url.username || url.password || /[\s()<>"'\\]/.test(url.href)) continue;
+      // eslint-disable-next-line no-control-regex -- control characters never belong in a caption
+      const caption = typeof entry.caption === "string" ? entry.caption.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200) : "";
+      // Deduplicate by (kind, url, caption) so identical HEAD/BASE captures reusing one hosted URL keep both captions.
+      const dedupeKey = `${entry.kind}\0${url.href}\0${caption}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      kept.push({ kind: entry.kind, url: url.href, ...(caption ? { caption } : {}) });
     } catch {
-      return [];
+      continue;
     }
-  }).slice(0, VERIFY_LIMITS.proofMedia);
+  }
+  return kept;
 }
 
 /** One finding from the engine, each text cut to its limit, or null when it does not name a place in the repository. */
@@ -698,7 +745,7 @@ export function parseVerifyFinding(raw: unknown): VerifyFinding | null {
   const endLine = typeof raw.endLine === "number" && Number.isSafeInteger(raw.endLine) && raw.endLine > raw.line ? raw.endLine : null;
   const script = isFields(raw.reproScript) ? raw.reproScript : null;
   const fileName = verifyRepoPath(script?.fileName);
-  const media = mediaOf(raw.proofMedia);
+  const media = sanitizeVerifyProofMedia(raw.proofMedia);
   // A script too long to keep whole would not run again: it is left out, never cut.
   const content = typeof script?.content === "string" && script.content.length <= VERIFY_LIMITS.reproScript ? script.content : "";
   const command = typeof script?.command === "string" && script.command.length <= VERIFY_LIMITS.command ? script.command.trim() : "";

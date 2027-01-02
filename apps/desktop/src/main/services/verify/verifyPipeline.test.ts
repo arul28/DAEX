@@ -9,12 +9,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { LaneTemplate } from "../../../shared/types";
-import { verifySandboxPolicy } from "../../../shared/verify/verifyPolicy";
+import { verifyConfigUsesSharedPorts, verifySandboxPolicy, verifyVisualProofPlan } from "../../../shared/verify/verifyPolicy";
 import { defaultVerifyRepoConfig, pendingVerifySteps, type VerifyChatRole, type VerifyFinding, type VerifyRun, type VerifyRunAssignment } from "../../../shared/verify/verifyTypes";
-import { detectVerifyEnvironment } from "./verifyEnvironment";
+import { prioritizeVerifyDiffFiles } from "./verifyDiff";
+import { bootVerifyApp, detectVerifyEnvironment, pickIosRuntimeAndDevice } from "./verifyEnvironment";
 import { dedupeCandidates, judgedFindings, judgeVerdictsIn, type VerifyCandidate } from "./verifyFindings";
-import { createStepBoard, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
-import { runVerifyCommand, verifyCommandEnv } from "./verifyWorkspace";
+import { VERIFY_DETECTIVE_CONCURRENCY, createStepBoard, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
+import { collectVerifyProofFiles, parseVerifyVisualProofSpec, prepareSafeProofDir, uploadVerifyProofMedia, type CapturedProofArtifact } from "./verifyProof";
+import { isVerifyPortReserved, runVerifyCommand, verifyCommandEnv } from "./verifyWorkspace";
 
 let root: string;
 let repo: string;
@@ -231,3 +233,454 @@ it("hides this computer's keys and sign-ins from code under review", () => {
   expect(env).toMatchObject({ PATH: "/bin", "ProgramFiles(x86)": "P", JAVA_HOME: "/java", PORT: "1", GIT_TERMINAL_PROMPT: "0" });
   expect(Object.values(env)).not.toContain("x");
 });
+
+it("routes 3-way proofMode cleanly across auto, always, code_only, and fork sandboxes", () => {
+  const webConfig = {
+    ...defaultVerifyRepoConfig({ kind: "own_machine", machineKey: "m" }),
+    environmentConfig: {
+      ...defaultVerifyRepoConfig().environmentConfig,
+      mode: "code_and_ui" as const,
+      bootRecipe: { install: [], start: "npm run dev", smoke: [], port: 5173 },
+    },
+  };
+  // `auto` boots the app for UI diffs, skips app boot for pure backend diffs unless prior scripted findings need rechecking.
+  expect(verifyVisualProofPlan({ ...webConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["src/components/Checkout.tsx"], platform: "darwin" }))
+    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "browser", runsLonger: true });
+  expect(verifyVisualProofPlan({ ...webConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["src/server/db.ts", "README.md"], platform: "darwin" }))
+    .toMatchObject({ bootApp: false, captureVisualProof: false, surface: null, runsLonger: false });
+  expect(verifyVisualProofPlan({ ...webConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["src/server/db.ts"], platform: "darwin", hasPriorScripted: true }))
+    .toMatchObject({ bootApp: true, captureVisualProof: false, surface: null, runsLonger: true });
+  // `always` always boots the configured app even for non-UI file paths.
+  expect(verifyVisualProofPlan({ ...webConfig, proofMode: "always" }, { runsCode: true, changedPaths: ["src/server/db.ts"], platform: "linux" }))
+    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "browser", runsLonger: true });
+  // `code_only` never boots the app even for UI changes.
+  expect(verifyVisualProofPlan({ ...webConfig, proofMode: "code_only" }, { runsCode: true, changedPaths: ["src/components/Checkout.tsx"], platform: "darwin" }))
+    .toMatchObject({ bootApp: false, captureVisualProof: false, surface: null, runsLonger: false });
+  // Fork PRs never boot the app regardless of proofMode.
+  expect(verifyVisualProofPlan({ ...webConfig, proofMode: "always" }, { runsCode: false, changedPaths: ["src/components/Checkout.tsx"], platform: "darwin" }))
+    .toMatchObject({ bootApp: false, captureVisualProof: false, effectiveMode: "code_only" });
+  // Capitalized web UI folders (`src/Components/Checkout.tsx`, `src/Views/Button.tsx`), server templates,
+  // and real app routes under `docs/`/`tests/` stay Web UI and boot the app in `auto` mode.
+  for (const webPath of [
+    "src/Components/Checkout.tsx",
+    "src/Views/Button.tsx",
+    "app/views/cart/show.html.erb",
+    "views/cart.ejs",
+    "resources/views/cart.blade.php",
+    "apps/web/app/docs/page.tsx",
+    "src/pages/tests/index.tsx",
+  ]) {
+    expect(verifyVisualProofPlan({ ...webConfig, proofMode: "auto" }, { runsCode: true, changedPaths: [webPath], platform: "linux" }))
+      .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "browser", runsLonger: true });
+  }
+  // Portless non-iOS commands (like `node server.js` without a detected port) never route to `ios_simulator` on macOS.
+  const portlessNodeConfig = {
+    ...webConfig,
+    environmentConfig: { ...webConfig.environmentConfig, bootRecipe: { install: [], start: "node server.js", smoke: [], port: null } },
+  };
+  expect(verifyVisualProofPlan({ ...portlessNodeConfig, proofMode: "always" }, { runsCode: true, changedPaths: ["src/server.js"], platform: "darwin" }))
+    .toMatchObject({ bootApp: false, captureVisualProof: false, surface: null });
+  // `always` boots the configured web app even when environmentConfig.mode is code_only and only Swift files changed.
+  const codeOnlyWithWebRecipe = { ...webConfig, environmentConfig: { ...webConfig.environmentConfig, mode: "code_only" as const } };
+  expect(verifyVisualProofPlan({ ...codeOnlyWithWebRecipe, proofMode: "always" }, { runsCode: true, changedPaths: ["apps/ios/ADE/Views/HomeView.swift"], platform: "darwin" }))
+    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "browser", runsLonger: true });
+  // Shared-port serialization stays active when code_and_ui or Docker Compose services exist, even in code_only proofMode.
+  expect(verifyConfigUsesSharedPorts({ ...webConfig, proofMode: "code_only" }, false)).toBe(true);
+  expect(verifyConfigUsesSharedPorts({
+    ...codeOnlyWithWebRecipe,
+    proofMode: "code_only",
+    environmentConfig: { ...codeOnlyWithWebRecipe.environmentConfig, bootRecipe: { install: ["docker compose up -d"], start: null, smoke: [], port: null } },
+  }, false)).toBe(true);
+  // iOS UI changes on macOS NEVER capture unowned simulators when no simulator boot recipe is configured, and DO boot+route when one is.
+  expect(verifyVisualProofPlan({ ...webConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["apps/ios/ADE/Views/HomeView.swift"], platform: "darwin" }))
+    .toMatchObject({ bootApp: false, captureVisualProof: false, surface: null });
+  const iosSimConfig = {
+    ...webConfig,
+    environmentConfig: { ...webConfig.environmentConfig, mode: "code_only" as const, bootRecipe: { install: [], start: "npx expo run:ios", smoke: [], port: null } },
+  };
+  expect(verifyVisualProofPlan({ ...iosSimConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["apps/ios/ADE/Views/HomeView.swift"], platform: "darwin" }))
+    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "ios_simulator", runsLonger: true });
+  expect(verifyVisualProofPlan({ ...iosSimConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["src/screens/Home.tsx"], platform: "darwin" }))
+    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "ios_simulator", runsLonger: true });
+  expect(verifyVisualProofPlan({ ...iosSimConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["lib/home.dart"], platform: "darwin" }))
+    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "ios_simulator", runsLonger: true });
+});
+
+it("caps discovery concurrency and prioritizes production code ahead of tests, docs, and lockfiles", async () => {
+  const ordered = prioritizeVerifyDiffFiles([
+    { path: "package-lock.json" },
+    { path: "docs/README.md" },
+    { path: "src/auth.test.ts" },
+    { path: "src/a_test.go" },
+    { path: "src/test_account.py" },
+    { path: "src/billing/license.ts" },
+    { path: "Sources/Latest.swift" },
+    { path: "Sources/Contest.swift" },
+    { path: "apps/ios/ADETests/AuthTests.swift" },
+    { path: "src/checkout.ts" },
+  ]);
+  expect(ordered.map((entry) => entry.path)).toEqual([
+    "src/billing/license.ts",
+    "Sources/Latest.swift",
+    "Sources/Contest.swift",
+    "src/checkout.ts",
+    "src/auth.test.ts",
+    "src/a_test.go",
+    "src/test_account.py",
+    "apps/ios/ADETests/AuthTests.swift",
+    "package-lock.json",
+    "docs/README.md",
+  ]);
+
+  // Create a multi-shard PR (8 files x 12 KB each -> 4 shards per lens = 12 discovery jobs) and assert peak active <= VERIFY_DETECTIVE_CONCURRENCY (4).
+  for (let i = 0; i < 8; i += 1) {
+    write(`mod${i}.cjs`, `exports.v${i} = ${JSON.stringify("a".repeat(12_000))};\n`);
+  }
+  git("add", ".");
+  git("commit", "-qm", "large pr");
+  const largeHead = git("rev-parse", "HEAD");
+  const given = assignment();
+  given.run.headSha = largeHead;
+
+  let active = 0;
+  let peak = 0;
+  let totalDetectives = 0;
+  const roles = new Map<string, VerifyChatRole>();
+  const agents: VerifyAgents = {
+    open: async (role) => { const id = `chat-${roles.size}`; roles.set(id, role); return id; },
+    ask: async (id) => {
+      if (roles.get(id) === "detective") {
+        totalDetectives += 1;
+        active += 1;
+        peak = Math.max(peak, active);
+        await Promise.resolve();
+        await Promise.resolve();
+        active -= 1;
+      }
+      return { text: "CHECKED sum.cjs", finished: true };
+    },
+  };
+  await runVerifyReview(given, {
+    projectRoot: repo, workDir: fs.mkdtempSync(path.join(root, "work-")), commits: { head: largeHead, base, target: base, refs: [] },
+    agents, readSecrets: () => ({}), report: () => undefined, signal: new AbortController().signal, log: () => undefined,
+  }, createStepBoard(() => undefined));
+  expect(totalDetectives).toBeGreaterThan(VERIFY_DETECTIVE_CONCURRENCY);
+  expect(peak).toBeLessThanOrEqual(VERIFY_DETECTIVE_CONCURRENCY);
+}, 60_000);
+
+it("cleans up booted app process and port lease on readiness failure or abort, and falls back safely on proof upload failure", async () => {
+  // Choose an ephemeral free port, then boot a server whose /health returns 500 so tier 3 fails and must stop the server + release the port.
+  const port = 20_000 + (process.pid % 15_000);
+  const appDir = fs.mkdtempSync(path.join(root, "boot-fail-"));
+  fs.writeFileSync(path.join(appDir, "server.cjs"), `
+    const http = require("node:http");
+    http.createServer((req, res) => {
+      if (req.url === "/health") { res.writeHead(500); res.end("unhealthy"); return; }
+      res.writeHead(200, { "content-type": "text/html" }); res.end("<h1>Hi</h1>");
+    }).listen(Number(process.env.PORT), "127.0.0.1");
+  `);
+  const failedBoot = await bootVerifyApp({
+    cwd: appDir,
+    env: {},
+    environment: {
+      bootRecipe: { install: [], start: `${JSON.stringify(process.execPath)} server.cjs`, smoke: [], port },
+      readyCheckUrl: `http://localhost:${port}/health`,
+    },
+    secrets: {},
+    timeoutMs: 3_000,
+  });
+  expect(failedBoot.ok).toBe(false);
+  expect(failedBoot.tiers.find((tier) => tier.tier === "health")?.status).toBe("failed");
+  expect(isVerifyPortReserved(port)).toBe(false);
+
+  // Slow-starting app that returns 503 for its first 6 /health requests still succeeds within timeoutMs,
+  // and `runSmoke: false` keeps the app running even when a smoke command fails.
+  const slowPort = port + 1;
+  fs.writeFileSync(path.join(appDir, "slow-server.cjs"), `
+    const http = require("node:http");
+    let healthHits = 0;
+    http.createServer((req, res) => {
+      if (req.url === "/health") {
+        healthHits += 1;
+        res.writeHead(healthHits >= 6 ? 200 : 503);
+        res.end(healthHits >= 6 ? "ok" : "warming");
+        return;
+      }
+      res.writeHead(404); res.end("");
+    }).listen(Number(process.env.PORT), "127.0.0.1");
+  `);
+  const slowBoot = await bootVerifyApp({
+    cwd: appDir,
+    env: {},
+    environment: {
+      bootRecipe: { install: [], start: `${JSON.stringify(process.execPath)} slow-server.cjs`, smoke: [`${JSON.stringify(process.execPath)} -e "process.exit(1)"`], port: slowPort },
+      readyCheckUrl: `http://localhost:${slowPort}/health`,
+    },
+    secrets: {},
+    timeoutMs: 12_000,
+    runContentCheck: false,
+    runSmoke: false,
+  });
+  try {
+    expect(slowBoot.ok).toBe(true);
+    expect(slowBoot.app?.isAlive?.()).toBe(true);
+    expect(slowBoot.tiers.find((tier) => tier.tier === "content")?.status).toBe("skipped");
+    expect(slowBoot.tiers.find((tier) => tier.tier === "health")?.status).toBe("passed");
+    expect(slowBoot.tiers.find((tier) => tier.tier === "smoke")?.status).toBe("skipped");
+  } finally {
+    await slowBoot.app?.stop();
+  }
+  expect(isVerifyPortReserved(slowPort)).toBe(false);
+
+  // iOS Simulator picker pairs the newest runtime ONLY with a supported iPhone (never legacy iPhone Xs Max on iOS 26).
+  const picked = pickIosRuntimeAndDevice(
+    JSON.stringify({
+      runtimes: [{
+        identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-0",
+        version: "26.0",
+        isAvailable: true,
+        supportedDeviceTypes: [
+          { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-16", name: "iPhone 16" },
+          { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", name: "iPhone 17 Pro" },
+        ],
+      }],
+    }),
+    JSON.stringify({
+      devicetypes: [
+        { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-Xs-Max", name: "iPhone Xs Max" },
+        { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-16", name: "iPhone 16" },
+        { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", name: "iPhone 17 Pro" },
+      ],
+    }),
+  );
+  expect(picked).toEqual({
+    runtimeId: "com.apple.CoreSimulator.SimRuntime.iOS-26-0",
+    deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+  });
+
+  // Visual proof spec preserves spacebar press (" "), reduces loopback full URLs to relative paths,
+  // rejects external URLs, and rejects invalid or >12 steps instead of silently dropping them.
+  expect(parseVerifyVisualProofSpec({ path: "http://localhost:5173/cart?promo=1", steps: [{ kind: "press", key: " " }] }))
+    .toMatchObject({ path: "/cart?promo=1", steps: [{ kind: "press", key: " " }] });
+  expect(parseVerifyVisualProofSpec({ path: "https://evil.example/cart", steps: [] })).toBeNull();
+  expect(parseVerifyVisualProofSpec({ path: "/", steps: [{ kind: "fill", selector: "#qty", value: 5 }] })).toBeNull();
+  expect(parseVerifyVisualProofSpec({ path: "/", steps: Array.from({ length: 13 }, () => ({ kind: "wait", ms: 100 })) })).toBeNull();
+
+  // Pre-aborted signal never leaks a port lease.
+  const aborted = new AbortController();
+  aborted.abort(new Error("cancelled"));
+  const cancelledBoot = await bootVerifyApp({
+    cwd: appDir,
+    env: {},
+    environment: { bootRecipe: { install: [], start: `${JSON.stringify(process.execPath)} server.cjs`, smoke: [], port }, readyCheckUrl: null },
+    secrets: {},
+    timeoutMs: 5_000,
+    signal: aborted.signal,
+  });
+  expect(cancelledBoot.ok).toBe(false);
+  expect(isVerifyPortReserved(port)).toBe(false);
+
+  // Proof collection refuses spoofed extensions, symlinks, AND redirected proof directories (symlinked proofDir / parent).
+  const workSandbox = fs.mkdtempSync(path.join(root, "proof-work-"));
+  const proofDir = path.join(workSandbox, "proof", "c1", "script-head");
+  expect(await prepareSafeProofDir(workSandbox, proofDir)).toBe(path.resolve(proofDir));
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const outsideDir = fs.mkdtempSync(path.join(root, "outside-media-"));
+  const outsidePng = path.join(outsideDir, "outside.png");
+  fs.writeFileSync(outsidePng, validPng);
+  fs.writeFileSync(path.join(proofDir, "real-shot.png"), validPng);
+  fs.writeFileSync(path.join(proofDir, "spoofed.png"), "not really a png");
+  try { fs.symlinkSync(outsidePng, path.join(proofDir, "escape.png")); } catch { /* Windows without symlink privilege */ }
+  const collected = await collectVerifyProofFiles(proofDir, { side: "head", trustedRoot: workSandbox, folders: [root] });
+  expect(collected).toHaveLength(1);
+  expect(collected[0]!.filePath.endsWith("real-shot.png")).toBe(true);
+  // Script-saved media is withheld when configured project secrets were injected into the booted app.
+  expect(await collectVerifyProofFiles(proofDir, { side: "head", trustedRoot: workSandbox, secrets: { API_KEY: "SUPER_SECRET_1234" } })).toEqual([]);
+
+  const symlinkedProofDir = path.join(workSandbox, "proof", "c2", "linked");
+  fs.mkdirSync(path.dirname(symlinkedProofDir), { recursive: true });
+  let dirSymlinkCreated = false;
+  try {
+    fs.symlinkSync(outsideDir, symlinkedProofDir, process.platform === "win32" ? "junction" : "dir");
+    dirSymlinkCreated = true;
+  } catch { /* Windows without symlink privilege */ }
+  if (dirSymlinkCreated) {
+    expect(await collectVerifyProofFiles(symlinkedProofDir, { side: "head", trustedRoot: workSandbox })).toEqual([]);
+    expect(await prepareSafeProofDir(workSandbox, symlinkedProofDir)).toBeNull();
+    // Outside directory contents must remain completely untouched.
+    expect(fs.existsSync(outsidePng)).toBe(true);
+  }
+
+  const warnings: string[] = [];
+  const secondPng = path.join(proofDir, "second-shot.png");
+  fs.writeFileSync(secondPng, Buffer.concat([validPng, Buffer.from([1])]));
+  const thirdPng = path.join(proofDir, "third-shot.png");
+  fs.writeFileSync(thirdPng, Buffer.concat([validPng, Buffer.from([2])]));
+  const artifacts: CapturedProofArtifact[] = [
+    { kind: "image", filePath: collected[0]!.filePath, contentType: "image/png", caption: `Fail at ${root} token=SUPER_SECRET_1234` },
+  ];
+  // Failing uploader decrements runBudget, fails fast after 2 consecutive errors, and never throws.
+  let failAttempts = 0;
+  const failBudget = { remaining: 10, consecutiveFailures: 0 };
+  const failedUpload = await uploadVerifyProofMedia({
+    artifacts: [
+      ...artifacts,
+      { kind: "image", filePath: secondPng, contentType: "image/png", caption: "second" },
+      { kind: "image", filePath: thirdPng, contentType: "image/png", caption: "third" },
+    ],
+    uploader: async () => { failAttempts += 1; throw new Error("R2 unavailable (503)"); },
+    runBudget: failBudget,
+    folders: [root],
+    secrets: { API_KEY: "SUPER_SECRET_1234" },
+    log: (event) => warnings.push(event),
+  });
+  expect(failedUpload).toEqual([]);
+  expect(failAttempts).toBe(2);
+  expect(failBudget.remaining).toBe(8);
+  expect(warnings).toContain("verify.proof_upload_failed");
+
+  // Expired upload deadline skips remaining uploads immediately.
+  let deadlineAttempts = 0;
+  expect(await uploadVerifyProofMedia({
+    artifacts,
+    uploader: async () => { deadlineAttempts += 1; return "https://api.daex.dev/pr-proof/0123456789abcdef0123456789abcdef.png"; },
+    deadlineMs: Date.now() - 100,
+  })).toEqual([]);
+  expect(deadlineAttempts).toBe(0);
+
+  // Working uploader returns scrubbed caption + validated HTTPS URL, deduplicates identical same-side bytes,
+  // and preserves both HEAD + BASE entries (reusing one upload) when HEAD and BASE produce identical bytes.
+  let uploadCalls = 0;
+  const okUpload = await uploadVerifyProofMedia({
+    artifacts: [
+      { ...artifacts[0]!, side: "head", caption: `HEAD: Fail at ${root} token=SUPER_SECRET_1234` },
+      { ...artifacts[0]!, side: "head", caption: `HEAD dup` },
+      { ...artifacts[0]!, side: "base", caption: `BASE: Baseline at ${root}` },
+    ],
+    uploader: async () => { uploadCalls += 1; return "https://api.daex.dev/pr-proof/0123456789abcdef0123456789abcdef.png"; },
+    folders: [root],
+    secrets: { API_KEY: "SUPER_SECRET_1234" },
+  });
+  expect(uploadCalls).toBe(1);
+  expect(okUpload).toHaveLength(2);
+  expect(okUpload[0]!.kind).toBe("image");
+  expect(okUpload[0]!.url).toBe("https://api.daex.dev/pr-proof/0123456789abcdef0123456789abcdef.png");
+  expect(okUpload[0]!.caption).toContain("<repo>");
+  expect(okUpload[0]!.caption).not.toContain("SUPER_SECRET_1234");
+  expect(okUpload[0]!.caption).not.toContain(root);
+  expect(okUpload[1]!.caption).toContain("BASE:");
+}, 30_000);
+
+it("provides DAEX_VERIFY_PROOF_DIR during saved script replay and threads ownedSimulatorUdid through iOS capture + teardown", async () => {
+  // 1. Saved prior finding whose repro script depends on DAEX_VERIFY_PROOF_DIR stays reproducible on replay.
+  const givenReplay = assignment();
+  givenReplay.priorFindings = [{
+    id: "f_prior_proof_dir",
+    title: "Saved script writes proof file",
+    explanation: "Uses DAEX_VERIFY_PROOF_DIR",
+    severity: "high",
+    tier: "PROVEN",
+    file: "sum.cjs",
+    line: 1,
+    inDiff: true,
+    reproScript: {
+      fileName: "replay-check.cjs",
+      command: `${JSON.stringify(process.execPath)} replay-check.cjs`,
+      content: `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const dir = process.env.DAEX_VERIFY_PROOF_DIR;
+        if (!dir) { console.log("DAEX_VERIFY_RESULT: missing"); process.exit(0); }
+        fs.writeFileSync(path.join(dir, "check.txt"), "ok");
+        console.log("DAEX_VERIFY_RESULT: bug");
+      `,
+    },
+    proofMedia: [],
+  }];
+  const replayResult = await runVerifyReview(givenReplay, {
+    projectRoot: repo,
+    workDir: fs.mkdtempSync(path.join(root, "work-replay-")),
+    commits: { head, base, target: base, refs: [] },
+    agents: {
+      open: async () => "chat-replay",
+      ask: async () => ({ text: "CHECKED sum.cjs", finished: true }),
+    },
+    readSecrets: () => ({}),
+    report: () => undefined,
+    signal: new AbortController().signal,
+    log: () => undefined,
+  }, createStepBoard(() => undefined));
+  expect(replayResult.rechecks).toContainEqual({ findingId: "f_prior_proof_dir", status: "still_failing" });
+
+  // 2. Owned iOS Simulator boot seam supplies ownedSimulatorUdid to captureVisualProof and calls stop() in teardown.
+  if (process.platform === "darwin") {
+    write("AppView.swift", "import SwiftUI\nstruct AppView: View { var body: some View { Text(\"Broken\") } }\n");
+    git("add", "AppView.swift");
+    git("commit", "-qm", "ios view");
+    const iosHead = git("rev-parse", "HEAD");
+    const iosGiven = assignment();
+    iosGiven.run.headSha = iosHead;
+    iosGiven.config.proofMode = "always";
+    iosGiven.config.environmentConfig = {
+      ...iosGiven.config.environmentConfig,
+      mode: "code_and_ui",
+      bootRecipe: { install: [], start: "daex apple launch", smoke: [], port: null },
+    };
+    const fakeUdid = "11111111-2222-3333-4444-555555555555";
+    let simBootCalls = 0;
+    let simStopCalls = 0;
+    const seenUdids: Array<string | null | undefined> = [];
+    const roles = new Map<string, VerifyChatRole>();
+    await runVerifyReview(iosGiven, {
+      projectRoot: repo,
+      workDir: fs.mkdtempSync(path.join(root, "work-ios-")),
+      commits: { head: iosHead, base, target: base, refs: [] },
+      agents: {
+        open: async (role) => { const id = `ios-${roles.size}`; roles.set(id, role); return id; },
+        ask: async (id) => {
+          const role = roles.get(id);
+          if (role === "detective") {
+            return {
+              text: `${JSON.stringify({ file: "AppView.swift", line: 2, severity: "high", title: "Broken text", explanation: "Shows Broken" })}\nCHECKED AppView.swift sum.cjs`,
+              finished: true,
+            };
+          }
+          if (role === "scientist") {
+            return {
+              text: JSON.stringify({
+                verdict: "static",
+                explanation: "Visible in iOS Simulator",
+                visualProof: { surface: "ios_simulator", caption: "iOS broken label" },
+              }),
+              finished: true,
+            };
+          }
+          return { text: JSON.stringify({ id: "unused", keep: false, reason: "NOT_A_BUG", severity: "medium" }), finished: true };
+        },
+      },
+      readSecrets: () => ({}),
+      report: () => undefined,
+      bootIosSimulator: async () => {
+        simBootCalls += 1;
+        return {
+          ok: true,
+          simulator: {
+            udid: fakeUdid,
+            output: () => "booted",
+            stop: async () => { simStopCalls += 1; },
+          },
+          detail: null,
+        };
+      },
+      captureVisualProof: async (opts) => {
+        seenUdids.push(opts.ownedSimulatorUdid);
+        return { artifacts: [], pageText: "", consoleErrors: [], networkErrors: [], note: null };
+      },
+      signal: new AbortController().signal,
+      log: () => undefined,
+    }, createStepBoard(() => undefined));
+    expect(simBootCalls).toBe(1);
+    expect(simStopCalls).toBe(1);
+    expect(seenUdids).toEqual([fakeUdid]);
+  }
+}, 30_000);

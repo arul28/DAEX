@@ -542,7 +542,7 @@ async function publishRun(env: VerifyEnv, userId: string, runId: string, now: nu
 
 async function postRun(env: VerifyEnv, config: VerifyRepoConfig, row: RunRow, secret: string, now: number): Promise<Response> {
   const { user_id: userId, run_id: runId } = row;
-  const { proofPolicy, checkRunMode, commentOnCleanPr, singleUpdatingSummary, autoResolveFixedThreads } = config;
+  const { proofPolicy, proofMode, checkRunMode, commentOnCleanPr, singleUpdatingSummary, autoResolveFixedThreads } = config;
   // Bugs that earlier reviews saw fixed. One of those may not have been posted, and then its thread is still open.
   const { results: fixed } = await env.DB.prepare(`select distinct finding_id from cloud_verify_findings where user_id = ?1 and repo_key = ?2 and pr_number = ?3 and resolved_at is not null
       and finding_id not in (select finding_id from cloud_verify_findings where user_id = ?1 and repo_key = ?2 and pr_number = ?3 and resolved_at is null)`)
@@ -556,7 +556,7 @@ async function postRun(env: VerifyEnv, config: VerifyRepoConfig, row: RunRow, se
   const hiddenFixed = run.rechecks.filter((entry) => entry.status === "fixed" && hidden.has(entry.findingId)).map((entry) => entry.findingId);
   const ask: VerifyPublishRequest = {
     run: { ...run, rechecks: run.rechecks.filter((entry) => !hidden.has(entry.findingId)) }, findings: await findingsOf(env, userId, runId), fixedEarlier: [...new Set([...(fixed ?? []).map((entry) => entry.finding_id), ...hiddenFixed])], runLink: buildDeeplink({ kind: "verify", verify: { kind: "run", runId } }),
-    config: { proofPolicy, checkRunMode, commentOnCleanPr, singleUpdatingSummary, autoResolveFixedThreads },
+    config: { proofPolicy, proofMode, checkRunMode, commentOnCleanPr, singleUpdatingSummary, autoResolveFixedThreads },
   };
   let answer: VerifyPublishResult;
   try {

@@ -6,10 +6,9 @@
  * The agents only read. Everything that runs, runs here, in checkouts of its own (`verifyWorkspace.ts`),
  * and only when the run's policy lets code of the pull request run at all.
  */
-import os from "node:os";
 import path from "node:path";
 import { runWithConcurrency } from "../../../shared/concurrency";
-import { verifyReviewedPaths } from "../../../shared/verify/verifyPolicy";
+import { verifyHasIosUiChanges, verifyHasUiChanges, verifyIsIosSimulatorStartCommand, verifyReviewedPaths, verifyVisualProofPlan, type VerifyVisualProofPlan } from "../../../shared/verify/verifyPolicy";
 import {
   VERIFY_LIMITS,
   pendingVerifySteps,
@@ -23,15 +22,30 @@ import {
   type VerifyRunUpdate,
   type VerifyStepId,
 } from "../../../shared/verify/verifyTypes";
-import { redactSecrets } from "../../utils/redaction";
+import type { HostedPrProofUploader } from "../prs/prBodyProofStaging";
 import { resolveHeadlessChromiumBinary } from "../scenes/headlessScenePreviewRenderer";
-import { parseVerifyDiff, shardVerifyDiff, shuffledFor, type VerifyDiffFile, type VerifyShard } from "./verifyDiff";
+import { parseVerifyDiff, prioritizeVerifyDiffFiles, shardVerifyDiff, shuffledFor, type VerifyDiffFile, type VerifyShard } from "./verifyDiff";
+import { bootVerifyApp, bootVerifyIosSimulator, type VerifyIosSimulator } from "./verifyEnvironment";
 import {
   candidatesIn, checkedFilesIn, classifyProof, dedupeCandidates, isSameBug, judgeVerdictsIn, judgedFindings, scientistAnswerIn, verdictOfPair,
   type ScriptRun, type VerifyCandidate,
 } from "./verifyFindings";
 import { VERIFY_LENSES, WRAP_UP_PROMPT, detectivePrompt, judgePrompt, keepLookingPrompt, scientistPrompt, scriptFeedbackPrompt, type VerifyLens } from "./verifyPrompts";
-import { createVerifyCheckout, startVerifyApp, verifyDiffText, verifyTargetMovedOn, withoutSecrets, type VerifyApp, type VerifyCheckout, type VerifyCommits } from "./verifyWorkspace";
+import {
+  VERIFY_MAX_RUN_PROOF_UPLOADS,
+  captureVerifyVisualProof,
+  collectVerifyProofFiles,
+  formatVerifyBrowserTrace,
+  prepareSafeProofDir,
+  publicText,
+  uploadVerifyProofMedia,
+  type CapturedProofArtifact,
+  type VerifyVisualCaptureResult,
+  type VerifyVisualProofSpec,
+} from "./verifyProof";
+import { createVerifyCheckout, verifyDiffText, verifyTargetMovedOn, withoutSecrets, type VerifyApp, type VerifyCheckout, type VerifyCommits } from "./verifyWorkspace";
+
+export { publicText };
 
 export type VerifyAgents = {
   /** A new read-only chat in the run's lane. */
@@ -50,6 +64,12 @@ export type VerifyPipelineIo = {
   readSecrets(names: readonly string[]): Record<string, string>;
   /** Tells the server; called on each change. */
   report(update: VerifyRunUpdate): void;
+  /** Uploads a verified proof screenshot/video and returns its public HTTPS URL. Optional: omitted or failing never fails the review. */
+  uploadProofMedia?: HostedPrProofUploader | null;
+  /** Optional seam for tests; defaults to live headless Chromium / iOS Simulator capture. */
+  captureVisualProof?: typeof captureVerifyVisualProof;
+  /** Optional seam for tests; defaults to live Verify-owned iOS Simulator provisioning on macOS. */
+  bootIosSimulator?: typeof bootVerifyIosSimulator;
   signal: AbortSignal;
   log(event: string, meta: Record<string, unknown>): void;
 };
@@ -57,9 +77,11 @@ export type VerifyPipelineIo = {
 export type VerifyReview = { findings: VerifyFinding[]; rechecks: VerifyRecheck[]; steps: VerifyRunStep[] };
 
 const MAX_CANDIDATES = 12;
-const AGENTS_AT_ONCE = 6;
+/** Cap simultaneous discovery shards so giant PRs (100+ files) don't thrash CPU or provider rate limits. */
+export const VERIFY_DETECTIVE_CONCURRENCY = 4;
 const SCIENTISTS_AT_ONCE = 3;
 const SCRIPT_MS = 60_000;
+const VISUAL_CAPTURE_MS = 35_000;
 /** Kept back from each agent's time so it can write down what it has. */
 const WRAP_UP_MS = 40_000;
 /** How much of the run's time is over when each stage has to end. */
@@ -84,69 +106,167 @@ export function createStepBoard(report: (update: VerifyRunUpdate) => void) {
   };
 }
 
-/** A folder as any tool writes it: either slash, escaped or not, and on Windows in any case or as Git Bash's `/c/...`. */
-function anySpellingOf(folder: string): RegExp {
-  const drive = /^([a-z]):(?=[\\/])/i.exec(folder);
-  const rest = folder.slice(drive?.[0].length ?? 0).split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]{1,4}");
-  return new RegExp(`${drive ? `(?:${drive[1]}(?::|%3A)|/${drive[1]}(?=/))` : ""}${rest}`, process.platform === "win32" ? "gi" : "g");
-}
-
-/**
- * Text from an agent or a script, fit for a pull request anyone may read: no key shapes, and no
- * folder or account name of this computer.
- */
-export function publicText(text: string, folders: readonly string[]): string {
-  const places = [...[...folders].sort((a, b) => b.length - a.length).map((folder) => [folder, "<repo>"] as const), [os.homedir(), "~"] as const];
-  return redactSecrets(places.reduce((shown, [folder, name]) => (folder.length > 3 ? shown.replace(anySpellingOf(folder), () => name) : shown), text));
-}
-
 const outputOf = (runs: readonly ScriptRun[] | null, folders: readonly string[]): string =>
   publicText((runs?.[0]?.output ?? "").slice(-VERIFY_LIMITS.output), folders).slice(-VERIFY_LIMITS.output);
 
-/** One side of the comparison: its checkout, its dependencies and, for a review of the running app, the app. */
-async function openSide(assignment: VerifyRunAssignment, io: VerifyPipelineIo, name: "head" | "base", until: number) {
-  const { mode, bootRecipe: recipe, readyCheckUrl } = assignment.config.environmentConfig;
+/** One side of the comparison: its checkout, its dependencies and, when the proof plan boots the app, the app. */
+async function openSide(
+  assignment: VerifyRunAssignment,
+  io: VerifyPipelineIo,
+  name: "head" | "base",
+  until: number,
+  proofPlan: VerifyVisualProofPlan,
+  folders: readonly string[],
+) {
+  const { bootRecipe: recipe, readyCheckUrl } = assignment.config.environmentConfig;
   const checkout: VerifyCheckout = await createVerifyCheckout(io.projectRoot, path.join(io.workDir, name), io.commits[name]);
   let problem: string | null = null;
   const hasServices = checkout.hasServices(recipe);
   if (recipe?.install.length) problem = await checkout.install(recipe.install, { timeoutMs: until - Date.now(), signal: io.signal });
   const installed = Boolean(recipe?.install.length) && !problem;
   let app: VerifyApp | null = null;
-  const secrets = mode === "code_and_ui" ? io.readSecrets(assignment.sandbox.secretNames) : {};
+  let simulator: VerifyIosSimulator | null = null;
+  const secrets = proofPlan.bootApp ? io.readSecrets(assignment.sandbox.secretNames) : {};
+  const bootIosSimulatorFn = io.bootIosSimulator ?? bootVerifyIosSimulator;
   const openApp = async (): Promise<void> => {
-    if (mode !== "code_and_ui" || !recipe?.start || !recipe.port || problem) return;
-    try {
-      app = await startVerifyApp({
-        cwd: checkout.dir, env: checkout.env, command: recipe.start, port: recipe.port, readyUrl: readyCheckUrl, secrets,
-        timeoutMs: Math.min(120_000, until - Date.now()), signal: io.signal,
-      });
-    } catch (error) {
-      problem = error instanceof Error ? error.message : String(error);
+    if (!proofPlan.bootApp || !recipe?.start || problem) return;
+    if (recipe.port) {
+      try {
+        const booted = await bootVerifyApp({
+          cwd: checkout.dir,
+          env: checkout.env,
+          environment: { bootRecipe: recipe, readyCheckUrl },
+          secrets,
+          timeoutMs: Math.min(120_000, Math.max(5_000, until - Date.now())),
+          signal: io.signal,
+          runInstall: false,
+          // During PR reviews, keep the app running once its port listens and `readyCheckUrl` (if any)
+          // passes — API servers whose `/` returns 404 or PRs breaking `/` (500) or smoke checks must
+          // remain booted so Scientist can run HEAD vs BASE scripts against them.
+          runContentCheck: false,
+          runSmoke: false,
+        });
+        if (booted.ok && booted.app) {
+          app = booted.app;
+        } else {
+          const failedTier = booted.tiers.find((tier) => tier.status === "failed");
+          problem = booted.detail ?? failedTier?.detail ?? "The app did not pass its readiness checks.";
+        }
+      } catch (error) {
+        problem = error instanceof Error ? error.message : String(error);
+      }
+      return;
+    }
+    if (proofPlan.surface === "ios_simulator" || (process.platform === "darwin" && verifyIsIosSimulatorStartCommand(recipe.start))) {
+      try {
+        const booted = await bootIosSimulatorFn({
+          cwd: checkout.dir,
+          env: checkout.env,
+          startCommand: recipe.start,
+          secrets,
+          timeoutMs: Math.min(180_000, Math.max(15_000, until - Date.now())),
+          signal: io.signal,
+        });
+        if (booted.ok && booted.simulator) {
+          simulator = booted.simulator;
+        } else {
+          problem = booted.detail ?? "The Verify-owned iOS Simulator could not start.";
+        }
+      } catch (error) {
+        problem = error instanceof Error ? error.message : String(error);
+      }
     }
   };
-  const chrome = mode === "code_and_ui" ? resolveHeadlessChromiumBinary() : null;
+  const chrome = proofPlan.bootApp || proofPlan.captureVisualProof ? resolveHeadlessChromiumBinary() : null;
+  const captureFn = io.captureVisualProof ?? captureVerifyVisualProof;
   let last: Promise<unknown> = Promise.resolve();
+  const serialize = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = last.then(work);
+    last = next.catch(() => undefined);
+    return next;
+  };
   return {
-    checkout, installed, hasServices, chrome: Boolean(chrome), openApp,
-    hasApp: () => app !== null,
+    checkout, installed, hasServices, chrome: Boolean(chrome), secrets, openApp,
+    hasApp: () => app !== null || simulator !== null,
+    hasWebApp: () => app !== null,
+    hasSimulator: () => simulator !== null,
+    appUrl: () => app?.url ?? null,
+    simulatorUdid: () => simulator?.udid ?? null,
     problem: () => problem,
     /** One script at a time: they share the checkout, and often a port. */
-    runTwice(script: VerifyReproScript): Promise<ScriptRun[] | null> {
-      const next = last.then(async () => {
+    runTwice(script: VerifyReproScript, proofDir?: string): Promise<ScriptRun[] | null> {
+      return serialize(async () => {
         io.signal.throwIfAborted();
         const timeoutMs = Math.min(SCRIPT_MS, until - Date.now());
         if (timeoutMs < 2_000) return [];
-        const runs = await checkout.runTwice(script, { timeoutMs, signal: io.signal, appRuns: app !== null, env: { ...(app ? { DAEX_VERIFY_URL: app.url } : {}), ...(app && chrome ? { DAEX_VERIFY_CHROME: chrome } : {}) } });
+        let safeProofDir: string | null = null;
+        if (proofDir) {
+          safeProofDir = await prepareSafeProofDir(io.workDir, proofDir, io.projectRoot);
+          if (!safeProofDir) {
+            io.log("verify.proof_dir_rejected", { side: name, proofDir: publicText(proofDir, folders) });
+          }
+        }
+        const runs = await checkout.runTwice(script, {
+          timeoutMs,
+          signal: io.signal,
+          appRuns: app !== null || simulator !== null,
+          env: {
+            ...(app ? { DAEX_VERIFY_URL: app.url } : {}),
+            ...(app && chrome ? { DAEX_VERIFY_CHROME: chrome } : {}),
+            ...(simulator ? { DAEX_VERIFY_SIMULATOR_UDID: simulator.udid } : {}),
+            ...(safeProofDir ? { DAEX_VERIFY_PROOF_DIR: safeProofDir } : {}),
+          },
+        });
         // The app holds the project's secrets and may answer the script with one. What a script prints can end up on GitHub.
         return runs && runs.map((run) => ({ ...run, output: withoutSecrets(run.output, secrets) }));
       });
-      last = next.catch(() => undefined);
-      return next;
     },
-    /** Ends the app and the services beside it. */
+    /** Runs a visual proof capture serially against this side's booted app (or owned iOS Simulator). */
+    captureVisual(candidateId: string, spec: VerifyVisualProofSpec, captureUntil = until): Promise<VerifyVisualCaptureResult | null> {
+      return serialize(async () => {
+        io.signal.throwIfAborted();
+        const timeoutMs = Math.min(VISUAL_CAPTURE_MS, captureUntil - Date.now());
+        if (timeoutMs < 5_000) return null;
+        // An injected captureVisualProof seam may run in tests on machines without Chromium installed.
+        if (spec.surface === "browser" && (!app || (app.isAlive && !app.isAlive()) || (!chrome && !io.captureVisualProof))) return null;
+        if (spec.surface === "ios_simulator" && !simulator && !io.captureVisualProof) return null;
+        const rawOutputDir = path.join(io.workDir, "proof", candidateId, name);
+        const outputDir = await prepareSafeProofDir(io.workDir, rawOutputDir, io.projectRoot);
+        if (!outputDir) {
+          io.log("verify.proof_dir_rejected", { side: name, candidateId });
+          return null;
+        }
+        try {
+          const captured = await captureFn({
+            appUrl: app?.url ?? null,
+            ownedSimulatorUdid: simulator?.udid ?? null,
+            spec,
+            outputDir,
+            side: name,
+            folders,
+            secrets,
+            chromiumPath: chrome,
+            timeoutMs,
+            signal: io.signal,
+            log: io.log,
+          });
+          if (captured.note && !captured.artifacts.length) {
+            io.log("verify.visual_proof_note", { side: name, candidateId, note: captured.note });
+          }
+          return captured;
+        } catch (error) {
+          io.signal.throwIfAborted();
+          io.log("verify.visual_proof_failed", { side: name, candidateId, error: error instanceof Error ? error.message : String(error) });
+          return null;
+        }
+      });
+    },
+    /** Ends the app, any Verify-owned iOS Simulator, and the services beside it. */
     async close(): Promise<void> {
-      await app?.stop();
+      await app?.stop().catch(() => undefined);
       app = null;
+      await simulator?.stop().catch(() => undefined);
+      simulator = null;
       if (!(await checkout.stopServices())) io.log("verify.services_kept", { side: name });
     },
   };
@@ -191,23 +311,63 @@ async function detect(assignment: VerifyRunAssignment, io: VerifyPipelineIo, len
   return { candidates: candidatesIn(text), read: [...checkedFilesIn(text, paths)], done: finished && !(cut && unread().length) };
 }
 
-type Tested = { candidate: VerifyCandidate; explanation: string; outcome: "static" | "on_head" | "dropped"; script: VerifyReproScript | null; head: ScriptRun[] | null; /** Nobody got to an answer. */ untested?: boolean };
+type Tested = {
+  candidate: VerifyCandidate;
+  explanation: string;
+  outcome: "static" | "on_head" | "dropped";
+  script: VerifyReproScript | null;
+  head: ScriptRun[] | null;
+  visualProof?: VerifyVisualProofSpec | null;
+  visualProofRejected?: boolean;
+  headArtifacts?: CapturedProofArtifact[];
+  browserTrace?: string;
+  /** Nobody got to an answer. */
+  untested?: boolean;
+};
 
-async function test(assignment: VerifyRunAssignment, io: VerifyPipelineIo, candidate: VerifyCandidate, side: Side | null, until: number): Promise<Tested> {
+async function test(
+  assignment: VerifyRunAssignment,
+  io: VerifyPipelineIo,
+  candidate: VerifyCandidate,
+  side: Side | null,
+  until: number,
+  proofPlan: VerifyVisualProofPlan,
+  folders: readonly string[],
+): Promise<Tested> {
   const sessionId = await io.agents.open("scientist", `${candidate.file.split("/").at(-1)}:${candidate.line}`);
-  let prompt = scientistPrompt(assignment, candidate, { platform: process.platform, installed: side?.installed ?? false, appUrl: side?.hasApp() ?? false, chrome: side?.chrome ?? false });
+  let prompt = scientistPrompt(assignment, candidate, {
+    platform: process.platform,
+    installed: side?.installed ?? false,
+    appUrl: side?.hasWebApp() ?? false,
+    chrome: side?.chrome ?? false,
+    simulator: side?.hasSimulator() ?? false,
+    proofMode: proofPlan.effectiveMode,
+    visualSurface: proofPlan.captureVisualProof ? proofPlan.surface : null,
+  });
   let tested: Tested = { candidate, explanation: candidate.explanation, outcome: "static", script: null, head: null };
+  const scriptProofDir = proofPlan.captureVisualProof ? path.join(io.workDir, "proof", candidate.id, "script-head") : undefined;
   for (let turn = 0; turn < 2; turn += 1) {
     const { text } = await askInTime(io, sessionId, prompt, until);
     const answer = scientistAnswerIn(text);
     if (!answer) return { ...tested, untested: true };
-    tested = { ...tested, explanation: answer.explanation || tested.explanation };
+    const visualProof = proofPlan.captureVisualProof ? answer.visualProof ?? tested.visualProof ?? null : null;
+    const visualProofRejected = proofPlan.captureVisualProof && !visualProof && (answer.visualProofRejected || tested.visualProofRejected);
+    tested = {
+      ...tested,
+      explanation: answer.explanation || tested.explanation,
+      ...(visualProof ? { visualProof, visualProofRejected: false } : visualProofRejected ? { visualProofRejected: true } : {}),
+    };
     if (answer.verdict === "refuted") return { ...tested, outcome: "dropped", untested: false };
     if (answer.verdict === "static" || !answer.script || !side) return { ...tested, outcome: "static" };
-    const head = await side.runTwice(answer.script) ?? [];
+    const head = await side.runTwice(answer.script, scriptProofDir) ?? [];
     if (!head.length) return { ...tested, outcome: "static", untested: true };
     const verdict = verdictOfPair(head);
-    if (verdict === "bug") return { ...tested, outcome: "on_head", script: answer.script, head, untested: false };
+    if (verdict === "bug") {
+      const scriptArtifacts = scriptProofDir
+        ? await collectVerifyProofFiles(scriptProofDir, { side: "head", trustedRoot: io.workDir, projectRoot: io.projectRoot, folders, secrets: side.secrets, log: io.log })
+        : [];
+      return { ...tested, outcome: "on_head", script: answer.script, head, ...(scriptArtifacts.length ? { headArtifacts: scriptArtifacts } : {}), untested: false };
+    }
     // Ran to its end twice and saw the right behavior: after a second try that is an answer. Without the
     // dependencies or the app it is none: there may have been nothing to look at.
     const settled = verdict === "ok" && !side.problem();
@@ -216,6 +376,45 @@ async function test(assignment: VerifyRunAssignment, io: VerifyPipelineIo, candi
     prompt = scriptFeedbackPrompt(head, verdict);
   }
   return tested;
+}
+
+/** Builds a fallback visual proof spec in `always` mode when Scientist proved a UI bug without emitting a flow spec. */
+function effectiveVisualProofSpec(tested: Tested, proofPlan: VerifyVisualProofPlan): VerifyVisualProofSpec | null {
+  if (!proofPlan.captureVisualProof || !proofPlan.surface) return null;
+  if (tested.visualProof) return tested.visualProof;
+  // Never replace an invalid/rejected Scientist spec with an unrelated fallback screenshot of `/`.
+  if (tested.visualProofRejected) return null;
+  // Only fall back when the candidate's file matches the planned visual surface (e.g. never capture a
+  // web browser screenshot of `/` for a bug in an iOS `.swift` file).
+  const candidateOnSurface = proofPlan.surface === "browser"
+    ? !verifyHasIosUiChanges([tested.candidate.file]) && verifyHasUiChanges([tested.candidate.file])
+    : verifyHasUiChanges([tested.candidate.file]);
+  if (proofPlan.effectiveMode === "always" && candidateOnSurface) {
+    return {
+      surface: proofPlan.surface,
+      path: "/",
+      viewport: { width: 1280, height: 800 },
+      steps: [],
+      captureBefore: false,
+      recordVideo: false,
+      caption: tested.candidate.title,
+    };
+  }
+  return null;
+}
+
+/** Orders HEAD and BASE artifacts for clean paired comparison (HEAD failure -> BASE baseline -> before/video/script). */
+function orderPairedProofArtifacts(head: readonly CapturedProofArtifact[], base: readonly CapturedProofArtifact[]): CapturedProofArtifact[] {
+  const headAfter = head.filter((entry) => entry.stage === "after");
+  const baseAfter = base.filter((entry) => entry.stage === "after");
+  const headBefore = head.filter((entry) => entry.stage === "before");
+  const headRecording = head.filter((entry) => entry.stage === "recording");
+  const headScript = head.filter((entry) => entry.stage === "script");
+  const baseScript = base.filter((entry) => entry.stage === "script");
+  if (headAfter.length && baseAfter.length) {
+    return [...headAfter, ...baseAfter, ...headRecording, ...headBefore, ...headScript, ...baseScript].slice(0, VERIFY_LIMITS.proofMedia);
+  }
+  return [...headBefore, ...headAfter, ...headRecording, ...headScript, ...baseAfter, ...baseScript].slice(0, VERIFY_LIMITS.proofMedia);
 }
 
 export async function runVerifyReview(assignment: VerifyRunAssignment, outer: VerifyPipelineIo, board: ReturnType<typeof createStepBoard>): Promise<VerifyReview> {
@@ -245,33 +444,55 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
   }
   const linesOf = new Map(whole.map((file) => [file.path, file.lines]));
   const findingOf = (tested: Tested, tier: VerifyFinding["tier"], base: ScriptRun[] | null): VerifyFinding => {
-    const { candidate, script, head } = tested;
+    const { candidate, script, head, browserTrace } = tested;
     const safeScript = script && publicText(script.content, folders) === script.content && publicText(script.command, folders) === script.command ? script : null;
+    const headOut = outputOf(head, folders);
+    let combinedHead = headOut;
+    if (browserTrace) {
+      const cleanTrace = publicText(browserTrace, folders);
+      if (!headOut) {
+        combinedHead = cleanTrace.slice(0, VERIFY_LIMITS.output);
+      } else {
+        // Always keep the script's own proof output intact; append browser trace only in remaining space.
+        const remainingForTrace = VERIFY_LIMITS.output - headOut.length - 2;
+        if (remainingForTrace > 40) {
+          combinedHead = `${headOut}\n\n${cleanTrace.slice(0, remainingForTrace)}`;
+        }
+      }
+    }
     return {
       id: candidate.id, tier, severity: candidate.severity, file: candidate.file, line: candidate.line, ...(candidate.endLine ? { endLine: candidate.endLine } : {}),
       inDiff: linesOf.get(candidate.file)?.has(candidate.endLine ?? candidate.line) ?? false,
       title: publicText(candidate.title, folders), explanation: publicText(tested.explanation, folders),
       ...(tier === "PROVEN" && safeScript ? { reproScript: safeScript } : {}),
-      ...(tier === "PROVEN" ? { headOutput: outputOf(head, folders), baseOutput: outputOf(base, folders) } : {}),
+      ...(tier === "PROVEN" ? { headOutput: combinedHead, baseOutput: outputOf(base, folders) } : {}),
     };
   };
 
   try {
     const scripted = priorFindings.filter((finding) => finding.reproScript);
+    const proofPlan = verifyVisualProofPlan(config, {
+      runsCode: sandbox.runsCode,
+      changedPaths: files.map((file) => file.path),
+      platform: process.platform,
+      hasPriorScripted: scripted.length > 0,
+    });
     const runsScripts = sandbox.runsCode && (files.length > 0 || scripted.length > 0);
-    if (runsScripts) board.set("snapshot_boot", "running", "Making a copy to run scripts in");
+    if (runsScripts) board.set("snapshot_boot", "running", proofPlan.bootApp ? "Booting app for live verification (runs a little longer)" : "Making a copy to run scripts in");
     else board.set("snapshot_boot", "skipped", sandbox.runsCode ? "Nothing to run" : "A fork: its code is only read");
     /** The copy with the pull request, and the earlier bugs checked in it, while the reviewers read. */
     const headSide: Promise<Side | null> = !runsScripts ? Promise.resolve(null) : (async () => {
       let opened: Side | null = null;
       try {
-        const side = await openSide(assignment, io, "head", endOf("scientist"));
+        const side = await openSide(assignment, io, "head", endOf("scientist"), proofPlan, folders);
         opened = side;
         await side.openApp();
         const problem = side.problem();
         // Without the dependencies or the app, a script's `ok` may only mean that it found nothing to look at.
+        // Always supply a disposable proof output directory so saved scripts using DAEX_VERIFY_PROOF_DIR keep working on replay.
         for (const finding of scripted) {
-          const verdict = problem ? null : verdictOfPair(await side.runTwice(finding.reproScript!) ?? []);
+          const recheckProofDir = path.join(io.workDir, "proof", "recheck", finding.id);
+          const verdict = problem ? null : verdictOfPair(await side.runTwice(finding.reproScript!, recheckProofDir) ?? []);
           if (!verdict) rechecks.push({ findingId: finding.id, status: "unknown" });
           // Anything else, such as code that moved away, is left to the judge.
           else if (verdict === "ok" || verdict === "bug") rechecks.push({ findingId: finding.id, status: verdict === "ok" ? "fixed" : "still_failing" });
@@ -294,19 +515,37 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     const found: VerifyCandidate[] = [];
     const read = new Map(files.map((file) => [file.path, 0]));
     if (files.length) {
-      const orders: Record<VerifyLens["id"], VerifyDiffFile[]> = { forward: files, reversed: [...files].reverse(), callers: shuffledFor(files, run.headSha) };
-      const jobs = VERIFY_LENSES.flatMap((lens) => {
+      // Prioritize production code files ahead of tests, docs, and lockfiles in every lens,
+      // and interleave shard indices across lenses under a bounded concurrency cap so giant PRs don't starve.
+      const orders: Record<VerifyLens["id"], VerifyDiffFile[]> = {
+        forward: prioritizeVerifyDiffFiles(files),
+        reversed: prioritizeVerifyDiffFiles(files, (tier) => [...tier].reverse()),
+        callers: prioritizeVerifyDiffFiles(files, (tier) => shuffledFor(tier, run.headSha)),
+      };
+      const byLens = VERIFY_LENSES.map((lens) => {
         const shards = shardVerifyDiff(orders[lens.id]);
         return shards.map((shard, at) => ({ lens, shard, label: shards.length > 1 ? `${lens.label} ${at + 1}/${shards.length}` : lens.label }));
       });
+      const maxShards = Math.max(0, ...byLens.map((entries) => entries.length));
+      const jobs: Array<{ lens: VerifyLens; shard: VerifyShard; label: string }> = [];
+      for (let at = 0; at < maxShards; at += 1) {
+        for (const entries of byLens) if (entries[at]) jobs.push(entries[at]!);
+      }
       board.set("detectives", "running", `${plural(jobs.length, "reviewer")} on ${plural(files.length, "file")}`);
       let failed: unknown = null;
       let answered = 0;
       let stopped = 0;
-      await runWithConcurrency(jobs, AGENTS_AT_ONCE, async ({ lens, shard, label }) => {
+      // Split the detective stage budget evenly across concurrency rounds so queued shards in multi-part
+      // diffs always get time to run from their lens instead of starving behind the first 4 reviewers.
+      const detectiveRounds = Math.max(1, Math.ceil(jobs.length / VERIFY_DETECTIVE_CONCURRENCY));
+      const detectiveStageEnd = endOf("detectives");
+      const perDetectiveRoundMs = Math.max(25_000, Math.floor(Math.max(0, detectiveStageEnd - Date.now()) / detectiveRounds));
+      await runWithConcurrency(jobs, VERIFY_DETECTIVE_CONCURRENCY, async ({ lens, shard, label }) => {
         try {
-          if (Date.now() >= endOf("detectives")) throw new Error("The time was up before this reviewer could start.");
-          const result = await detect(assignment, io, lens, shard, label, endOf("detectives"));
+          const now = Date.now();
+          if (now >= detectiveStageEnd) throw new Error("The time was up before this reviewer could start.");
+          const jobDeadline = detectiveRounds === 1 ? detectiveStageEnd : Math.min(detectiveStageEnd, now + perDetectiveRoundMs);
+          const result = await detect(assignment, io, lens, shard, label, jobDeadline);
           answered += 1;
           if (!result.done) stopped += 1;
           found.push(...result.candidates);
@@ -348,11 +587,14 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     // Nobody looks at these, so whatever the judge says of the rest, this is no clean result.
     if (unheard) board.set("detectives", "failed", `${board.steps.find((step) => step.id === "detectives")?.detail}, ${unheard} too many to check`);
     const fresh: VerifyFinding[] = [];
+    const capturedByFindingId = new Map<string, CapturedProofArtifact[]>();
+    let proofSecrets: Record<string, string> = side?.secrets ?? {};
     if (candidates.length) {
       board.set("scientist", "running", `Testing ${plural(candidates.length, "possible bug")}`);
-      const tested: Tested[] = unscripted.map((candidate) => ({ candidate, explanation: candidate.explanation, outcome: "static", script: null, head: null, untested: true }));
+      const testedByScientist: Tested[] = [];
+      const overflow: Tested[] = unscripted.map((candidate) => ({ candidate, explanation: candidate.explanation, outcome: "static", script: null, head: null, untested: true }));
       const openBase = () => {
-        const opening = openSide(assignment, io, "base", endOf("base")).catch((error: unknown) => {
+        const opening = openSide(assignment, io, "base", endOf("base"), proofPlan, folders).catch((error: unknown) => {
           if (!io.signal.aborted) io.log("verify.base_failed", { runId: run.id, error: String(error) });
           return null;
         });
@@ -360,38 +602,116 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         return opening;
       };
       // Made ready meanwhile, unless the two apps, or their services, would want the same port.
-      const early = side && config.environmentConfig.mode === "code_only" && !side.hasServices ? openBase() : null;
+      const early = side && !proofPlan.bootApp && !side.hasServices ? openBase() : null;
       await runWithConcurrency(candidates, SCIENTISTS_AT_ONCE, async (candidate) => {
         try {
           if (Date.now() >= endOf("scientist")) throw new Error("The time was up before this one could be tested.");
-          tested.push(await test(assignment, io, candidate, side, endOf("scientist")));
+          testedByScientist.push(await test(assignment, io, candidate, side, endOf("scientist"), proofPlan, folders));
         } catch (error) {
           io.signal.throwIfAborted();
           io.log("verify.scientist_failed", { runId: run.id, error: String(error) });
           // Nobody confirmed it: the judge reads it, and drops it unless it can trace it.
-          tested.push({ candidate, explanation: candidate.explanation, outcome: "static", script: null, head: null, untested: true });
+          testedByScientist.push({ candidate, explanation: candidate.explanation, outcome: "static", script: null, head: null, untested: true });
         }
       });
+
+      // Capture HEAD live visual proof while HEAD's app is still running (before closing HEAD to boot BASE).
+      // Skip unscripted overflow candidates, prioritize `on_head` findings ahead of `static` ones, and
+      // strictly reserve BASE time whenever `on_head` scripts still need to run on BASE so optional screenshots
+      // never starve BASE verification.
+      const headSpecs = new Map<string, VerifyVisualProofSpec>();
+      const tested: Tested[] = [...testedByScientist, ...overflow];
       const shown = tested.filter((entry) => entry.outcome === "on_head");
+      if (side && proofPlan.captureVisualProof) {
+        const prioritized = [
+          ...testedByScientist.filter((entry) => entry.outcome === "on_head"),
+          ...testedByScientist.filter((entry) => entry.outcome === "static"),
+        ];
+        const now = Date.now();
+        const baseRemaining = endOf("base") - now;
+        const reserveForBase = shown.length > 0 ? Math.max(45_000, Math.floor(Math.max(0, baseRemaining) * 0.65)) : 15_000;
+        const headCaptureBudgetMs = Math.min(45_000, Math.max(0, baseRemaining - reserveForBase));
+        const headCaptureDeadline = now + headCaptureBudgetMs;
+        for (const entry of prioritized) {
+          if (headCaptureDeadline - Date.now() < 5_000) break;
+          const spec = effectiveVisualProofSpec(entry, proofPlan);
+          if (!spec) continue;
+          const captured = await side.captureVisual(entry.candidate.id, spec, headCaptureDeadline);
+          if (captured) {
+            if (captured.artifacts.length) {
+              // Record the spec for paired BASE capture only when HEAD actually captured visual artifacts.
+              headSpecs.set(entry.candidate.id, spec);
+              entry.headArtifacts = [...(entry.headArtifacts ?? []), ...captured.artifacts];
+            }
+            const trace = formatVerifyBrowserTrace(captured);
+            if (trace) entry.browserTrace = trace;
+          }
+        }
+      }
+
       let untested = tested.filter((entry) => entry.untested).length;
       if (shown.length) {
         await side!.close();
         const base = await (early ?? openBase());
         io.signal.throwIfAborted();
         await base?.openApp();
+        if (base) proofSecrets = { ...proofSecrets, ...base.secrets };
+        // Pass 1: run ALL BASE repro scripts before ANY BASE visual captures so interactive browser steps
+        // from an earlier finding never mutate BASE app state or steal script time from later findings.
+        const provenBaseCaptures: Array<{ candidateId: string; headArtifacts: CapturedProofArtifact[]; baseArtifacts: CapturedProofArtifact[]; spec: VerifyVisualProofSpec }> = [];
         for (const entry of shown) {
           // The same conditions on both sides, or the difference may be the conditions.
           const fair = base && base.installed === side!.installed && !base.problem() === !side!.problem();
-          const runs = fair ? await base.runTwice(entry.script!) : null;
+          const baseProofDir = proofPlan.captureVisualProof ? path.join(io.workDir, "proof", entry.candidate.id, "script-base") : undefined;
+          const runs = fair ? await base.runTwice(entry.script!, baseProofDir) : null;
           const proof = classifyProof("bug", verdictOfPair(runs ?? []));
-          if (proof === "proven") fresh.push(findingOf(entry, "PROVEN", runs));
-          else if (proof === "static") {
+          if (proof === "proven") {
+            const baseArtifacts: CapturedProofArtifact[] = [];
+            if (base && proofPlan.captureVisualProof && baseProofDir) {
+              baseArtifacts.push(...await collectVerifyProofFiles(baseProofDir, {
+                side: "base",
+                trustedRoot: io.workDir,
+                projectRoot: io.projectRoot,
+                folders,
+                secrets: base.secrets,
+                log: io.log,
+              }));
+            }
+            const ordered = orderPairedProofArtifacts(entry.headArtifacts ?? [], baseArtifacts);
+            if (ordered.length) capturedByFindingId.set(entry.candidate.id, ordered);
+            const spec = headSpecs.get(entry.candidate.id);
+            if (base && proofPlan.captureVisualProof && spec) {
+              provenBaseCaptures.push({
+                candidateId: entry.candidate.id,
+                headArtifacts: entry.headArtifacts ?? [],
+                baseArtifacts,
+                spec,
+              });
+            }
+            fresh.push(findingOf(entry, "PROVEN", runs));
+          } else if (proof === "static") {
             untested += 1;
+            const ordered = orderPairedProofArtifacts(entry.headArtifacts ?? [], []);
+            if (ordered.length) capturedByFindingId.set(entry.candidate.id, ordered);
             fresh.push(findingOf(entry, "VERIFIED_STATIC", null));
           }
         }
+        // Pass 2: capture paired BASE visual proof after every BASE script has finished cleanly.
+        for (const item of provenBaseCaptures) {
+          if (endOf("base") - Date.now() < 5_000) break;
+          const baseCapture = await base!.captureVisual(item.candidateId, { ...item.spec, captureBefore: false, recordVideo: false }, endOf("base"));
+          if (baseCapture?.artifacts.length) {
+            item.baseArtifacts.push(...baseCapture.artifacts);
+            const ordered = orderPairedProofArtifacts(item.headArtifacts, item.baseArtifacts);
+            if (ordered.length) capturedByFindingId.set(item.candidateId, ordered);
+          }
+        }
       }
-      fresh.push(...tested.filter((entry) => entry.outcome === "static").map((entry) => findingOf(entry, "VERIFIED_STATIC", null)));
+      for (const entry of tested.filter((item) => item.outcome === "static")) {
+        const ordered = orderPairedProofArtifacts(entry.headArtifacts ?? [], []);
+        if (ordered.length) capturedByFindingId.set(entry.candidate.id, ordered);
+        fresh.push(findingOf(entry, "VERIFIED_STATIC", null));
+      }
       const proven = fresh.filter((finding) => finding.tier === "PROVEN").length;
       // Not "done": where only proven bugs are shown, one that no script got to would pass as no bug (`verifyIsIncomplete`).
       board.set("scientist", untested ? "failed" : "done", `${proven} proven, ${fresh.length - proven} read only, ${candidates.length + unscripted.length - fresh.length} ruled out${untested ? `, ${untested} not tested to the end` : ""}`);
@@ -403,6 +723,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     const earlier = priorFindings.filter((finding) => !rechecks.some((entry) => entry.findingId === finding.id));
     let kept: VerifyFinding[] = [];
     let renewed: ReadonlyMap<string, VerifyFinding> = new Map();
+    let renewedFrom: ReadonlyMap<string, string> = new Map();
     if (fresh.length || earlier.length) {
       board.set("judge", "running");
       const verdicts: ReturnType<typeof judgeVerdictsIn> = new Map();
@@ -422,7 +743,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         io.signal.throwIfAborted();
         io.log("verify.judge_failed", { runId: run.id, error: String(error) });
       }
-      ({ kept, renewed } = judgedFindings(fresh, verdicts, earlier));
+      ({ kept, renewed, renewedFrom } = judgedFindings(fresh, verdicts, earlier));
       for (const finding of earlier) {
         const verdict = verdicts.get(finding.id);
         rechecks.push({ findingId: finding.id, status: verdict?.keep || renewed.has(finding.id) ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
@@ -436,7 +757,33 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     const open = priorFindings.filter((finding) => stateOf(finding) !== "fixed");
     // Against the earlier reports as they were: next to a renewed one, the judge has told this one apart.
     const news = kept.filter((finding) => !open.some((bug) => isSameBug(bug, finding)));
-    return { findings: verifyFindingsThatFit([...news, ...open.map((finding) => renewed.get(finding.id) ?? finding)]), rechecks, steps: board.steps };
+
+    // Upload captured visual proof ONLY for surviving findings under a bounded overall deadline so a
+    // slow or stalled proof store cannot hold a finished review far past its time cap.
+    const surviving = [...news, ...open.map((finding) => renewed.get(finding.id) ?? finding)];
+    if (capturedByFindingId.size > 0 && io.uploadProofMedia) {
+      const runBudget = { remaining: VERIFY_MAX_RUN_PROOF_UPLOADS, consecutiveFailures: 0 };
+      const uploadDeadline = Math.min(Date.now() + 45_000, Math.max(Date.now() + 15_000, endOf("judge") + 15_000));
+      for (let at = 0; at < surviving.length; at += 1) {
+        if (io.signal.aborted || runBudget.remaining <= 0 || runBudget.consecutiveFailures >= 2 || uploadDeadline - Date.now() < 1_000) break;
+        const finding = surviving[at]!;
+        const sourceId = renewedFrom.get(finding.id) ?? finding.id;
+        const artifacts = capturedByFindingId.get(sourceId);
+        if (!artifacts?.length) continue;
+        const uploaded = await uploadVerifyProofMedia({
+          artifacts,
+          uploader: io.uploadProofMedia,
+          runBudget,
+          deadlineMs: uploadDeadline,
+          folders,
+          secrets: proofSecrets,
+          signal: io.signal,
+          log: io.log,
+        });
+        if (uploaded.length) surviving[at] = { ...finding, proofMedia: uploaded };
+      }
+    }
+    return { findings: verifyFindingsThatFit(surviving), rechecks, steps: board.steps };
   } finally {
     over.abort();
     for (const side of await Promise.all(beside)) await side?.close().catch(() => undefined);

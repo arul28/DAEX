@@ -11,7 +11,7 @@ what it found. On the iPhone, its comments show as cards in a pull request.
 | Contract | `apps/desktop/src/shared/verify/`: `verifyTypes.ts` (settings, runs, findings, and the parsers every side uses), `verifyPolicy.ts` (what starts a review, what its computer may hold), `verifyGithubFormat.ts` (the hidden marker, the comments, and the plan of what to post), `verifyRoutes.ts` (routes and `type=verify` links), `verifyBridge.ts` (`window.ade.verify`), `verifyTrust.ts` (whether DAEX's App wrote a comment or made a check) |
 | Server | `apps/account-directory/src/cloud/verify.ts` (`/cloud/verify/*`), `verifyGithubAccess.ts` (GitHub reads as the account), `verifyCredits.ts` (rates), migrations `0180_cloud_verify.sql` and `0181_cloud_verify_run_model.sql` |
 | GitHub | `apps/webhook-relay/src/verifyGithub.ts` (events in, reviews out), `githubAppAuth.ts` (the App's key) |
-| Engine | `apps/desktop/src/main/services/verify/`: `verifyService.ts` (takes runs, lanes, chats, reports), `verifyPipeline.ts` (one review), `verifyFindings.ts` (what counts as proof), `verifyPrompts.ts`, `verifyDiff.ts`, `verifyWorkspace.ts` (checkouts, commands, the app), `verifyEnvironment.ts` (finding out how a project starts, and testing it) |
+| Engine | `apps/desktop/src/main/services/verify/`: `verifyService.ts` (takes runs, lanes, chats, reports), `verifyPipeline.ts` (one review), `verifyFindings.ts` (what counts as proof), `verifyPrompts.ts`, `verifyDiff.ts` (sharding and code-first priority), `verifyWorkspace.ts` (checkouts, commands, the app), `verifyEnvironment.ts` (finding out how a project starts, and 4-tier boot readiness), `verifyProof.ts` and `verifyProofMedia.ts` (live headless Chromium / owned iOS Simulator screenshot & video capture, scrubbing, validation, and hosted proof upload) |
 | Brain | `apps/ade-cli/src/bootstrap.ts`, action domain `verify`, sync commands `verify.*`, `cliVerify.ts` (`daex verify`) |
 | Page | `apps/desktop/src/renderer/components/verify/`: `VerifyPage.tsx` (routes), `VerifyHome.tsx` (overview + environments/snapshots), `VerifyFirstVisit.tsx`, `VerifyAddRepos.tsx` (fast searchable repo picker), `VerifyEnableSetup.tsx` (1-step setup sheet), `VerifyPrPicker.tsx` (on-demand searchable open PR picker), `VerifyRunDetail.tsx`, `VerifyChat.tsx`, `VerifyRepoConfig.tsx` and its four tabs, `verifyPickers.tsx` (machine/model pickers), `verifyProofMode.ts` (visual proof mode helper), `verifyWords.ts` (every label), `verify.css`; `state/verifyHomeStore.ts` (the one read both tabs share) |
 | PRs tab | `prs/shared/PrVerifyCard.tsx`, `state/postedVerifyRuns.ts`, and the "Try DAEX Verify" banner in `GitHubTabView.tsx` |
@@ -31,10 +31,18 @@ what it found. On the iPhone, its comments show as cards in a pull request.
    repository to watch. A run nobody claims in a day is skipped. One whose
    computer is silent for ten minutes fails.
 3. Three reviewers read the change, each with its own question and its own order
-   of files. A diff over 30,000 characters is split. The same bug found twice
-   counts once.
+   of files. A diff over 30,000 characters is split, production code files are
+   prioritized ahead of tests/docs/lockfiles, and discovery shards run at most
+   four at a time so large pull requests do not starve under contention. The
+   same bug found twice counts once.
 4. A scientist writes one script for each possible bug. The engine, not the agent,
-   runs it twice with the pull request and twice without.
+   runs it twice with the pull request and twice without. According to the
+   repository's `proofMode` (`auto` default, `always`, or `code_only`), the
+   engine boots the app through its four-tier readiness check (`bootVerifyApp`)
+   and captures live paired `HEAD` vs `BASE` screenshots (and optional short
+   video clips) via headless Chromium or a booted macOS iOS Simulator, uploading
+   scrubbed proof media for surviving findings through DAEX's hosted proof store
+   with safe fallback if upload is unavailable.
 5. A judge checks what is left.
 6. The server asks the relay to post: a check, at most eight comments on lines,
    and one summary that is written over at the next push. A thread is resolved

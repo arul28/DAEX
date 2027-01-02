@@ -244,9 +244,19 @@ private func prVerifySummaryPayload(_ text: String, marker: PrVerifyMarker) -> P
   }
 
   let row = #/\| (Critical|High|Medium) \| ([^\n]+?) \| \[([^\n]+)\]\((https://github\.com/[^\s()]+)\) \| (Proven|Confirmed by reading) \|/#
-  let written = text.range(of: "\n\n### Not on a changed line\n\n").map { text[$0.upperBound...] }
+  // All verified sections precede the first `<details>` fold, so script/output text can never forge a section.
+  let beforeDetails = text[..<(text.range(of: "\n\n<details>")?.lowerBound ?? text.endIndex)]
+  let notOnChangedLineRange = beforeDetails.range(of: "\n\n### Not on a changed line\n\n")
+  let beforeNotOnChangedLine = beforeDetails[..<(notOnChangedLineRange?.lowerBound ?? beforeDetails.endIndex)]
+  let visualSection: Substring? = beforeNotOnChangedLine.range(of: "\n\n### Visual proof\n\n").map { range in
+    let after = beforeNotOnChangedLine[range.upperBound...]
+    let end = after.range(of: "\n\n### ")?.lowerBound ?? after.endIndex
+    return after[..<end]
+  }
+  let written = notOnChangedLineRange.map { beforeDetails[$0.upperBound...] }
   var bugs: [PrVerifyBug] = []
   var blocks: [String] = []
+  var visualBlocks: [String] = []
   for line in text[line.range.upperBound...].split(separator: "\n") {
     if line.hasPrefix("### ") { break }
     guard let match = line.wholeMatch(of: row), let severity = PrVerifySeverity(rawValue: match.1.lowercased()) else { continue }
@@ -264,9 +274,18 @@ private func prVerifySummaryPayload(_ text: String, marker: PrVerifyMarker) -> P
     )
     bugs.append(bug)
     blocks.append("#### \(heading)\n\n[\(match.3)](\(match.4))\n")
+    visualBlocks.append("**\(heading)** ([\(match.3)](\(match.4)))\n")
   }
   // A list this version cannot read whole shows as the plain comment, which has it all.
   if case .bugs(let total, _) = outcome, bugs.count != min(total, 25) { return nil }
+  // Visual proof for in-diff findings may be embedded right below the table.
+  if let visualSection {
+    for index in bugs.indices {
+      guard let start = visualSection.range(of: visualBlocks[index]) else { continue }
+      let media = prVerifyMedia(visualSection[start.upperBound...])
+      if !media.isEmpty { bugs[index].media = media }
+    }
+  }
   // A bug that is on no changed line is written out below the table, up to the
   // next one, which the table may have had no room for. No explanation can hold
   // such a heading: its brackets are entities.
@@ -378,6 +397,30 @@ private func prVerifyProse(_ text: Substring) -> AttributedString? {
 }
 
 // MARK: - The run and its check
+
+/// Media URLs Verify cards load inline: GitHub's own media hosts plus DAEX's hosted
+/// `/pr-proof/<32-hex>.<ext>` objects served from the account directory's R2 bucket.
+func prIsVerifyProofMediaURL(_ raw: String) -> Bool {
+  if prIsGitHubMediaURL(raw) { return true }
+  guard let url = URL(string: raw),
+        url.scheme?.lowercased() == "https",
+        url.user == nil, url.password == nil, url.port == nil,
+        url.query == nil, url.fragment == nil,
+        let host = url.host?.lowercased(),
+        url.path.wholeMatch(of: #//pr-proof/[0-9a-f]{32}\.(?:png|jpg|webp|gif|mp4|webm|mov)/#) != nil else {
+    return false
+  }
+  var hosts: Set<String> = [
+    "account.ade-app.dev",
+    "account.daex.dev",
+    "ade-account-directory-production.arulsharma1028.workers.dev",
+    "ade-account-directory.arulsharma1028.workers.dev",
+    "api.daex.dev",
+    "api.ade-app.dev",
+  ]
+  if let own = AccountConfig.directoryBaseURL?.host?.lowercased() { hosts.insert(own) }
+  return hosts.contains(host)
+}
 
 /// The web link to a review (`verifyDeeplink`), made from the marker's id and
 /// never read from the comment.

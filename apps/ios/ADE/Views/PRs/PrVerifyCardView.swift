@@ -332,13 +332,13 @@ private struct PrVerifyBugView: View {
   }
 }
 
-/// A picture or a recording that shows the bug. Only what GitHub serves loads by
-/// itself, as in every other PR text; the rest is a link.
+/// A picture or a recording that shows the bug. GitHub media and DAEX's hosted
+/// `/pr-proof/` objects load inline; any other URL stays a link.
 private struct PrVerifyMediaView: View {
   let media: PrDescriptionMedia
 
   var body: some View {
-    if prIsGitHubMediaURL(media.url.absoluteString) {
+    if prIsVerifyProofMediaURL(media.url.absoluteString) {
       PrDescriptionMediaView(media: media)
     } else {
       Link(destination: media.url) {

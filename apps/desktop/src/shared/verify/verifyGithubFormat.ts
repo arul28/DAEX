@@ -6,19 +6,22 @@
  * them is never read as one.
  */
 import {
-  VERIFY_ID, VERIFY_SEVERITIES, VERIFY_SHA, VERIFY_TIERS,
-  type VerifyFinding, type VerifyRepoConfig, type VerifyRun, type VerifySeverity, type VerifyTier,
+  VERIFY_ID, VERIFY_LIMITS, VERIFY_PROOF_MODES, VERIFY_SEVERITIES, VERIFY_SHA, VERIFY_TIERS,
+  sanitizeVerifyProofMedia,
+  type VerifyFinding, type VerifyProofMedia, type VerifyProofMode, type VerifyRepoConfig, type VerifyRun, type VerifySeverity, type VerifyTier,
 } from "./verifyTypes";
 
 /* ---- The marker ---- */
 
 export type VerifyMarker =
-  | { kind: "summary"; runId: string; sha: string }
-  | { kind: "finding"; runId: string; sha: string; findingId: string; tier: VerifyTier; severity: VerifySeverity };
+  | { kind: "summary"; runId: string; sha: string; mediaCount?: number; proofMode?: VerifyProofMode }
+  | { kind: "finding"; runId: string; sha: string; findingId: string; tier: VerifyTier; severity: VerifySeverity; mediaCount?: number };
 
 export function formatVerifyMarker(marker: VerifyMarker): string {
   const finding = marker.kind === "finding" ? ` finding=${marker.findingId} tier=${marker.tier} severity=${marker.severity}` : "";
-  return `<!-- daex:verify v=1 kind=${marker.kind} run=${marker.runId}${finding} sha=${marker.sha} -->`;
+  const media = typeof marker.mediaCount === "number" && Number.isSafeInteger(marker.mediaCount) && marker.mediaCount > 0 ? ` media=${Math.min(marker.mediaCount, 100)}` : "";
+  const proof = marker.kind === "summary" && marker.proofMode ? ` proof=${marker.proofMode}` : "";
+  return `<!-- daex:verify v=1 kind=${marker.kind} run=${marker.runId}${finding} sha=${marker.sha}${media}${proof} -->`;
 }
 
 /**
@@ -37,10 +40,16 @@ export function parseVerifyMarkerFromComment(body: string | null | undefined): V
   }
   const [kind, runId = "", sha = "", findingId = ""] = ["kind", "run", "sha", "finding"].map((key) => fields.get(key));
   if (fields.get("v") !== "1" || !VERIFY_ID.test(runId) || !VERIFY_SHA.test(sha)) return null;
-  if (kind === "summary") return { kind, runId, sha };
+  const rawMedia = fields.get("media");
+  const mediaNum = rawMedia && /^\d{1,3}$/.test(rawMedia) ? Number(rawMedia) : null;
+  const mediaField = mediaNum && mediaNum >= 1 && mediaNum <= 100 ? { mediaCount: mediaNum } : {};
+  if (kind === "summary") {
+    const proofMode = VERIFY_PROOF_MODES.find((entry) => entry === fields.get("proof"));
+    return { kind, runId, sha, ...mediaField, ...(proofMode ? { proofMode } : {}) };
+  }
   const tier = VERIFY_TIERS.find((entry) => entry === fields.get("tier"));
   const severity = VERIFY_SEVERITIES.find((entry) => entry === fields.get("severity"));
-  return kind === "finding" && tier && severity && VERIFY_ID.test(findingId) ? { kind, runId, sha, findingId, tier, severity } : null;
+  return kind === "finding" && tier && severity && VERIFY_ID.test(findingId) ? { kind, runId, sha, findingId, tier, severity, ...mediaField } : null;
 }
 
 /* ---- Text ---- */
@@ -84,14 +93,32 @@ const tierLine = (finding: VerifyFinding): string => (finding.tier === "PROVEN"
 
 const COMMENT_SCRIPT_MAX = 4_000;
 const COMMENT_OUTPUT_MAX = 1_500;
+/** GitHub's hard comment body ceiling is 65,536 characters. Keep comfortable headroom for safety. */
+export const VERIFY_GITHUB_COMMENT_MAX = 65_536;
+const INLINE_MAX = 60_000;
 
-function proofBlocks(finding: VerifyFinding): string[] {
+/** Plain-text label for Markdown image alt / video links: no brackets, backslashes, backticks, HTML, mentions, or autolinks. */
+function safeMediaLabel(text: string): string {
+  const flat = text
+    // eslint-disable-next-line no-control-regex -- control chars have no place in markdown labels
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/[[\]`\\]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return safeProse(flat).replace(/[[\]\\]+/g, "").trim();
+}
+
+function mediaMarkdownLines(media: readonly VerifyProofMedia[] | undefined): string[] {
+  return sanitizeVerifyProofMedia(media).map(({ kind, url, caption }) => {
+    const label = safeMediaLabel(caption ?? (kind === "image" ? "Screenshot" : "Recording"))
+      || (kind === "image" ? "Screenshot" : "Recording");
+    return kind === "image" ? `![${label}](${url})` : `[${label}](${url})`;
+  });
+}
+
+function proofFolds(finding: VerifyFinding): string[] {
   const script = finding.reproScript;
   return [
-    ...(finding.proofMedia ?? []).map(({ kind, url, caption }) => {
-      const label = oneLine(caption ?? (kind === "image" ? "Screenshot" : "Recording")).replace(/[[\]]/g, "");
-      return kind === "image" ? `![${label}](${url})` : `[${label}](${url})`;
-    }),
     ...(script ? [details("Script that shows it", script.content.length > COMMENT_SCRIPT_MAX
       ? "The script is long. Open the run in DAEX to read it."
       // The iPhone reads the command right after these words, so where the script goes comes last.
@@ -99,22 +126,119 @@ function proofBlocks(finding: VerifyFinding): string[] {
     ...(finding.headOutput ? [details("Output with this pull request", fenced(clip(finding.headOutput, COMMENT_OUTPUT_MAX)))] : []),
   ];
 }
+
+function proofBlocks(finding: VerifyFinding): string[] {
+  return [...mediaMarkdownLines(finding.proofMedia), ...proofFolds(finding)];
+}
 const mediaOnly = (finding: VerifyFinding): VerifyFinding => ({ ...finding, reproScript: undefined, headOutput: undefined });
 
 const runLinkLine = (runLink: string): string => `[Open Verify Run in DAEX](${runLink})`;
 
-const findingMarker = (finding: VerifyFinding, run: Pick<VerifyRun, "id" | "headSha">): string =>
-  formatVerifyMarker({ kind: "finding", runId: run.id, sha: run.headSha, findingId: finding.id, tier: finding.tier, severity: finding.severity });
+const findingMarker = (finding: VerifyFinding, run: Pick<VerifyRun, "id" | "headSha">, mediaCount = 0): string =>
+  formatVerifyMarker({
+    kind: "finding",
+    runId: run.id,
+    sha: run.headSha,
+    findingId: finding.id,
+    tier: finding.tier,
+    severity: finding.severity,
+    ...(mediaCount > 0 ? { mediaCount } : {}),
+  });
 
 export function buildVerifyInlineComment(finding: VerifyFinding, runLink: string, run: Pick<VerifyRun, "id" | "headSha">): string {
-  return [
-    findingMarker(finding, run),
-    `**${SEVERITY_NAMES[finding.severity]}: ${oneLine(finding.title)}**`,
-    safeProse(finding.explanation),
-    tierLine(finding),
-    ...proofBlocks(finding),
-    runLinkLine(runLink),
-  ].filter(Boolean).join("\n\n");
+  const title = `**${SEVERITY_NAMES[finding.severity]}: ${oneLine(finding.title)}**`;
+  const tier = tierLine(finding);
+  const link = runLinkLine(runLink);
+  const media = mediaMarkdownLines(finding.proofMedia);
+  const folds = proofFolds(finding);
+  // Reserve room for marker (worst-case media=100), title, tier, and runLink; fit explanation, then media, then folds.
+  const baseOverhead = findingMarker(finding, run, media.length).length + title.length + tier.length + link.length + 12;
+  const maxExplanation = Math.max(200, INLINE_MAX - baseOverhead);
+  const explanation = clip(safeProse(finding.explanation), maxExplanation);
+  const prefix = [title, explanation, tier].filter(Boolean);
+  let room = INLINE_MAX - (findingMarker(finding, run, media.length).length + prefix.join("\n\n").length + link.length + 6);
+  const keptMedia = thatFit(media, Math.max(0, room));
+  if (keptMedia.length) room -= keptMedia.join("\n\n").length + 2;
+  const keptFolds = thatFit(folds, Math.max(0, room));
+  const marker = findingMarker(finding, run, keptMedia.length);
+  return [marker, ...prefix, ...keptMedia, ...keptFolds, link].filter(Boolean).join("\n\n");
+}
+
+const VERIFY_MEDIA_LINE_RE = /^(!?)\[([^\]]*)\]\((https:\/\/[^\s()<>"'\\]+)\)$/;
+
+/** Undoes `safeProse` entities and zero-width spaces for plain-text captions (mirrors iOS `prVerifyPlainText`). */
+function decodeVerifyPlainText(text: string): string {
+  return text
+    .replace(/<\/?code>/gi, "")
+    .replace(/&(?:#(\d{1,6})|(amp|lt|gt|quot|nbsp));/gi, (_, num?: string, named?: string) => {
+      if (num) {
+        const code = Number(num);
+        return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      }
+      switch (named?.toLowerCase()) {
+        case "amp": return "&";
+        case "lt": return "<";
+        case "gt": return ">";
+        case "quot": return "\"";
+        default: return " ";
+      }
+    })
+    .replace(/\u200b/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Extracts verified `proofMedia` entries from a DAEX Verify GitHub comment body.
+ * Only parses comments with a valid Verify marker and strictly stops before the first
+ * `<details>` fold (where repro scripts/outputs live), ignores fenced code blocks with
+ * exact fence-length matching, skips file/run links, and decodes plain-text captions.
+ * Always check `trustedVerifyMarker` (GitHub App authorship) before trusting the comment itself.
+ */
+export function parseVerifyProofMediaFromComment(body: string | null | undefined): VerifyProofMedia[] {
+  const marker = parseVerifyMarkerFromComment(body);
+  if (!marker) return [];
+  const normalized = (body ?? "").replace(/\r\n?/g, "\n");
+  // All verified proof media in both inline and summary comments strictly precedes all `<details>` folds.
+  const firstDetails = normalized.indexOf("\n\n<details>");
+  const beforeDetails = firstDetails >= 0 ? normalized.slice(0, firstDetails) : normalized;
+  const found: VerifyProofMedia[] = [];
+  let openFenceLen = 0;
+  let inProofSection = false;
+  for (const rawLine of beforeDetails.split("\n")) {
+    const line = rawLine.trim();
+    const fence = /^(`{3,})/.exec(line);
+    if (fence) {
+      const len = fence[1]!.length;
+      if (openFenceLen === 0) openFenceLen = len;
+      else if (len >= openFenceLen && /^`{3,}$/.test(line)) openFenceLen = 0;
+      continue;
+    }
+    if (openFenceLen > 0 || !line) continue;
+    if (line === "### Visual proof" || line.startsWith("**Proven.** ") || line.startsWith("**Confirmed by reading.** ")) {
+      inProofSection = true;
+      continue;
+    }
+    if (line.startsWith("### ") || line.startsWith("#### ")) {
+      inProofSection = false;
+      continue;
+    }
+    if (!inProofSection) continue;
+    const match = VERIFY_MEDIA_LINE_RE.exec(line);
+    if (!match) continue;
+    const [, bang, rawLabel, url] = match;
+    if (!bang && (/^Open (?:Verify Run )?in DAEX$/i.test(rawLabel!) || /^https:\/\/github\.com\/[^/]+\/[^/]+\/blob\//i.test(url!) || /[?&]type=verify\b/.test(url!))) continue;
+    const caption = decodeVerifyPlainText(rawLabel ?? "");
+    found.push({
+      kind: bang ? "image" : "video",
+      url: url!,
+      ...(caption ? { caption } : {}),
+    });
+  }
+  return sanitizeVerifyProofMedia(
+    found,
+    marker.kind === "summary" ? VERIFY_LIMITS.proofMedia * 4 : VERIFY_LIMITS.proofMedia,
+  );
 }
 
 /** A link to the lines at the reviewed commit, so it still points at them after the next push. */
@@ -156,11 +280,13 @@ export type VerifySummaryOptions = {
   fixedCount?: number;
   /** See `verifyIsIncomplete`. */
   incomplete?: boolean;
+  /** Visual proof mode configured for the repository (recorded on the summary marker when set). */
+  proofMode?: VerifyProofMode;
 };
 
 /** `findings`: every open bug. `outOfDiffFindings`: those of them that no line comment shows, written out here. */
 export function buildVerifySummaryComment(
-  run: VerifyRun, findings: readonly VerifyFinding[], outOfDiffFindings: readonly VerifyFinding[], runLink: string, { fixedCount = 0, incomplete = false }: VerifySummaryOptions = {},
+  run: VerifyRun, findings: readonly VerifyFinding[], outOfDiffFindings: readonly VerifyFinding[], runLink: string, { fixedCount = 0, incomplete = false, proofMode }: VerifySummaryOptions = {},
 ): string {
   const proven = findings.filter((finding) => finding.tier === "PROVEN").length;
   const fixed = fixedCount ? ` ${bugs(fixedCount)} found earlier ${fixedCount === 1 ? "is" : "are"} fixed.` : "";
@@ -174,12 +300,51 @@ export function buildVerifySummaryComment(
     `#### ${oneLine(finding.title)}`, where(run, finding), safeProse(clip(finding.explanation, 1_200)), tierLine(finding),
     ...proofBlocks(mediaOnly(finding)),
   ].filter(Boolean).join("\n\n")), SUMMARY_MAX - rows.join("\n").length - runLink.length - 500);
-  const parts = [
-    formatVerifyMarker({ kind: "summary", runId: run.id, sha: run.headSha }),
+
+  // Embed verified proof media for in-diff findings in the summary too (without duplicating out-of-diff entries).
+  const outOfDiffIds = new Set(outOfDiffFindings.slice(0, written.length).map((finding) => finding.id));
+  const visualCandidates = findings
+    .filter((finding) => !outOfDiffIds.has(finding.id))
+    .map((finding) => ({ finding, lines: mediaMarkdownLines(finding.proofMedia) }))
+    .filter((entry) => entry.lines.length > 0);
+  const baseWithoutVisual = [
+    formatVerifyMarker({ kind: "summary", runId: run.id, sha: run.headSha, mediaCount: 100, ...(proofMode ? { proofMode } : {}) }),
     "### DAEX Verify",
     `${verdict}${fixed} Reviewed \`${run.headSha.slice(0, 7)}\`.`,
     ...(rows.length ? [[SUMMARY_HEAD, "| --- | --- | --- | --- |", ...rows].join("\n")] : []),
     ...(findings.length > rows.length ? [`${findings.length - rows.length} more are in DAEX.`] : []),
+    ...(written.length ? ["### Not on a changed line", ...written] : []),
+    ...(outOfDiffFindings.length > written.length ? [`${outOfDiffFindings.length - written.length} more of these are in DAEX.`] : []),
+    runLinkLine(runLink),
+  ].join("\n\n");
+  const visualRoom = Math.max(0, SUMMARY_MAX - baseWithoutVisual.length - "### Visual proof".length - 6);
+  const visualBlocks = thatFit(
+    visualCandidates.map(({ finding, lines }) => [
+      `**${oneLine(finding.title)}** (${where(run, finding)})`,
+      ...lines,
+    ].join("\n\n")),
+    visualRoom,
+  );
+  const embeddedMediaCount = visualCandidates
+    .slice(0, visualBlocks.length)
+    .reduce((sum, entry) => sum + entry.lines.length, 0)
+    + outOfDiffFindings
+      .slice(0, written.length)
+      .reduce((sum, finding) => sum + mediaMarkdownLines(finding.proofMedia).length, 0);
+
+  const parts = [
+    formatVerifyMarker({
+      kind: "summary",
+      runId: run.id,
+      sha: run.headSha,
+      ...(embeddedMediaCount > 0 ? { mediaCount: embeddedMediaCount } : {}),
+      ...(proofMode ? { proofMode } : {}),
+    }),
+    "### DAEX Verify",
+    `${verdict}${fixed} Reviewed \`${run.headSha.slice(0, 7)}\`.`,
+    ...(rows.length ? [[SUMMARY_HEAD, "| --- | --- | --- | --- |", ...rows].join("\n")] : []),
+    ...(findings.length > rows.length ? [`${findings.length - rows.length} more are in DAEX.`] : []),
+    ...(visualBlocks.length ? ["### Visual proof", ...visualBlocks] : []),
     ...(written.length ? ["### Not on a changed line", ...written] : []),
     ...(outOfDiffFindings.length > written.length ? [`${outOfDiffFindings.length - written.length} more of these are in DAEX.`] : []),
   ];
@@ -187,7 +352,7 @@ export function buildVerifySummaryComment(
   // the next bug, and whoever reads this comment again takes the first one that does.
   let room = SUMMARY_MAX - [...parts, runLinkLine(runLink)].join("\n\n").length;
   for (const finding of outOfDiffFindings.slice(0, written.length)) {
-    const proof = proofBlocks({ ...finding, proofMedia: undefined });
+    const proof = proofFolds(finding);
     const block = proof.length ? [`**How to see ${oneLine(`\`${finding.file}:${finding.line}\``)}**`, ...proof].join("\n\n") : "";
     if (!block || block.length + 2 > room) continue;
     parts.push(block);
@@ -239,7 +404,7 @@ export function planVerifyGithubPublish(
   run: VerifyRun,
   findings: readonly VerifyFinding[],
   priorThreads: readonly VerifyPriorThread[],
-  config: Pick<VerifyRepoConfig, "proofPolicy" | "checkRunMode" | "commentOnCleanPr" | "singleUpdatingSummary" | "autoResolveFixedThreads">,
+  config: Pick<VerifyRepoConfig, "proofPolicy" | "checkRunMode" | "commentOnCleanPr" | "singleUpdatingSummary" | "autoResolveFixedThreads"> & Partial<Pick<VerifyRepoConfig, "proofMode">>,
   hasChecksWrite: boolean,
   { runLink, priorSummary = null, fixedEarlier = [], maxInline = VERIFY_MAX_INLINE_COMMENTS }: { runLink: string; fixedEarlier?: readonly string[]; priorSummary?: VerifyPriorSummary | null; maxInline?: number },
 ): VerifyPublishPlan {
@@ -258,7 +423,7 @@ export function planVerifyGithubPublish(
   const unshown = open.filter((finding) => !inlineIds.has(finding.id) && !threaded.has(finding.id));
   // A bug outside the change has no thread, so what this review saw fixed counts too.
   const fixedCount = new Set([...priorThreads.filter((thread) => !thread.isResolved).map((thread) => thread.findingId), ...run.rechecks.filter((entry) => entry.status === "fixed").map((entry) => entry.findingId)].filter((id) => fixed.has(id))).size;
-  const body = buildVerifySummaryComment(run, open, unshown, runLink, { fixedCount, incomplete });
+  const body = buildVerifySummaryComment(run, open, unshown, runLink, { fixedCount, incomplete, ...(config.proofMode ? { proofMode: config.proofMode } : {}) });
   // Posting the same review again always writes over its own comment.
   const overwrites = priorSummary && (config.singleUpdatingSummary || priorSummary.runId === run.id);
   // An older summary that lists bugs is brought up to date even when a clean pull request gets no comment.

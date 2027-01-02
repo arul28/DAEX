@@ -20,6 +20,7 @@ import type {
   AgentChatCreateArgs, AgentChatInterruptArgs, AgentChatSession, AgentChatTranscriptEntry, CreateLaneArgs, DeleteLaneArgs, LaneTemplate, ModelConfig,
 } from "../../../shared/types";
 import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
+import { verifyConfigUsesSharedPorts } from "../../../shared/verify/verifyPolicy";
 import { verifyRepoRefOf } from "../../../shared/verify/verifyRoutes";
 import {
   VERIFY_SHA, parseVerifyRepoConfig,
@@ -31,12 +32,13 @@ import { sideChatReadOnlySettings } from "../chat/sideChatService";
 import { runGit } from "../git/git";
 import { runGitWithGithubAuthFallbackOrThrow } from "../git/gitTransportAuth";
 import type { Logger } from "../logging/logger";
+import type { HostedPrProofUploader } from "../prs/prBodyProofStaging";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import type { AdeDb } from "../state/kvDb";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { detectVerifyEnvironment, testVerifyBoot } from "./verifyEnvironment";
+import { detectVerifyEnvironment, sweepOrphanedVerifySimulators, testVerifyBoot } from "./verifyEnvironment";
 import { createStepBoard, publicText, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
-import { commitOf, createVerifyCheckout, dropVerifyRefs, fetchVerifyCommits, type VerifyCheckout } from "./verifyWorkspace";
+import { COMPOSE_FILES, commitOf, createVerifyCheckout, dropVerifyRefs, fetchVerifyCommits, type VerifyCheckout } from "./verifyWorkspace";
 
 const MINUTE = 60_000;
 /** How often a computer that runs this repository's reviews asks without an event. */
@@ -82,6 +84,8 @@ export type VerifyServiceDeps = {
   defaultBranch(): string;
   /** Whether this runtime may take reviews by itself: the computer's own one, not an embedded one. */
   takesReviews: boolean;
+  /** Uploads verified proof screenshots/videos to DAEX's hosted proof store (`POST /cloud/pr-proof`). */
+  uploadProofMedia?: HostedPrProofUploader | null;
   subscribeToSignIn?(listener: () => void): () => void;
   onRunEnded?(outcome: "completed" | "cancelled" | "failed"): void;
 };
@@ -366,7 +370,8 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     const client = deps.api();
     if (!client || live.has(run.id)) return;
     const abort = new AbortController();
-    const entry: Live = { runId: run.id, prNumber: run.prNumber, startedAt: Date.now(), step: null, abort, usesApp: assignment.config.environmentConfig.mode === "code_and_ui" };
+    const hasComposeFile = COMPOSE_FILES.some((file) => fs.existsSync(path.join(projectRoot, file)));
+    const entry: Live = { runId: run.id, prNumber: run.prNumber, startedAt: Date.now(), step: null, abort, usesApp: verifyConfigUsesSharedPorts(assignment.config, hasComposeFile) };
     live.set(run.id, entry);
     let workDir: string | null = null;
     const reporter = createReporter((update) => client.verifyUpdate(run.id, update), abort, (error) => warn("verify.update_failed", error, { runId: run.id }));
@@ -392,6 +397,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
         projectRoot, workDir: dir, commits, report, signal: abort.signal,
         agents: agentsOf(assignment, lane.id, report),
         readSecrets: (names) => Object.fromEntries(names.flatMap((name) => { const value = deps.readProjectSecret(name); return value === null ? [] : [[name, value]]; })),
+        uploadProofMedia: deps.uploadProofMedia ?? null,
         log: (event, meta) => logger.warn(event, meta),
       }, board);
       board.set("publish", "running");
@@ -527,6 +533,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
         }
       }
       await dropRefs(stale.stdout.split("\n").map((line) => line.trim()).filter((ref) => ref && !inUse.has(ref.split("/")[3] ?? "")));
+      await sweepOrphanedVerifySimulators(projectRoot);
       if (young && !disposed) later(LEFTOVER_MS, () => void sweep().catch((error: unknown) => warn("verify.cleanup_failed", error)));
     };
     later(20_000, () => void sweep().catch((error: unknown) => warn("verify.startup_cleanup_failed", error)).finally(() => void check()));

@@ -1662,6 +1662,7 @@ async function createWindow(args: {
     relayConnectSources: trustedAccountRelayBaseUrls(
       process.env.ADE_TUNNEL_RELAY_URL?.trim() ? [process.env.ADE_TUNNEL_RELAY_URL.trim()] : [],
     ).map((base) => new URL(base).origin),
+    accountDirectoryUrl: getSharedAccountDirectoryBaseUrl(),
   });
 
   // No URL filter: a filter's patterns do not match the app's own page

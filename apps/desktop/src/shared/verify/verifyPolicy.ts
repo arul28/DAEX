@@ -3,7 +3,7 @@
  * what that computer may hold, and when the shared snapshot may be made again. The server
  * decides with them and the engine checks again with them before it runs anything.
  */
-import type { VerifyIngressEvent, VerifyMachineTarget, VerifyRepoConfig, VerifySandboxPolicy, VerifySnapshotPiggyback, VerifySnapshotRefreshPolicy } from "./verifyTypes";
+import type { VerifyIngressEvent, VerifyMachineTarget, VerifyProofMode, VerifyRepoConfig, VerifySandboxPolicy, VerifySnapshotPiggyback, VerifySnapshotRefreshPolicy } from "./verifyTypes";
 
 /**
  * Whether `value` matches a glob: `*` is anything but `/`, `**` anything, `**` + `/` any folders or none.
@@ -115,4 +115,241 @@ export function verifyMayRefreshSnapshot(
   if (!at.lockfileChanged && at.commitsBehind < commitDrift) return no("The snapshot is recent enough.");
   if (policy === "weekly" && lastRefreshAt !== null && now - lastRefreshAt < WEEK_MS) return no("The snapshot was refreshed this week.");
   return { run: true };
+}
+
+/* ---- 3-way visual proof routing ---- */
+
+const TEST_OR_META_FILE_RE = /\.(?:test|spec|stories|story|d)\.[a-z0-9]+$|\.(?:md|txt|sql|lock|ya?ml|toml|ini|env|gitignore|dockerignore)$/i;
+const NON_UI_DIR_RE = /(?:^|\/)(?:__tests__|fixtures?|mocks?|migrations?)\//i;
+const AUX_NON_UI_DIR_RE = /(?:^|\/)(?:tests?|scripts?|docs?)\//i;
+const APP_ROUTE_DIR_RE = /(?:^|\/)(?:app|pages|routes|views|components)\//i;
+const WEB_UI_EXT_RE = /\.(?:tsx|jsx|css|scss|sass|less|styl|html?|vue|svelte|astro|mdx|svg|dart|erb|ejs|hbs|handlebars|mustache|pug|jade|njk|twig|php|razor|cshtml|vbhtml|liquid|jinja|jinja2|j2|tmpl|gohtml|heex|leex|eex|haml|slim|ftl|vm)$/i;
+const WEB_UI_DIR_RE = /(?:^|\/)(?:renderer|frontend|client|web|components|views|screens|pages|layouts|styles|ui|public|assets)\//i;
+const WEB_UI_SCRIPT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
+const IOS_UI_EXT_RE = /\.(?:swift|storyboard|xib)$/i;
+const IOS_UI_DIR_RE = /(?:^|\/)(?:ios|apple)\//i;
+const IOS_DIR_UI_EXT_RE = /\.(?:swift|storyboard|xib|m|mm|h|metal)$/i;
+const IOS_SIMULATOR_CMD_RE = /\b(?:xcodebuild|simctl|daex\s+apple|ade\s+apple|expo\s+run:ios|react-native\s+run-ios|flutter\s+run)\b/i;
+
+/** Whether a portless `bootRecipe.start` command explicitly targets an iOS Simulator app (not a web/Node server missing a detected port). */
+export function verifyIsIosSimulatorStartCommand(command: string | null | undefined): boolean {
+  return Boolean(command && IOS_SIMULATOR_CMD_RE.test(command));
+}
+
+/** Whether any changed path looks like an iOS / Apple UI change. */
+export function verifyHasIosUiChanges(paths: readonly string[]): boolean {
+  return paths.some((raw) => {
+    const file = raw.replace(/\\/g, "/").trim();
+    if (!file || TEST_OR_META_FILE_RE.test(file) || NON_UI_DIR_RE.test(file) || /Tests?\//.test(file) || /Tests?\.swift$/.test(file)) return false;
+    if (IOS_UI_EXT_RE.test(file)) return true;
+    return IOS_UI_DIR_RE.test(file) && (IOS_DIR_UI_EXT_RE.test(file) || /\.xcassets\//i.test(file));
+  });
+}
+
+/** Whether any changed path affects a visible web, desktop, or mobile UI surface. */
+export function verifyHasUiChanges(paths: readonly string[]): boolean {
+  if (verifyHasIosUiChanges(paths)) return true;
+  return paths.some((raw) => {
+    const file = raw.replace(/\\/g, "/").trim();
+    if (!file || TEST_OR_META_FILE_RE.test(file) || NON_UI_DIR_RE.test(file)) return false;
+    if (WEB_UI_EXT_RE.test(file)) {
+      // Allow real pages/templates under docs/ or scripts/ routes (e.g. apps/web/app/docs/page.tsx),
+      // while still excluding standalone test helper files under tests/ outside app/pages routes.
+      if (/(?:^|\/)tests?\//i.test(file) && !APP_ROUTE_DIR_RE.test(file)) return false;
+      return true;
+    }
+    if (WEB_UI_DIR_RE.test(file) && WEB_UI_SCRIPT_RE.test(file)) {
+      if (AUX_NON_UI_DIR_RE.test(file) && !APP_ROUTE_DIR_RE.test(file)) return false;
+      return true;
+    }
+    return false;
+  });
+}
+
+/** Whether this repository's settings may start the app server or simulator during a review. */
+export function verifyConfigMayBootApp(config: Pick<VerifyRepoConfig, "proofMode" | "environmentConfig">): boolean {
+  if (config.proofMode === "code_only") return false;
+  const recipe = config.environmentConfig.bootRecipe;
+  const hasStart = Boolean(recipe?.start && (recipe.port || verifyIsIosSimulatorStartCommand(recipe.start)));
+  if (!hasStart) return false;
+  return config.proofMode === "always" || config.environmentConfig.mode === "code_and_ui";
+}
+
+/**
+ * Whether reviews for this repository may contend over shared host ports (booted web app or Docker
+ * Compose services started by `bootRecipe.install`), so Verify must serialize runs rather than
+ * starting two at once.
+ */
+export function verifyConfigUsesSharedPorts(
+  config: Pick<VerifyRepoConfig, "proofMode" | "environmentConfig">,
+  hasComposeFile = false,
+): boolean {
+  if (verifyConfigMayBootApp(config)) return true;
+  if (config.environmentConfig.mode === "code_and_ui") return true;
+  const recipe = config.environmentConfig.bootRecipe;
+  const commands = [...(recipe?.install ?? []), recipe?.start ?? "", ...(recipe?.smoke ?? [])];
+  if (commands.some((command) => /\bdocker\b/i.test(command))) return true;
+  return hasComposeFile;
+}
+
+export type VerifyVisualProofSurface = "browser" | "ios_simulator";
+
+export type VerifyVisualProofPlan = {
+  /** Whether the engine should boot the project's app server. */
+  bootApp: boolean;
+  /** Whether Scientist and the engine should capture and attach live screenshot/video proof. */
+  captureVisualProof: boolean;
+  /** Effective proof mode applied to this run. */
+  effectiveMode: VerifyProofMode;
+  /** Preferred visual capture surface, or null when visual proof is inactive. */
+  surface: VerifyVisualProofSurface | null;
+  /** True when visual proof is active (the machine and model may run a little longer). */
+  runsLonger: boolean;
+  /** Short human-readable explanation of why this mode was chosen. */
+  reason: string;
+};
+
+/**
+ * Decides whether a review boots the app and captures live screenshot/video proof.
+ *
+ * - `code_only`: never boots the app or captures visual proof (fastest).
+ * - `always`: always boots the configured app and captures live visual proof when a surface exists
+ *   (runs a little longer).
+ * - `auto`: boots the app and lets the model decide when visual proof adds real evidence for
+ *   UI/web/iOS changes, while skipping app boot on pure backend diffs.
+ */
+export function verifyVisualProofPlan(
+  config: Pick<VerifyRepoConfig, "proofMode" | "environmentConfig">,
+  options: {
+    runsCode: boolean;
+    changedPaths: readonly string[];
+    platform?: string;
+    hasPriorScripted?: boolean;
+  },
+): VerifyVisualProofPlan {
+  if (!options.runsCode) {
+    return {
+      bootApp: false,
+      captureVisualProof: false,
+      effectiveMode: "code_only",
+      surface: null,
+      runsLonger: false,
+      reason: "Fork pull request: code is only read, not run.",
+    };
+  }
+  const mode = config.proofMode ?? "auto";
+  if (mode === "code_only") {
+    return {
+      bootApp: false,
+      captureVisualProof: false,
+      effectiveMode: "code_only",
+      surface: null,
+      runsLonger: false,
+      reason: "Visual proof mode is set to code_only.",
+    };
+  }
+  const recipe = config.environmentConfig.bootRecipe;
+  const hasWebApp = Boolean(recipe?.start && recipe?.port);
+  const hasSimulatorBoot = Boolean(recipe?.start && !recipe?.port && verifyIsIosSimulatorStartCommand(recipe.start));
+  const envAllowsApp = config.environmentConfig.mode === "code_and_ui";
+  const isMac = (options.platform ?? "linux") === "darwin";
+  const iosUi = isMac && verifyHasIosUiChanges(options.changedPaths);
+  const webUi = options.changedPaths.some((file) => !verifyHasIosUiChanges([file]) && verifyHasUiChanges([file]));
+
+  if (mode === "always") {
+    if (iosUi && hasSimulatorBoot) {
+      return {
+        bootApp: true,
+        captureVisualProof: true,
+        effectiveMode: "always",
+        surface: "ios_simulator",
+        runsLonger: true,
+        reason: "Always visual proof mode: booting Verify-owned iOS Simulator for live proof (runs a little longer).",
+      };
+    }
+    if (hasWebApp) {
+      return {
+        bootApp: true,
+        captureVisualProof: true,
+        effectiveMode: "always",
+        surface: "browser",
+        runsLonger: true,
+        reason: "Always visual proof mode: booting app for live screenshot/video proof (runs a little longer).",
+      };
+    }
+    if (isMac && hasSimulatorBoot) {
+      return {
+        bootApp: true,
+        captureVisualProof: true,
+        effectiveMode: "always",
+        surface: "ios_simulator",
+        runsLonger: true,
+        reason: "Always visual proof mode: booting Verify-owned iOS Simulator for live proof (runs a little longer).",
+      };
+    }
+    return {
+      bootApp: false,
+      captureVisualProof: false,
+      effectiveMode: "always",
+      surface: null,
+      runsLonger: false,
+      reason: "No runnable web app or Verify-owned macOS iOS Simulator environment is configured for visual proof.",
+    };
+  }
+
+  // `auto`: boot the app when UI/web/mobile files changed (or when prior scripted findings need rechecking).
+  if (envAllowsApp && hasWebApp && webUi) {
+    return {
+      bootApp: true,
+      captureVisualProof: true,
+      effectiveMode: "auto",
+      surface: "browser",
+      runsLonger: true,
+      reason: "Auto proof mode: UI changes detected; booting app for visual proof if needed (runs a little longer).",
+    };
+  }
+  // When an explicit iOS simulator recipe is configured (Swift, React Native, Expo, or Flutter) and
+  // `proofMode` is `auto`, boot the simulator for any UI change (Swift, TSX/JSX, Dart, etc.).
+  // Note: settings saves portless simulator recipes with `environmentConfig.mode: "code_only"`, so
+  // explicit `hasSimulatorBoot` does not require `envAllowsApp`.
+  if (isMac && hasSimulatorBoot && (iosUi || webUi)) {
+    return {
+      bootApp: true,
+      captureVisualProof: true,
+      effectiveMode: "auto",
+      surface: "ios_simulator",
+      runsLonger: true,
+      reason: "Auto proof mode: mobile UI changes detected with configured simulator environment (runs a little longer).",
+    };
+  }
+  if (envAllowsApp && hasWebApp && options.hasPriorScripted) {
+    return {
+      bootApp: true,
+      captureVisualProof: false,
+      effectiveMode: "auto",
+      surface: null,
+      runsLonger: true,
+      reason: "Auto proof mode: booting app to recheck earlier findings.",
+    };
+  }
+  if (isMac && hasSimulatorBoot && options.hasPriorScripted) {
+    return {
+      bootApp: true,
+      captureVisualProof: false,
+      effectiveMode: "auto",
+      surface: null,
+      runsLonger: true,
+      reason: "Auto proof mode: booting Verify-owned iOS Simulator to recheck earlier findings.",
+    };
+  }
+  return {
+    bootApp: false,
+    captureVisualProof: false,
+    effectiveMode: "auto",
+    surface: null,
+    runsLonger: false,
+    reason: envAllowsApp && hasWebApp
+      ? "Auto proof mode: no UI, web, or mobile files changed; skipping app boot."
+      : "Auto proof mode: code-only environment configured.",
+  };
 }

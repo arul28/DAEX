@@ -5,6 +5,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { VERIFY_LIMITS, VERIFY_SEVERITIES, verifyRepoPath, type VerifyFinding, type VerifyReproScript, type VerifySeverity } from "../../../shared/verify/verifyTypes";
+import { parseVerifyVisualProofSpec, type VerifyVisualProofSpec } from "./verifyProof";
 
 /** A suspected bug, before anything confirmed it. */
 export type VerifyCandidate = {
@@ -154,7 +155,14 @@ export function classifyProof(head: ScriptVerdict, base: ScriptVerdict): "proven
 }
 
 /** What a scientist answered about one candidate. */
-export type ScientistAnswer = { verdict: "repro" | "static" | "refuted"; explanation: string; script: VerifyReproScript | null };
+export type ScientistAnswer = {
+  verdict: "repro" | "static" | "refuted";
+  explanation: string;
+  script: VerifyReproScript | null;
+  visualProof?: VerifyVisualProofSpec | null;
+  /** True when the model supplied a `visualProof` object that was rejected by parser validation. */
+  visualProofRejected?: boolean;
+};
 
 export function scientistAnswerIn(text: string): ScientistAnswer | null {
   for (const raw of jsonObjectsIn(text).reverse()) {
@@ -164,7 +172,15 @@ export function scientistAnswerIn(text: string): ScientistAnswer | null {
     const content = typeof raw.content === "string" && raw.content.length <= VERIFY_LIMITS.reproScript ? raw.content : "";
     const command = typeof raw.command === "string" && raw.command.length <= VERIFY_LIMITS.command && !/[\r\n\0]/.test(raw.command) ? raw.command.trim() : "";
     const script = fileName && content.trim() && command ? { fileName, content, command } : null;
-    return { verdict: verdict === "repro" && !script ? "static" : verdict, explanation: textOf(raw.explanation, VERIFY_LIMITS.explanation), script: verdict === "repro" ? script : null };
+    const suppliedVisualProof = raw.visualProof !== undefined && raw.visualProof !== null;
+    const visualProof = suppliedVisualProof ? parseVerifyVisualProofSpec(raw.visualProof) : null;
+    return {
+      verdict: verdict === "repro" && !script ? "static" : verdict,
+      explanation: textOf(raw.explanation, VERIFY_LIMITS.explanation),
+      script: verdict === "repro" ? script : null,
+      ...(visualProof ? { visualProof } : {}),
+      ...(suppliedVisualProof && !visualProof ? { visualProofRejected: true } : {}),
+    };
   }
   return null;
 }
@@ -208,7 +224,11 @@ function spokenForBy(finding: VerifyFinding, findings: readonly VerifyFinding[],
  * `renewed`: bugs of `earlier` that were reported again. Each takes the new report, which is not in
  * `kept` then, and keeps its id, and with it its thread and what the person said.
  */
-export function judgedFindings(findings: readonly VerifyFinding[], verdicts: ReadonlyMap<string, JudgeVerdict>, earlier: readonly VerifyFinding[] = []): { kept: VerifyFinding[]; renewed: Map<string, VerifyFinding> } {
+export function judgedFindings(
+  findings: readonly VerifyFinding[],
+  verdicts: ReadonlyMap<string, JudgeVerdict>,
+  earlier: readonly VerifyFinding[] = [],
+): { kept: VerifyFinding[]; renewed: Map<string, VerifyFinding>; renewedFrom: Map<string, string> } {
   const reports = [...findings, ...earlier];
   const speaker = (finding: VerifyFinding) => spokenForBy(finding, reports, verdicts);
   const shown = new Map(earlier.filter((finding) => verdicts.get(finding.id)?.keep).map((finding) => [finding.id, finding]));
@@ -224,9 +244,14 @@ export function judgedFindings(findings: readonly VerifyFinding[], verdicts: Rea
     .map((finding) => ({ ...finding, severity: verdicts.get(finding.id)?.severity ?? finding.severity }))
     .sort((a, b) => (a.tier === b.tier ? rank(a.severity) - rank(b.severity) : a.tier === "PROVEN" ? -1 : 1));
   const renewed = new Map<string, VerifyFinding>();
+  const renewedFrom = new Map<string, string>();
   for (const finding of earlier) {
     const at = kept.findIndex((entry) => (entry.tier === "PROVEN" || finding.tier !== "PROVEN") && speaker(entry) !== null && speaker(entry) === speaker(finding));
-    if (at >= 0) renewed.set(finding.id, { ...kept.splice(at, 1)[0]!, id: finding.id });
+    if (at >= 0) {
+      const fresh = kept.splice(at, 1)[0]!;
+      renewedFrom.set(finding.id, fresh.id);
+      renewed.set(finding.id, { ...fresh, id: finding.id, ...(fresh.proofMedia?.length ? {} : finding.proofMedia?.length ? { proofMedia: finding.proofMedia } : {}) });
+    }
   }
-  return { kept, renewed };
+  return { kept, renewed, renewedFrom };
 }

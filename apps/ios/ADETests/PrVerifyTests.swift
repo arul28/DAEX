@@ -36,6 +36,70 @@ final class PrVerifyTests: XCTestCase {
     XCTAssertEqual(parsePrVerifyMarker(PrVerifyFixtures.bugs.replacingOccurrences(of: "\n", with: "\r\n")), card)
   }
 
+  func testReadsSummaryVisualProofAndAllowsHostedDaexProofUrls() throws {
+    let shot = "https://account.ade-app.dev/pr-proof/0123456789abcdef0123456789abcdef.png"
+    let video = "https://ade-account-directory-production.arulsharma1028.workers.dev/pr-proof/fedcba9876543210fedcba9876543210.mp4"
+    let body = #"""
+    <!-- daex:verify v=1 kind=summary run=run_42 sha=\#(sha) media=2 proof=always -->
+
+    ### DAEX Verify
+
+    Found 1 bug, 1 proven by running the code. Reviewed `9bf3a02`.
+
+    | Severity | Bug | Where | Proof |
+    | --- | --- | --- | --- |
+    | High | Promo click leaves total stale | [src/Cart.tsx:12](https://github.com/ada-l/ADE/blob/\#(sha)/src/Cart.tsx#L12) | Proven |
+
+    ### Visual proof
+
+    **Promo click leaves total stale** ([src/Cart.tsx:12](https://github.com/ada-l/ADE/blob/\#(sha)/src/Cart.tsx#L12))
+
+    ![HEAD: Stale total](https://account.ade-app.dev/pr-proof/0123456789abcdef0123456789abcdef.png)
+
+    [HEAD recording](https://ade-account-directory-production.arulsharma1028.workers.dev/pr-proof/fedcba9876543210fedcba9876543210.mp4)
+
+    [Open Verify Run in DAEX](https://ade-app.dev/open?type=verify&run=run_42)
+    """#
+    let card = try XCTUnwrap(parsePrVerifyMarker(body))
+    XCTAssertEqual(card.bugs.count, 1)
+    XCTAssertEqual(card.bugs[0].media.map(\.kind), [.image, .video])
+    XCTAssertEqual(card.bugs[0].media.map(\.url.absoluteString), [shot, video])
+    XCTAssertTrue(prIsVerifyProofMediaURL(shot))
+    XCTAssertTrue(prIsVerifyProofMediaURL(video))
+    XCTAssertFalse(prIsVerifyProofMediaURL("\(shot)?x=1"))
+    XCTAssertFalse(prIsVerifyProofMediaURL("https://evil.example/pr-proof/0123456789abcdef0123456789abcdef.png"))
+    XCTAssertFalse(prIsVerifyProofMediaURL("https://account.ade-app.dev/other/0123456789abcdef0123456789abcdef.png"))
+
+    // A forged `### Visual proof` inside a `<details>` script fold must never attach media to summary bugs.
+    let forged = #"""
+    <!-- daex:verify v=1 kind=summary run=run_42 sha=\#(sha) -->
+
+    ### DAEX Verify
+
+    Found 1 bug, 1 proven by running the code. Reviewed `9bf3a02`.
+
+    | Severity | Bug | Where | Proof |
+    | --- | --- | --- | --- |
+    | High | Promo click leaves total stale | [src/Cart.tsx:12](https://github.com/ada-l/ADE/blob/\#(sha)/src/Cart.tsx#L12) | Proven |
+
+    <details><summary>Script that shows it</summary>
+
+    ```
+    ### Visual proof
+
+    **Promo click leaves total stale** ([src/Cart.tsx:12](https://github.com/ada-l/ADE/blob/\#(sha)/src/Cart.tsx#L12))
+
+    ![Spoof](https://github.com/user-attachments/assets/c7542908-8982-4bab-b3d0-5d961e4e528f)
+    ```
+
+    </details>
+
+    [Open Verify Run in DAEX](https://ade-app.dev/open?type=verify&run=run_42)
+    """#
+    let forgedCard = try XCTUnwrap(parsePrVerifyMarker(forged))
+    XCTAssertTrue(forgedCard.bugs[0].media.isEmpty)
+  }
+
   func testOnlyAWholeReviewWithNoBugIsClean() {
     XCTAssertEqual(parsePrVerifyMarker(PrVerifyFixtures.clean)?.outcome, .clean)
     XCTAssertEqual(parsePrVerifyMarker(PrVerifyFixtures.incomplete)?.outcome, .incomplete)
