@@ -8,12 +8,14 @@ import { CLOUD_WEB_BILLING_RETURN_PARAM, type CloudBillingReturnOutcome, type Cl
 import { canUnlockFreeWithCard, unlockFreePlanWithCard } from "./freePlanGithub";
 import { claimCardForFreeUnlock, isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { ACCOUNT_DELETED_MESSAGE, deletionRecorded } from "./deletedAccount";
-import { accountEmail, sendCloudEmail } from "./email";
+import { accountEmail, OPEN_CLOUD_SETTINGS_URL, sendCloudEmail, SUPPORT_MAILTO } from "./email";
 import { json } from "./http";
 import { reportProviderFailure } from "../operationalFailures";
 import { cloudReturnPageHtml } from "./returnPage";
 import { checkPlanCleanupPick, planCleanupFor, planCleanupTargetOf, recordPlanCleanupPick, waitingPlanOf, warnPlanCleanupAhead } from "./planCleanup";
-import { CLOUD_PLANS, PAID_PLAN_RANK, type CloudPaidPlanId } from "./plans";
+import { CLOUD_PLANS, CREDIT_SCALE, PAID_PLAN_RANK, type CloudPaidPlanId } from "./plans";
+import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
+import type { GravityEnv } from "./gravity";
 import { reportGravityConversion } from "./gravityAdvertiser";
 import { ownerLogStatement } from "./settings";
 import {
@@ -468,7 +470,16 @@ const REFUSED_TOLD = "free_unlock_refused";
 /** Emails why the card was refused. A send that failed leaves the row as it is, so the backstop's next look tries again, under one key so it arrives once. */
 async function tellCardRefused(env: CloudEnv, userId: string, refusedKey: string, taken: boolean): Promise<void> {
   // Told why only when the card is another account's: a blocked card is never named as blocked.
-  const result = await sendCloudEmail(env, { userId, subject: "Your card didn't verify your DAEX account", text: taken ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE, idempotencyKey: refusedKey });
+  const result = await sendCloudEmail(env, {
+    userId,
+    kind: "billing",
+    badge: { label: "VERIFICATION", tone: "amber" },
+    subject: "Your card didn't verify your DAEX account",
+    text: taken ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE,
+    action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+    secondary: { label: "Questions? Contact support", url: SUPPORT_MAILTO },
+    idempotencyKey: refusedKey,
+  });
   if (result !== "failed") await env.DB.prepare("update cloud_owner_alerts set kind = ? where alert_key = ?").bind(REFUSED_TOLD, refusedKey).run();
 }
 
@@ -1203,10 +1214,11 @@ async function userForSubscription(env: CloudEnv, subscription: SubscriptionFact
 async function announceChange(env: CloudEnv, before: AccountRow, after: AccountRow, options: { pickMade?: boolean } = {}): Promise<void> {
   const waitingBefore = waitingPlanOf(before);
   const waitingAfter = waitingPlanOf(after);
+  let warnedAhead = false;
   if (waitingAfter && waitingAfter !== waitingBefore && !options.pickMade) {
     // Its own failure must not cost the past-due or restored email below: Stripe's retry sees no change and never sends it.
     try {
-      await warnPlanCleanupAhead(env, after, await listComputers(env, after.user_id), waitingAfter);
+      warnedAhead = await warnPlanCleanupAhead(env, after, await listComputers(env, after.user_id), waitingAfter);
     } catch (error) {
       reportCloudFailure("cloud.plan_cleanup_warn_ahead_failed", { userId: after.user_id, message: error instanceof Error ? error.message : "unknown" });
     }
@@ -1217,18 +1229,128 @@ async function announceChange(env: CloudEnv, before: AccountRow, after: AccountR
     logCloud("cloud.billing_past_due", { userId: after.user_id });
     await sendCloudEmail(env, {
       userId: after.user_id,
+      kind: "billing",
+      badge: { label: "ACTION NEEDED", tone: "red" },
       subject: "Your DAEX Cloud payment didn't go through",
+      rows: [
+        { title: "Status", detail: "Payment failed" },
+        { title: "Current credits", detail: "Free plan allowance" },
+        { title: "Extra credits", detail: "Paused until payment succeeds" },
+      ],
       text: "We couldn't charge your card, so your account is on the free plan's credits and extra credits are off. Update your card in DAEX to get your plan back.",
+      action: { label: "Update payment method", url: OPEN_CLOUD_SETTINGS_URL },
+      secondary: { label: "Need help? Contact support", url: SUPPORT_MAILTO },
     });
     return;
   }
   if (wasPastDue && !isPastDue && after.plan === "paid") {
     logCloud("cloud.billing_restored", { userId: after.user_id });
+    const restoredPlan = CLOUD_PLANS[stripePlanIdOf(after)];
     await sendCloudEmail(env, {
       userId: after.user_id,
+      kind: "billing",
+      badge: { label: "PLAN RESTORED", tone: "green" },
       subject: "Your DAEX Cloud plan is back",
+      rows: [
+        { title: "Plan", detail: `DAEX Cloud ${restoredPlan.label}` },
+        { title: "Status", detail: "Active" },
+      ],
       text: "Your payment went through, so your plan and its credits are back.",
+      action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
     });
+    return;
+  }
+
+  // Paid subscription lifecycle confirmations (new plan, upgrade/switch, scheduled cancel, ended back to Free).
+  // Best-effort: a notification/pricing read error must never fail Stripe webhook delivery after the plan change committed.
+  try {
+    const beforeStripe = stripePlanIdOf(before);
+    const afterStripe = stripePlanIdOf(after);
+    const formatUtcDate = (ms: number) => new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+    const formatCredits = async (userId: string, milli: number) => {
+      const scale = await pricingV3Reaches(env as GravityEnv, userId, await pricingV3Mode(env as GravityEnv)) ? CREDIT_SCALE : 1;
+      return (Math.round((milli * scale) / 100) / 10).toLocaleString("en-US");
+    };
+    if (beforeStripe === "free" && afterStripe !== "free" && after.plan === "paid") {
+      const planMeta = CLOUD_PLANS[afterStripe];
+      const creditsLabel = await formatCredits(after.user_id, planMeta.includedMilli);
+      await sendCloudEmail(env, {
+        userId: after.user_id,
+        kind: "billing",
+        badge: { label: "PLAN ACTIVE", tone: "green" },
+        subject: `Welcome to DAEX Cloud ${planMeta.label}`,
+        preheader: `${creditsLabel} monthly credits and up to ${planMeta.computerLimit} cloud computers are ready.`,
+        rows: [
+          { title: "Plan", detail: `DAEX Cloud ${planMeta.label}` },
+          { title: "Monthly credits", detail: creditsLabel },
+          { title: "Cloud computers", detail: `Up to ${planMeta.computerLimit} at once` },
+          { title: "Included", detail: "Unlimited Small Linux & Cloud iPhone" },
+        ],
+        text: `Thanks for upgrading to DAEX Cloud ${planMeta.label}. Your credits are active right now and renew automatically every month.`,
+        action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+        secondary: { label: "Questions? Contact support", url: SUPPORT_MAILTO },
+        idempotencyKey: `billing-plan-active/${after.user_id}/${after.stripe_subscription_id ?? afterStripe}`,
+      });
+      return;
+    }
+    if (beforeStripe !== "free" && afterStripe !== "free" && beforeStripe !== afterStripe && after.plan === "paid") {
+      const planMeta = CLOUD_PLANS[afterStripe];
+      const creditsLabel = await formatCredits(after.user_id, planMeta.includedMilli);
+      await sendCloudEmail(env, {
+        userId: after.user_id,
+        kind: "billing",
+        badge: { label: "PLAN UPDATED", tone: "violet" },
+        subject: `Your DAEX Cloud plan is now ${planMeta.label}`,
+        preheader: `Your account is now on ${planMeta.label} (${creditsLabel} monthly credits).`,
+        rows: [
+          { title: "New plan", detail: `DAEX Cloud ${planMeta.label}` },
+          { title: "Monthly credits", detail: creditsLabel },
+          { title: "Cloud computers", detail: `Up to ${planMeta.computerLimit} at once` },
+        ],
+        text: `Your DAEX Cloud subscription has been updated to ${planMeta.label}. Your new limits are active now.`,
+        action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+        idempotencyKey: `billing-plan-switched/${after.user_id}/${beforeStripe}-${afterStripe}/${after.period_start}`,
+      });
+      return;
+    }
+    if (before.plan === "paid" && after.plan === "paid" && before.cancel_at_period_end === 0 && after.cancel_at_period_end === 1 && !warnedAhead) {
+      const planMeta = CLOUD_PLANS[afterStripe];
+      const endsOn = formatUtcDate(after.period_end);
+      await sendCloudEmail(env, {
+        userId: after.user_id,
+        kind: "billing",
+        badge: { label: "SUBSCRIPTION", tone: "neutral" },
+        subject: `Your DAEX Cloud ${planMeta.label} plan ends on ${endsOn}`,
+        preheader: `You keep ${planMeta.label} access until ${endsOn}, then move to Free.`,
+        rows: [
+          { title: "Current plan", detail: `DAEX Cloud ${planMeta.label}` },
+          { title: "Active until", detail: `${endsOn} (UTC)` },
+          { title: "After that", detail: "Free plan (lanes & chats stay)" },
+        ],
+        text: `Your DAEX Cloud ${planMeta.label} subscription is set to cancel at the end of your billing period. You can keep using all ${planMeta.label} features until ${endsOn}, or resume anytime in DAEX Cloud settings.`,
+        action: { label: "Manage billing", url: OPEN_CLOUD_SETTINGS_URL },
+        idempotencyKey: `billing-canceling/${after.user_id}/${after.period_end}`,
+      });
+      return;
+    }
+    if (before.plan === "paid" && after.plan === "free") {
+      await sendCloudEmail(env, {
+        userId: after.user_id,
+        kind: "billing",
+        badge: { label: "SUBSCRIPTION", tone: "neutral" },
+        subject: "Your DAEX Cloud account is now on the Free plan",
+        preheader: "Your paid subscription ended — your lanes and chats stay in your account.",
+        rows: [
+          { title: "Current plan", detail: "Free" },
+          { title: "Lanes & chats", detail: "Kept in your account" },
+        ],
+        text: "Your paid DAEX Cloud subscription has ended, and your account is now on the Free plan. You can upgrade again anytime in DAEX Cloud settings.",
+        action: { label: "View plans in DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+        idempotencyKey: `billing-ended/${after.user_id}/${before.stripe_subscription_id ?? after.period_end}`,
+      });
+    }
+  } catch (error) {
+    reportCloudFailure("cloud.billing_lifecycle_email_failed", { userId: after.user_id, message: error instanceof Error ? error.message : "unknown" });
   }
 }
 

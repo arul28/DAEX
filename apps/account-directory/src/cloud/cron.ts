@@ -1,4 +1,5 @@
 import { spendStatements, evaluateUnverifiedSpendBackstop } from "./unverifiedBackstop";
+import { TIMED_WAKE_CAP_FREE, effectiveTimedWakeStreak } from "../cloudWake";
 import { unverifiedFreeAccountCheck } from "./freePlanGithub";
 import { syncAdPricesInTick, syncComputerPrice, syncPhonePricesInTick } from "./adPrice";
 import { runWithConcurrency } from "./concurrency";
@@ -39,6 +40,7 @@ import { ASK_SIGN_IN_AFTER_MS, computersSigningIn, foundSignedOut, recordIfSigne
 import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, resolveCloudAccountTracks, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
 import {
   withBotLinks,
+  PAID_RULES_SQL,
   PENDING_TIMEOUT_MS,
   adoptionStatements,
   diskDayStatement,
@@ -687,17 +689,22 @@ async function sleepHungComputers(env: CloudEnv, provider: CloudProvider, comput
   const eligible = await withoutJoiningOrInJob(env, candidates, now, "none");
   if (eligible.length === 0) return;
   const idsJson = JSON.stringify(eligible.map((computer) => computer.instance_id));
-  const [activityBatch, guardBatch] = await env.DB.batch([
+  const userIdsJson = JSON.stringify([...new Set(eligible.map((computer) => computer.user_id))]);
+  const [activityBatch, guardBatch, paidBatch] = await env.DB.batch([
     env.DB.prepare(`
       select instance_id, running_agents, reported_at, agents_quiet_since
       from cloud_computer_activity
       where instance_id in (select value from json_each(?))
     `).bind(idsJson),
     env.DB.prepare(`
-      select instance_id, guard_active_at, active_work_at
+      select instance_id, guard_active_at, active_work_at, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start
       from cloud_wake_guards
       where instance_id in (select value from json_each(?))
     `).bind(idsJson),
+    env.DB.prepare(`
+      select user_id from cloud_accounts
+      where user_id in (select value from json_each(?)) and (${PAID_RULES_SQL})
+    `).bind(userIdsJson),
   ]);
   const activityRows = (activityBatch?.results ?? []) as Array<{
     instance_id: string;
@@ -709,7 +716,11 @@ async function sleepHungComputers(env: CloudEnv, provider: CloudProvider, comput
     instance_id: string;
     guard_active_at: number | null;
     active_work_at: number | null;
+    timed_wake_streak: number | null;
+    timed_wake_streak_active_at: number | null;
+    timed_wake_window_start: number | null;
   }>;
+  const paidUsers = new Set(((paidBatch?.results ?? []) as Array<{ user_id: string }>).map((row) => row.user_id));
   const activityById = new Map(activityRows.map((row) => [row.instance_id, row]));
   const guardById = new Map(guardRows.map((row) => [row.instance_id, row]));
   const hung = eligible.filter((computer) => {
@@ -726,9 +737,20 @@ async function sleepHungComputers(env: CloudEnv, provider: CloudProvider, comput
       now - Math.max(computer.status_changed_at ?? computer.awake_since!, computer.update_started_at ?? 0),
       now - (computer.last_awake_at ?? computer.awake_since!),
     );
+    const staleHumanWork = effectiveLastActiveAt == null || now - effectiveLastActiveAt >= HUNG_IDLE_NO_AGENTS_MS;
+    // Free computers that already hit the 24h unattended timed-wake cap with 90m+ of zero human
+    // activity are put to sleep even if their cron loop still holds `running_agents > 0`.
+    if (
+      !paidUsers.has(computer.user_id)
+      && awakeMs >= HUNG_IDLE_NO_AGENTS_MS
+      && staleHumanWork
+      && effectiveTimedWakeStreak(guard, now) >= TIMED_WAKE_CAP_FREE
+    ) {
+      return true;
+    }
     if (
       awakeMs >= HUNG_IDLE_NO_AGENTS_MS
-      && (effectiveLastActiveAt == null || now - effectiveLastActiveAt >= HUNG_IDLE_NO_AGENTS_MS)
+      && staleHumanWork
       && activity != null
       && activity.running_agents === 0
       && !activeWorkFresh

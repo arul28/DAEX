@@ -16,16 +16,18 @@ import {
   type CloudInviteRefusalReason,
   type CloudReferralSummary,
 } from "./contract";
-import { readClerkUser } from "./email";
+import { OPEN_CLOUD_SETTINGS_URL, readClerkUser, sendCloudEmail } from "./email";
 import { ACCOUNT_DELETED_MESSAGE, DELETION_RECORDED_SQL, deletionRecorded } from "./deletedAccount";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { isCloudBlocked } from "./blocks";
+import { NETWORK_COUNTS, noteFreeNetwork } from "./freeNetworks";
 import { isUnverifiedFreeAccount } from "./freePlanGithub";
-import { SHOWN_CREDIT_MILLI } from "./plans";
-import { pricingV3Mode } from "./sponsoredSwitch";
+import type { GravityEnv } from "./gravity";
+import { CREDIT_SCALE, SHOWN_CREDIT_MILLI } from "./plans";
+import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { AGE_UNKNOWN_MESSAGE, computerPaidAnother, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
-import { GRANT_LANDED_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, PAID_RULES_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
 
 /**
  * The referral program (README, "Referrals and the free plan"), and the one
@@ -210,6 +212,7 @@ async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx)
   if (!owner || await isCloudBlocked(env, owner.user_id)) return refused(env, userId, "unknown_code", ctx);
   if (owner.user_id === userId) return refused(env, userId, "own_code", ctx);
   const account = await loadAccount(env, userId, ctx.now);
+  await noteFreeNetwork(env as GravityEnv, request, account, ctx.now);
   const taken = await env.DB.prepare("select referrer_user_id from cloud_referrals where friend_user_id = ?").bind(userId).first<{ referrer_user_id: string }>();
   if (taken) {
     // The same code again (an app retrying after a lost answer) is the invite it already has: accepted, nothing written.
@@ -234,7 +237,7 @@ async function redeem(request: Request, env: CloudEnv, userId: string, ctx: Ctx)
   // The primary key keeps one referrer however many redeems race here, a
   // promo code accepted meanwhile keeps this out, and the reverse-pair check runs inside the same statement, so two accounts
   // entering each other's codes at once can't both be saved.
-  const networkShared = await shareNetwork(env, userId, owner.user_id);
+  const networkShared = await shareNetwork(env, userId, owner.user_id, ctx.now);
   const inserted = await env.DB.prepare(`
     insert into cloud_referrals (friend_user_id, referrer_user_id, entered_at, state, same_network)
     select ?1, ?2, ?3, 'pending', ?4
@@ -274,8 +277,12 @@ async function reportManyFriendsOnOneComputer(env: CloudEnv, friendId: string): 
   }
 }
 
-/** True when friend and referrer share a recorded sign-up IP or recent unverified/free network prefix. */
-async function shareNetwork(env: CloudEnv, friendId: string, referrerId: string): Promise<boolean> {
+const FARM_REFERRAL_ACCOUNTS_ON_IP = 3;
+const NETWORK_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
+
+/** True when friend and referrer share a recorded sign-up IP, recent unverified/free network prefix, or sponsored viewer IP. */
+async function shareNetwork(env: CloudEnv, friendId: string, referrerId: string, now: number): Promise<boolean> {
+  const since = now - NETWORK_LOOKBACK_MS;
   const row = await env.DB.prepare(`
     select (
       exists (
@@ -292,10 +299,60 @@ async function shareNetwork(env: CloudEnv, friendId: string, referrerId: string)
         select 1 from cloud_free_ip_accounts f
         join cloud_free_ip_accounts r on r.ip_prefix_hash = f.ip_prefix_hash
         where f.user_id = ?1 and r.user_id = ?2
+          and f.seen_at >= ?3 and r.seen_at >= ?3
+          and f.counts <> ?4 and r.counts <> ?4
+      )
+      or exists (
+        select 1 from cloud_sponsored_viewers f
+        join cloud_sponsored_viewers r on r.ip = f.ip
+        where f.user_id = ?1 and r.user_id = ?2 and f.ip is not null and f.ip <> ''
       )
     ) as shared
-  `).bind(friendId, referrerId).first<{ shared: number }>();
+  `).bind(friendId, referrerId, since, NETWORK_COUNTS.copied).first<{ shared: number }>();
   return row?.shared === 1;
+}
+
+/**
+ * True when a GitHub-verified Free referral pair sharing a network looks like a multi-account farm
+ * rather than two roommates on home Wi-Fi: either >= 3 distinct Free accounts share that IP in the last 7d,
+ * or either account has been observed on a pure datacenter/VPS ASN (`cloud_free_model_viewers.datacenter >= 1`,
+ * covering both standard datacenter ASNs `1` and routed-`/48` budget VPS ASNs `2`).
+ */
+async function shareFarmFreeNetwork(env: CloudEnv, friendId: string, referrerId: string, now: number): Promise<boolean> {
+  const since = now - NETWORK_LOOKBACK_MS;
+  const row = await env.DB.prepare(`
+    select (
+      exists (
+        select 1 from cloud_free_ip_accounts f
+        join cloud_free_ip_accounts r on r.ip_prefix_hash = f.ip_prefix_hash
+        where f.user_id = ?1 and r.user_id = ?2
+          and f.seen_at >= ?3 and r.seen_at >= ?3
+          and f.counts <> ?4 and r.counts <> ?4
+          and (
+            select count(distinct o.user_id) from cloud_free_ip_accounts o
+            left join cloud_accounts a on a.user_id = o.user_id
+            where o.ip_prefix_hash = f.ip_prefix_hash and o.seen_at >= ?3 and o.counts <> ?4
+              and (a.user_id is null or not (${PAID_RULES_SQL}))
+          ) >= ?5
+      )
+      or exists (
+        select 1 from cloud_signup_ips f
+        join cloud_signup_ips r on r.ip_hash = f.ip_hash
+        where f.user_id = ?1 and r.user_id = ?2
+          and (
+            select count(distinct o.user_id) from cloud_signup_ips o
+            left join cloud_accounts a on a.user_id = o.user_id
+            where o.ip_hash = f.ip_hash and o.signed_up_at >= ?3
+              and (a.user_id is null or not (${PAID_RULES_SQL}))
+          ) >= ?5
+      )
+      or exists (
+        select 1 from cloud_free_model_viewers v
+        where v.user_id in (?1, ?2) and v.datacenter >= 1 and v.seen_at >= ?3
+      )
+    ) as farm
+  `).bind(friendId, referrerId, since, NETWORK_COUNTS.copied, FARM_REFERRAL_ACCOUNTS_ON_IP).first<{ farm: number }>();
+  return row?.farm === 1;
 }
 
 /* ---- Reward ---- */
@@ -323,16 +380,23 @@ export async function rewardReferralIfDue(env: CloudEnv, friendId: string, ctx: 
     join cloud_account_computers r on r.computer_hash = f.computer_hash
     where f.user_id = ? and r.user_id = ? limit 1
   `).bind(friendId, referrerId).first();
-  if (!shared && !referrerGone && await isUnverifiedFreeAccount(env, friend)) {
-    let sameNetwork = referral.same_network === 1;
-    if (!sameNetwork && await shareNetwork(env, friendId, referrerId)) {
-      sameNetwork = true;
-      await env.DB.prepare("update cloud_referrals set same_network = 1 where friend_user_id = ? and state = 'pending'")
-        .bind(friendId).run();
+  if (!shared && !referrerGone) {
+    const friendUnverified = await isUnverifiedFreeAccount(env, friend);
+    const friendFreeNoCard = accountRules(friend) === "free" && friend.free_card_unlocked_at == null && friend.stripe_subscription_id == null;
+    if (friendUnverified || friendFreeNoCard) {
+      let sameNetwork = referral.same_network === 1;
+      if (!sameNetwork && await shareNetwork(env, friendId, referrerId, ctx.now)) {
+        sameNetwork = true;
+        await env.DB.prepare("update cloud_referrals set same_network = 1 where friend_user_id = ? and state = 'pending'")
+          .bind(friendId).run();
+      }
+      // Unverified friends sharing the referrer's network always wait in `pending` until verified/card/paid.
+      // GitHub-verified Free friends without a card also wait when the shared network is a datacenter/VPS
+      // or a 3+ account farm cluster (two roommates on home Wi-Fi still pass).
+      if (sameNetwork && (friendUnverified || await shareFarmFreeNetwork(env, friendId, referrerId, ctx.now))) {
+        return "none";
+      }
     }
-    // Unverified friends sharing the referrer's network wait durably in `pending` (surviving 7-day
-    // signup IP pruning) until they verify GitHub, add a card, or upgrade.
-    if (sameNetwork) return "none";
   }
   const referrerHeld = referrer != null && accountRules(referrer) === "free" && referrer.free_github_hold != null;
   const skipReferrerGrant = referrerGone || referrerHeld;
@@ -387,6 +451,47 @@ export async function rewardReferralIfDue(env: CloudEnv, friendId: string, ctx: 
   captureCloudReferral(env, ctx.waitUntil, friendId, { step: "reward_paid", role: "friend", referrerRewarded }, "reward", ctx.now);
   if (!referrerGone) captureCloudReferral(env, ctx.waitUntil, referrerId, { step: "reward_paid", role: "referrer", referrerRewarded }, friendId, ctx.now);
   if (referrerRewarded) await noteCap(env, referrerId, ctx);
+  // Best-effort celebratory emails so both people know their bonus credits landed.
+  try {
+    const formatReward = async (userId: string) => {
+      const scale = await pricingV3Reaches(env as GravityEnv, userId, await pricingV3Mode(env as GravityEnv)) ? CREDIT_SCALE : 1;
+      return (Math.round((CLOUD_REFERRAL_REWARD_MILLI * scale) / 100) / 10).toLocaleString("en-US");
+    };
+    const friendLabel = await formatReward(friendId);
+    await sendCloudEmail(env, {
+      userId: friendId,
+      kind: "referral_reward",
+      badge: { label: "REFERRAL BONUS", tone: "green" },
+      subject: `Your ${friendLabel} referral bonus credits are ready`,
+      preheader: `${friendLabel} bonus DAEX Cloud credits were added to your account.`,
+      rows: [
+        { title: "Bonus added", detail: `+${friendLabel} credits` },
+        { title: "Expiration", detail: "Never expires" },
+      ],
+      text: `Your referral bonus of ${friendLabel} DAEX Cloud credits has been added to your account. Bonus credits never expire and apply automatically after your monthly credits.`,
+      action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+      idempotencyKey: `referral-reward/friend/${friendId}`,
+    });
+    if (referrerRewarded && !referrerGone) {
+      const referrerLabel = await formatReward(referrerId);
+      await sendCloudEmail(env, {
+        userId: referrerId,
+        kind: "referral_reward",
+        badge: { label: "REFERRAL BONUS", tone: "green" },
+        subject: `You earned ${referrerLabel} bonus DAEX Cloud credits`,
+        preheader: `A friend you invited started on DAEX Cloud — +${referrerLabel} bonus credits added.`,
+        rows: [
+          { title: "Reward earned", detail: `+${referrerLabel} credits` },
+          { title: "Expiration", detail: "Never expires" },
+        ],
+        text: `A friend you invited just ran their first DAEX Cloud chat, so ${referrerLabel} bonus credits have been added to your account. Bonus credits never expire.`,
+        action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+        idempotencyKey: `referral-reward/referrer/${friendId}`,
+      });
+    }
+  } catch (error) {
+    reportCloudFailure("cloud.referral_reward_email_failed", { userId: friendId, message: error instanceof Error ? error.message : "unknown" }, "cloud-referrals");
+  }
   return "rewarded";
 }
 
