@@ -1307,6 +1307,10 @@ export function applyBrowserMockCloud(ade: any, workRows: ReturnType<typeof save
   const lag = () => (latency ? new Promise<void>((resolve) => window.setTimeout(resolve, latency)) : Promise.resolve());
   const base = ade.cloud ?? {};
   ade.cloud = {
+    // No agent key is saved. Without this answer the picker calls every Cloud key unread.
+    providerKeys: async () => ["codex", "antigravity", "grok"].map((id) => ({
+      id, saved: false, useForCloudChats: false, eligibleForExplicitUse: false, eligibleForAutomaticUse: false,
+    })),
     ...base,
     getStatus: async () => {
       await lag();
