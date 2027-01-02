@@ -11,6 +11,7 @@ import { HeroAtmosphere } from "./HeroAtmosphere";
 import { DEMO_W, DEMO_H, LiveDemo } from "../home/LiveDemo";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { useAdVisitor } from "../../lib/adVisitor";
+import { HeroPrompt, PROMPT_HERO_PREVIEW } from "./HeroPrompt";
 import { AdVisitorCtas, CloudSignupButton, DesktopLinkActions, DownloadButton, OpenWebButton, PhoneActions } from "./ctas";
 
 /**
@@ -129,9 +130,9 @@ export function DuskHero() {
             <ArrowRight className="h-4 w-4 shrink-0 text-[color:var(--dx-lilac)] transition-transform group-hover:translate-x-0.5" />
           </a>
 
-          <div className="mt-6 flex w-full max-w-[380px] flex-col items-center justify-center gap-3 sm:max-w-none sm:flex-row sm:flex-wrap sm:max-md:gap-2 sm:max-md:[&_.dx-btn]:!px-3 sm:max-md:[&_.dx-btn]:!text-[14px]">
+          {PROMPT_HERO_PREVIEW ? <HeroPrompt /> : <div className="mt-6 flex w-full max-w-[380px] flex-col items-center justify-center gap-3 sm:max-w-none sm:flex-row sm:flex-wrap sm:max-md:gap-2 sm:max-md:[&_.dx-btn]:!px-3 sm:max-md:[&_.dx-btn]:!text-[14px]">
             <HeroCtas phone={phone} adVisitor={adVisitor} />
-          </div>
+          </div>}
         </div>
 
         <div

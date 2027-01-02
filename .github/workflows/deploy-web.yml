@@ -146,6 +146,7 @@ jobs:
               - "apps/account-directory/src/cloud/plans.ts"
               - "apps/account-directory/src/cloud/pricingHeader.ts"
               - "apps/account-directory/src/cloud/upstreamRules.ts"
+              - "apps/desktop/src/renderer/components/onboarding/twilight.webp"
               - "apps/desktop/src/shared/TitleWithCode.tsx"
               - "apps/desktop/src/shared/adeFreeModels.ts"
               - "apps/desktop/src/shared/brand.ts"

@@ -76,6 +76,7 @@ import { buildChatAppearanceRootStyle, ChatChromeTintContext } from "../chat/cha
 import { chatAccentForRenderedChat, chatSurfaceVars } from "../chat/chatSurfaceTheme";
 import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { DraftMachinePicker, type DraftMachineOption } from "../chat/DraftMachinePicker";
+import { useHomeFreePick } from "./homeFreePick";
 import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
 import { cloudCatalogOf, cloudHoursLeftMilli } from "../../../shared/adeCloud";
 import { cloudOfferedSize, cloudTiers, type CloudSizeId } from "../../../shared/cloudTiers";
@@ -400,6 +401,8 @@ function providerControls(provider: string, controls: NativeControlState): Parti
   }
 }
 
+const FREE_MODELS_TARGET = { kind: "free" } as const;
+
 /**
  * Home's prompt box: the Work New Chat composer itself (`AgentChatComposer`),
  * with the Work launch shelf under it. Home adds only the project choice; the
@@ -611,6 +614,25 @@ export default function HomeComposer({
       ? prev : { project: selected.id, key: requestedKey });
     setModelChoice(prev => prev?.id === requestedModelId && prev.options.connection === payer?.connection ? prev : null);
   }, [payer, personal, requestedKey, requestedModelId, selected?.id]);
+  // A press on the "Free for you" card: that computer, or the free models, in this box.
+  const freePick = useHomeFreePick((state) => state.asked);
+  const [freeModelsRequest, setFreeModelsRequest] = useState<number | undefined>(undefined);
+  const clearFreeModelsRequest = useCallback(() => setFreeModelsRequest(undefined), []);
+  useEffect(() => {
+    if (!freePick || !selected || personal || submitting) return;
+    useHomeFreePick.setState({ asked: null });
+    if (freePick === "models") {
+      setFreeModelsRequest(1);
+      return;
+    }
+    setMachine({ project: selected.id, key: cloudPickOfProject ? homePickKey(cloudPickOfProject) : HOME_CLOUD_OPTION_ID });
+    setCloudTierId("small");
+    setCloudOs(freePick);
+  }, [cloudPickOfProject, freePick, personal, selected, submitting]);
+  const shownCloudComputer = isCloudTarget ? cloudOs : null;
+  useEffect(() => {
+    useHomeFreePick.setState({ computer: shownCloudComputer });
+  }, [shownCloudComputer]);
   const executionDestination: "local" | "cloud" = isCloudTarget ? "cloud" : "local";
   const pickKey = pick ? homePickKey(pick) : null;
   // A draft kept for a reload keeps where it was going. Its computer comes back
@@ -1440,6 +1462,9 @@ export default function HomeComposer({
         ? "Getting your projects ready..."
         : null,
     modelSelectionLocked: locked,
+    modelPickerOpenRequestKey: freeModelsRequest,
+    modelPickerOpenRequestTarget: FREE_MODELS_TARGET,
+    onModelPickerOpenRequestHandled: clearFreeModelsRequest,
     effortSelectionLocked: locked,
     permissionModeLocked: locked,
     sendBlockedReason: connectionBlock ?? cloudGate?.blocked ?? (effectiveCloudNotice?.tone === "blocked" ? effectiveCloudNotice.message : null),

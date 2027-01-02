@@ -1,4 +1,5 @@
 import { isMac } from "./platform";
+import { isWebClientMode } from "./webClientMode";
 import { zoomFactorForDisplay } from "../../shared/displayZoom";
 
 export * from "./zoomLevel";
@@ -44,6 +45,7 @@ export function applyShellHeaderInset(displayZoom: number): void {
   if (typeof document === "undefined") return;
   document.documentElement.style.setProperty(
     "--shell-header-inset-start",
-    `${shellHeaderInsetPx(displayZoom)}px`,
+    // A browser tab has no traffic lights to clear.
+    isWebClientMode() ? "var(--shell-header-padding-start)" : `${shellHeaderInsetPx(displayZoom)}px`,
   );
 }

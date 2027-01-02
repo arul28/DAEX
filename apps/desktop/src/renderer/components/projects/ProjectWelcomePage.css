@@ -1253,3 +1253,31 @@ html[data-scene="image"]:not([data-scene-flat]) [data-first-prompt] :is(.ade-hom
     backdrop-filter: none;
   }
 }
+
+/* Design preview only (`simpleHomePreview.ts`): two cards, as wide as the prompt box's shelf. */
+.ade-home-simple-cards { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; width: 100%; max-width: 656px; margin-inline: auto; }
+.ade-home-code { display: flex; flex-direction: column; gap: 2px; padding: 0 8px 8px; }
+.ade-home-code .ade-welcome-row-main { min-height: 42px; }
+.ade-home-code-meta { display: inline-flex; align-items: center; gap: 6px; padding-right: 10px; font-size: 11.5px; color: var(--kit-text-3); }
+/* Nothing to list yet: what a new account gets for free. Each row sets up the prompt box. */
+.ade-home-free-row { display: flex; align-items: center; gap: 11px; min-height: 42px; padding: 0 10px 0 8px; border: 0; border-radius: var(--radius-md); background: none; color: var(--color-fg); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.ade-home-free-row:hover, .ade-home-free-row[aria-pressed="true"] { background: var(--kit-active); }
+.ade-home-free-row:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 40%, transparent); outline-offset: -1px; }
+.ade-home-free-icon { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex-shrink: 0; }
+.ade-home-free-name { flex: 1; min-width: 0; }
+.ade-home-free-go { display: inline-flex; color: var(--kit-text-2); }
+.ade-home-checklist { padding: 0 8px 8px; }
+.ade-home-checklist .ade-step { position: relative; min-height: 42px; padding-block: 4px; }
+.ade-home-checklist .ade-step:has(.ade-home-check-row):hover { background: var(--kit-active); }
+.ade-home-check-row { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.ade-home-check-row::after { content: ""; position: absolute; inset: 0; border-radius: var(--radius-md); }
+.ade-home-check-row:focus-visible { outline: none; }
+.ade-home-check-row:focus-visible::after { outline: 1px solid color-mix(in srgb, var(--color-fg) 40%, transparent); outline-offset: -1px; }
+.ade-home-check-marks { display: inline-flex; align-items: center; gap: 5px; color: var(--kit-text-2); }
+@container welcome (max-width: 620px) {
+  .ade-home-simple-cards { grid-template-columns: minmax(0, 1fr); width: 100%; }
+}
+/* On a phone the shelf needs the width: DAEX Cloud's size button ran past its edge. */
+@container welcome (max-width: 560px) {
+  .ade-home-composer .ade-chat-launch-shelf { width: calc(100% - 3rem); }
+}

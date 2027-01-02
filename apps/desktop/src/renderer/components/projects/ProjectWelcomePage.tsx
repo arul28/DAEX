@@ -85,8 +85,13 @@ import {
 import { useHomeComposerSend } from "./useHomeComposerSend";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { openExternalUrl } from "../../lib/openExternal";
+import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { useAccountStatus } from "../../lib/account";
 import { AdeWordmark } from "../ui/AdeWordmark";
+import { adeFreeModelByAlias } from "../../../shared/adeFreeModels";
+import { PREVIEW_SITE_PROMPT, SIMPLE_HOME_PREVIEW } from "../home/simpleHomePreview";
+import { SimpleHomeCards } from "../home/SimpleHomeCards";
+import { useHomeFreePick } from "../home/homeFreePick";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import {
   useDirectoryUnavailableAutoRetry,
@@ -880,6 +885,23 @@ export function ProjectWelcomePage() {
 
   const emptyHome = !homeRows.length && !homeList.hiddenRows.length && !recentListError;
   const firstPrompt = homeMode === "chat" && emptyHome && !editingHome;
+  const simpleHome = SIMPLE_HOME_PREVIEW && firstPrompt;
+  // The preview has no account behind it, so it is told what a new web user starts on: DAEX Cloud.
+  useEffect(() => {
+    if (!simpleHome || !isWebClientMode()) return;
+    const target = { ...DEFAULT_HOME_NEW_PROJECT_SELECTION, keepLocalOnly: false };
+    useHomeComposerDraftStore.setState({
+      restoredDestination: { target, machine: { project: target.id, key: HOME_CLOUD_OPTION_ID } },
+    });
+  }, [simpleHome]);
+  const draftOwner = useHomeComposerDraftStore((state) => state.ownerUserId);
+  useEffect(() => {
+    if (!simpleHome || !draftOwner || !PREVIEW_SITE_PROMPT) return;
+    setComposerDraft(PREVIEW_SITE_PROMPT.prompt);
+    const model = adeFreeModelByAlias(PREVIEW_SITE_PROMPT.model);
+    if (model) useHomeComposerDraftStore.getState().requestModel(model.id);
+    if (PREVIEW_SITE_PROMPT.machine === "mac") useHomeFreePick.getState().ask("mac");
+  }, [draftOwner, setComposerDraft, simpleHome]);
 
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
     if (!manualSelection && restoredTarget?.kind === "project") {
@@ -1249,7 +1271,7 @@ export function ProjectWelcomePage() {
       {/* Fixed top-right utility cluster: identical spot across Focus, Hybrid, and Dashboard.
           In Dashboard/Hybrid edit mode, HomeEditTools moves into normal flow above the grid
           so it never overlaps the greeting or widgets on narrow windows. */}
-      {!editingHome || homeMode === "chat" ? (
+      {!simpleHome && (!editingHome || homeMode === "chat") ? (
         <div className="ade-home-corner-tools" data-editing={editingHome ? "true" : undefined}>
           {editingHome ? (
             <Suspense fallback={null}>
@@ -1309,15 +1331,20 @@ export function ProjectWelcomePage() {
         } as CSSProperties}
       >
         {homeMode === "chat" ? (
-          <div className="ade-home-chat-stage" data-first-prompt={firstPrompt || undefined}>
+          <div
+            className="ade-home-chat-stage"
+            data-first-prompt={firstPrompt || undefined}
+            data-simple-home={simpleHome || undefined}
+          >
             <div className="ade-home-chat-column">
               <div className="ade-home-chat-brand">
                 <div className="ade-home-chat-wordmark">
                   <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
                 </div>
                 <h1 className="ade-home-chat-greeting">
-                  {greetingFor(new Date().getHours())}
-                  {firstName ? `, ${firstName}` : ""}.
+                  {simpleHome
+                    ? "What do you want to build?"
+                    : `${greetingFor(new Date().getHours())}${firstName ? `, ${firstName}` : ""}.`}
                 </h1>
               </div>
 
@@ -1402,22 +1429,38 @@ export function ProjectWelcomePage() {
                 />
               </Suspense>
 
-              {firstPrompt && samplePromptGroup === "shown" ? <SamplePrompts disabled={composerSubmitting || composerSendRequested} /> : null}
+              {firstPrompt && !simpleHome && samplePromptGroup === "shown" ? <SamplePrompts disabled={composerSubmitting || composerSendRequested} /> : null}
 
-              <div
-                className="ade-home-chat-widgets"
-                data-multi={layoutCells(homeItems).length > 2 ? "true" : undefined}
-              >
-                <HomeWidgetGrid
-                  style={appearanceStyle}
-                  renderWidget={renderWidget}
-                  minColumnWidth={260}
-                  fillWidth
+              {simpleHome ? (
+                <SimpleHomeCards
+                  web={isWebClientMode()}
+                  onNewProject={() => openProjectWindow("project-create")}
+                  onImport={() => openProjectWindow("project-clone")}
+                  onOpenFolder={() => openProjectWindow("project-add")}
+                  onStart={() => document.querySelector<HTMLElement>(".ade-home-composer [contenteditable=true], .ade-home-composer textarea")?.focus()}
+                  onOpenAgents={() => navigate("/settings?tab=agents")}
+                  onAddPhone={() => openConnectionsPanel("mobile")}
+                  onGetDesktopApp={() => {
+                    captureWebNoMachineCtaClicked("download_desktop_focus_pill");
+                    openExternalUrl(ADE_DOWNLOAD_PAGE_URL);
+                  }}
                 />
-              </div>
+              ) : (
+                <div
+                  className="ade-home-chat-widgets"
+                  data-multi={layoutCells(homeItems).length > 2 ? "true" : undefined}
+                >
+                  <HomeWidgetGrid
+                    style={appearanceStyle}
+                    renderWidget={renderWidget}
+                    minColumnWidth={260}
+                    fillWidth
+                  />
+                </div>
+              )}
 
               {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
-              {webMode && !hasOwnComputer && homeRows.length === 0 ? (
+              {webMode && !simpleHome && !hasOwnComputer && homeRows.length === 0 ? (
                 <button
                   type="button"
                   className="ade-home-install-link"

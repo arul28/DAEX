@@ -79,6 +79,7 @@ export const EVENTS = Object.freeze({
   MARKETING_SECTION_VIEWED: "ade_marketing_section_viewed",
   MARKETING_LINK_CLICKED: "ade_marketing_link_clicked",
   MARKETING_DEMO_USED: "ade_marketing_demo_used",
+  MARKETING_PROMPT_BOX: "ade_marketing_prompt_box",
   MARKETING_PAGE_LEFT: "ade_marketing_page_left",
   MARKETING_ERROR: "ade_marketing_error",
   MARKETING_ANALYTICS_BUDGET: "ade_marketing_analytics_budget",
@@ -543,7 +544,7 @@ const NOT_LINK_PAGE = eventProperty(PROPERTIES.PATHNAME, ["/open", "/open/", "/p
 const NON_APP_EVENTS = Object.freeze([
   EVENTS.MARKETING_APP_OPENED, EVENTS.MARKETING_SCREEN_VIEWED, EVENTS.MARKETING_CTA_CLICKED,
   EVENTS.MARKETING_FEATURE_USED, EVENTS.MARKETING_SECTION_VIEWED, EVENTS.MARKETING_LINK_CLICKED,
-  EVENTS.MARKETING_DEMO_USED, EVENTS.MARKETING_PAGE_LEFT, EVENTS.MARKETING_ERROR, EVENTS.MARKETING_ANALYTICS_BUDGET,
+  EVENTS.MARKETING_DEMO_USED, EVENTS.MARKETING_PROMPT_BOX, EVENTS.MARKETING_PAGE_LEFT, EVENTS.MARKETING_ERROR, EVENTS.MARKETING_ANALYTICS_BUDGET,
   EVENTS.SIGNED_UP, EVENTS.ACCOUNT_DELETED, EVENTS.WELCOME_EMAIL_SENT, EVENTS.LIFECYCLE_EMAIL_SENT,
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_PROMO_CODE, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
@@ -1442,6 +1443,18 @@ export const dashboardSpec = Object.freeze({
             interval: "month",
             display: "ActionsBarValue",
             breakdown: PROPERTIES.DEMO_TAB,
+          }),
+        ),
+        insight(
+          "marketing-prompt-box",
+          "Homepage prompt box, step by step",
+          "Visitors who started typing, changed the model or computer, submitted, then closed the sign-in or chose a way to sign in, in the last 30 days.",
+          trends({
+            series: [eventNode(EVENTS.MARKETING_PROMPT_BOX, "Visitors", { math: "dau" })],
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+            breakdown: PROPERTIES.ACTION,
           }),
         ),
         insight(

@@ -6,6 +6,7 @@ export const MARKETING_ANALYTICS_EVENTS = {
   SECTION_VIEWED: "ade_marketing_section_viewed",
   LINK_CLICKED: "ade_marketing_link_clicked",
   DEMO_USED: "ade_marketing_demo_used",
+  PROMPT_BOX: "ade_marketing_prompt_box",
   PAGE_LEFT: "ade_marketing_page_left",
   ERROR: "ade_marketing_error",
   ANALYTICS_BUDGET: "ade_marketing_analytics_budget",
@@ -222,6 +223,26 @@ export const MARKETING_DEMO_TABS = ["work", "lanes", "files", "prs", "automation
 
 export type MarketingDemoTab = (typeof MARKETING_DEMO_TABS)[number];
 
+/**
+ * One step in the homepage's prompt box. Never the prompt: only how long it is, and the
+ * model, computer and sign-in picked from DAEX's own short lists.
+ */
+export type MarketingPromptStep = {
+  action: "started" | "model_chosen" | "computer_chosen" | "submitted" | "sign_in_closed" | "sign_in_chosen";
+  model: string;
+  computer: "linux" | "mac";
+  promptLength: number;
+  signIn?: "google" | "github" | "apple" | "email";
+};
+
+/** A prompt's length as a range, so the exact length never leaves the page. */
+export function promptLengthRange(length: number): string {
+  if (length === 0) return "0";
+  if (length <= 50) return "1_50";
+  if (length <= 200) return "51_200";
+  return length <= 1000 ? "201_1000" : "over_1000";
+}
+
 export type MarketingLinkDestination = MarketingScreen | "same_page" | "web_app" | "github" | "docs" | "external" | "button";
 
 /** What the visitor did on one page view. Counts only, rounded to whole numbers. */
@@ -242,7 +263,7 @@ export const ANALYTICS_CTA_POSITION_ATTRIBUTE = "data-ade-analytics-position";
 
 export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
   // The sum of the per-event caps, so reading a page never uses up a click's place.
-  daily: 111,
+  daily: 131,
   perEvent: {
     [MARKETING_ANALYTICS_EVENTS.APP_OPENED]: 1,
     [MARKETING_ANALYTICS_EVENTS.SCREEN_VIEWED]: 12,
@@ -251,6 +272,7 @@ export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
     [MARKETING_ANALYTICS_EVENTS.SECTION_VIEWED]: 24,
     [MARKETING_ANALYTICS_EVENTS.LINK_CLICKED]: 16,
     [MARKETING_ANALYTICS_EVENTS.DEMO_USED]: 8,
+    [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 20,
     [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 18,
     [MARKETING_ANALYTICS_EVENTS.ERROR]: 3,
     [MARKETING_ANALYTICS_EVENTS.ANALYTICS_BUDGET]: 1,
@@ -263,6 +285,7 @@ export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
     [MARKETING_ANALYTICS_EVENTS.SECTION_VIEWED]: 2,
     [MARKETING_ANALYTICS_EVENTS.LINK_CLICKED]: 3,
     [MARKETING_ANALYTICS_EVENTS.DEMO_USED]: 2,
+    [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 3,
     [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 6,
     [MARKETING_ANALYTICS_EVENTS.ERROR]: 1,
     [MARKETING_ANALYTICS_EVENTS.ANALYTICS_BUDGET]: 1,
@@ -275,6 +298,7 @@ export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
     [MARKETING_ANALYTICS_EVENTS.SECTION_VIEWED]: 30_000,
     [MARKETING_ANALYTICS_EVENTS.LINK_CLICKED]: 1_500,
     [MARKETING_ANALYTICS_EVENTS.DEMO_USED]: 30_000,
+    [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 1_500,
     [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 1_000,
     [MARKETING_ANALYTICS_EVENTS.ERROR]: 60_000,
     [MARKETING_ANALYTICS_EVENTS.ANALYTICS_BUDGET]: 86_400_000,
@@ -784,6 +808,21 @@ export class MarketingAnalytics {
       MARKETING_ANALYTICS_EVENTS.DEMO_USED,
       { action: "clicked", demo_tab: demoTab, screen },
       `${demoTab}:${screen}`,
+    );
+  }
+
+  capturePromptBox(step: MarketingPromptStep, screen: MarketingScreen): CaptureDisposition {
+    return this.capture(
+      MARKETING_ANALYTICS_EVENTS.PROMPT_BOX,
+      {
+        action: step.action,
+        model: step.model,
+        computer: step.computer,
+        prompt_length: promptLengthRange(step.promptLength),
+        screen,
+        ...(step.signIn ? { auth_method: step.signIn } : {}),
+      },
+      `${step.action}:${step.signIn ?? "none"}:${screen}`,
     );
   }
 

@@ -763,6 +763,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         awaitingAuth: false,
       };
     }
+    if (target.kind === "free" && showsFreeEntry) return { rail: "free", awaitingAuth: false };
     // Smart target: favorites -> recents -> first signed-in provider -> free / first provider.
     if (favorites.length > 0) return { rail: "favorites", awaitingAuth: false };
     if (hasListedRecent) return { rail: "recents", awaitingAuth: false };

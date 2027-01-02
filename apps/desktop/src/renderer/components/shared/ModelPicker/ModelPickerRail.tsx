@@ -26,6 +26,7 @@ export type RailSelection = Exclude<RailEntry["kind"], "provider"> | `provider:$
 /** Programmatic rail target when another surface opens the Model Picker directly. */
 export type ModelPickerOpenTarget =
   | { kind: "provider"; rail: ProviderFamily }
+  | { kind: "free" }
   | { kind: "smart" };
 
 export type ModelPickerRailProps = {

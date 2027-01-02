@@ -989,6 +989,23 @@
       ]
     },
     {
+      "name": "ade_marketing_prompt_box",
+      "platforms": [
+        "marketing"
+      ],
+      "owner": "apps/web/src/components/dx/HeroPrompt.tsx",
+      "source": "marketing",
+      "purpose": "A step in the homepage prompt box: started typing, chose a model or computer, submitted, then closed the sign-in or chose a way to sign in. prompt_length is a range; the prompt itself is never sent.",
+      "properties": [
+        "action",
+        "auth_method",
+        "computer",
+        "model",
+        "prompt_length",
+        "screen"
+      ]
+    },
+    {
       "name": "ade_marketing_page_left",
       "platforms": [
         "marketing"

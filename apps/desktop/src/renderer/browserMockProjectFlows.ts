@@ -45,6 +45,7 @@ import { OPEN_CODE_CONSOLE_BASE_URL, type ApiConnection, type ApiConnectionOpera
 import { isOpenRouterApi } from "../shared/connectionCompatibility";
 import { nativeKeyEndpoint, sameNativeKey, type NativeKeySource } from "../shared/nativeKeyLink";
 import { applyConnectionChange, emptyConnectionPreferences } from "../shared/connectionPreferences";
+import { ADE_FREE_MODELS } from "../shared/adeFreeModels";
 import { DAEX_CLOUD_WHERE_KEY } from "../shared/whereScope";
 
 const SLOW_COPY_MS = 60_000;
@@ -270,6 +271,14 @@ function mockCloudLaunches() {
         defaultReasoningEffort: model.defaultReasoningEffort ?? null,
         fast: false,
       }));
+      // As the account server lists them for an account with DAEX Free Models.
+      if (row.provider === "opencode" && params.get("mockFreeModels") === "on") {
+        for (const model of ADE_FREE_MODELS) {
+          if (!model.paidOnly && !models.some(item => item.id === model.id)) {
+            models.push({ id: model.id, displayName: model.displayName, reasoningTiers: [], defaultReasoningEffort: null, fast: false });
+          }
+        }
+      }
       if (row.provider === "opencode" && params.get("mockApiConnections") === "routing") {
         for (const model of consoleModels) {
           if (!models.some(item => item.id === model.id)) {

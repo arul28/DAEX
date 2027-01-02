@@ -13,6 +13,7 @@ import {
   type MarketingFeature,
   type MarketingLinkDestination,
   type MarketingPageEngagement,
+  type MarketingPromptStep,
   type MarketingSection,
   type MarketingCtaLabel,
   type MarketingCtaPosition,
@@ -617,6 +618,10 @@ export function captureMarketingLink(
 
 export function captureMarketingDemo(demoTab: MarketingDemoTab, screen: MarketingScreen): void {
   analytics?.captureDemo(demoTab, screen);
+}
+
+export function captureMarketingPromptBox(step: MarketingPromptStep, screen: MarketingScreen): void {
+  analytics?.capturePromptBox(step, screen);
 }
 
 export function captureMarketingPageLeft(screen: MarketingScreen, engagement: MarketingPageEngagement): void {
