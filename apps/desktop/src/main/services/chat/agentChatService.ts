@@ -1453,6 +1453,7 @@ import {
 import type {
   AdeMessageAuthor,
   AgentChatContinueUsageLimitOnAlternateResult,
+  AgentChatPendingAccountSwitch,
   AgentChatSwitchAccountArgs,
   AgentChatSwitchAccountResult,
   AgentChatUsageLimitAlternateAccount,
@@ -1710,6 +1711,7 @@ import {
 import { detectAllAuth, detectCliAuthStatuses } from "../ai/authDetector";
 import { grokSignedOutFallback } from "../ai/grokKeyFallback";
 import { antigravityAuthGeneration, inspectAntigravityCredentials } from "../ai/antigravityAuth";
+import { antigravityAccountLabel } from "../ai/antigravityStatusEmail";
 import { probeAcpProviderAuth } from "../ai/acpAuthProbe";
 import { mayAskProviderInBackground } from "../tools/agentToolDemand";
 import { requestAgentToolForModels } from "../tools/agentToolSignInFetch";
@@ -7326,6 +7328,15 @@ type ManagedChatSession = {
    * brain drops it and the host re-sends its servers, as after any restart.
    */
   pendingCallerMcpReplacement?: { servers: CallerMcpServers | null } | null;
+  /**
+   * An account or connection switch queued mid-turn (`queueIfBusy: true`),
+   * validated at request time and applied as soon as the turn settles (or
+   * before the next turn starts). In memory only.
+   */
+  pendingAccountSwitch?: (
+    | { kind: "account"; instanceId: string; summary: AgentChatPendingAccountSwitch }
+    | { kind: "connection"; update: AgentChatUpdateSessionArgs; summary: AgentChatPendingAccountSwitch }
+  ) | null;
   /**
    * The provider's sign-in changed (P5: applied on a cloud computer) while this
    * chat was busy. Its process ends when the turn settles
@@ -33134,6 +33145,7 @@ export function createAgentChatService(args: {
    * it never relaunches on the old account while the thread is being copied.
    */
   const accountSwitchesInFlight = new Map<string, Promise<AgentChatSwitchAccountResult>>();
+  const pendingAccountSwitchInFlight = new Map<string, Promise<void>>();
 
   /**
    * The provider threads a relaunched runtime may read, from memory or disk.
@@ -33965,28 +33977,277 @@ export function createAgentChatService(args: {
     }
   };
 
+  const emitSessionConnectionMeta = (managed: ManagedChatSession): void => {
+    emitTransientChatEnvelope(managed.session.id, {
+      type: "session_meta_updated",
+      instanceId: managed.session.instanceId ?? null,
+      credentialId: managed.session.credentialId ?? null,
+      presetId: managed.session.presetId ?? null,
+      antigravityGoogle: managed.session.antigravityGoogle ? true : null,
+      connectionKeyVersion: managed.session.connectionKeyVersion ?? null,
+      openCodeSelection: managed.session.openCodeSelection ?? null,
+      pendingAccountSwitch: managed.pendingAccountSwitch?.summary ?? null,
+    });
+  };
+
+  const describePendingConnectionSwitch = (
+    managed: ManagedChatSession,
+    update: AgentChatUpdateSessionArgs,
+  ): AgentChatPendingAccountSwitch => {
+    const provider = managed.session.provider;
+    if (update.connection) {
+      const { id } = update.connection;
+      if (id === "account:google") {
+        const email = antigravityAccountLabel(true, null, false).accountEmail;
+        return { targetId: id, label: email ?? "Google sign-in" };
+      }
+      if (id === "account:github") return { targetId: id, label: "GitHub sign-in" };
+      if (id === "account:grok") return { targetId: id, label: "Grok Build" };
+      if (id.startsWith("account:") && isProviderInstanceProvider(provider)) {
+        const instanceId = id.slice("account:".length);
+        try {
+          const inst = getMachineProviderInstanceStore().get(instanceId);
+          if (inst) return { targetId: id, label: providerAccountDisplayName(inst) };
+        } catch (error) {
+          logger.warn("agent_chat.pending_account_label_lookup_failed", {
+            sessionId: managed.session.id,
+            provider,
+            instanceId,
+            error: getErrorMessage(error),
+          });
+        }
+        return { targetId: id, label: instanceId };
+      }
+      if (id.startsWith("key:")) {
+        const vendor = nativeKeyProvider(provider);
+        const key = vendor ? getApiCredentialSummary(vendor, DEFAULT_API_CREDENTIAL_ID) : null;
+        const fallbackLabel = vendor === "anthropic" ? "Anthropic API"
+          : vendor === "openai" ? "OpenAI API"
+          : vendor === "antigravity-gemini" ? "Gemini API"
+          : vendor === "xai" ? "xAI API"
+          : "API key";
+        return {
+          targetId: id,
+          label: key?.label?.trim() || fallbackLabel,
+          ...(key?.maskedTail ? { maskedTail: key.maskedTail } : {}),
+        };
+      }
+      return { targetId: id, label: id };
+    }
+    if (update.openCodeSelection) {
+      const sel = update.openCodeSelection;
+      if (sel.id.startsWith("api:")) {
+        const connectionId = sel.id.slice(4);
+        const stored = scopedApiConnectionForLaunch({ harness: "opencode", id: connectionId, model: "", revision: sel.keyVersion ?? "" });
+        const summary = stored && sel.keyVersion ? apiConnectionSummary(stored, sel.keyVersion) : null;
+        const sourceLabel = sel.source === "opencode" ? "OpenCode Zen" : sel.source === "opencode-go" ? "OpenCode Go" : sel.source;
+        return {
+          targetId: sel.id,
+          label: summary?.name?.trim() || sourceLabel,
+          ...(summary?.keyTail ? { maskedTail: summary.keyTail } : {}),
+        };
+      }
+      return { targetId: sel.id, label: sel.source };
+    }
+    if (isConnectionRoute(update.presetId)) {
+      const route = decodeConnectionRoute(update.presetId);
+      if (route) {
+        const stored = scopedApiConnectionForLaunch(route);
+        const summary = stored ? apiConnectionSummary(stored, route.revision) : null;
+        return {
+          targetId: `api:${route.id}`,
+          label: summary?.name?.trim() || "API connection",
+          ...(summary?.keyTail ? { maskedTail: summary.keyTail } : {}),
+        };
+      }
+    }
+    if (update.cloudApiKey) {
+      const vendor = nativeKeyProvider(update.cloudApiKey);
+      return {
+        targetId: vendor ? `key:${vendor}:default` : `key:${update.cloudApiKey}:default`,
+        label: update.cloudApiKey === "claude" ? "Anthropic API" : "OpenAI API",
+      };
+    }
+    return { targetId: "connection", label: "Selected connection" };
+  };
+
+  const pendingConnectionMatchesSession = (
+    managed: ManagedChatSession,
+    update: AgentChatUpdateSessionArgs,
+  ): boolean => {
+    const s = managed.session;
+    if (update.connection) {
+      const { id, keyVersion } = update.connection;
+      if (s.presetId?.trim()) return false;
+      if (id === "account:google") return s.provider === "antigravity" && !s.credentialId && s.antigravityGoogle === true;
+      if (id === "account:github") return s.provider === "copilot" && !s.credentialId;
+      if (id === "account:grok") return s.provider === "grok" && !s.credentialId;
+      if (id.startsWith("account:") && isProviderInstanceProvider(s.provider)) {
+        if (s.credentialId?.trim()) return false;
+        const targetId = id.slice("account:".length);
+        const resolved = resolveSessionInstance(managed);
+        return resolved?.id === targetId;
+      }
+      if (id.startsWith("key:")) {
+        return s.credentialId === DEFAULT_API_CREDENTIAL_ID
+          && (!keyVersion || s.connectionKeyVersion === keyVersion);
+      }
+      return false;
+    }
+    if (update.openCodeSelection) {
+      const sel = update.openCodeSelection;
+      return s.provider === "opencode" && !s.presetId && !s.credentialId
+        && s.openCodeSelection?.id === sel.id
+        && s.openCodeSelection?.source === sel.source
+        && s.connectionKeyVersion === sel.keyVersion;
+    }
+    if (isConnectionRoute(update.presetId)) {
+      return s.presetId === update.presetId;
+    }
+    if (update.cloudApiKey) {
+      return s.provider === update.cloudApiKey && !s.presetId
+        && s.credentialId === DEFAULT_API_CREDENTIAL_ID
+        && s.connectionKeyVersion === update.cloudKeyVersion;
+    }
+    return false;
+  };
+
+  const applyPendingAccountSwitch = async (
+    managed: ManagedChatSession,
+    trigger: "turn_end" | "next_turn",
+  ): Promise<void> => {
+    const sessionId = managed.session.id;
+    const inflight = pendingAccountSwitchInFlight.get(sessionId);
+    if (inflight) {
+      await inflight;
+      return;
+    }
+    if (!managed.pendingAccountSwitch) return;
+    if (managed.deleted || managed.closed || managedSessions.get(sessionId) !== managed) {
+      managed.pendingAccountSwitch = null;
+      return;
+    }
+    if (runtimeMidTurn(managed) || managed.session.status === "active" || hasOpenQuestion(managed)) {
+      return;
+    }
+    const readPendingSwitch = (): ManagedChatSession["pendingAccountSwitch"] => managed.pendingAccountSwitch;
+    const task = (async () => {
+      while (readPendingSwitch()) {
+        if (managed.deleted || managed.closed || managedSessions.get(sessionId) !== managed) {
+          managed.pendingAccountSwitch = null;
+          return;
+        }
+        if (runtimeMidTurn(managed) || managed.session.status === "active" || hasOpenQuestion(managed)) {
+          return;
+        }
+        const pending = readPendingSwitch();
+        if (!pending) return;
+        managed.pendingAccountSwitch = null;
+        try {
+          if (pending.kind === "account") {
+            const result = await runSwitchAccount({ sessionId, instanceId: pending.instanceId }, true);
+            if (!result.ok) {
+              logger.warn("agent_chat.pending_account_switch_failed", {
+                sessionId,
+                trigger,
+                targetId: pending.summary.targetId,
+                reason: result.reason,
+                message: result.message,
+              });
+              emitTransientChatEnvelope(sessionId, {
+                type: "session_meta_updated",
+                pendingAccountSwitch: readPendingSwitch()?.summary ?? null,
+              });
+              emitChatEvent(managed, {
+                type: "system_notice",
+                noticeKind: "warning",
+                severity: "warning",
+                message: `Couldn\u2019t switch to ${pending.summary.label} after the turn: ${result.message}`,
+              });
+            } else {
+              emitSessionConnectionMeta(managed);
+            }
+            continue;
+          }
+          await applySessionUpdate(pending.update, {
+            keepsChain: false,
+            releasesLimit: true,
+            fromPendingSwitch: true,
+          });
+          emitSessionConnectionMeta(managed);
+          emitChatEvent(managed, {
+            type: "system_notice",
+            noticeKind: "info",
+            severity: "info",
+            message: `Switched to ${pending.summary.label}.`,
+          });
+          logger.info("agent_chat.pending_connection_switched", {
+            sessionId,
+            trigger,
+            targetId: pending.summary.targetId,
+          });
+        } catch (error) {
+          const message = getErrorMessage(error);
+          logger.warn("agent_chat.pending_connection_switch_failed", {
+            sessionId,
+            trigger,
+            targetId: pending.summary.targetId,
+            error: message,
+          });
+          emitTransientChatEnvelope(sessionId, {
+            type: "session_meta_updated",
+            pendingAccountSwitch: readPendingSwitch()?.summary ?? null,
+          });
+          emitChatEvent(managed, {
+            type: "system_notice",
+            noticeKind: "warning",
+            severity: "warning",
+            message: `Couldn\u2019t switch to ${pending.summary.label} after the turn: ${message}`,
+          });
+        }
+      }
+    })();
+    pendingAccountSwitchInFlight.set(sessionId, task);
+    try {
+      await task;
+    } finally {
+      if (pendingAccountSwitchInFlight.get(sessionId) === task) {
+        pendingAccountSwitchInFlight.delete(sessionId);
+      }
+    }
+  };
+
   /**
    * The user's own account switch: same chat, same thread, next turn on the
-   * other login. Refused while a turn runs, so the thread is never copied
-   * mid-write.
+   * other login. Refused while a turn runs unless `queueIfBusy` is set, in
+   * which case the target is validated now and applied automatically as soon
+   * as the running turn settles.
    */
-  const switchAccount = async ({
-    sessionId,
-    instanceId,
-  }: AgentChatSwitchAccountArgs): Promise<AgentChatSwitchAccountResult> => {
+  const runSwitchAccount = async (
+    { sessionId, instanceId, queueIfBusy }: AgentChatSwitchAccountArgs,
+    fromPendingSwitch = false,
+  ): Promise<AgentChatSwitchAccountResult> => {
     const normalizedSessionId = sessionId.trim();
     if (!normalizedSessionId) throw new Error("Chat session id is required.");
     if (!instanceId.trim()) throw new Error("Account id is required.");
     assertChatRuntimeOwnedHere(normalizedSessionId, "switch the account of");
+    if (!fromPendingSwitch) {
+      while (pendingAccountSwitchInFlight.has(normalizedSessionId)) {
+        await pendingAccountSwitchInFlight.get(normalizedSessionId);
+      }
+    }
     const managed = ensureManagedSession(normalizedSessionId);
     // The account may be named by its email; compare and record its id.
     const targetId = requestedAccountId(managed.session.provider, instanceId) ?? instanceId.trim();
     const blocked = resolveHandoffBlockedReason(managed);
-    if (blocked
-      || accountSwitchesInFlight.has(normalizedSessionId)
+    const otherMoveBusy = accountSwitchesInFlight.has(normalizedSessionId)
       || pendingUsageLimitMoves.has(normalizedSessionId)
       || usageLimitMoveInFlight.has(normalizedSessionId)
-      || usageLimitHandoffInFlight.has(normalizedSessionId)) {
+      || usageLimitHandoffInFlight.has(normalizedSessionId);
+    const canQueueMidTurn = queueIfBusy === true
+      && blocked?.kind === "turn_active"
+      && !otherMoveBusy;
+    if ((blocked || otherMoveBusy) && !canQueueMidTurn) {
       return {
         ok: false,
         reason: blocked?.kind === "closed" ? "failed" : "busy",
@@ -33997,17 +34258,11 @@ export function createAgentChatService(args: {
     if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) {
       return { ok: false, reason: "failed", message: "This chat runs on a saved key or custom provider, not an account." };
     }
-    if (managed.session.instanceId === targetId) {
-      return { ok: true, instanceId: targetId };
-    }
     let target: ProviderInstance | null = null;
     try {
       target = getMachineProviderInstanceStore().get(targetId);
     } catch {
       target = null;
-    }
-    if (target && !target.signedIn) {
-      return { ok: false, reason: "signed_out", message: "That account is signed out." };
     }
     const requestedInstance = managed.session.instanceId?.trim();
     const resolvedCurrent = isProviderInstanceProvider(managed.session.provider)
@@ -34019,20 +34274,73 @@ export function createAgentChatService(args: {
         }
       })()
       : null;
-    if (
+    const isAlreadyCurrent = managed.session.instanceId === targetId || Boolean(
       target
       && target.provider === managed.session.provider
       && resolvedCurrent
       && !resolvedCurrent.fellBack
       && resolvedCurrent.instance.id === targetId
-      && resolveSessionInstance(managed)?.id === targetId
-    ) {
-      managed.session.instanceId = targetId;
-      persistChatState(managed);
-      emitTransientChatEnvelope(normalizedSessionId, { type: "session_meta_updated", instanceId: targetId });
-      return { ok: true, instanceId: targetId };
+      && resolveSessionInstance(managed)?.id === targetId,
+    );
+    if (isAlreadyCurrent) {
+      if (managed.pendingAccountSwitch) {
+        managed.pendingAccountSwitch = null;
+        emitTransientChatEnvelope(normalizedSessionId, { type: "session_meta_updated", pendingAccountSwitch: null });
+      }
+      if (!canQueueMidTurn && managed.session.instanceId !== targetId) {
+        managed.session.instanceId = targetId;
+        persistChatState(managed);
+        emitTransientChatEnvelope(normalizedSessionId, { type: "session_meta_updated", instanceId: targetId, pendingAccountSwitch: null });
+      }
+      return { ok: true, instanceId: targetId, queued: false, pendingAccountSwitch: null };
+    }
+    if (target && !target.signedIn) {
+      return { ok: false, reason: "signed_out", message: "That account is signed out." };
+    }
+    if (canQueueMidTurn) {
+      const provider = managed.session.provider;
+      if (!isProviderInstanceProvider(provider)) {
+        return { ok: false, reason: "failed", message: "Only Claude and Codex chats can switch accounts." };
+      }
+      if (!target || target.provider !== provider) {
+        return { ok: false, reason: "failed", message: `${BRAND.NAME} could not find that account.` };
+      }
+      if (target.loginBroken || target.ownLoginRemoved) {
+        return { ok: false, reason: "signed_out", message: "That account is signed out." };
+      }
+      if (isAdeCloudComputer()) {
+        const refusal = await cloudSubscriptionRefusal(provider, "", "", target.id);
+        if (refusal) return { ok: false, reason: "failed", message: refusal };
+      }
+      // If the turn finished while awaiting Cloud validation, apply immediately below.
+      const stillBlocked = resolveHandoffBlockedReason(managed);
+      if (stillBlocked?.kind === "turn_active") {
+        const summary: AgentChatPendingAccountSwitch = {
+          targetId: `account:${target.id}`,
+          label: providerAccountDisplayName(target),
+        };
+        managed.pendingAccountSwitch = { kind: "account", instanceId: target.id, summary };
+        emitTransientChatEnvelope(normalizedSessionId, {
+          type: "session_meta_updated",
+          pendingAccountSwitch: summary,
+        });
+        logger.info("agent_chat.account_switch_queued", {
+          sessionId: normalizedSessionId,
+          provider,
+          toInstanceId: target.id,
+        });
+        return { ok: true, instanceId: target.id, queued: true, pendingAccountSwitch: summary };
+      }
+      if (stillBlocked) {
+        return {
+          ok: false,
+          reason: stillBlocked.kind === "closed" ? "failed" : "busy",
+          message: stillBlocked.message,
+        };
+      }
     }
     const switching = (async (): Promise<AgentChatSwitchAccountResult> => {
+      managed.pendingAccountSwitch = null;
       const moved = await moveChatToAccount(managed, targetId);
       if (!moved.ok) return { ok: false, reason: "failed", message: moved.message };
       const { from, to } = moved;
@@ -34049,6 +34357,11 @@ export function createAgentChatService(args: {
       // return to its own model no longer applies.
       chatFallbackChains.cancelReturn(managed);
       if (to.provider === "claude") dismissClaudeSessionQuota(managed);
+      emitTransientChatEnvelope(normalizedSessionId, {
+        type: "session_meta_updated",
+        instanceId: to.id,
+        pendingAccountSwitch: null,
+      });
       const accountLabel = (instance: ProviderInstance): string => providerAccountDisplayName(instance);
       emitChatEvent(managed, {
         type: "system_notice",
@@ -34068,6 +34381,9 @@ export function createAgentChatService(args: {
       accountSwitchesInFlight.delete(normalizedSessionId);
     }
   };
+
+  const switchAccount = (args: AgentChatSwitchAccountArgs): Promise<AgentChatSwitchAccountResult> =>
+    runSwitchAccount(args, false);
 
   /**
    * Clears usage-limit state a chat no longer has any structured evidence for.
@@ -35095,6 +35411,12 @@ export function createAgentChatService(args: {
       queueMicrotask(() => {
         if (serviceDisposed) return;
         applyPendingCallerMcpReplacement(managed, "turn_end");
+      });
+    }
+    if (managed.pendingAccountSwitch) {
+      queueMicrotask(() => {
+        if (serviceDisposed) return;
+        void applyPendingAccountSwitch(managed, "turn_end");
       });
     }
     // A move queued "when this turn ends" goes now, after the done commits.
@@ -88111,6 +88433,9 @@ export function createAgentChatService(args: {
     // MCP servers queued mid-turn whose turn ended without a `done` (a
     // crashed or torn-down runtime) go in before this turn launches.
     applyPendingCallerMcpReplacement(managed, "next_turn");
+    // An account or connection switch queued mid-turn (or still in flight from
+    // `notifyTurnSettled`) finishes before this turn launches.
+    await applyPendingAccountSwitch(managed, "next_turn");
     refreshIntegrationsBeforeTurn(managed);
     if (!options?.pastedPromptAlreadyMaterialized) {
       args = await materializePastedTextPrompt(args);
@@ -95511,6 +95836,7 @@ export function createAgentChatService(args: {
       // A replacement sent mid-turn is waiting for the turn to end; the two
       // fields above still describe the servers that turn runs with.
       ...(liveManaged?.pendingCallerMcpReplacement ? { mcpServersPending: true } : {}),
+      ...(liveManaged?.pendingAccountSwitch ? { pendingAccountSwitch: liveManaged.pendingAccountSwitch.summary } : {}),
       // Host session configuration, for the same reason: an embedder that asked
       // for instructions or a settingSources value learns here whether the
       // provider took them, and cannot tell "applied" from "silently dropped"
@@ -106817,7 +107143,12 @@ export function createAgentChatService(args: {
      * `updateNumber`: the number that this update already has, when it runs again.
      * `copilotSwitched`: Copilot already took this update's model, so only the chat still has to.
      */
-    policy: SessionUpdatePolicy & { clearCredential?: boolean; updateNumber?: number; copilotSwitched?: boolean },
+    policy: SessionUpdatePolicy & {
+      clearCredential?: boolean;
+      updateNumber?: number;
+      copilotSwitched?: boolean;
+      fromPendingSwitch?: boolean;
+    },
   ): Promise<AgentChatUpdateSessionResult> => {
     // Local callers can retain their input while model and login checks run.
     if (update.connection) update = { ...update, connection: { ...update.connection } };
@@ -106864,6 +107195,13 @@ export function createAgentChatService(args: {
     let openCodeChoice = update.openCodeSelection === undefined ? null : parseOpenCodeModelSelection(update.openCodeSelection, modelId);
     const explicitOpenCode = update.openCodeSelection !== undefined || openCodeVersion !== undefined;
     const requestedPresetIdArg = update.connection !== undefined || explicitOpenCode ? null : suppliedPresetId;
+    const explicitPayer = update.connection !== undefined || explicitOpenCode || update.cloudApiKey !== undefined;
+    const isDirectRouteSwitch = isConnectionRoute(suppliedPresetId);
+    if (!policy.fromPendingSwitch && (explicitPayer || isDirectRouteSwitch)) {
+      while (pendingAccountSwitchInFlight.has(sessionId)) {
+        await pendingAccountSwitchInFlight.get(sessionId);
+      }
+    }
     const sourceProviderAtPick = managed.session.provider;
     const sourceAccountAtPick = managed.session.instanceId;
     const sourceCredentialAtPick = managed.session.credentialId;
@@ -106872,13 +107210,118 @@ export function createAgentChatService(args: {
     const sourceVersionAtPick = managed.session.connectionKeyVersion;
     const sourceOpenCodeAtPick = managed.session.openCodeSelection;
     const sourceGithubAtPick = managed.session.githubUserId;
-    const explicitPayer = update.connection !== undefined || explicitOpenCode || update.cloudApiKey !== undefined;
-    const cannotChangePayer = () => Boolean(runtimeActor || managed.session.sideChatParentSessionId
+    const cannotChangePayerForNonTurnReason = () => Boolean(runtimeActor || managed.session.sideChatParentSessionId
       || accountSwitchesInFlight.has(sessionId)
-      || hasTurnStartInFlight(sessionId) || runtimeMidTurn(managed) || hasOpenQuestion(managed)
-      || resolveHandoffBlockedReason(managed));
+      || hasOpenQuestion(managed));
+    const isMidTurnForPayer = () => Boolean(hasTurnStartInFlight(sessionId) || runtimeMidTurn(managed)
+      || resolveHandoffBlockedReason(managed)?.kind === "turn_active");
+    const cannotChangePayer = () => {
+      const blocked = resolveHandoffBlockedReason(managed);
+      return Boolean(cannotChangePayerForNonTurnReason() || hasTurnStartInFlight(sessionId)
+        || runtimeMidTurn(managed) || blocked);
+    };
     if (update.cloudKeyVersion !== undefined && update.cloudApiKey === undefined) {
       throw new AdeExpectedError("Choose the Cloud API key and its model together.", "user");
+    }
+    if (update.queueIfBusy === true && (explicitPayer || isDirectRouteSwitch) && isMidTurnForPayer()) {
+      const blocked = resolveHandoffBlockedReason(managed);
+      if (cannotChangePayerForNonTurnReason() || blocked?.kind === "closed" || blocked?.kind === "awaiting_input") {
+        throw new AdeExpectedError(
+          blocked?.kind === "closed" || blocked?.kind === "awaiting_input"
+            ? blocked.message
+            : "Choose one connection and model for an idle chat.",
+          "user",
+        );
+      }
+      if (explicitPayer && (typeof modelId !== "string" || !modelId || modelId.trim() !== modelId
+        || ("credentialId" in update && update.credentialId != null) || ("instanceId" in update && update.instanceId != null)
+        || ("presetSnapshot" in update && update.presetSnapshot != null) || ("model" in update && update.model != null)
+        || suppliedPresetId != null || tag !== undefined
+        || (update.cloudApiKey !== undefined && (explicitOpenCode || update.connection !== undefined)))) {
+        throw new AdeExpectedError("Choose one connection and model for this chat.", "user");
+      }
+      if (explicitOpenCode) {
+        const matches = update.openCodeSelection !== undefined
+          ? openCodeChoice && openCodeChoice.keyVersion === openCodeVersion
+          : validChatKeyVersion(openCodeVersion) && savedOpenCodeModel(modelId);
+        if (!matches || update.connection !== undefined) {
+          throw new AdeExpectedError("Choose the OpenCode account or key and its model together.", "user");
+        }
+        if (openCodeChoice && modelId) {
+          assertNativeOpenCodeBinding(openCodeChoice, modelId);
+          await assertOpeningKey(
+            { provider: "opencode", mode: "chat", modelId, openCodeSelection: openCodeChoice },
+            openCodeChoice.keyVersion,
+          );
+        } else if (modelId) {
+          const endpoint = savedOpenCodeModel(modelId);
+          if (!endpoint || !openCodeInventoryRowAllowed(endpoint.openCodeProviderId, endpoint.openCodeModelId)) {
+            throw new AdeExpectedError("The chat or the saved OpenCode key changed. Choose the connection again.", "user");
+          }
+        }
+      }
+      if (update.cloudApiKey !== undefined) {
+        if (!isAdeCloudComputer() || requestedPresetIdArg !== null || !isProviderInstanceProvider(update.cloudApiKey)) {
+          throw new AdeExpectedError("Select an API key for a regular Cloud chat and model.", "user");
+        }
+        if (update.cloudApiKey !== managed.session.provider) {
+          throw new AdeExpectedError("The model changed. Select its API key again.", "user");
+        }
+        if (!validChatKeyVersion(update.cloudKeyVersion)) {
+          throw new AdeExpectedError("Choose the Cloud API key again before sending.", "user");
+        }
+        const refusal = nativeKeyRefusal(update.cloudApiKey);
+        if (refusal) throw new AdeExpectedError(refusal, "user");
+        checkCloudLaunchKey(update.cloudKeyVersion, {
+          provider: update.cloudApiKey,
+          credentialId: DEFAULT_API_CREDENTIAL_ID,
+        });
+      }
+      if (update.connection !== undefined) {
+        if (!update.connection || (update.connection.keyVersion !== undefined && !validChatKeyVersion(update.connection.keyVersion))) {
+          throw new AdeExpectedError("Choose an available account or key for this chat.", "user");
+        }
+        const descriptor = getModelById(modelId ?? "") ?? resolveModelAlias(modelId ?? "");
+        const targetProvider = descriptor ? resolveProviderGroupForModel(descriptor) : managed.session.provider;
+        if (!descriptor || descriptor.id !== modelId || targetProvider !== managed.session.provider
+          || (targetProvider === "antigravity" && update.connection.id !== "account:google"
+            && !/^gemini-/i.test(descriptor.providerModelId))) {
+          throw new AdeExpectedError("Choose a native model for the selected connection.", "user");
+        }
+        nativeConnectionSwitch(targetProvider, update.connection);
+      }
+      if (isDirectRouteSwitch) {
+        const route = decodeConnectionRoute(suppliedPresetId);
+        if (!route || (modelId && modelId !== route.model)) {
+          throw new AdeExpectedError("Choose the model and its API connection together.", "user");
+        }
+        assertConnectionCurrent(route);
+      }
+      // If the turn finished while awaiting OpenCode opening-key validation, fall through to apply immediately.
+      if (!isMidTurnForPayer()) {
+        const { queueIfBusy: _dropAfterAwait, ...immediateUpdate } = update;
+        return applySessionUpdate(immediateUpdate, policy);
+      }
+      if (pendingConnectionMatchesSession(managed, update)) {
+        if (managed.pendingAccountSwitch) {
+          managed.pendingAccountSwitch = null;
+          emitTransientChatEnvelope(sessionId, { type: "session_meta_updated", pendingAccountSwitch: null });
+        }
+        return { ...managed.session, queued: false, pendingAccountSwitch: null };
+      }
+      const summary = describePendingConnectionSwitch(managed, update);
+      const { queueIfBusy: _dropQueueFlag, ...deferredUpdate } = update;
+      managed.pendingAccountSwitch = { kind: "connection", update: deferredUpdate, summary };
+      emitTransientChatEnvelope(sessionId, {
+        type: "session_meta_updated",
+        pendingAccountSwitch: summary,
+      });
+      logger.info("agent_chat.connection_switch_queued", {
+        sessionId,
+        provider: managed.session.provider,
+        targetId: summary.targetId,
+      });
+      return { ...managed.session, queued: true, pendingAccountSwitch: summary };
     }
     if (explicitPayer) {
       // Local IPC can supply fields outside AgentChatUpdateSessionArgs. Apply
@@ -108581,7 +109024,13 @@ export function createAgentChatService(args: {
     // The CTO's settings write its main model first: picking the step it is
     // on keeps the thread there as its main model (the chain starts over).
     if (!policy.keepsChain && managed.session.identityKey === "cto") syncCtoChainPlaceWithMain(managed);
+    if (modelSwitched || explicitPayer || isDirectRouteSwitch) {
+      managed.pendingAccountSwitch = null;
+    }
     persistChatState(managed);
+    if (explicitPayer || isDirectRouteSwitch) {
+      emitSessionConnectionMeta(managed);
+    }
     if (removedFallbackChain) {
       emitTransientChatEnvelope(sessionId, {
         type: "session_meta_updated",

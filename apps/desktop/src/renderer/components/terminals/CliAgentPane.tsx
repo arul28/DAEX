@@ -87,6 +87,9 @@ type CliAccount = {
   provider: string;
   instanceId: string | null;
   credentialId: string | null;
+  presetId: string | null;
+  modelId: string | null;
+  runsOffRegistry: boolean;
   /** A turn is running; the switch waits for it. */
   busy: boolean;
 };
@@ -417,17 +420,27 @@ function CliActionsStateProvider({
   const accountProvider = resume?.provider ?? null;
   const accountInstanceId = resume?.launch?.instanceId?.trim() || resume?.instanceId?.trim() || null;
   const accountCredentialId = resume?.launch?.credentialId?.trim() || null;
-  // A preset, or a route folder with its own sign-in: no account of the
-  // registry runs this CLI, so there is no account to show or switch.
+  const accountPresetId = resume?.launch?.presetId?.trim() || resume?.presetId?.trim() || null;
+  const accountModelId = resume?.launch?.model?.trim() || null;
+  // A preset, or a route folder with its own sign-in: still show what the CLI
+  // runs on as a read-only source, without offering an account switch.
   const runsOffRegistry = Boolean(
-    resume?.launch?.presetId?.trim() || resume?.presetId?.trim() || resume?.launch?.routeHomeId?.trim(),
+    accountPresetId || resume?.launch?.routeHomeId?.trim(),
   );
   const accountBusy = session.runtimeState === "running";
   const account = useMemo<CliAccount | null>(
-    () => (accountProvider && !runsOffRegistry
-      ? { provider: accountProvider, instanceId: accountInstanceId, credentialId: accountCredentialId, busy: accountBusy }
+    () => (accountProvider
+      ? {
+        provider: accountProvider,
+        instanceId: accountInstanceId,
+        credentialId: accountCredentialId,
+        presetId: accountPresetId,
+        modelId: accountModelId,
+        runsOffRegistry,
+        busy: accountBusy,
+      }
       : null),
-    [accountBusy, accountCredentialId, accountInstanceId, accountProvider, runsOffRegistry],
+    [accountBusy, accountCredentialId, accountInstanceId, accountModelId, accountPresetId, accountProvider, runsOffRegistry],
   );
 
   const value = useMemo<CliActionsState>(() => ({
@@ -514,8 +527,11 @@ export function CliActionsSidePane() {
             <ChatAccountNote
               sessionId={sessionId}
               provider={account.provider}
+              modelId={account.modelId}
               instanceId={account.instanceId}
               credentialId={account.credentialId}
+              presetId={account.presetId}
+              allowConnectionSwitch={!account.runsOffRegistry}
               events={EMPTY_EVENTS}
               runtimePin={runtimePin}
               busy={account.busy}

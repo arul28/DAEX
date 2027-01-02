@@ -549,9 +549,9 @@ export function buildAccountRows(
 }
 
 const CLAUDE_AND_CODEX = ["claude", "codex"] as const;
-// Antigravity joins once it has a reading; its reading is read only while a
-// usage surface is on screen, so its chip shows the last one.
-const EXTRA_QUOTA_PROVIDERS = [ "copilot", "grok", "opencode", "antigravity"] as const;
+// Antigravity and Grok Build join once they have a reading; it is read only
+// while a usage surface is on screen, so their chips show the last one.
+const EXTRA_QUOTA_PROVIDERS = ["copilot", "grok", "opencode", "antigravity"] as const;
 
 export type LiveQuotaVisibility = {
   connections: AiProviderConnections | null | undefined;
@@ -587,20 +587,17 @@ function extraQuotaVisible(
   // With no reading, a provider with a fallback line shows that line
   // (`USAGE_READ_ELSEWHERE`), never an empty row or a status.
   if (USAGE_READ_ELSEWHERE[provider]) return false;
-  // Don't keep a stale unauthed extra provider (e.g. Cursor signed out weeks ago)
-  // lingering with zero readings; Copilot/Grok still appear below when authed.
+  // Don't keep a stale unauthed extra provider signed out weeks ago
+  // lingering with zero readings; Copilot still appears below when authed.
   const status = input.statuses?.[provider];
   if (status && status.state !== "unauthed") return true;
   // The popover keeps a recent sign-out as a dimmed card (and the chip's warning
   // dot follows the popover); the top bar has no ring to draw without a reading.
   if (status && surface === "popover" && signedOutRecently(status, input.nowMs ?? Date.now())) return true;
-  // Copilot and Grok sign-in is the settings connection. Cursor's connection
-  // flag is an API key, not the IDE plan session, and OpenCode is not on that
-  // map — those two appear once a quota reading exists.
-  if (provider === "copilot" || provider === "grok") {
-    return Boolean(input.connections?.[provider]?.authAvailable);
-  }
-  return false;
+  // A Copilot sign-in is read on every poll, so its card can wait for one.
+  // Grok Build is read only on demand, and an API key or team login has no plan
+  // limit: like OpenCode, it appears once there is a reading or a failed read.
+  return provider === "copilot" && Boolean(input.connections?.copilot?.authAvailable);
 }
 
 /**

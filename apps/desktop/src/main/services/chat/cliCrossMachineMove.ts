@@ -56,7 +56,7 @@ const PROVIDER_NAME: Record<string, string> = {
   muse: "Muse",
   qwen: "Qwen",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "Copilot",
   devin: "Devin",
 };

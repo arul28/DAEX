@@ -56,7 +56,7 @@ it("pins the Grok Build fallback for new signed-out chats only and keeps the log
     expect(() => materializeCliPreset(selection)).toThrow(/key changed/);
     expect((await service.createSession(request)).credentialId).toBeFalsy();
     summary.mockReturnValue(key);
-    fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ server: { key: "login", expires_at: "2099-01-01T00:00:00Z" } }));
+    fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ "cursor::session": { key: "login", expires_at: "2099-01-01T00:00:00Z" } }));
     expect((await service.createSession(request)).credentialId).toBeFalsy();
   } finally {
     secret.mockRestore();

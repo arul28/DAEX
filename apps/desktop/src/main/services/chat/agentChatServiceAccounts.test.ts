@@ -11,6 +11,10 @@ import {
 } from "./agentChatService.testHarness";
 import { describe, expect, it, vi } from "vitest";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getApiCredentialSummary, initApiKeyStore, removeApiCredential, storeApiCredential } from "../ai/apiKeyStore";
+import { MemoryCredentialStore } from "../ai/apiKeyStore.testHarness";
+import { antigravityDialect } from "./acpHost/acpDialects/antigravity";
+import { resolveChatAccountNote } from "../../../renderer/components/chat/ChatAccountNote";
 import { noteProviderModelsChanged } from "../ai/providerLoginChanged";
 
 describe("switchAccount", () => {
@@ -225,5 +229,229 @@ describe("switchAccount", () => {
     expect(result).toEqual({ ok: true, instanceId: personal.id });
     expect(fs.existsSync(path.join(personal.configHome, sourceThread))).toBe(true);
     expect((await service.getSessionSummary(fork.session.id))?.instanceId).toBe(personal.id);
+  });
+
+  it("queues a mid-turn account switch when queueIfBusy is true, supports cancelling, and applies before the next turn", async () => {
+    const { service, chat, work, personal, rollout, events, onAccountSwitched } = await codexChatOnWorkAccount();
+    chat.status = "active";
+
+    // Signed-out target is rejected immediately even with queueIfBusy.
+    const refused = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id, queueIfBusy: true });
+    expect(refused).toMatchObject({ ok: false, reason: "signed_out" });
+    expect((await service.getSessionSummary(chat.id))?.pendingAccountSwitch).toBeUndefined();
+
+    // Sign the target in and queue mid-turn.
+    await signIn("codex", personal.configHome, "personal@example.com");
+    const queued = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id, queueIfBusy: true });
+    expect(queued).toMatchObject({
+      ok: true,
+      instanceId: personal.id,
+      queued: true,
+      pendingAccountSwitch: { targetId: `account:${personal.id}` },
+    });
+    expect((await service.getSessionSummary(chat.id))?.instanceId).toBe(work.id);
+    expect((await service.getSessionSummary(chat.id))?.pendingAccountSwitch?.targetId).toBe(`account:${personal.id}`);
+    expect(fs.existsSync(path.join(personal.configHome, rollout))).toBe(false);
+    expect(onAccountSwitched).not.toHaveBeenCalled();
+
+    // Picking the current account cancels the queued switch.
+    const cancelled = await service.switchAccount({ sessionId: chat.id, instanceId: work.id, queueIfBusy: true });
+    expect(cancelled).toMatchObject({ ok: true, instanceId: work.id, queued: false, pendingAccountSwitch: null });
+    expect((await service.getSessionSummary(chat.id))?.pendingAccountSwitch).toBeUndefined();
+
+    // Queue again, then end the turn and trigger the next turn: the queued switch applies before launch.
+    const reQueued = await service.switchAccount({ sessionId: chat.id, instanceId: personal.id, queueIfBusy: true });
+    expect(reQueued).toMatchObject({ ok: true, instanceId: personal.id, queued: true });
+    chat.status = "idle";
+    await service.sendMessage({ sessionId: chat.id, text: "Continue on the other account" }).catch(() => {});
+
+    expect((await service.getSessionSummary(chat.id))?.instanceId).toBe(personal.id);
+    expect((await service.getSessionSummary(chat.id))?.pendingAccountSwitch).toBeUndefined();
+    expect(fs.existsSync(path.join(personal.configHome, rollout))).toBe(true);
+    expect(events).toContainEqual(expect.objectContaining({
+      sessionId: chat.id,
+      event: expect.objectContaining({ type: "session_meta_updated", instanceId: personal.id, pendingAccountSwitch: null }),
+    }));
+    expect(onAccountSwitched).toHaveBeenCalledTimes(1);
+  });
+
+  it("queues a mid-turn Antigravity Gemini API key switch via updateSession(queueIfBusy) and applies it before the next turn", async () => {
+    const keyStoreDir = path.join(tmpHomeRoot, "antigravity-key-store");
+    fs.mkdirSync(keyStoreDir, { recursive: true });
+    initApiKeyStore(keyStoreDir, { credentialStore: new MemoryCredentialStore() });
+    try {
+      storeApiCredential({
+        provider: "antigravity-gemini",
+        credentialId: "default",
+        label: "Gemini Work Key",
+        key: "test-gemini-key-9876",
+      });
+      const saved = getApiCredentialSummary("antigravity-gemini", "default");
+      expect(saved?.keyVersion).toBeTruthy();
+      expect(saved?.maskedTail).toBe("••••9876");
+
+      const { service } = createService();
+      try {
+        const chat = await service.createSession({
+          laneId: "lane-1",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          modelId: "antigravity/gemini-4-neon",
+          disableAutomaticApiKey: true,
+        });
+        chat.status = "active";
+
+        // Non-Gemini model is rejected immediately even when queueIfBusy is set.
+        await expect(service.updateSession({
+          sessionId: chat.id,
+          modelId: "antigravity/claude-sonnet-4-5",
+          connection: { id: "key:antigravity-gemini:default", keyVersion: saved!.keyVersion! },
+          queueIfBusy: true,
+        })).rejects.toThrow(/native model/);
+
+        // Cloud API key on a non-Cloud machine is rejected immediately even when queueIfBusy is set.
+        await expect(service.updateSession({
+          sessionId: chat.id,
+          modelId: "antigravity/gemini-4-neon",
+          cloudApiKey: "claude",
+          cloudKeyVersion: "v-stale",
+          queueIfBusy: true,
+        })).rejects.toThrow(/Cloud chat/);
+
+        // Gemini model queues cleanly mid-turn with masked tail (never the raw key).
+        const queued = await service.updateSession({
+          sessionId: chat.id,
+          modelId: "antigravity/gemini-4-neon",
+          connection: { id: "key:antigravity-gemini:default", keyVersion: saved!.keyVersion! },
+          queueIfBusy: true,
+        });
+        expect(queued.queued).toBe(true);
+        expect(queued.pendingAccountSwitch).toEqual({
+          targetId: "key:antigravity-gemini:default",
+          label: "Gemini Work Key",
+          maskedTail: "••••9876",
+        });
+        expect((await service.getSessionSummary(chat.id))?.credentialId).toBeUndefined();
+        expect((await service.getSessionSummary(chat.id))?.pendingAccountSwitch?.targetId).toBe("key:antigravity-gemini:default");
+
+        // Re-picking Google sign-in cancels the queued key switch when the chat is explicitly on Google sign-in.
+        const cancelled = await service.updateSession({
+          sessionId: chat.id,
+          modelId: "antigravity/gemini-4-neon",
+          connection: { id: "account:google" },
+          queueIfBusy: true,
+        });
+        expect(cancelled.queued).toBe(false);
+        expect(cancelled.pendingAccountSwitch).toBeNull();
+        expect((await service.getSessionSummary(chat.id))?.pendingAccountSwitch).toBeUndefined();
+
+        // An Antigravity chat without `antigravityGoogle` (e.g. Agent Platform) must queue a switch to Google sign-in instead of treating it as a no-op.
+        delete chat.antigravityGoogle;
+        const queuedGoogle = await service.updateSession({
+          sessionId: chat.id,
+          modelId: "antigravity/gemini-4-neon",
+          connection: { id: "account:google" },
+          queueIfBusy: true,
+        });
+        expect(queuedGoogle.queued).toBe(true);
+        expect(queuedGoogle.pendingAccountSwitch?.targetId).toBe("account:google");
+
+        // Queue again, then end the turn -> next turn triggers pending switch before launch.
+        const reQueued = await service.updateSession({
+          sessionId: chat.id,
+          modelId: "antigravity/gemini-4-neon",
+          connection: { id: "key:antigravity-gemini:default", keyVersion: saved!.keyVersion! },
+          queueIfBusy: true,
+        });
+        expect(reQueued.queued).toBe(true);
+        chat.status = "idle";
+        await service.sendMessage({ sessionId: chat.id, text: "Continue on Gemini API key" }).catch(() => {});
+
+        const summary = await service.getSessionSummary(chat.id);
+        expect(summary?.credentialId).toBe("default");
+        expect(summary?.antigravityGoogle).toBeUndefined();
+        expect(summary?.pendingAccountSwitch).toBeUndefined();
+      } finally {
+        service.forceDisposeAll();
+      }
+    } finally {
+      removeApiCredential("antigravity-gemini", "default");
+    }
+  });
+
+  it("stamps Antigravity Google email on subscription turnAccount (never on API key) and redacts in Streamer Mode", () => {
+    const fakeHome = path.join(tmpHomeRoot, "antigravity-email-home");
+    const agyDir = path.join(fakeHome, ".gemini", "antigravity-cli");
+    fs.mkdirSync(agyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agyDir, "settings.json"),
+      JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }),
+    );
+    fs.writeFileSync(
+      path.join(agyDir, "antigravity-oauth-token-unified"),
+      JSON.stringify({ id_token_email: "arulsharma90@gmail.com" }),
+    );
+
+    const googleTurn = antigravityDialect.readAccount!({
+      env: { HOME: fakeHome },
+      sessionMeta: { antigravity: { tier: { name: "Antigravity Pro" } } },
+    });
+    expect(googleTurn).toEqual({
+      provider: "antigravity",
+      kind: "subscription",
+      email: "arulsharma90@gmail.com",
+      plan: "Antigravity Pro",
+    });
+
+    const apiKeyTurn = antigravityDialect.readAccount!({
+      env: { HOME: fakeHome, GEMINI_API_KEY: "test-gemini-key" },
+      sessionMeta: null,
+    });
+    expect(apiKeyTurn).toEqual({ provider: "antigravity", kind: "api_key" });
+
+    // Remote / Cloud Antigravity chats show the stamped email from turnAccount and redact in Streamer Mode.
+    const normalNote = resolveChatAccountNote({
+      provider: "antigravity",
+      modelId: "antigravity/gemini-4-neon",
+      turnAccount: googleTurn,
+      instances: null,
+      streamerMode: false,
+    });
+    expect(normalNote?.primary).toBe("arulsharma90@gmail.com");
+    expect(normalNote?.primarySensitive).toBe(true);
+
+    const streamerNote = resolveChatAccountNote({
+      provider: "antigravity",
+      modelId: "antigravity/gemini-4-neon",
+      turnAccount: googleTurn,
+      instances: null,
+      streamerMode: true,
+    });
+    expect(streamerNote?.primary).toBe("Google sign-in");
+    expect(streamerNote?.detail).not.toContain("arulsharma90@gmail.com");
+
+    // Stale turnAccount from a prior payer must not shadow an explicit switched payer.
+    const switchedToKeyNote = resolveChatAccountNote({
+      provider: "antigravity",
+      modelId: "antigravity/gemini-4-neon",
+      sessionCredentialId: "default",
+      credentialSummary: { label: "Gemini Work Key", maskedTail: "••••9876" },
+      turnAccount: googleTurn,
+      instances: null,
+      streamerMode: false,
+    });
+    expect(switchedToKeyNote?.primary).toBe("Gemini Work Key");
+    expect(switchedToKeyNote?.starredKey).toBe("••••••••9876");
+
+    const switchedToGoogleNote = resolveChatAccountNote({
+      provider: "antigravity",
+      modelId: "antigravity/gemini-4-neon",
+      antigravityGoogle: true,
+      turnAccount: apiKeyTurn,
+      instances: null,
+      streamerMode: false,
+    });
+    expect(switchedToGoogleNote?.primary).toBe("Google sign-in");
+    expect(switchedToGoogleNote?.starredKey).toBeUndefined();
   });
 });

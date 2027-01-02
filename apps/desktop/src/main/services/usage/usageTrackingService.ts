@@ -199,6 +199,7 @@ import {
   type UsageLedgerScanResult,
 } from "./usageLedgerWorkerClient";
 import type {
+  OnDemandQuotaReader,
   FreshUsageProviderPollResult,
   NativeUsageReading,
   UsageProviderPollContext,
@@ -208,12 +209,12 @@ import type {
 } from "./usageProviderStrategies";
 import {
   pollCopilotQuota,
-  pollGrokQuota,
   pollKimiQuota,
   pollOpenCodeQuota,
 } from "./extraProviderQuota";
 import { createMuseQuotaStore, type MuseQuotaStore } from "./museLiveQuota";
-import { createAntigravityQuotaReader, type AntigravityQuotaReader } from "./antigravityLiveQuota";
+import { createAntigravityQuotaReader } from "./antigravityLiveQuota";
+import { createGrokQuotaReader } from "./grokLiveQuota";
 import { onProviderLoginChanged } from "../ai/providerLoginChanged";
 import { isProviderOffHere } from "../ai/providerOffHere";
 import { mayAskProviderInBackground } from "../tools/agentToolDemand";
@@ -2951,7 +2952,7 @@ const USAGE_PROVIDER_LABEL: Record<UsageProvider, string> = {
   claude: "Claude",
   codex: "Codex",
   copilot: "Copilot",
-  grok: "Grok",
+  grok: "Grok Build",
   opencode: "OpenCode",
   kimi: "Kimi",
   muse: PROVIDER_DISPLAY_NAME.muse,
@@ -3409,12 +3410,12 @@ type UsageTrackingDependencies = UsageLedgerScannerOverrides & {
   pollClaudeUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollCodexUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollCopilotUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
-  pollGrokUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollOpenCodeUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollKimiUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
   pollMuseUsage?: (context?: UsageProviderPollContext) => Promise<UsageProviderPollResult>;
-  /** Antigravity's on-demand reader; an injected one runs under test like any injected poller. */
-  antigravityQuota?: AntigravityQuotaReader;
+  /** The on-demand readers; an injected one runs under test like any injected poller. */
+  antigravityQuota?: OnDemandQuotaReader;
+  grokQuota?: OnDemandQuotaReader;
   /**
    * The machine-local per-turn ledger. When present, every published snapshot
    * adds its changed quota readings to it, and `getTurnUsageSummary` reads it.
@@ -3866,17 +3867,28 @@ export function createUsageTrackingService({
     return poll(context ?? { reason: "automatic" });
   };
   const runCopilotUsagePoll = dependencies?.pollCopilotUsage ?? defaultExtraPoll(pollCopilotQuota);
-  const runGrokUsagePoll = dependencies?.pollGrokUsage ?? defaultExtraPoll(pollGrokQuota);
   const runOpenCodeUsagePoll = dependencies?.pollOpenCodeUsage ?? defaultExtraPoll(pollOpenCodeQuota);
   const runKimiUsagePoll = dependencies?.pollKimiUsage ?? defaultExtraPoll(pollKimiQuota);
   // Muse's reading is pushed by its chat runtime (MSP `usage/read` and
   // `usage/changed`); the poll only publishes the latest one, no I/O.
   const runMuseUsagePoll = dependencies?.pollMuseUsage ?? (() => museQuota.poll());
-  // Antigravity's reading is agy's own `/usage`, read only while a usage
-  // surface is on screen or on a Refresh, cached 5 min (antigravityLiveQuota.ts).
+  // These readings come from the provider's own CLI (`agy /usage`, `grok
+  // usage`), so they are read only on demand and cached 5 min.
   const antigravityQuota = dependencies?.antigravityQuota ?? createAntigravityQuotaReader();
   const runAntigravityUsagePoll = dependencies?.antigravityQuota ? antigravityQuota.poll : defaultExtraPoll(antigravityQuota.poll);
-  const antigravityPollsDisabled = () => !dependencies?.antigravityQuota && extraPollsDisabled();
+  const grokQuota = dependencies?.grokQuota ?? createGrokQuotaReader();
+  const runGrokUsagePoll = dependencies?.grokQuota ? grokQuota.poll : defaultExtraPoll(grokQuota.poll);
+  const onDemandReaders = [
+    { provider: "antigravity", reader: antigravityQuota, injected: Boolean(dependencies?.antigravityQuota) },
+    { provider: "grok", reader: grokQuota, injected: Boolean(dependencies?.grokQuota) },
+  ] as const;
+  /** The on-demand readers that may start a read with no person pressing Refresh, and are not backing off. */
+  const readableOnDemand = () => {
+    const off = providersOff();
+    return onDemandReaders.filter(({ provider, injected }) =>
+      (injected || !extraPollsDisabled()) && !off.has(provider) && mayAskProviderInBackground(provider)
+      && (providerNextRetryAtMs[provider] ?? 0) <= Date.now());
+  };
   const providerStrategies: UsageProviderStrategy[] = [
     { provider: "claude", poll: (context) => runClaudeUsagePoll(context) },
     { provider: "codex", poll: (context) => runCodexUsagePoll(context) },
@@ -5650,18 +5662,22 @@ export function createUsageTrackingService({
           dailyUsage7d.codex = codexResult.dailyUsage7d;
           cachedDaily7d = dailyUsage7d;
         }
-        // Antigravity's AI credits line (antigravityLiveQuota.ts): replaced by a
-        // read that ran, kept through a poll that read nothing, dropped on a sign-out.
-        const antigravityPollEntry = resultsByProvider.get("antigravity");
-        const antigravityResult: UsageProviderPollResult | null = antigravityPollEntry && !antigravityPollEntry.skipped
-          ? antigravityPollEntry.result
-          : null;
-        const keepAntigravityMessages = antigravityPollEntry != null && !antigravityResult && !antigravityPollEntry.absent;
+        // An on-demand reader's own line (AI credits, pay-as-you-go): replaced by
+        // a read that ran, kept through a poll that read nothing or failed,
+        // dropped on a sign-out and when the last reading was another account's.
+        const onDemandMessages = onDemandReaders.flatMap(({ provider }) => {
+          const entry = resultsByProvider.get(provider);
+          if (!entry || entry.absent) return [];
+          if (!entry.skipped && !entry.result.errors.length) return entry.result.providerMessages ?? [];
+          const { absentAccounts }: UsageProviderPollResult = entry.result;
+          if (absentAccounts?.length) return [];
+          return (lastSnapshot.providerMessages ?? []).filter((message) => message.provider === provider);
+        });
         const providerMessages = [
           ...(lastSnapshot.providerMessages ?? []).filter((message) => message.provider !== "codex"
-            && (message.provider !== "antigravity" || keepAntigravityMessages)),
+            && !onDemandReaders.some(({ provider }) => provider === message.provider)),
           ...(codexResult.providerMessages ?? []),
-          ...(antigravityResult?.providerMessages ?? []),
+          ...onDemandMessages,
         ];
         let spendControlReached = codexResult.spendControlReached;
         const codexPoll: UsageProviderPollResult | undefined = codexPollEntry?.result;
@@ -5826,8 +5842,12 @@ export function createUsageTrackingService({
           advanceAuthRevision(id);
         }
       }
-      if (provider === "antigravity") {
-        antigravityQuota.invalidate();
+      for (const entry of onDemandReaders) {
+        if (entry.provider !== provider) continue;
+        // The earlier login's failures must not hold back this one's first read.
+        providerFailureCount[entry.provider] = 0;
+        providerNextRetryAtMs[entry.provider] = 0;
+        entry.reader.invalidate();
       }
       if (!pollingEnabled || extraPollsDisabled()) return;
       peerQuota.refresh({ force: true });
@@ -5893,13 +5913,13 @@ export function createUsageTrackingService({
     // A poll that has not finished (a fresh launch, or the first one still
     // waiting out the launch quiet period) leaves the panel empty: the person
     // is looking at it, so poll now. A completed poll that legitimately found
-    // no windows is not a reason to poll again on every open. Antigravity is
-    // read only while a surface is on screen, so its reading being past its
-    // cache is a reason too.
+    // no windows is not a reason to poll again on every open. An on-demand
+    // reader reads only while a surface is on screen, so its reading being
+    // past its cache is a reason too.
     if (
       !hasCompletedPoll
       || nowMs - Date.parse(snapshot.lastPolledAt) > ACTIVE_POLL_INTERVAL_MS
-      || (!antigravityPollsDisabled() && antigravityQuota.wantsRead(nowMs))
+      || readableOnDemand().some(({ reader }) => reader.wantsRead(nowMs))
     ) {
       void poll({ reason: "automatic" }).catch(() => {});
     }
@@ -5912,35 +5932,41 @@ export function createUsageTrackingService({
 
   /**
    * Another machine's quota pull (`usage.getLiveQuota`) asks for this
-   * machine's live reading. Only the on-demand readers start: Antigravity runs
-   * agy, which is never on a timer, so without this a login read only here
-   * would stay as old as the last time someone looked at this machine.
-   * Claude and Codex already poll on their own cadence, so the general demand
-   * lease is not extended. Returns the providers whose read just started (the
-   * answer's `pending`); never waits for it.
+   * machine's live reading. Only the on-demand readers start: they run the
+   * provider's CLI, which is never on a timer, so without this a login read
+   * only here would stay as old as the last time someone looked at this
+   * machine. Claude and Codex already poll on their own cadence, so the
+   * general demand lease is not extended. Returns the providers being read
+   * (the answer's `pending`); never waits for them.
    */
   function noteRemoteQuotaDemand(): UsageProvider[] {
-    if (antigravityPollsDisabled()) return [];
-    if (antigravityQuota.isReading?.()) return ["antigravity"];
-    const retryAt = lastSnapshot.providerStatus?.antigravity?.nextRetryAt;
-    const retryMs = retryAt ? Date.parse(retryAt) : Number.NaN;
-    if (Number.isFinite(retryMs) && retryMs > Date.now()) return [];
-    if (!antigravityQuota.requestRead()) return [];
+    const pending: UsageProvider[] = [];
+    const started: OnDemandQuotaReader[] = [];
+    for (const { provider, reader } of readableOnDemand()) {
+      if (reader.isReading()) {
+        pending.push(provider);
+        continue;
+      }
+      if (!reader.requestRead()) continue;
+      pending.push(provider);
+      started.push(reader);
+    }
+    if (!started.length) return pending;
     const joiningExistingPoll = Boolean(inFlightPoll);
     const task = poll({ reason: "automatic" });
     if (joiningExistingPoll) {
       // If an automatic poll was already running (whose strategies already
-      // ran before `requestRead()`), follow it with one automatic poll if
-      // Antigravity still wants its read.
+      // ran before `requestRead()`), follow it with one automatic poll if a
+      // reader still wants its read.
       void task.finally(() => {
-        if (!disposed && !antigravityPollsDisabled() && !antigravityQuota.isReading?.() && antigravityQuota.wantsRead()) {
+        if (!disposed && readableOnDemand().some(({ reader }) => started.includes(reader) && !reader.isReading() && reader.wantsRead())) {
           void poll({ reason: "automatic" }).catch(() => {});
         }
       }).catch(() => {});
     } else {
       void task.catch(() => {});
     }
-    return ["antigravity"];
+    return pending;
   }
 
   /**
@@ -5973,10 +5999,11 @@ export function createUsageTrackingService({
   }
 
   function noteProviderTurnActivity(provider: string): void {
-    if (provider !== "antigravity") return;
+    const reader = onDemandReaders.find((entry) => entry.provider === provider)?.reader;
+    if (!reader) return;
     const nowMs = Date.now();
-    antigravityQuota.noteActivity(nowMs);
-    if (!antigravityPollsDisabled() && antigravityQuota.wantsRead(nowMs)) {
+    reader.noteActivity(nowMs);
+    if (readableOnDemand().some((entry) => entry.reader === reader) && reader.wantsRead(nowMs)) {
       void poll({ reason: "automatic" }).catch(() => {});
     }
   }

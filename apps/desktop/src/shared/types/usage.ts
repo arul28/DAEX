@@ -1352,7 +1352,7 @@ export const USAGE_PROVIDER_ACCOUNT_URLS: Partial<Record<UsageProvider, string>>
   claude: "https://claude.ai/new#settings/usage",
   codex: "https://chatgpt.com/codex/cloud/settings/analytics#usage",
   copilot: "https://github.com/settings/copilot",
-  grok: "https://grok.com",
+  grok: "https://grok.com?_s=usage",
   opencode: "https://opencode.ai",
   antigravity: "https://one.google.com/ai/credits",
 };

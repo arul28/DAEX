@@ -616,7 +616,8 @@ import {
   sessionMatchesConnectionPick, sessionRunsOnConnection, type DraftConnection, type LaunchConnection, type SessionConnectionInfo,
 } from "../../lib/connectionLaunch";
 import {
-  EMPTY_PAYER, assertWorkChatPayer, clearIncompatibleDraftPayer, homeLaunchPayer, implicitCloudKeyProblem, payerForChoice, pickedPayer, preserveGrokDraftPayer, resolveCloudGrokDraftPayer, restoredPayer, sameConnection,
+  EMPTY_PAYER, assertWorkChatPayer, clearIncompatibleDraftPayer, findAccountEmailInPicker, homeLaunchPayer, implicitCloudKeyProblem, payerForChoice,
+  pickedPayer, pickerActiveConnectionForMachine, preserveGrokDraftPayer, reconcileDraftPayerForMachine, resolveCloudGrokDraftPayer, restoredPayer, sameConnection,
   workDraftDefault, workDraftMentionPick, workPayerFields, workPayerProblem,
   type WorkDraftPayer,
 } from "./workDraftConnections";
@@ -15822,7 +15823,21 @@ function AgentChatPaneContent({
             ...(meta.sideChatAnswering !== undefined ? { answering: meta.sideChatAnswering } : {}),
           });
         }
-        if (typeof meta.instanceId === "string" && meta.instanceId) summaryPatch.instanceId = meta.instanceId;
+        if (meta.instanceId !== undefined) summaryPatch.instanceId = meta.instanceId ?? undefined;
+        if (meta.credentialId !== undefined) summaryPatch.credentialId = meta.credentialId ?? undefined;
+        if (meta.antigravityGoogle !== undefined) summaryPatch.antigravityGoogle = meta.antigravityGoogle ?? undefined;
+        if (meta.connectionKeyVersion !== undefined) summaryPatch.connectionKeyVersion = meta.connectionKeyVersion ?? undefined;
+        if (meta.openCodeSelection !== undefined) summaryPatch.openCodeSelection = meta.openCodeSelection ?? undefined;
+        if (meta.pendingAccountSwitch !== undefined) summaryPatch.pendingAccountSwitch = meta.pendingAccountSwitch;
+        if (
+          meta.instanceId !== undefined
+          || meta.credentialId !== undefined
+          || meta.presetId !== undefined
+          || meta.antigravityGoogle !== undefined
+          || meta.openCodeSelection !== undefined
+        ) {
+          setSessionRoutePick((current) => (current?.sessionId === envelope.sessionId ? null : current));
+        }
         // The host republishes the whole usage-limit resume state on every
         // transition (armed -> resuming -> paused, or cleared), so the pill
         // updates live for every viewer of this chat instead of waiting for a
@@ -15885,6 +15900,12 @@ function AgentChatPaneContent({
           && key !== "reasoningEffort"
           && key !== "fellBackToModelId"
           && key !== "openCodeRecovery"
+          && key !== "instanceId"
+          && key !== "credentialId"
+          && key !== "antigravityGoogle"
+          && key !== "connectionKeyVersion"
+          && key !== "openCodeSelection"
+          && key !== "pendingAccountSwitch"
         );
         if (
           modeChanged
@@ -27451,7 +27472,7 @@ function AgentChatPaneContent({
     ? chatConnection(selectedSession, []) : null;
   const activeConnection = selectedSessionId
     ? (committedConnection && committedConnection.harness !== "grok" ? committedConnection : null)
-    : (parallelConfiguringRow?.payer ?? draftPayer).chosen?.connection ?? null;
+    : pickerActiveConnectionForMachine(parallelConfiguringRow?.payer ?? draftPayer, connectionMachineKey);
   const { picker: connectionPicker, reading: readingConnections, grokKeyVersion, grokKey, refresh: refreshConnections } = useLaunchConnections({
     enabled: connectionsEnabled,
     machineKey: connectionMachineKey,
@@ -27462,6 +27483,42 @@ function AgentChatPaneContent({
     cloudKeys: pickerKeys,
     readsMachine: selectedSessionId ? !chatComputerAway : !adeCloudMode && !draftCopyPicked && !draftMachineUnavailable,
   });
+  // Remember the last known email of the draft's picked account while still on
+  // its original computer, keyed by (machineKey, connectionId) so switching
+  // accounts never leaks a prior account's email into a later rematch.
+  const lastDraftAccountEmailRef = useRef<{ machineKey: string | null; connectionId: string; email: string } | null>(null);
+  useEffect(() => {
+    if (selectedSessionId) {
+      lastDraftAccountEmailRef.current = null;
+      return;
+    }
+    const chosen = draftPayer.chosen;
+    if (!chosen?.connection?.id.startsWith("account:")) {
+      lastDraftAccountEmailRef.current = null;
+      return;
+    }
+    const chosenMachineKey = chosen.machineKey ?? null;
+    const chosenConnectionId = chosen.connection.id;
+    if (draftPayer.accountEmail) {
+      lastDraftAccountEmailRef.current = {
+        machineKey: chosenMachineKey,
+        connectionId: chosenConnectionId,
+        email: draftPayer.accountEmail,
+      };
+      return;
+    }
+    if (connectionPicker && chosenMachineKey === connectionPicker.machineKey) {
+      const email = findAccountEmailInPicker(connectionPicker, chosen.connection);
+      lastDraftAccountEmailRef.current = email
+        ? { machineKey: chosenMachineKey, connectionId: chosenConnectionId, email }
+        : null;
+      return;
+    }
+    const cached = lastDraftAccountEmailRef.current;
+    if (!cached || cached.machineKey !== chosenMachineKey || cached.connectionId !== chosenConnectionId) {
+      lastDraftAccountEmailRef.current = null;
+    }
+  }, [connectionPicker, draftPayer, selectedSessionId]);
   // Keep the exemption from "off for new chats" on the committed account.
   // A pending pick changes only what the picker highlights.
   const composerConnections = useMemo(() => {
@@ -27481,9 +27538,21 @@ function AgentChatPaneContent({
       ?? (active.source.startsWith("custom:") ? rows?.find(entry => entry.id === active.id && !entry.api?.openCodeConsole) : undefined);
     return row ? { ...connectionPicker, active: { ...active, source: row.source } } : connectionPicker;
   }, [connectionPicker, selectedSessionId, sessionPick]);
-  const pendingDefault = useMemo(() => !selectedSessionId && !parallelDraftActive && !isFreeModelId(modelId)
+  // When a draft switches computers while holding another computer's local
+  // `account:<id>`, rematch by email on the new computer or clear back to
+  // EMPTY_PAYER so the new computer's default/sign-in applies (never for keys).
+  const pendingMachinePayer = useMemo(() => (
+    !selectedSessionId && !parallelDraftActive
+      ? reconcileDraftPayerForMachine(draftPayer, connectionPicker, { previousEmailEntry: lastDraftAccountEmailRef.current })
+      : null
+  ), [connectionPicker, draftPayer, parallelDraftActive, selectedSessionId]);
+  useEffect(() => {
+    if (!pendingMachinePayer || (isWorkDraftComposer && hydratedComposerDraftStorageKey !== composerDraftStorageKeyValue)) return;
+    setDraftPayer(pendingMachinePayer);
+  }, [composerDraftStorageKeyValue, hydratedComposerDraftStorageKey, isWorkDraftComposer, pendingMachinePayer]);
+  const pendingDefault = useMemo(() => !selectedSessionId && !parallelDraftActive && !pendingMachinePayer && !isFreeModelId(modelId)
     ? workDraftDefault(connectionPicker, sessionProvider, modelId, draftPayer) : null,
-  [connectionPicker, draftPayer, modelId, parallelDraftActive, selectedSessionId, sessionProvider]);
+  [connectionPicker, draftPayer, modelId, parallelDraftActive, pendingMachinePayer, selectedSessionId, sessionProvider]);
   useEffect(() => {
     if (!pendingDefault || (isWorkDraftComposer && hydratedComposerDraftStorageKey !== composerDraftStorageKeyValue)) return;
     if (pendingDefault.payer.chosen) draftModelChosenRef.current = true;
@@ -27601,7 +27670,10 @@ function AgentChatPaneContent({
     const provider = resolveHarnessLaunchTarget(slot.payer.brain.presetId, harnessPresets, modelCatalogScopeKey)?.harness
       ?? (slot.payer.chosen?.connection?.harness === "opencode" ? "opencode"
         : resolveChatRuntimeProvider(resolveScopedModelDescriptor(slot.modelId, modelCatalogScopeKey)));
-    const next = !isFreeModelId(slot.modelId) ? workDraftDefault(connectionPicker, provider, slot.modelId, slot.payer) : null;
+    const reconciled = reconcileDraftPayerForMachine(slot.payer, connectionPicker);
+    const effectivePayer = reconciled ?? slot.payer;
+    const def = !isFreeModelId(slot.modelId) ? workDraftDefault(connectionPicker, provider, slot.modelId, effectivePayer) : null;
+    const next = def ?? (reconciled ? { payer: reconciled, modelId: slot.modelId } : null);
     return { slot, provider, next };
   }) : [], [connectionPicker, harnessPresets, modelCatalogScopeKey, parallelDraftActive, parallelModelSlots]);
   useEffect(() => {
@@ -27629,11 +27701,11 @@ function AgentChatPaneContent({
                   : null)
         : checkPayer(pickedPayer({
             connection: sessionPick.connection, presetId: sessionPick.presetId ?? undefined,
-          }, connectionMachineKey), modelId, sessionProvider)
+          }, connectionMachineKey, connectionPicker), modelId, sessionProvider)
       : null
     : parallelDraftActive ? parallelPayers.map(({ slot, provider, next }) => next
       ? "Checking accounts and keys…" : checkPayer(slot.payer, slot.modelId, provider)).find(Boolean) ?? null
-    : pendingDefault ? "Checking accounts and keys…" : checkPayer(draftPayer, modelId, sessionProvider);
+    : (pendingMachinePayer || pendingDefault) ? "Checking accounts and keys…" : checkPayer(draftPayer, modelId, sessionProvider);
   payerBlockRef.current = payerBlock;
   const retryPayerKeptSeparate = selectedSessionId
     ? pickerConnectionRetryKeptSeparate(
@@ -30496,22 +30568,88 @@ function AgentChatPaneContent({
   );
   // Which login, key or endpoint this chat runs on. Only for the chat the
   // transcript shows, so a chat switch never pairs one chat's turns with
-  // another chat's bound account.
-  const selectedSessionPreset = effectiveSelectedSession?.presetId
-    ? harnessPresets.find((preset) => preset.id === effectiveSelectedSession.presetId) ?? null
+  // another chat's bound account. When the person picks a new connection/key
+  // in the Model Picker (`sessionPick`), reflect it right away rather than
+  // lagging behind until Send.
+  const accountNoteSessionPick = effectiveSelectedSession && sessionPick?.sessionId === effectiveSelectedSession.sessionId
+    ? sessionPick
     : null;
+  const accountNoteProvider = accountNoteSessionPick?.connection?.harness
+    ?? accountNoteSessionPick?.cloudApiKey
+    ?? effectiveSelectedSession?.provider
+    ?? "";
+  const accountNotePresetId = accountNoteSessionPick
+    ? accountNoteSessionPick.presetId
+    : (effectiveSelectedSession?.presetId ?? null);
+  const accountNotePreset = accountNotePresetId
+    ? harnessPresets.find((preset) => preset.id === accountNotePresetId) ?? null
+    : null;
+  const accountNotePickedConnection = accountNoteSessionPick?.connection ?? null;
+  const accountNoteInstanceId = accountNoteSessionPick
+    ? (accountNotePickedConnection && accountNotePickedConnection.harness !== "grok"
+      ? (connectionInstanceId(accountNotePickedConnection) ?? undefined)
+      : undefined)
+    : effectiveSelectedSession?.instanceId;
+  const accountNoteCredentialId = accountNoteSessionPick
+    ? (accountNoteSessionPick.cloudApiKey
+      ? "default"
+      : accountNotePickedConnection?.id.startsWith("key:")
+        ? (accountNotePickedConnection.id.split(":").slice(2).join(":") || "default")
+        : undefined)
+    : effectiveSelectedSession?.credentialId;
+  const accountNoteAntigravityGoogle = accountNoteSessionPick
+    ? (accountNoteProvider === "antigravity" && accountNotePickedConnection?.id === "account:google" ? true as const : undefined)
+    : effectiveSelectedSession?.antigravityGoogle;
+  const accountNoteOpenCodeSelection = accountNoteSessionPick
+    ? (accountNoteProvider === "opencode" && accountNotePickedConnection
+      ? {
+        source: accountNotePickedConnection.source,
+        id: accountNotePickedConnection.id,
+        ...(accountNotePickedConnection.keyVersion ? { keyVersion: accountNotePickedConnection.keyVersion } : {}),
+      }
+      : null)
+    : (effectiveSelectedSession?.openCodeSelection ?? null);
+  const accountNoteConnectionKeyVersion = accountNoteSessionPick
+    ? (accountNoteSessionPick.cloudKeyVersion ?? accountNotePickedConnection?.keyVersion ?? null)
+    : (effectiveSelectedSession?.connectionKeyVersion ?? null);
+  const accountNoteModelId = accountNoteSessionPick
+    ? (accountNoteSessionPick.openCodePick?.modelId ?? modelId ?? effectiveSelectedSession?.modelId ?? null)
+    : (effectiveSelectedSession?.modelId ?? null);
   const chatAccountNote = effectiveSelectedSession && effectiveSelectedSession.sessionId === renderedSessionId ? (
     <ChatAccountNote
       key={effectiveSelectedSession.sessionId}
       sessionId={effectiveSelectedSession.sessionId}
-      provider={effectiveSelectedSession.provider}
-      instanceId={effectiveSelectedSession.instanceId}
-      credentialId={effectiveSelectedSession.credentialId}
-      preset={selectedSessionPreset}
+      provider={accountNoteProvider}
+      modelId={accountNoteModelId}
+      instanceId={accountNoteInstanceId}
+      credentialId={accountNoteCredentialId}
+      presetId={accountNotePresetId}
+      preset={accountNotePreset}
+      antigravityGoogle={accountNoteAntigravityGoogle}
+      openCodeSelection={accountNoteOpenCodeSelection}
+      connectionKeyVersion={accountNoteConnectionKeyVersion}
+      pendingAccountSwitch={effectiveSelectedSession.pendingAccountSwitch ?? null}
+      devinRuntime={effectiveSelectedSession.devinRuntime ?? null}
+      providerConnectionStatus={connectionsByProvider?.[accountNoteProvider] ?? null}
+      connections={composerConnections}
+      allowConnectionSwitch={
+        !isPersistentIdentitySurface
+        && !subagentView
+        && !effectiveSelectedSession.sideChatParentSessionId
+        && !effectiveSelectedSession.identityKey
+        && !effectiveSelectedSession.automationId
+        && !effectiveSelectedSession.automationRunId
+        && !chatScope
+        && (effectiveSelectedSession.surface ?? "work") === "work"
+      }
       events={selectedEvents}
       runtimePin={chatRuntimePin}
       busy={turnActiveBySession[effectiveSelectedSession.sessionId] ?? false}
-      onSwitched={() => void refreshSessions({ force: true }).catch(() => {})}
+      onSwitched={() => {
+        const switchedId = effectiveSelectedSession.sessionId;
+        setSessionRoutePick((current) => (current?.sessionId === switchedId ? null : current));
+        void refreshSessions({ force: true }).catch(() => {});
+      }}
     />
   ) : null;
   // Open what this chat reports to. A parent chat opens in Work, and an open
@@ -31488,7 +31626,7 @@ function AgentChatPaneContent({
           : cloudConnectionTarget && connection.keyVersion
             ? { brain: { credentialId: "default" }, cloudKey: { provider: "grok", version: connection.keyVersion }, grokMachineKey: DAEX_CLOUD_WHERE_KEY }
             : { brain: { credentialId: "default", ...(connection.keyVersion ? { connectionKeyVersion: connection.keyVersion } : {}) }, grokMachineKey: grokDraftTargetKey })
-        : pickedPayer({ ...options, connection }, connectionMachineKey));
+        : pickedPayer({ ...options, connection }, connectionMachineKey, connectionPicker));
     if (payer?.invalid || (selectedSessionId && !connection && (options?.credentialId || openCodeConnectionModel(nextModelId)
       || (!options?.presetId && openCodeConsoleModelSource(nextModelId))))) {
       setError({ message: "Choose the account or key and model again in the model picker.", kind: "hint" });
@@ -32342,7 +32480,7 @@ function AgentChatPaneContent({
               if (modelSelectionConstrained && !options?.connection?.id.startsWith("api:") && !effectiveAvailableModelIds.includes(nextModelId)) return;
               const nextDesc = isConnectionRoute(options?.presetId) ? undefined : resolveScopedModelDescriptor(nextModelId, modelCatalogScopeKey);
               patchParallelSlot(index, {
-                payer: pickedPayer(options, connectionMachineKey),
+                payer: pickedPayer(options, connectionMachineKey, connectionPicker),
                 modelId: nextModelId,
                 ...(options ? { fastMode: options.fastMode } : {}),
                 // Ultrafast carries over only to a model that offers it too.

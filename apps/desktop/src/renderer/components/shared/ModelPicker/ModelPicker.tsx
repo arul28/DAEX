@@ -30,7 +30,6 @@ import {
   descriptorsFromAgentChatModelCatalog,
   filterFallbackModelsToRuntimeCatalog,
   mergeSelectorModels,
-  requestModelCatalog,
   resolveModelDescriptorWithRuntimeCatalog,
 } from "./modelCatalog";
 import { useModelRecents } from "./useModelRecents";
@@ -108,6 +107,14 @@ export type ModelPickerProps = {
    * a launchable selection.
    */
   onChange: (modelId: string, options?: ModelPickerSelection) => void;
+  /**
+   * When provided (e.g. from the chat composer), adds `Switch` / `Tag @` mode
+   * and per-row `@` / `Shift+Enter` tagging so users can insert a `@model:`
+   * chip into the prompt without switching the chat's active model.
+   */
+  onTagModel?: (modelId: string, options?: ModelPickerSelection) => void;
+  /** Optional notification when the Model Picker popover opens or closes. */
+  onOpenChange?: (open: boolean) => void;
   compact?: boolean;
   disabled?: boolean;
   availableModelIds?: string[];
@@ -301,6 +308,8 @@ export const ModelPicker = memo(function ModelPicker({
   value,
   emptyLabel = "Select model",
   onChange,
+  onTagModel,
+  onOpenChange,
   activePreset = null,
   compact = false,
   disabled = false,
@@ -477,14 +486,23 @@ export const ModelPicker = memo(function ModelPicker({
   const [refreshErrorProvider, setRefreshErrorProvider] = useState<AgentChatModelCatalogRefreshProvider | null>(null);
   const { recents } = useModelRecents({ hydrate: open });
 
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const lastReportedOpenRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (lastReportedOpenRef.current === open) return;
+    lastReportedOpenRef.current = open;
+    onOpenChangeRef.current?.(open);
+  }, [open]);
+
   useEffect(() => {
     if (openRequestKey == null) return;
-    if (!disabled) {
+    if (!disabled || (openRequestTarget?.kind === "tag" && Boolean(onTagModel))) {
       setPendingOpenTarget(openRequestTarget ?? null);
       setOpen(true);
     }
     onOpenRequestHandled?.();
-  }, [disabled, onOpenRequestHandled, openRequestKey, openRequestTarget]);
+  }, [disabled, onOpenRequestHandled, onTagModel, openRequestKey, openRequestTarget]);
 
   const loadRuntimeCatalog = useCallback(async (args: {
     mode: "cached" | "refresh-stale" | "force";
@@ -783,14 +801,31 @@ export const ModelPicker = memo(function ModelPicker({
         void commitAfterConsent();
         return;
       }
-      if (selection) {
-        onChange(modelId, selection);
+      const keepOpen = selection?.keepOpen === true;
+      const committedSelection = selection && "keepOpen" in selection
+        ? (() => {
+            const { keepOpen: _keepOpen, ...rest } = selection;
+            return rest;
+          })()
+        : selection;
+      if (committedSelection) {
+        onChange(modelId, committedSelection);
       } else {
         onChange(modelId);
       }
-      setOpen(false);
+      if (!keepOpen) setOpen(false);
     },
     [fastModeAllowed, onChange],
+  );
+
+  const handleTagModel = useMemo(
+    () => (onTagModel
+      ? (modelId: string, options?: ModelPickerSelection) => {
+          onTagModel(modelId, options);
+          setOpen(false);
+        }
+      : undefined),
+    [onTagModel],
   );
 
   const handleRequestClose = useCallback(() => {
@@ -837,12 +872,14 @@ export const ModelPicker = memo(function ModelPicker({
       <Popover.Root
         open={open}
         onOpenChange={(next) => {
-          if (disabled) {
-            setOpen(false);
-            setPendingOpenTarget(null);
+          if (disabled && !(next && pendingOpenTarget?.kind === "tag" && Boolean(onTagModel))) {
+            if (!next) {
+              setOpen(false);
+              setPendingOpenTarget(null);
+            }
             return;
           }
-          setPendingOpenTarget(null);
+          if (!next) setPendingOpenTarget(null);
           const shared = getSharedRuntimeCatalog(catalogScopeKey);
           if (next && shared) {
             setRuntimeCatalog(shared);
@@ -898,6 +935,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(providerAuthStatus ? { providerAuthStatus } : {})}
                 {...(providerRuntimeMissing ? { providerRuntimeMissing } : {})}
                 onSelect={handleSelect}
+                {...(handleTagModel ? { onTagModel: handleTagModel, tagOnly: disabled } : {})}
                 onRequestClose={handleRequestClose}
                 {...(onOpenHarnessSettings ? { onOpenHarnessSettings: handleOpenHarnessSettings } : {})}
                 {...(accountOnly ? {} : { onProviderRailSelect: handleProviderRailSelect })}
@@ -1103,7 +1141,7 @@ const ModelPickerTrigger = memo(
           aria-haspopup="dialog"
           aria-expanded={open}
           className={cn(
-            "inline-flex min-w-0 items-center gap-1.5 rounded-md border font-sans transition-colors duration-150",
+            "inline-flex min-w-0 items-center gap-1.5 overflow-hidden rounded-md border font-sans transition-colors duration-150",
             compact
               ? "h-6 px-1 text-[9px]"
               : "h-8 px-2 text-[11px] sm:text-[12px]",
@@ -1145,8 +1183,17 @@ const ModelPickerTrigger = memo(
           ) : null}
           <span className={cn("min-w-0 truncate font-medium leading-none", compact && "ade-chat-composer-model-label")}>{label}</span>
           {keyLabel && !activePreset ? (
-            // The aria-label above already says it.
-            <span aria-hidden data-model-picker-trigger-key="true" className="min-w-0 max-w-[45%] shrink-[2] truncate leading-none text-muted-fg/70">
+            // The aria-label above already says it. Keep shrink-0 with a bounded
+            // max-width so the route/key badge truncates cleanly and is never
+            // squeezed down to a single sliced character beside the caret.
+            <span
+              aria-hidden
+              data-model-picker-trigger-key="true"
+              className={cn(
+                "shrink-0 truncate leading-none text-muted-fg/70",
+                compact ? "ade-chat-composer-model-key max-w-[4rem]" : "max-w-[8rem]",
+              )}
+            >
               {keyLabel}
             </span>
           ) : null}

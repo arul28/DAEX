@@ -1,5 +1,5 @@
 /**
- * Live quota for Kimi, Copilot, and Grok: credentials,
+ * Live quota for Kimi and Copilot: credentials,
  * requests, and polling. The response parsers are in `providerQuotaParsers.ts`.
  *
  * The request shapes follow the public CodexBar provider notes. ADE does not
@@ -22,7 +22,7 @@ import { parseCopilotLoggedInUsers } from "../ai/authDetector";
 import { getMachineMainLogger } from "../logging/machineLogger";
 import { readCopilotCurrentAuth } from "../chat/copilotSdkPool";
 import { resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
-import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, grokConfigHome } from "../shared/providerConfigHomes";
+import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome } from "../shared/providerConfigHomes";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { asRecord, finiteNumberOrNull, sha256Hex, toOptionalString } from "../shared/utils";
 import { runGhAuthTokenCommand } from "../github/ghCliAuth";
@@ -30,7 +30,6 @@ import {
   parseCopilotIdentity,
   parseCopilotQuota,
   parseFactorySessionCredits,
-  parseGrokCredits,
   parseKimiIdentity,
   parseKimiUsage,
   stringField,
@@ -52,7 +51,6 @@ export function noteCopilotCreditsSpent(): void {
 }
 const COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user";
 const COPILOT_USER_URL = "https://api.github.com/user";
-const GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const FACTORY_SESSIONS_URL = "https://api.factory.ai/api/v0/sessions";
 
 type QuotaFetch = (input: string, init?: RequestInit) => Promise<Response>;
@@ -226,41 +224,6 @@ async function readTextFile(filePath: string): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-function rejectedGrokToken(token: string): boolean {
-  if (token.startsWith("xai-")) return true;
-  if (/^cookie\s*:/i.test(token)) return true;
-  if (token.includes("=") && !token.includes(".")) return true;
-  return false;
-}
-
-export function readGrokBearer(auth: unknown, nowMs: number, envToken?: string | null): {
-  token: string;
-  email: string | null;
-} | null {
-  const root = asRecord(auth);
-  const entries: Array<Record<string, unknown>> = [];
-  if (root) {
-    if (typeof root.key === "string") entries.push(root);
-    const ranked = Object.entries(root)
-      .filter(([, value]) => asRecord(value)?.key)
-      .sort(([left], [right]) => Number(right.includes("auth.x.ai")) - Number(left.includes("auth.x.ai")));
-    for (const [, value] of ranked) {
-      const entry = asRecord(value);
-      if (entry) entries.push(entry);
-    }
-  }
-  for (const entry of entries) {
-    const token = stringField(entry, "key");
-    if (!token || rejectedGrokToken(token)) continue;
-    const expires = expiryMs(entry.expires_at ?? entry.expiresAt);
-    if (expires != null && expires <= nowMs + 60_000) continue;
-    return { token, email: stringField(entry, "email") };
-  }
-  const pasted = envToken?.trim() ?? "";
-  if (!pasted || rejectedGrokToken(pasted)) return null;
-  return { token: pasted, email: null };
 }
 
 export function readCopilotTokenFromHosts(raw: string): string | null {
@@ -571,54 +534,6 @@ export async function pollCopilotQuota(
   );
   const parsed = parseCopilotQuota(response.body, resolved.nowMs, identity.email);
   return freshResult("copilot", parsed.windows, { email: identity.email, plan: parsed.plan }, "usage response had no premium quota");
-}
-
-/**
- * Whether the last snapshot still has a current reading of this same login. A
- * failed reading, one past its reset or with no reset time, or one whose
- * account is not proved to be this login's is not kept while nothing asks xAI:
- * it could only get older or name the wrong person.
- */
-function holdsGrokReading(snapshot: UsageSnapshot | undefined, email: string | null, nowMs: number): boolean {
-  const status = snapshot?.providerStatus?.grok;
-  if (!snapshot || status?.state !== "ok") return false;
-  const previousEmail = status.accountEmail?.trim().toLowerCase();
-  const currentEmail = email?.trim().toLowerCase();
-  if (!currentEmail || previousEmail !== currentEmail) return false;
-  const windows = snapshot.windows.filter((window) => window.provider === "grok");
-  return windows.length > 0 && windows.every((window) => Date.parse(window.resetsAt) > nowMs);
-}
-
-export async function pollGrokQuota(
-  context: UsageProviderPollContext = { reason: "automatic" },
-  io: ExtraQuotaIo = {},
-): Promise<UsageProviderPollResult> {
-  const resolved = resolveIo(io);
-  const authPath = path.join(grokConfigHome({ env: resolved.env, homeDir: resolved.homeDir }), "auth.json");
-  const raw = await resolved.readText(authPath);
-  let parsed: unknown = null;
-  if (raw) {
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = null;
-    }
-  }
-  const bearer = readGrokBearer(parsed, resolved.nowMs, resolved.env.GROK_OAUTH_TOKEN);
-  if (!bearer) return notSignedIn();
-  if (context.localOnly) {
-    return holdsGrokReading(context.previousSnapshot, bearer.email, resolved.nowMs)
-      ? { disposition: "preserve_previous", windows: [], errors: [] }
-      : notSignedIn();
-  }
-  const response = await fetchJson(resolved.fetchImpl, GROK_BILLING_URL, {
-    Authorization: `Bearer ${bearer.token}`,
-    "x-xai-token-auth": "xai-grok-cli",
-    Accept: "application/json",
-  });
-  if (!response.ok) return httpFailure("grok", response);
-  const credits = parseGrokCredits(response.body, resolved.nowMs, bearer.email);
-  return freshResult("grok", credits.windows, { email: bearer.email, plan: credits.plan }, "billing response had no usage percent");
 }
 
 /**
