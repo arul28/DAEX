@@ -13,6 +13,7 @@ import {
   type MarketingFeature,
   type MarketingLinkDestination,
   type MarketingPageEngagement,
+  type MarketingPromptScreen,
   type MarketingPromptStep,
   type MarketingSection,
   type MarketingCtaLabel,
@@ -22,6 +23,7 @@ import {
   type PostHogCapturePayload,
   type StorageLike,
 } from "./marketingAnalytics";
+import { homeBoxGroup } from "./homeBox";
 import { hasXSiteVisitTag, isXDownloadCta, trackXDownload, trackXSiteVisit, warmXConversions } from "./xConversions";
 
 const PREFERENCE_STORAGE_KEY = "ade.analytics.enabled.v1";
@@ -368,6 +370,8 @@ function landingContext(): (() => Record<string, string>) | undefined {
     return {
       ...(firstTouch ?? {}),
       ...sessionLanding,
+      // The prompt box test's group, so every later step can be compared (`homeBox.ts`).
+      home_box_group: homeBoxGroup(),
       ...(page ? { $current_url: page.url, $host: page.host, $pathname: page.pathname } : {}),
       ...(userAgent ? { $raw_user_agent: userAgent } : {}),
     };
@@ -620,7 +624,11 @@ export function captureMarketingDemo(demoTab: MarketingDemoTab, screen: Marketin
   analytics?.captureDemo(demoTab, screen);
 }
 
-export function captureMarketingPromptBox(step: MarketingPromptStep, screen: MarketingScreen): void {
+export function captureMarketingPromptExposure(screen: MarketingPromptScreen): void {
+  analytics?.capturePromptExposure(screen);
+}
+
+export function captureMarketingPromptBox(step: MarketingPromptStep, screen: MarketingPromptScreen): void {
   analytics?.capturePromptBox(step, screen);
 }
 

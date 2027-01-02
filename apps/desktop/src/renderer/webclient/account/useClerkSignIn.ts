@@ -52,6 +52,16 @@ export type ClerkSignInSetup = {
    * id there.
    */
   landingUrl?: string;
+  /** The way in the person already picked on daex.dev. */
+  autoStart?: {
+    method: "github" | "google" | "apple" | "email";
+    /** The card starts it by itself. False on a page they came back to: that one shows the buttons. */
+    due: boolean;
+    /** Uses up the one automatic start. False: it was used already. */
+    spend: () => boolean;
+    /** It came to nothing here. */
+    ended: (how: "sign_in_failed" | "sign_in_cancelled") => void;
+  };
   /**
    * Where a sign-up this card makes comes from, sent to Clerk as
    * `unsafe_metadata` (`daex_signup_surface`, `daex_signup_source`,

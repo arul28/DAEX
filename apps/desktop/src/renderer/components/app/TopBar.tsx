@@ -96,7 +96,7 @@ import {
   readStoredProjectRoute,
   removeStoredProjectRoute,
 } from "./projectRouteStorage";
-import { ProjectSidebarToggle } from "./projectSidebar/ProjectSidebarToggle";
+import { SIDEBAR_TOGGLE_SLIDES, SidebarToggleSlot } from "./projectSidebar/SidebarToggleSlot";
 import {
   PROJECT_SIDEBAR_TOGGLE_KEYBINDING,
   projectSidebarShortcutLabel,
@@ -3074,12 +3074,11 @@ export function TopBar({
           </PagePictureContext.Provider>
         ) : null}
       </div>
-      {projectSurfaceVisible ? (
-        <ProjectSidebarToggle shortcut={sidebarToggleShortcut} locked={projectSidebarLocked} />
-      ) : null}
+      <SidebarToggleSlot visible={projectSurfaceVisible} shortcut={sidebarToggleShortcut} locked={projectSidebarLocked} />
 
       {/* Branding */}
       <AdeWordmark
+        {...SIDEBAR_TOGGLE_SLIDES}
         alt={BRAND.NAME}
         className="shrink-0 select-none"
         style={{ height: 20 }}
@@ -3092,13 +3091,13 @@ export function TopBar({
       <ChannelBadge />
 
       {/* Divider */}
-      <div className="ade-shell-header-divider h-3 w-px shrink-0" />
+      <div {...SIDEBAR_TOGGLE_SLIDES} className="ade-shell-header-divider h-3 w-px shrink-0" />
 
       {/* Project tabs, then the new-tab buttons pinned after them: the tabs
           shrink to their minimum width and then scroll sideways behind the
           buttons, so the buttons never leave the bar. Both containers stay
           draggable; only interactive elements opt out. */}
-      <div className="flex min-w-0 flex-1 items-center gap-1">
+      <div {...SIDEBAR_TOGGLE_SLIDES} className="flex min-w-0 flex-1 items-center gap-1">
         <div
           ref={tabStripRef}
           className={cn(

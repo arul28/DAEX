@@ -10,6 +10,7 @@ import {
 } from "../../webclient/account/inAppBrowser";
 import { useClerkSignIn, type ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
 import { noteWebClientHumanInteraction, webBrowserHandoffHref } from "../../webclient/preConnectAnalytics";
+import { waitingSitePromptHash } from "../../lib/sitePromptArrival";
 import { BRAND } from "../../../shared/brand";
 
 const PROVIDER_ORDER = ["oauth_github", "oauth_apple", "oauth_google"] as const;
@@ -101,6 +102,41 @@ export function ClerkSignInPanel({
     if (step.kind === "unavailable") onUnavailable();
   }, [onUnavailable, step.kind]);
 
+  // The way in picked on daex.dev starts by itself; until the page leaves for it, the card says where it goes.
+  const { autoStart } = setup;
+  const [leavingFor, setLeavingFor] = useState(() => (autoStart?.due && autoStart.method !== "email" ? autoStart.method : null));
+  const autoStartSeenRef = useRef(!autoStart?.due);
+  const { continueWithProvider } = flow;
+  useEffect(() => {
+    if (autoStartSeenRef.current || !autoStart || step.kind === "loading") return;
+    autoStartSeenRef.current = true;
+    const strategy = `oauth_${autoStart.method}`;
+    const offered = autoStart.method === "email" ? environment?.emailCodeEnabled : environment?.socialStrategies.includes(strategy);
+    // Somebody is signed in to this browser already, the way in is off, or Google refuses this in-app browser: the card asks.
+    const canStart = step.kind === "form" && offered && !(autoStart.method === "google" && isEmbeddedInAppBrowser());
+    if (!canStart || !autoStart.spend()) {
+      setLeavingFor(null);
+      return;
+    }
+    if (autoStart.method === "email") setEmailOpen(true);
+    // It answers only when the page did not leave.
+    else void continueWithProvider(strategy).then(() => setLeavingFor(null));
+  }, [autoStart, continueWithProvider, environment, step.kind]);
+  useEffect(() => {
+    // Back from the provider, with this page restored as it was left.
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted || !leavingFor) return;
+      setLeavingFor(null);
+      autoStart?.ended("sign_in_cancelled");
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, [autoStart, leavingFor]);
+  const failed = error !== null;
+  useEffect(() => {
+    if (failed) autoStart?.ended("sign_in_failed");
+  }, [autoStart, failed]);
+
   const attempting = busy !== null || step.kind === "finishing";
   useEffect(() => {
     if (attempting) onAttempt?.();
@@ -124,7 +160,7 @@ export function ClerkSignInPanel({
   const onCopyLink = () => {
     if (typeof window === "undefined") return;
     noteWebClientHumanInteraction();
-    const href = webBrowserHandoffHref();
+    const href = `${webBrowserHandoffHref().replace(/#.*$/, "")}${waitingSitePromptHash()}`;
     const markCopied = () => {
       setCopiedLink(true);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
@@ -168,11 +204,11 @@ export function ClerkSignInPanel({
   };
 
   let body: ReactNode;
-  if (step.kind === "loading" || step.kind === "unavailable") {
+  if (step.kind === "loading" || step.kind === "unavailable" || (leavingFor && step.kind === "form")) {
     body = (
       <div className="ade-clerk-status" role="status">
         <CircleNotch size={16} weight="bold" className="animate-spin" />
-        Loading sign-in…
+        {leavingFor ? `Opening ${PROVIDER_LABEL[`oauth_${leavingFor}`]}…` : "Loading sign-in…"}
       </div>
     );
   } else if (step.kind === "finishing") {

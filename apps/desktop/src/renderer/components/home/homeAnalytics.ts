@@ -1,5 +1,8 @@
 import type {
+  HomeChecklistStep,
   HomeCheckoutMode,
+  HomeFirstPageCard,
+  HomeFirstPageGroup,
   HomeLandingGateMode,
   HomePromptDestination,
   HomeSamplePrompt,
@@ -9,6 +12,8 @@ import type {
   WebNoMachineHomeSurface,
 } from "../../../shared/types/productAnalytics";
 export type { WebNoMachineHomeCta, WebNoMachineHomeSurface };
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { sitePromptInBox } from "../../lib/sitePromptBox";
 import type { HomeWidgetType } from "./homeLayout";
 
 /**
@@ -37,6 +42,22 @@ function capture(
     minimumIntervalMs,
   }).catch(() => undefined);
 }
+
+/**
+ * The first page this account saw here (`homeFirstPageGroupFor`). The events after it carry the group
+ * too, so the two pages can be compared. Null for an account that never had an empty Home here.
+ */
+let firstPageGroup: HomeFirstPageGroup | null = null;
+registerAccountOwnedCache("home: first page group", () => {
+  firstPageGroup = null;
+});
+export function noteHomeFirstPage(group: HomeFirstPageGroup): void {
+  firstPageGroup = group;
+}
+const firstPageProps = (): { first_page_group?: HomeFirstPageGroup } => (firstPageGroup ? { first_page_group: firstPageGroup } : {});
+
+/** Marks what a prompt from daex.dev did, apart from one typed here. */
+const sitePromptProps = (): { site_prompt?: true } => (sitePromptInBox() ? { site_prompt: true } : {});
 
 /** The Browser or Music top tab joined the tab strip. */
 export function captureHomeTabOpened(tab: "browser" | "music"): void {
@@ -95,6 +116,8 @@ export function captureHomeLandingSeen(args: {
   freeGithubGateMode: HomeLandingGateMode;
   /** Which half of the sample prompts test this Home is in; null when it has projects. */
   samplePromptGroup: HomeSamplePromptGroup | null;
+  /** Which first page this empty Home shows; null when it has projects, or no account to choose by. */
+  firstPageGroup: HomeFirstPageGroup | null;
 }): void {
   const bucket = homeProjectCountBucket(args.projectCount);
   capture(
@@ -105,8 +128,9 @@ export function captureHomeLandingSeen(args: {
       project_count_bucket: bucket,
       free_github_gate_mode: args.freeGithubGateMode,
       ...(args.samplePromptGroup ? { sample_prompt_group: args.samplePromptGroup } : {}),
+      ...(args.firstPageGroup ? { first_page_group: args.firstPageGroup } : {}),
     },
-    `home_landing_seen:${args.hasProjects ? "1" : "0"}:${bucket}:${args.freeGithubGateMode}:${args.samplePromptGroup ?? ""}`,
+    `home_landing_seen:${args.hasProjects ? "1" : "0"}:${bucket}:${args.freeGithubGateMode}:${args.samplePromptGroup ?? ""}:${args.firstPageGroup ?? ""}`,
     DAY_MS,
   );
 }
@@ -114,6 +138,27 @@ export function captureHomeLandingSeen(args: {
 /** A sample prompt was put in the Home prompt box (which one, never its text). */
 export function captureHomeSamplePrompt(sample: HomeSamplePrompt): void {
   capture("home_sample_prompt_used", { outcome: "started", sample_prompt: sample }, `home_sample_prompt_used:${sample}`, MINUTE_MS);
+}
+
+/** A row or button on the new first page's cards: which one, never the repository or folder. */
+export function captureHomeCardPressed(card: HomeFirstPageCard): void {
+  capture("home_card_pressed", { outcome: "opened", first_page_card: card, ...firstPageProps() }, `home_card_pressed:${card}`, MINUTE_MS);
+}
+
+/** The "Get started" list: a step pressed (`started`), a step that ticked itself (`completed`), or the list closed. */
+export function captureHomeChecklist(event: { outcome: "started" | "completed"; step: HomeChecklistStep } | { outcome: "dismissed" }): void {
+  const step = "step" in event ? event.step : null;
+  capture(
+    "home_checklist",
+    { outcome: event.outcome, ...(step ? { checklist_step: step } : {}), ...firstPageProps() },
+    `home_checklist:${event.outcome}:${step ?? ""}`,
+    MINUTE_MS,
+  );
+}
+
+/** A repository or folder picked on the first page: its window opened, then it was added to the prompt box. */
+export function captureHomeCodeImport(outcome: "opened" | "completed", kind: "repo" | "folder"): void {
+  capture("home_code_import", { outcome, first_page_card: kind, ...firstPageProps() }, `home_code_import:${outcome}:${kind}`, MINUTE_MS);
 }
 
 /** Why a prompt that left the box didn't start a chat, in a closed set: never the message itself. */
@@ -152,6 +197,8 @@ export function captureHomePromptFunnel(args: {
       destination: args.destination,
       checkout_mode: args.checkoutMode,
       model_family: args.modelFamily,
+      ...firstPageProps(),
+      ...sitePromptProps(),
       ...(args.stage === "blocked" && args.reason ? { reason: args.reason } : {}),
     },
     `${action}:${args.destination}:${args.checkoutMode}:${args.reason ?? ""}`,
@@ -170,6 +217,8 @@ export function captureInstantProjectCreated(args: {
     {
       outcome: args.outcome,
       duration_ms: Math.max(0, Math.round(args.durationMs)),
+      ...firstPageProps(),
+      ...sitePromptProps(),
       ...(args.outcome === "failed" && args.reason ? { reason: args.reason } : {}),
     },
     `instant_project_created:${args.outcome}:${args.reason ?? ""}`,
@@ -187,6 +236,7 @@ export function captureCloudChatAutoOpened(args: {
     {
       outcome: args.outcome,
       wait_ms: Math.max(0, Math.round(args.waitMs)),
+      ...firstPageProps(),
     },
     `cloud_chat_auto_opened:${args.outcome}`,
     MINUTE_MS,

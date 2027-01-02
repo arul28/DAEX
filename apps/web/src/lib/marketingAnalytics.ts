@@ -223,16 +223,21 @@ export const MARKETING_DEMO_TABS = ["work", "lanes", "files", "prs", "automation
 
 export type MarketingDemoTab = (typeof MARKETING_DEMO_TABS)[number];
 
+/** The pages with the prompt box in their hero (`HeroPrompt.tsx`). */
+export type MarketingPromptScreen = Extract<MarketingScreen, "home" | "product_free" | "product_cloud" | "product_ios_apps">;
+
 /**
- * One step in the homepage's prompt box. Never the prompt: only how long it is, and the
+ * One step in the prompt box. Never the prompt: only how long it is, and the
  * model, computer and sign-in picked from DAEX's own short lists.
  */
 export type MarketingPromptStep = {
-  action: "started" | "model_chosen" | "computer_chosen" | "submitted" | "sign_in_closed" | "sign_in_chosen";
+  action: "started" | "model_chosen" | "computer_chosen" | "submitted" | "sign_in_seen" | "sign_in_closed" | "sign_in_chosen" | "handed_off";
+  /** A free model's alias; "none" where the visitor's country has no free models. */
   model: string;
   computer: "linux" | "mac";
   promptLength: number;
-  signIn?: "google" | "github" | "apple" | "email";
+  /** `signed_in`: DAEX Web already had this browser signed in. `web_card`: the popup could not load, so DAEX Web asks. */
+  signIn?: "google" | "github" | "apple" | "email" | "signed_in" | "web_card";
 };
 
 /** A prompt's length as a range, so the exact length never leaves the page. */
@@ -260,10 +265,12 @@ export const ANALYTICS_SECTION_ATTRIBUTE = "data-ade-analytics-section";
 export const ANALYTICS_FEATURE_ATTRIBUTE = "data-ade-analytics-feature";
 export const ANALYTICS_CTA_ATTRIBUTE = "data-ade-analytics-cta";
 export const ANALYTICS_CTA_POSITION_ATTRIBUTE = "data-ade-analytics-position";
+/** A part of the page that sends its own events: clicks in it are not also unnamed link clicks. */
+export const ANALYTICS_QUIET_ATTRIBUTE = "data-ade-analytics-quiet";
 
 export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
   // The sum of the per-event caps, so reading a page never uses up a click's place.
-  daily: 131,
+  daily: 143,
   perEvent: {
     [MARKETING_ANALYTICS_EVENTS.APP_OPENED]: 1,
     [MARKETING_ANALYTICS_EVENTS.SCREEN_VIEWED]: 12,
@@ -272,7 +279,7 @@ export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
     [MARKETING_ANALYTICS_EVENTS.SECTION_VIEWED]: 24,
     [MARKETING_ANALYTICS_EVENTS.LINK_CLICKED]: 16,
     [MARKETING_ANALYTICS_EVENTS.DEMO_USED]: 8,
-    [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 20,
+    [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 32,
     [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 18,
     [MARKETING_ANALYTICS_EVENTS.ERROR]: 3,
     [MARKETING_ANALYTICS_EVENTS.ANALYTICS_BUDGET]: 1,
@@ -433,7 +440,7 @@ export function routeMarketingAnalyticsClick(
   }
 
   // The link pages show what their link carries, and scanners press everything on them.
-  if (!screen || isMarketingLinkScreen(screen)) return null;
+  if (!screen || isMarketingLinkScreen(screen) || target.closest(`[${ANALYTICS_QUIET_ATTRIBUTE}]`)) return null;
   const control = target.closest("a[href], button, summary");
   if (!control) return null;
   const href = control.getAttribute("href");
@@ -811,7 +818,12 @@ export class MarketingAnalytics {
     );
   }
 
-  capturePromptBox(step: MarketingPromptStep, screen: MarketingScreen): CaptureDisposition {
+  /** The hero was shown, in either group (`home_box_group` is on every event): the test's exposure. */
+  capturePromptExposure(screen: MarketingPromptScreen): CaptureDisposition {
+    return this.capture(MARKETING_ANALYTICS_EVENTS.PROMPT_BOX, { action: "seen", screen }, `seen:${screen}`);
+  }
+
+  capturePromptBox(step: MarketingPromptStep, screen: MarketingPromptScreen): CaptureDisposition {
     return this.capture(
       MARKETING_ANALYTICS_EVENTS.PROMPT_BOX,
       {

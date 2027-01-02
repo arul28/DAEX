@@ -132,6 +132,15 @@ export function useHomeAccountProjects(args: {
 
 const DESKTOP_FIRST_TAB_KEY = "ade.desktopFirstAccountTab.v1";
 
+/** A project the person just added from Home is not one they came back to: its tab doesn't open by itself. */
+export function skipDesktopFirstAccountTab(): void {
+  try {
+    window.localStorage.setItem(DESKTOP_FIRST_TAB_KEY, String(Date.now()));
+  } catch {
+    // No storage: the hook below doesn't open a tab either.
+  }
+}
+
 /**
  * The desktop's first sign-in on an account that already has projects (made
  * on the web or the phone) and nothing on this computer: open the newest

@@ -63,6 +63,7 @@ import { createCloudChatLaunches } from "./cloudChatLaunches";
 import { cancelLinearSignIn } from "./linearSignIn";
 import { captureCloudChatAutoOpened } from "../../components/home/homeAnalytics";
 import { captureWebPreConnectStep } from "../preConnectAnalytics";
+import { takeSitePromptStart } from "../../lib/sitePromptBox";
 import { bytesToBase64 } from "../../../shared/base64";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import {
@@ -1998,7 +1999,7 @@ export function createFederatedWebAdapter({
         ? await chat.stageBrowserAttachment({ file: new File([bytes], filename, { type: contentType }), filename }, pin)
         : await chat.saveTempAttachment({ data: bytesToBase64(bytes), filename }, pin);
     },
-    onStarted: () => captureWebPreConnectStep("cloud_started", accountClient.getSnapshot().userId ?? null),
+    onStarted: () => captureWebPreConnectStep("cloud_started", accountClient.getSnapshot().userId ?? null, { sitePrompt: takeSitePromptStart() }),
     onChatOpened: captureCloudChatAutoOpened,
     onComputersChanged: () => {
       invalidateServerComputers();

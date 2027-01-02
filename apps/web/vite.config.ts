@@ -29,7 +29,7 @@ function inlineSmallSvgs(limit = 12 * 1024): Plugin {
 
 /**
  * Starts the account server's answer for Pricing v3 (`src/lib/siteOffer.ts`)
- * in the page's head on `/` and `/pricing`, so it runs beside the download of
+ * in the page's head on the pages that show a price or the prompt box, so it runs beside the download of
  * the site's code instead of after it. The answer carries no personal data,
  * and the request sends no cookie.
  */
@@ -38,7 +38,7 @@ function siteOfferEarlyScript(accountDirectory: string): Plugin {
   return {
     name: "ade-site-offer-early",
     transformIndexHtml(html) {
-      const script = `<script>(function(){try{var p=location.pathname.replace(/\\/+$/,"");if(p!==""&&p!=="/pricing")return;window.__daexSiteOffer=fetch(${JSON.stringify(url)},{credentials:"omit"}).then(function(r){return r.ok?r.json():null}).catch(function(){return null})}catch(e){}})();</script>`;
+      const script = `<script>(function(){try{var p=location.pathname.replace(/\\/+$/,"");if(!/^(|\\/pricing|\\/free|\\/cloud|\\/ios-apps)$/.test(p))return;window.__daexSiteOffer=fetch(${JSON.stringify(url)},{credentials:"omit"}).then(function(r){return r.ok?r.json():null}).catch(function(){return null})}catch(e){}})();</script>`;
       return html.replace("</head>", `    ${script}\n  </head>`);
     },
   };

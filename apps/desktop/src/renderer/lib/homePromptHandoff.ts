@@ -10,7 +10,9 @@ import { arePathsEqual } from "./pathUtils";
 import { isWebClientMode } from "./webClientMode";
 import { captureError } from "../../shared/sentry/capture";
 import type { HomeDraftDestination } from "../components/home/homeLayout";
+import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
+import { useAppStore } from "../state/appStore";
 import { accountScope } from "../state/accountScopedStorage";
 import { accountProjectListUserId } from "../state/accountProjectListClient";
 
@@ -19,14 +21,25 @@ import { accountProjectListUserId } from "../state/accountProjectListClient";
  * pane (Work tab for local/remote/DAEX Cloud projects, or `/bots` for a
  * project-less personal chat).
  *
- * Pure in-memory state with a short expiry so a cancelled or failed navigation
- * can never deliver a stale prompt into an unrelated chat later.
+ * While the prompt's own project stays in front, it waits for that project's
+ * pane. Once the person is somewhere else it expires, so a cancelled or failed
+ * navigation can never deliver a stale prompt into an unrelated chat later.
  */
 
 export const HOME_PROMPT_HANDOFF_EVENT = "ade:home:prompt-handoff";
 export const FIRST_RUN_PREFERRED_PROJECT_EVENT = "ade:home:first-run-preferred-project";
 
+/** How long a prompt waits while its project is not in front (it failed to open, or the person left). */
 const HANDOFF_TTL_MS = 60_000;
+/** The longest it waits for a project that is in front. Then its words go back to Home. */
+const HANDOFF_HARD_LIMIT_MS = 5 * 60_000;
+/** Past the first limit, how often the project in front is checked. */
+const HANDOFF_RECHECK_MS = 2_000;
+
+/** What keeps the destination pane from taking the prompt: one closed word, for the report when it never does. */
+export type HomePromptGate =
+  | "no_pane" | "surface" | "checking" | "connections" | "keys" | "models" | "sessions" | "transition"
+  | "busy" | "draft" | "machine" | "cloud_account" | "destination";
 
 export type HomePromptHandoffTarget =
   | {
@@ -135,8 +148,27 @@ function persistPendingHandoff(entry: HomePromptHandoff | null): void {
   }
 }
 
+function olderThan(handoff: HomePromptHandoff, limitMs: number): boolean {
+  return Date.now() - handoff.createdAt > limitMs;
+}
+
+/** Whether the project the prompt is for is in front. Before the app restored its tabs, it may be. */
+function destinationInFront(target: HomePromptHandoffTarget): boolean {
+  if (target.kind !== "project") return false;
+  const state = useAppStore.getState();
+  if (!state.projectHydrated) return true;
+  if (state.isNewTabOpen || state.showWelcome) return false;
+  const binding = state.projectBinding;
+  return matchesHomePromptProjectTarget(target, {
+    rootPath: state.project?.rootPath,
+    bindingKey: binding?.key,
+    accountProjectId: isAdeCloudBinding(binding) ? binding.projectId : null,
+  });
+}
+
 function handoffExpired(handoff: HomePromptHandoff): boolean {
-  return Date.now() - handoff.createdAt > HANDOFF_TTL_MS;
+  return olderThan(handoff, HANDOFF_TTL_MS)
+    && (olderThan(handoff, HANDOFF_HARD_LIMIT_MS) || !destinationInFront(handoff.target));
 }
 
 /**
@@ -159,7 +191,7 @@ function restorePendingHandoffFromStorage(): HomePromptHandoff | null {
     // Stored before the account was known, or by an older build: the key names it when it is not "anon".
     const owner = storedOwner === undefined ? accountProjectListUserId() ?? undefined : storedOwner;
     const account = accountScope();
-    if (owner !== account && (handoffExpired(handoff) || (owner !== undefined && account !== undefined))) {
+    if (owner !== account && (olderThan(handoff, HANDOFF_TTL_MS) || (owner !== undefined && account !== undefined))) {
       // Another account's, or nobody's to give back. Before the account is known it waits.
       if (account !== undefined) window.sessionStorage.removeItem(key);
       return null;
@@ -280,6 +312,12 @@ if (isWebClientMode()) {
   });
 }
 let handoffSeq = 0;
+let gate: HomePromptGate = "no_pane";
+
+/** The destination pane says what it still waits for. */
+export function noteHomePromptGate(next: HomePromptGate): void {
+  gate = next;
+}
 
 const expiredListeners = new Set<(handoff: HomePromptHandoff) => void>();
 let expiryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -302,8 +340,18 @@ function expirePending(): void {
   persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = null;
+  clearHomeSendCover(expired.id);
+  // Which check never passed. Closed words only, never the prompt.
+  captureError(new Error("A prompt from Home never reached its chat"), {
+    level: "warning", handled: true, fingerprint: ["home-prompt", "not-taken", gate], tags: { gate, target: expired.target.kind },
+  });
   expired.onLaunchRejected?.("expired");
   for (const listener of expiredListeners) listener(expired);
+}
+
+/** The person stops waiting: the words go back to Home now. */
+export function returnHomePromptHandoff(id: string): void {
+  if (pendingHandoff?.id === id) expirePending();
 }
 
 function pruneExpired(): void {
@@ -313,14 +361,25 @@ function pruneExpired(): void {
     if (!restored || (handoffExpired(restored) && expiredListeners.size === 0)) return;
     pendingHandoff = restored;
     pendingHandoffStored = true;
+    gate = "no_pane";
     armExpiry(restored);
+    // After a reload the waiting prompt shows again. Later: this can run while a page renders.
+    if (!restored.action) {
+      queueMicrotask(() => {
+        if (pendingHandoff === restored && !sendCover) setHomeSendCover({ handoff: restored, phase: "waiting" });
+      });
+    }
   }
   if (handoffExpired(pendingHandoff)) expirePending();
 }
 
 function armExpiry(handoff: HomePromptHandoff): void {
   if (expiryTimer) clearTimeout(expiryTimer);
-  expiryTimer = setTimeout(pruneExpired, Math.max(0, handoff.createdAt + HANDOFF_TTL_MS - Date.now()) + 50);
+  const left = handoff.createdAt + HANDOFF_TTL_MS - Date.now();
+  expiryTimer = setTimeout(() => {
+    pruneExpired();
+    if (pendingHandoff === handoff) armExpiry(handoff);
+  }, left > 0 ? left + 50 : HANDOFF_RECHECK_MS);
 }
 
 export function queueHomePromptHandoff(input: {
@@ -351,6 +410,7 @@ export function queueHomePromptHandoff(input: {
     ...(input.onLaunchRejected ? { onLaunchRejected: input.onLaunchRejected } : {}),
   };
   pendingHandoff = entry;
+  gate = "no_pane";
   persistPendingHandoff(entry);
   armExpiry(entry);
   if (!input.action) setHomeSendCover({ handoff: entry, phase: "waiting" });
@@ -366,10 +426,12 @@ export function queueHomePromptHandoff(input: {
  * pane that remounts while it switches computer or lane keeps showing it.
  */
 export type HomeSendCoverPhase = "waiting" | "claimed" | "submitted";
-type HomeSendCover = { handoff: HomePromptHandoff; phase: HomeSendCoverPhase };
+/** `slow`: still waiting after a while, so the cover says so and offers the way back. */
+type HomeSendCover = { handoff: HomePromptHandoff; phase: HomeSendCoverPhase; slow?: true };
 
 // How long the cover may stay in each phase. A send that stalls shows the
-// draft (and its reason) instead of a cover that never lifts.
+// draft (and its reason) instead of a cover that never lifts. A prompt that
+// still waits for its pane keeps the cover: the draft under it would look empty.
 const COVER_LIMIT_MS: Record<HomeSendCoverPhase, number> = {
   waiting: 10_000,
   claimed: 20_000,
@@ -386,9 +448,12 @@ function setHomeSendCover(next: HomeSendCover | null): void {
   if (sendCoverTimer) clearTimeout(sendCoverTimer);
   sendCoverTimer = null;
   sendCover = next;
-  if (next) {
+  if (next && !next.slow) {
     const id = next.handoff.id;
-    sendCoverTimer = setTimeout(() => clearHomeSendCover(id), COVER_LIMIT_MS[next.phase]);
+    sendCoverTimer = setTimeout(() => {
+      if (next.phase === "waiting" && pendingHandoff?.id === id) setHomeSendCover({ ...next, slow: true });
+      else clearHomeSendCover(id);
+    }, COVER_LIMIT_MS[next.phase]);
   }
   for (const listener of sendCoverListeners) listener();
 }
@@ -443,6 +508,7 @@ export function clearHomePromptHandoff(id?: string): void {
     return;
   }
   if (id && pendingHandoff.id !== id) return;
+  clearHomeSendCover(pendingHandoff.id);
   pendingHandoff = null;
   persistPendingHandoff(null);
   if (expiryTimer) clearTimeout(expiryTimer);

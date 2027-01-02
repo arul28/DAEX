@@ -40,7 +40,8 @@ import {
   type PublishToGithubRequestCard,
 } from "../shared/publishToGithubRequest";
 import { listModelDescriptorsForProvider, type ModelProviderGroup } from "../shared/modelRegistry";
-import { CLOUD_REMOTE_SIGN_IN, type CloudAccountSignIns, type CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
+import { CLOUD_REMOTE_SIGN_IN, type CloudAccountSignIns, type CloudAccountSignInsWithCarried, type CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
+import type { ProviderLoginStatus } from "../shared/types/providerLogins";
 import { OPEN_CODE_CONSOLE_BASE_URL, type ApiConnection, type ApiConnectionOperation } from "../shared/apiConnections";
 import { isOpenRouterApi } from "../shared/connectionCompatibility";
 import { nativeKeyEndpoint, sameNativeKey, type NativeKeySource } from "../shared/nativeKeyLink";
@@ -291,13 +292,15 @@ function mockCloudLaunches() {
   };
   const key = (id: "antigravity" | "openrouter" | "qwen", label: string, providers: string[], keyName: string, keyUrl: string | null = null): CloudAccountSignIns["signIns"][number] =>
     ({ id, label, providers, method: "key", keyName, keyUrl, saved: false, savedAt: null });
-  let signIns: CloudAccountSignIns = {
+  let signIns: CloudAccountSignInsWithCarried = {
     signIns: [
       key("antigravity", "Antigravity", ["antigravity"], "Gemini API key", "https://aistudio.google.com/apikey"),
       { ...key("openrouter", "OpenRouter", ["opencode", "pi"], "OpenRouter API key"), saved: params.has("mockOpenRouter") },
       key("qwen", "Qwen Code", ["qwen"], "DashScope API key"),
     ],
     unknown: false,
+    // No sign-in came from a computer either, so the account's answer is known.
+    carried: { antigravity: false },
   };
   // A sign-in on a cloud computer: a link after a moment, a code to paste for Claude, Devin and Antigravity, and done a few reads later.
   let reads = 0;
@@ -513,7 +516,35 @@ export function applyBrowserMockProjectFlows(
     };
   }
   if (params.has("mockNoProjects")) {
-    ade.project.accountList = async () => ({ state: "ready", projects: [] });
+    // A new account: no key of its own, and no sign-in that reaches DAEX Cloud.
+    const accountCall = ade.adeCloud?.accountCall;
+    if (!params.has("mockApiConnections")) {
+      ade.adeCloud = { ...ade.adeCloud, accountCall: async (call: { call: string }) => call.call === "apiConnections"
+        ? { ok: true, result: { connections: [], nativeKeys: [], preferences: { version: 1, targets: [] }, preferencesRevision: "preview" } }
+        : accountCall?.(call) };
+    }
+    if (!params.has("mockSignIns")) {
+      ade.providerLogins = {
+        ...ade.providerLogins,
+        status: async (): Promise<ProviderLoginStatus> => ({
+          thisComputer: { capture: "on", reason: null, message: null, label: "This Mac", cloudComputer: false, lastPassAt: null },
+          cloud: { enabled: true, inUse: {} },
+          signIns: [],
+          providers: [],
+          applied: null,
+        }),
+      };
+      ade.cloud = { ...ade.cloud, cloudSignInStatus: async () => ({ saved: [], unknown: false }) };
+    }
+    const added: ReturnType<typeof accountProject>[] = [];
+    ade.project.accountList = async () => ({ state: "ready", projects: [...added] });
+    // A repository added from the first page joins the account, with no copy on a computer.
+    ade.project.accountAdd = async (repoUrl: string) => {
+      const [owner = "octo", name = "project"] = new URL(repoUrl).pathname.slice(1).replace(/\.git$/, "").split("/");
+      const project = accountProject(`n${added.length + 1}`, { storageKind: "github", owner, name });
+      added.push(project);
+      return { ok: true as const, project };
+    };
     // The first prompt creates a project, and Work opens on that one.
     ade.project.switchToPath = async (rootPath: string) => ({
       ...deps.openProject,

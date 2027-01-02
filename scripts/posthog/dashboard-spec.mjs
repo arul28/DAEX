@@ -234,7 +234,13 @@ export const PROPERTIES = Object.freeze({
   // Zero-GitHub onboarding, Focus Home, Publish to GitHub, Artifacts health, and $50/day backstop.
   HAS_PROJECTS: "has_projects",
   SAMPLE_PROMPT_GROUP: "sample_prompt_group",
+  // The site's hero test (`apps/web/src/lib/homeBox.ts`): `box` or `classic`, on every site event.
+  HOME_BOX_GROUP: "home_box_group",
   SAMPLE_PROMPT: "sample_prompt",
+  // The app's first-page test (`home/homeFirstPage.ts`) and what was pressed on it.
+  FIRST_PAGE_GROUP: "first_page_group",
+  FIRST_PAGE_CARD: "first_page_card",
+  CHECKLIST_STEP: "checklist_step",
   PROJECT_COUNT_BUCKET: "project_count_bucket",
   FREE_GITHUB_GATE_MODE: "free_github_gate_mode",
   DESTINATION: "destination",
@@ -911,6 +917,99 @@ function sampleExperimentTable() {
   ) group by arm, follow_up order by follow_up, arm`);
 }
 
+/** Site buttons that start a download or open DAEX Web, wherever they sit on the page. */
+const SITE_START_LABELS = Object.freeze([
+  "cloud_signup", "open_web_client", "get_started_free",
+  "download_for_mac", "download_for_windows", "download_for_linux", "download_for_ios",
+  "download_on_iphone", "download_on_android",
+]);
+
+const INSTANT_PROJECT = `event = '${EVENTS.FEATURE_USED}' and properties.feature = 'home' and properties.action = 'instant_project_created' and properties.outcome = 'completed'`;
+
+function promptBoxTestTable() {
+  const exposure = `event = '${EVENTS.MARKETING_PROMPT_BOX}' and properties.action = 'seen' and properties.home_box_group in ('box', 'classic')`;
+  const press = `(event = '${EVENTS.MARKETING_PROMPT_BOX}' and properties.action = 'submitted')
+    or (event = '${EVENTS.MARKETING_CTA_CLICKED}' and properties.cta_label in (${hogqlList(SITE_START_LABELS)}))`;
+  const within = (times) => `arrayExists(t -> t >= seen_at and t < seen_at + interval 48 hour, ${times})`;
+  return hogqlTable(`select arm, count() as seen,
+    countIf(${within("presses")}) as pressed,
+    countIf(${within("signups")}) as signed_up,
+    countIf(${within("signups")} and ${within("projects")}) as made_project,
+    countIf(${within("signups")} and first_run >= seen_at and first_run < seen_at + interval 48 hour) as ran_agent,
+    countIf(${within("signups")} and first_run >= seen_at and first_run < seen_at + interval 48 hour
+      and arrayExists(t -> t >= first_run + interval 20 hour and t < seen_at + interval 72 hour, runs)) as came_back,
+    round(100 * countIf(${within("signups")}) / count(), 2) as sign_up_pct,
+    round(100 * countIf(${within("signups")} and first_run >= seen_at and first_run < seen_at + interval 48 hour) / count(), 2) as ran_pct
+  from (
+    select arm, seen_at, presses, signups, projects, runs, arrayFirst(t -> t >= seen_at, runs) as first_run
+    from (
+      select argMinIf(properties.home_box_group, timestamp, ${exposure}) as arm,
+        minIf(timestamp, ${exposure}) as seen_at,
+        groupArrayIf(timestamp, ${press}) as presses,
+        groupArrayIf(timestamp, ${SIGNUP}) as signups,
+        groupArrayIf(timestamp, ${INSTANT_PROJECT}) as projects,
+        arraySort(groupArrayIf(timestamp, ${USER_TURN})) as runs
+      from events where {filters} and timestamp >= now() - interval 30 day
+        and event in (${hogqlList([EVENTS.MARKETING_PROMPT_BOX, EVENTS.MARKETING_CTA_CLICKED, EVENTS.SIGNED_UP, EVENTS.FEATURE_USED, EVENTS.AI_GENERATION])})
+      group by person_id having countIf(${exposure}) > 0
+    ) where seen_at <= now() - interval 72 hour
+  ) group by arm order by arm`);
+}
+
+/** One group of the site's hero test, from the page to a person's first agent run. */
+function promptBoxFunnel(group) {
+  const step = (action, name) => eventNode(EVENTS.MARKETING_PROMPT_BOX, name, {
+    properties: [eventProperty(PROPERTIES.ACTION, action), eventProperty(PROPERTIES.HOME_BOX_GROUP, group)],
+  });
+  return funnel({
+    dateFrom: "-30d",
+    series: [
+      step("seen", "Saw the page"),
+      ...(group === "box"
+        ? [step("submitted", "Pressed Build it here"), step("handed_off", "Left for DAEX Web")]
+        : [eventNode(EVENTS.MARKETING_CTA_CLICKED, "Pressed a start button", {
+            properties: [
+              eventProperty(PROPERTIES.CTA_LABEL, [...SITE_START_LABELS]),
+              eventProperty(PROPERTIES.HOME_BOX_GROUP, group),
+            ],
+          })]),
+      eventNode(EVENTS.SIGNED_UP, "Signed up"),
+      eventNode(EVENTS.AI_GENERATION, "Ran an agent", {
+        properties: [eventProperty(PROPERTIES.TRIGGER, "user"), eventProperty(PROPERTIES.FEATURE, "chat")],
+      }),
+    ],
+  });
+}
+
+/** The app's first-page test (`home/homeFirstPage.ts`), from a first empty Home to a second day. */
+function firstPageTestTable() {
+  const exposure = `${EMPTY_HOME} and properties.first_page_group in ('new', 'classic')`;
+  // Read the same way for both groups: a project made from the prompt, opened, or already there on a later Home.
+  const project = `(${INSTANT_PROJECT}) or event = '${EVENTS.PROJECT_OPENED}'
+    or (${HOME} and properties.action = 'home_landing_seen' and toString(properties.has_projects) = 'true')`;
+  const within = (times) => `arrayExists(t -> t >= landed and t < landed + interval 48 hour, ${times})`;
+  const ran = "first_run >= landed and first_run < landed + interval 48 hour";
+  return hogqlTable(`select arm, count() as landed_people,
+    countIf(${within("attempts")}) as pressed,
+    countIf(${within("projects")}) as made_project,
+    countIf(${ran}) as ran_agent,
+    countIf(${ran} and arrayExists(t -> t >= first_run + interval 20 hour and t < landed + interval 72 hour, runs)) as came_back,
+    round(100 * countIf(${ran}) / count(), 1) as ran_pct
+  from (
+    select arm, landed, attempts, projects, runs, arrayFirst(t -> t >= landed, runs) as first_run
+    from (
+      select argMinIf(properties.first_page_group, timestamp, ${exposure}) as arm,
+        minIf(timestamp, ${exposure}) as landed,
+        groupArrayIf(timestamp, ${ATTEMPT}) as attempts,
+        groupArrayIf(timestamp, ${project}) as projects,
+        arraySort(groupArrayIf(timestamp, ${USER_TURN})) as runs
+      from events where {filters} and timestamp >= now() - interval 30 day
+        and event in (${hogqlList([EVENTS.FEATURE_USED, EVENTS.PROJECT_OPENED, EVENTS.AI_GENERATION])})
+      group by person_id having countIf(${exposure}) > 0
+    ) where landed <= now() - interval 72 hour
+  ) group by arm order by arm`);
+}
+
 // Keep in sync with GRAVITY_MODELS (cloud/freeModels.ts) and adeFreeModels.ts
 // (enforced by scripts/check-analytics-tracking-plan.mjs).
 // A hosted-capable alias can still fall back to DAEX's key on a given call.
@@ -1447,15 +1546,36 @@ export const dashboardSpec = Object.freeze({
         ),
         insight(
           "marketing-prompt-box",
-          "Homepage prompt box, step by step",
-          "Visitors who started typing, changed the model or computer, submitted, then closed the sign-in or chose a way to sign in, in the last 30 days.",
+          "Prompt box, step by step",
+          "Visitors in the box group of the hero test (home, /free, /cloud, /ios-apps) in the last 30 days, by step: seen, started typing, changed the model or computer, submitted, saw the sign-in, closed it or chose a way in, and left for DAEX Web.",
           trends({
-            series: [eventNode(EVENTS.MARKETING_PROMPT_BOX, "Visitors", { math: "dau" })],
+            series: [eventNode(EVENTS.MARKETING_PROMPT_BOX, "Visitors", {
+              math: "dau",
+              properties: [eventProperty(PROPERTIES.HOME_BOX_GROUP, "box")],
+            })],
             dateFrom: "-30d",
             interval: "month",
             display: "ActionsBarValue",
             breakdown: PROPERTIES.ACTION,
           }),
+        ),
+        insight(
+          "marketing-prompt-box-test",
+          "Hero test • prompt box vs classic buttons",
+          "30d visitors by first exposure, once 72h have passed. Pressed: Build it here, or any button that starts a download or opens DAEX Web. Pressed to ran an agent: first 48h. Came back: a turn 20h+ after the first. Signed up means a new account. Desktop sign-ups cannot be tied to a site visit, so both groups miss them. From the first site deploy after 2027-01-02.",
+          promptBoxTestTable(),
+        ),
+        insight(
+          "marketing-prompt-box-funnel",
+          "Hero test: prompt box group",
+          "Saw the page → pressed Build it here → left for DAEX Web → signed up → ran an agent, within seven days.",
+          promptBoxFunnel("box"),
+        ),
+        insight(
+          "marketing-classic-hero-funnel",
+          "Hero test: classic group",
+          "Saw the page → pressed a button that starts a download or opens DAEX Web → signed up → ran an agent, within seven days.",
+          promptBoxFunnel("classic"),
         ),
         insight(
           "marketing-link-destinations",
@@ -2404,9 +2524,26 @@ export const dashboardSpec = Object.freeze({
       pinned: true,
       insights: [
         insight(
+          "home-first-page-test",
+          "First page • new vs classic",
+          "30d people by first empty Home, once 72h have passed. Pressed send, had a project and ran an agent: first 48h. Came back: a turn 20h or more after the first, within 72h. Everyone here is signed in; people who sign in and never see Home aren't counted.",
+          firstPageTestTable(),
+        ),
+        insight(
+          "home-first-page-presses",
+          "First page • cards and checklist",
+          "30d presses on the new first page's cards and checklist steps, windows opened from a card, and projects added there. Repeats within a minute may be deduplicated.",
+          hogqlTable(`select properties.action as part, properties.outcome as outcome,
+            coalesce(properties.first_page_card, properties.checklist_step) as item,
+            count(distinct person_id) as people, count() as presses
+          from events where {filters} and timestamp >= now() - interval 30 day
+            and ${HOME} and properties.action in ('home_card_pressed', 'home_checklist', 'home_code_import')
+          group by part, outcome, item order by people desc`),
+        ),
+        insight(
           "home-sample-experiment",
           "Sample prompts • shown vs hidden",
-          "First assigned empty Home per person in 30d → attempted → user turn within 24h of landing. Run % divides by exposed people. Compare full-day rows only. In-progress rows are provisional. Unassigned landings excluded.",
+          "Classic first page only, since the first-page test began. First assigned empty Home per person in 30d → attempted → user turn within 24h of landing. Run % divides by exposed people. Compare full-day rows only. In-progress rows are provisional. Unassigned landings excluded.",
           sampleExperimentTable(),
         ),
         insight(

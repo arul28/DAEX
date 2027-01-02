@@ -1254,7 +1254,7 @@ html[data-scene="image"]:not([data-scene-flat]) [data-first-prompt] :is(.ade-hom
   }
 }
 
-/* Design preview only (`simpleHomePreview.ts`): two cards, as wide as the prompt box's shelf. */
+/* The new first page (`homeFirstPage.ts`): two cards, as wide as the prompt box's shelf. */
 .ade-home-simple-cards { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; width: 100%; max-width: 656px; margin-inline: auto; }
 .ade-home-code { display: flex; flex-direction: column; gap: 2px; padding: 0 8px 8px; }
 .ade-home-code .ade-welcome-row-main { min-height: 42px; }
@@ -1266,6 +1266,18 @@ html[data-scene="image"]:not([data-scene-flat]) [data-first-prompt] :is(.ade-hom
 .ade-home-free-icon { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex-shrink: 0; }
 .ade-home-free-name { flex: 1; min-width: 0; }
 .ade-home-free-go { display: inline-flex; color: var(--kit-text-2); }
+/* The free models' makers, one over the other. Each has a ring in the card's colour, so they stay apart. */
+.ade-home-logo-stack { display: inline-flex; align-items: center; }
+.ade-home-logo-stack > span { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--color-bg); box-shadow: 0 0 0 1px var(--kit-rule); }
+.ade-home-logo-stack > span + span { margin-left: -4px; }
+.ade-home-logo-stack > span[data-more] { font-family: var(--font-mono); font-size: 9.5px; color: var(--kit-text-2); }
+/* While the reads run: three quiet rows, as tall as the real ones. */
+.ade-home-rows-loading { display: flex; flex-direction: column; gap: 2px; padding: 0 8px 8px; }
+.ade-home-rows-loading > i { display: flex; align-items: center; height: 42px; padding: 0 10px; }
+.ade-home-rows-loading > i::before { content: ""; width: 46%; height: 8px; border-radius: 4px; background: var(--kit-hover); }
+.ade-home-rows-loading > i:nth-child(2)::before { width: 58%; }
+.ade-home-checklist-close { margin-left: auto; margin-right: -6px; width: 24px; height: 24px; background: none; }
+.ade-home-checklist-close:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 40%, transparent); outline-offset: -1px; }
 .ade-home-checklist { padding: 0 8px 8px; }
 .ade-home-checklist .ade-step { position: relative; min-height: 42px; padding-block: 4px; }
 .ade-home-checklist .ade-step:has(.ade-home-check-row):hover { background: var(--kit-active); }
@@ -1277,7 +1289,8 @@ html[data-scene="image"]:not([data-scene-flat]) [data-first-prompt] :is(.ade-hom
 @container welcome (max-width: 620px) {
   .ade-home-simple-cards { grid-template-columns: minmax(0, 1fr); width: 100%; }
 }
-/* On a phone the shelf needs the width: DAEX Cloud's size button ran past its edge. */
+/* On a phone the shelf takes two rows: one squeezed the names away and ran the size button past its edge. */
 @container welcome (max-width: 560px) {
-  .ade-home-composer .ade-chat-launch-shelf { width: calc(100% - 3rem); }
+  .ade-home-composer .ade-chat-launch-shelf { width: calc(100% - 1.5rem); }
+  .ade-home-composer .ade-chat-launch-shelf > div:last-child { flex-wrap: wrap; }
 }

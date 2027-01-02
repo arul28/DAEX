@@ -377,6 +377,8 @@ export function useAdeCloudDraft({
     doBlock: adeCloudDoBlock(access)
       ?? (isWebClientMode() && !accountCloudLaunchesAvailable() ? `Sign in to ${BRAND.NAME} in this browser to use ${BRAND.CLOUD_NAME}.` : null),
     account,
+    /** The account could not be read in time: the server still checks each start, so a send need not wait. */
+    accountUnread: machines.accountUnread,
     /** The account's computers from the shared read (empty until it answers). */
     machines: result?.machines ?? NO_MACHINES,
     /** True once any read (or the saved copy) said which lanes exist. */

@@ -53,6 +53,8 @@ registerAccountOwnedCache("connection preferences", () => {
   writes = Promise.resolve();
   read = Promise.resolve();
   publish(initial());
+  // The same account can come back (a session that refreshed): its owner did not change, so no effect reads it again.
+  queueMicrotask(refreshIfStale);
 });
 
 async function request(operation: ApiConnectionOperation): Promise<ApiConnectionResult> {

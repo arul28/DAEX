@@ -51,7 +51,10 @@ import {
 import { GITHUB_CONNECT_FUNNEL_VALUES } from "../../shared/githubConnectFunnel";
 import { resolveReleaseChannel } from "../../shared/packageChannel";
 import {
+  HOME_CHECKLIST_STEPS,
   HOME_CHECKOUT_MODES,
+  HOME_FIRST_PAGE_CARDS,
+  HOME_FIRST_PAGE_GROUPS,
   HOME_LANDING_GATE_MODES,
   HOME_SAMPLE_PROMPT_GROUPS,
   HOME_SAMPLE_PROMPTS,
@@ -100,7 +103,7 @@ const DAILY_LIMIT = 20;
 /** The key steps may go this far past `DAILY_LIMIT`, so a busy first day still shows whether the person got going. */
 const KEY_STEP_RESERVE = 20;
 const KEY_STEP_ACTIONS: ReadonlySet<unknown> = new Set([
-  "web_gate_viewed", "web_signed_in", "web_sign_in", "web_no_machine", "web_machine_picked", "web_cloud_started",
+  "web_gate_viewed", "web_signed_in", "web_sign_in", "site_prompt", "web_no_machine", "web_machine_picked", "web_cloud_started",
   "home_landing_seen", "home_prompt_attempted", "home_prompt_blocked", "home_prompt_sent", "instant_project_created",
   "cloud_computer_create", "free_plan_github_connect", "ads_answered", "delete_account",
 ]);
@@ -759,12 +762,45 @@ export function captureWebClientOpened(userId: string | null): void {
 }
 
 /** One step of the web client's way in, as `ade_feature_used` with `feature: onboarding`, `action: web_<step>`. */
-export function captureWebPreConnectStep(step: WebPreConnectStep, userId: string | null): void {
+export function captureWebPreConnectStep(step: WebPreConnectStep, userId: string | null, facts: { sitePrompt?: boolean } = {}): void {
   void enqueue(
     "ade_feature_used",
     step,
     STEP_DEDUPE_MS[step],
-    { feature: "onboarding", action: `web_${step}`, outcome: "success", source: "web_pre_connect" },
+    { feature: "onboarding", action: `web_${step}`, outcome: "success", source: "web_pre_connect", ...(facts.sitePrompt ? { site_prompt: true } : {}) },
+    userId,
+  ).catch(() => undefined);
+}
+
+/** Why a prompt from daex.dev did not send itself: `not_trusted` and `too_old` never try, `draft_kept` found other words in the box. */
+export const SITE_PROMPT_BLOCKS = [
+  "not_trusted", "too_old", "draft_kept", "edited", "left", "offline", "account", "projects", "models", "model_unavailable",
+  "mac_unavailable", "connection", "other_prompt", "cloud_gate", "account_notice", "send_refused",
+] as const;
+export type SitePromptBlock = (typeof SITE_PROMPT_BLOCKS)[number];
+
+/**
+ * One step of a prompt typed on daex.dev, as `site_prompt`: it arrived
+ * (`arrival_trust`: whether daex.dev itself opened the page), its sign-in
+ * started by itself and came to nothing, and how the send ended. Never its
+ * words, its length, its model or its id.
+ */
+export function captureWebSitePrompt(
+  step:
+    | { outcome: "arrived"; trusted: boolean }
+    | { outcome: "sign_in_started" | "sign_in_failed" | "sign_in_cancelled"; signIn: "github" | "google" | "apple" | "email" }
+    | { outcome: "sent" }
+    | { outcome: "blocked"; reason: SitePromptBlock },
+  userId: string | null = currentUserId,
+): void {
+  const detail: Record<string, string> = "trusted" in step
+    ? { arrival_trust: step.trusted ? "trusted" : "untrusted" }
+    : "signIn" in step ? { auth_method: step.signIn } : "reason" in step ? { reason: step.reason } : {};
+  void enqueue(
+    "ade_feature_used",
+    `site_prompt:${step.outcome}:${Object.values(detail)[0] ?? ""}`,
+    5_000,
+    { feature: "onboarding", action: "site_prompt", outcome: step.outcome, source: "web_pre_connect", ...detail },
     userId,
   ).catch(() => undefined);
 }
@@ -854,6 +890,9 @@ const WEB_DIRECT_ACTIONS = new Set([
   "delete_account",
   "home_landing_seen",
   "home_sample_prompt_used",
+  "home_card_pressed",
+  "home_checklist",
+  "home_code_import",
   "home_prompt_attempted",
   "home_prompt_blocked",
   "home_prompt_sent",
@@ -873,7 +912,7 @@ const WEB_DIRECT_ACTIONS = new Set([
 const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
   outcome: new Set([
     "opened", "started", "completed", "cancelled", "failed", "blocked",
-    "timed_out",
+    "timed_out", "dismissed",
     "dest_local", "dest_remote", "dest_cloud", "dest_personal",
     // The ads notice, question and answer (`cloudAdsAnalytics.ts`).
     "starts_on", "ask_first", "granted", "declined",
@@ -886,6 +925,9 @@ const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
   free_github_gate_mode: new Set(HOME_LANDING_GATE_MODES),
   sample_prompt_group: new Set(HOME_SAMPLE_PROMPT_GROUPS),
   sample_prompt: new Set(HOME_SAMPLE_PROMPTS),
+  first_page_group: new Set(HOME_FIRST_PAGE_GROUPS),
+  first_page_card: new Set(HOME_FIRST_PAGE_CARDS),
+  checklist_step: new Set(HOME_CHECKLIST_STEPS),
   destination: new Set(HOME_PROMPT_DESTINATIONS),
   checkout_mode: new Set(HOME_CHECKOUT_MODES),
   model_family: new Set([
@@ -936,7 +978,7 @@ export function tryCaptureWebDirectFeature(input: Omit<ProductAnalyticsCapture, 
     if (typeof value === "string") {
       const allowedSet = WEB_DIRECT_STRING_ALLOWLIST[key];
       if (allowedSet?.has(value)) sanitized[key] = value;
-    } else if (typeof value === "boolean" && key === "has_projects") {
+    } else if (typeof value === "boolean" && (key === "has_projects" || key === "site_prompt")) {
       sanitized[key] = value;
     } else if (typeof value === "number" && Number.isFinite(value) && (key === "duration_ms" || key === "wait_ms")) {
       sanitized[key] = Math.max(0, Math.min(1_000_000_000, Math.round(value)));

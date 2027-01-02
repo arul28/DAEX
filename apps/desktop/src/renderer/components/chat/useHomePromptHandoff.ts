@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { parseAttachmentTokens } from "../../../shared/attachmentLabels";
 import type { CloudSizeId } from "../../../shared/cloudTiers";
 import type { AgentChatFileRef } from "../../../shared/types";
@@ -9,9 +9,12 @@ import {
   clearHomeSendCover,
   getHomeSendCover,
   HOME_PROMPT_HANDOFF_EVENT,
+  peekHomePromptHandoff,
   matchesHomePromptProjectTarget,
+  noteHomePromptGate,
   setHomeSendCoverPhase,
   subscribeHomeSendCover,
+  type HomePromptGate,
   type HomePromptHandoff,
   type HomePromptHandoffTarget,
   type HomePromptLaunch,
@@ -74,7 +77,8 @@ export function stripHomeHandoffAttachmentChips(text: string): string {
  */
 export function useHomePromptHandoff(args: {
   enabled: boolean;
-  ready: boolean;
+  /** The check the pane still waits for, or null when it can take a prompt. */
+  waitingFor: HomePromptGate | null;
   isPersonal: boolean;
   projectRoot: string | null;
   bindingKey: string | null;
@@ -106,9 +110,10 @@ export function useHomePromptHandoff(args: {
   shownSessionId: string | null;
   /** The pane shows why a send stopped (a failure or a hint): the cover lifts so it can be read. */
   stopped: boolean;
-}): HomePromptHandoff | null {
+}): { handoff: HomePromptHandoff; slow: boolean } | null {
   const argsRef = useRef(args);
   argsRef.current = args;
+  const ready = args.waitingFor === null;
 
   const cover = useSyncExternalStore(subscribeHomeSendCover, getHomeSendCover, getHomeSendCover);
   const dropCover = (id: string) => clearHomeSendCover(id);
@@ -132,7 +137,12 @@ export function useHomePromptHandoff(args: {
   useEffect(() => {
     const current = argsRef.current;
     if (!current.enabled) return;
-    if (!current.prepareDestination() || !current.ready) return;
+    const prepared = current.prepareDestination();
+    if (!prepared || current.waitingFor) {
+      const waiting = peekHomePromptHandoff();
+      if (waiting && current.coverMatches(waiting.target)) noteHomePromptGate(current.waitingFor ?? "destination");
+      return;
+    }
 
     const handoff: HomePromptHandoff | null = claimHomePromptHandoff((candidate) =>
       matchesCurrentDestination(candidate.target, current),
@@ -175,7 +185,7 @@ export function useHomePromptHandoff(args: {
     setPendingSubmit(nextSubmit);
   }, [
     args.enabled,
-    args.ready,
+    args.waitingFor,
     args.isPersonal,
     args.projectRoot,
     args.bindingKey,
@@ -196,7 +206,7 @@ export function useHomePromptHandoff(args: {
       dropCover(pendingSubmit.handoff.id);
       return undefined;
     }
-    if (!args.enabled || !args.ready || args.busy || args.attachmentTransferPending) return undefined;
+    if (!args.enabled || !ready || args.busy || args.attachmentTransferPending) return undefined;
     if (args.sendBlockedReason != null && !current.isSendBlockedExempt(pendingSubmit.handoff.text)) {
       setPendingSubmit(null);
       dropCover(pendingSubmit.handoff.id);
@@ -220,7 +230,7 @@ export function useHomePromptHandoff(args: {
           dropCover(handoff.id);
           return;
         }
-        if (!latest.enabled || !latest.ready || latest.busy || latest.attachmentTransferPending) {
+        if (!latest.enabled || latest.waitingFor || latest.busy || latest.attachmentTransferPending) {
           return;
         }
         setPendingSubmit(null);
@@ -244,7 +254,7 @@ export function useHomePromptHandoff(args: {
   }, [
     pendingSubmit,
     args.enabled,
-    args.ready,
+    ready,
     args.busy,
     args.attachmentTransferPending,
     args.sendBlockedReason,
@@ -271,5 +281,6 @@ export function useHomePromptHandoff(args: {
     whenChatLaunchTaken(args.shownSessionId, () => clearPendingHomeOperation(userId, operationId));
   }, [args.chatShowing, args.shownSessionId]);
 
-  return coverMatchesTarget && args.coverAllowed && cover ? cover.handoff : null;
+  const shown = coverMatchesTarget && args.coverAllowed ? cover : null;
+  return useMemo(() => (shown ? { handoff: shown.handoff, slow: shown.slow === true } : null), [shown]);
 }

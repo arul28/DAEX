@@ -2,7 +2,9 @@ import { useEffect, useRef, useState, type ComponentType, type CSSProperties, ty
 import { cn } from "../../../lib/cn";
 import { afterScrollRead, clamp01, onScrollFrame, reducedMotion, useScrollFrame } from "../../../lib/scrollFrame";
 import { HeroAtmosphere } from "../../../components/dx/HeroAtmosphere";
+import { HeroPromptSlot } from "../../../components/dx/HeroPrompt";
 import { Container } from "../../../components/dx/Section";
+import type { MarketingPromptScreen } from "../../../lib/marketingAnalytics";
 
 /**
  * The scroll kit for the product pages. Every part reads the page's one
@@ -162,6 +164,7 @@ export function Title({
  *
  * - `layout="stack"`: words centred, the media under them, full width (`mediaClass` sets its width).
  * - `layout="split"`: words on the left, the media on the right; the media brings its own motion (no tilt).
+ * - `prompt`: the page whose prompt box takes the buttons' place, for half of all browsers (`lib/homeBox.ts`).
  * - `extra`: anything under the buttons in the words column (store cards on /ios).
  * - `below`: anything on the sky after the media (download cards on /desktop).
  * - `tilt={false}`: the media stays flat (a row with buttons in it); the sky and clouds still move.
@@ -171,6 +174,7 @@ export function RiseHero({
   title,
   lead,
   ctas,
+  prompt,
   note,
   extra,
   media,
@@ -184,6 +188,7 @@ export function RiseHero({
   title: [string, string];
   lead?: ReactNode;
   ctas?: ReactNode;
+  prompt?: MarketingPromptScreen;
   note?: ReactNode;
   extra?: ReactNode;
   media: ReactNode;
@@ -216,15 +221,19 @@ export function RiseHero({
   });
 
   const split = layout === "split";
+  const ctasClass = cn("mt-7 flex flex-wrap items-center gap-3 max-sm:w-full max-sm:flex-col max-sm:items-stretch max-sm:[&>*]:w-full", !split && "justify-center");
   const words = (
-    <div className={cn("dxp-copy will-change-transform", !split && "flex flex-col items-center text-center")}>
+    // Above the media on phones, so an open menu of the prompt box covers it.
+    <div className={cn("dxp-copy relative z-[1] will-change-transform", !split && "flex flex-col items-center text-center")}>
       <h1 className="text-[clamp(42px,5.4vw,80px)] font-semibold leading-[0.98] tracking-[-0.048em] [text-wrap:balance]">
         <span className="block">{title[0]}</span>
         <span className="dx-accent block">{title[1]}</span>
       </h1>
       {lead && <p className="dx-lead dx-lines mt-5 text-white/72 [text-wrap:balance]">{lead}</p>}
       {/* Phones: the buttons stack, each the full width, so a pair never has two sizes. */}
-      {ctas && <div className={cn("mt-7 flex flex-wrap items-center gap-3 max-sm:w-full max-sm:flex-col max-sm:items-stretch max-sm:[&>*]:w-full", !split && "justify-center")}>{ctas}</div>}
+      {ctas && (prompt
+        ? <HeroPromptSlot screen={prompt} classic={ctas} classicClassName={ctasClass} className={cn("mt-7 flex w-full", !split && "justify-center")} />
+        : <div className={ctasClass}>{ctas}</div>)}
       {note && <div className="mt-4 text-[14px] text-white/65">{note}</div>}
       {extra && <div className="mt-8 w-full">{extra}</div>}
     </div>

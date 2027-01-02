@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { CaretDown, Check, DownloadSimple, GitBranch, GitFork, Terminal } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { useNavigate } from "react-router-dom";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import { isConnectionRoute } from "../../../shared/connectionRoute";
 import { isConnectionHarness } from "../../../shared/connectionPreferences";
@@ -24,7 +23,7 @@ import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { CLOUD_LAUNCH_MAX_FILE_BYTES } from "../../../../../account-directory/src/cloud/contract";
 import { BRAND } from "../../../shared/brand";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
-import { ADE_FREE_DEFAULT_MODEL_IDS, computerRunsAdeFreeModel } from "../../../shared/adeFreeModels";
+import { ADE_FREE_DEFAULT_MODEL_IDS, computerRunsAdeFreeModel, isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { harnessEffortTiers } from "../../../shared/harnessPresets";
 import {
   cloudChatFreeDefaultModelId,
@@ -77,6 +76,10 @@ import { chatAccentForRenderedChat, chatSurfaceVars } from "../chat/chatSurfaceT
 import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { DraftMachinePicker, type DraftMachineOption } from "../chat/DraftMachinePicker";
 import { useHomeFreePick } from "./homeFreePick";
+import { useCloudNothingSignedIn } from "./useCloudNothingSignedIn";
+import { useSitePromptSend } from "./useSitePrompt";
+import { noteSitePromptSent, sitePromptInBox, stopSitePromptSend } from "../../lib/sitePromptBox";
+import { captureWebSitePrompt } from "../../webclient/preConnectAnalytics";
 import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
 import { cloudCatalogOf, cloudHoursLeftMilli } from "../../../shared/adeCloud";
 import { cloudOfferedSize, cloudTiers, type CloudSizeId } from "../../../shared/cloudTiers";
@@ -86,6 +89,7 @@ import { cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac"
 import { localComputerNoun } from "../../lib/projectActions";
 import { SceneFrost } from "../../scene/SceneFrost";
 import { settingsRouteFor } from "../settings/settingsManifest";
+import { useOpenSettingsRoute } from "../settings/useOpenSettingsRoute";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
 import { resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
@@ -297,12 +301,14 @@ function resolveHomeDefaultModel(args: {
   webMode: boolean;
   isCloudTarget: boolean;
   preferFreeDefault?: boolean;
+  /** The account's own sign-ins and keys for DAEX Cloud, for a draft bound there. */
+  cloudSignIns: { nothingSignedIn: boolean | null; reading: boolean };
   /** DAEX Cloud's own model list, for a draft bound there; empty for any other. */
   cloudModelIds: readonly string[];
   /** The chosen computer's DAEX, when it is another one: an older one lacks the newest free model. */
   computerVersion: string | null;
 }): string {
-  const { seedModelId, recents, aiStatus, freeModels, webMode, isCloudTarget, preferFreeDefault = false, cloudModelIds, computerVersion } = args;
+  const { seedModelId, recents, aiStatus, freeModels, webMode, isCloudTarget, preferFreeDefault = false, cloudSignIns, cloudModelIds, computerVersion } = args;
   // Until this computer's model status is read, there is no default: a
   // made-up one (the app's default) would show a model nobody signed in to,
   // and send it. The box says "Loading models..." meanwhile.
@@ -311,7 +317,12 @@ function resolveHomeDefaultModel(args: {
   const availableSet = availableIds.length > 0 ? new Set(availableIds) : null;
   const nothingSignedIn = aiStatus?.freeModels?.nothingSignedIn === true;
 
-  const cloudStartsFree = preferFreeDefault || (webMode && isCloudTarget && availableIds.length === 0);
+  // As a Work draft does: with no plan or key of its own, every DAEX Cloud
+  // project starts on a free model, a new one and one the account already has.
+  const nothingOnCloud = isCloudTarget && cloudSignIns.nothingSignedIn === true;
+  const cloudStartsFree = preferFreeDefault || nothingOnCloud || (webMode && isCloudTarget && availableIds.length === 0);
+  // Not known yet: no default, so a model nobody can run is never shown or sent meanwhile.
+  if (isCloudTarget && !cloudStartsFree && cloudSignIns.reading) return "";
   if (cloudStartsFree || nothingSignedIn) {
     // Once DAEX Cloud's list is read, only a model on it counts, as in Work.
     const daexFreeIds = ADE_FREE_DEFAULT_MODEL_IDS.filter((id) => computerRunsAdeFreeModel(id, computerVersion)
@@ -336,6 +347,7 @@ function resolveHomeDefaultModel(args: {
   // destination has it (DAEX Cloud can't run a model only a computer has).
   const runnableSet = isCloudTarget && cloudModelIds.length > 0 ? new Set(cloudModelIds) : availableSet;
   for (const candidate of [seedModelId, ...recents]) {
+    if (candidate && nothingOnCloud && !isFreeModelId(candidate)) continue;
     if (candidate && (!runnableSet || runnableSet.has(candidate))) return candidate;
   }
   // No DAEX Free Model reaches this account (its country, its day's limit, or
@@ -344,6 +356,7 @@ function resolveHomeDefaultModel(args: {
   if (cloudStartsFree) {
     const zenFree = zenFreeDefaultModelId(cloudModelIds);
     if (zenFree) return zenFree;
+    if (nothingOnCloud) return "";
   }
   const appDefault = getAppDefaultModelDescriptor()?.id ?? "";
   if (appDefault && (!availableSet || availableSet.has(appDefault))) return appDefault;
@@ -466,7 +479,7 @@ export default function HomeComposer({
   firstPrompt?: boolean;
   className?: string;
 }) {
-  const navigate = useNavigate();
+  const navigate = useOpenSettingsRoute();
   const chatFontSizePx = useAppStore((s) => s.chatFontSizePx);
   const chatTranscriptDensity = useAppStore((s) => s.chatTranscriptDensity);
   const chatChromeTint = useAppStore((s) => s.chatChromeTint);
@@ -517,6 +530,10 @@ export default function HomeComposer({
     id: string;
     options: ModelPickerSelection;
     fastTier?: FastTier | null;
+    /** Only the speed of the default was changed: another destination has its own default. */
+    speedOnly?: boolean;
+    /** Picked for another destination, on DAEX Cloud or a computer: it goes if this one turns out not to run it. */
+    carried?: "cloud" | "computer" | null;
   } | null>(null);
   const [grokChoice, setGrokChoice] = useState<HomeGrokChoice | null>(null);
   const [effortChoice, setEffortChoice] = useState<{ modelId: string; effort: string | null } | null>(null);
@@ -717,12 +734,6 @@ export default function HomeComposer({
   const destinationLanesFailed = lanesForDestination?.failed === true;
   const destinationLanesLoading = laneReadKey != null && lanesForDestination == null;
 
-  // Another destination has another catalog: its own default applies again.
-  useEffect(() => {
-    setModelChoice(null);
-    setEffortChoice(null);
-  }, [destinationScopeKey, isCloudTarget]);
-
   useEffect(() => {
     if (isCloudTarget || (webMode && (!pick || pick.needsConnection))) {
       setAiStatusEntry(null);
@@ -771,6 +782,8 @@ export default function HomeComposer({
     }
   }, [aiStatus, destinationBinding, destinationScopeKey, isCloudTarget, webMode]);
 
+  const account = useAccountScope();
+  const cloudSignIns = useCloudNothingSignedIn(Boolean(account) && isCloudTarget);
   const defaultModelId = useMemo(() => resolveHomeDefaultModel({
     seedModelId: launchDefaults?.modelId ?? null,
     recents,
@@ -780,15 +793,55 @@ export default function HomeComposer({
     isCloudTarget: isCloudTarget,
     // On this computer the person's own signed-in model stands; a new cloud project starts on a free one.
     preferFreeDefault: isNewProject && isCloudTarget,
+    cloudSignIns,
     cloudModelIds: cloudModels,
     computerVersion,
-  }), [aiStatus, cloudAccount?.freeModels, cloudModels, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
-  const account = useAccountScope();
+  }), [aiStatus, cloudAccount?.freeModels, cloudModels, cloudSignIns.nothingSignedIn, cloudSignIns.reading, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
   const localKey = useLocalMachineKey(!webMode && !personal && !isCloudTarget && pick?.kind !== "remote");
   const machineKey = personal ? null : isCloudTarget ? DAEX_CLOUD_WHERE_KEY
     : pick?.kind === "remote" ? (pick.targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)
       ? pick.targetId.slice(ACCOUNT_MACHINE_TARGET_PREFIX.length) : remoteTargetMachineKeyNow(pick.targetId))
     : webMode || (!pick && !isNewProject) ? null : localKey;
+  // Another destination has another catalog. A model the person picked stays
+  // while that one has it; an account or key belongs to its computer, so a pick
+  // with one goes, and the destination's own default applies again.
+  const choiceRef = useRef({ choice: localChoice, hasRoute: false });
+  const choiceMadeOnCloudRef = useRef(isCloudTarget);
+  choiceRef.current = {
+    choice: localChoice,
+    hasRoute: Boolean(grokChoice || localChoice?.options.connection || localChoice?.options.presetId || localChoice?.options.credentialId),
+  };
+  useEffect(() => {
+    const { choice, hasRoute } = choiceRef.current;
+    const from = choiceMadeOnCloudRef.current ? "cloud" as const : "computer" as const;
+    choiceMadeOnCloudRef.current = isCloudTarget;
+    if (choice && !choice.speedOnly && !hasRoute) {
+      setModelChoice((current) => (current ? { ...current, carried: current.carried ?? from } : current));
+      return;
+    }
+    setModelChoice(null);
+    setEffortChoice(null);
+  }, [destinationScopeKey, isCloudTarget]);
+  const carriedFrom = localChoice?.carried ?? null;
+  const carriedId = carriedFrom && localChoice ? localChoice.id : null;
+  // A model that ran on a computer's own sign-in has none on DAEX Cloud when the account has nothing there.
+  const carriedWithoutSignIn = carriedId && carriedFrom === "computer" && !isFreeModelId(carriedId)
+    ? (cloudSignIns.reading ? null : cloudSignIns.nothingSignedIn === true)
+    : false;
+  const carriedRuns = !carriedId ? null
+    : isCloudTarget ? (cloudModels.length === 0 || carriedWithoutSignIn == null ? null : !carriedWithoutSignIn && cloudModels.includes(carriedId))
+      : aiStatus ? (aiStatus.availableModelIds ?? []).includes(carriedId)
+        || (isAdeFreeModelId(carriedId) && computerRunsAdeFreeModel(carriedId, computerVersion))
+        : null;
+  useEffect(() => {
+    if (carriedRuns == null) return;
+    if (carriedRuns) {
+      setModelChoice((current) => (current?.carried ? { ...current, carried: null } : current));
+      return;
+    }
+    setModelChoice(null);
+    setEffortChoice(null);
+  }, [carriedId, carriedRuns]);
   const { keys: cloudKeys, automaticKey } = useCloudLaunchKeys(account && isCloudTarget ? "home" : null);
   const launch = useLaunchConnections({
     enabled: Boolean(account && selected && !personal),
@@ -838,7 +891,9 @@ export default function HomeComposer({
     presetId: payer.presetId,
     credentialId: pickedKey?.kind === "key" ? pickedKey.credentialId : undefined,
   } : modelChoice?.options ?? { fastMode: false };
-  const baseModelId = (requestedPayer ? askedModelId : modelChoice?.id) ?? askedModelId ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
+  // No default yet on DAEX Cloud: the account's sign-ins or the model list are still being read.
+  const cloudDefaultPending = isCloudTarget && !defaultModelId && (cloudSignIns.reading || (!cloudCatalog && cloudModelRead.error == null));
+  const baseModelId = (requestedPayer ? askedModelId : modelChoice?.id) ?? askedModelId ?? (isCloudTarget && !cloudDefaultPending && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);
   // Preview the same default Work will recheck. A preferred tab alone cannot
@@ -971,9 +1026,9 @@ export default function HomeComposer({
   );
   // No default while the status read is out: the picker says so instead of "Select model".
   const statusReadRuns = !isCloudTarget && !(webMode && (!pick || pick.needsConnection));
-  const statusUnsettled = statusReadRuns && aiStatus == null && !effectiveModelId;
+  const statusUnsettled = !effectiveModelId && (cloudDefaultPending || (statusReadRuns && aiStatus == null));
   const modelEmptyLabel = statusUnsettled
-    ? aiStatusFailedScope === destinationScopeKey ? "Select model" : "Loading models…"
+    ? !isCloudTarget && aiStatusFailedScope === destinationScopeKey ? "Select model" : "Loading models…"
     : undefined;
 
   // Files save where the chat will run, as they do in a Work draft. When no
@@ -1041,6 +1096,9 @@ export default function HomeComposer({
       return;
     }
     sendInFlightRef.current = true;
+    // A press, or the prompt's own send: either way it does not send itself again.
+    stopSitePromptSend();
+    const fromSite = sitePromptInBox();
     try {
       // Files saved on another computer (picked before the destination
       // changed) go as they are: Work's launch copies them to its computer once
@@ -1089,6 +1147,10 @@ export default function HomeComposer({
           stage: "sent",
           ...about,
         });
+        if (fromSite) {
+          noteSitePromptSent();
+          captureWebSitePrompt({ outcome: "sent" });
+        }
         // Only a model that can run becomes a recent: an unauthenticated
         // default must never follow the account to the next device.
         if (submittedModelId && !defaultChoice && !requestedPayer && !modelChoice && modelRunnable(submittedModelId)) recordRecent(submittedModelId);
@@ -1105,6 +1167,7 @@ export default function HomeComposer({
           ...about,
           reason: homeLaunchRejectionReason(reason, making),
         });
+        if (fromSite) captureWebSitePrompt({ outcome: "blocked", reason: "send_refused" });
       };
       const ok = await onSubmit({
         text,
@@ -1153,6 +1216,7 @@ export default function HomeComposer({
           ...about,
           reason: isNewProject ? "project_create_failed" : "other",
         });
+        if (fromSite) captureWebSitePrompt({ outcome: "blocked", reason: "send_refused" });
       }
     } finally {
       sendInFlightRef.current = false;
@@ -1377,6 +1441,21 @@ export default function HomeComposer({
     });
   }, [attachments.length, blockedReasonKind, draftHasText, promptCheckoutMode, promptDestination, promptModelFamily]);
 
+  const sitePrompt = useSitePromptSend({
+    draft: getLiveDraft,
+    newCloudProject: isNewProject && isCloudTarget,
+    submitting,
+    account: cloudAccount,
+    cloudModelIds: cloudModels,
+    modelId: effectiveModelId,
+    os: cloudOs,
+    macOffered: cloudMacOffer != null,
+    setOs: setCloudOs,
+    blocked: blockedReasonKind,
+    connectionBlock,
+    send: () => void triggerSendRef.current(),
+  });
+
   const grokBillingControl: GrokBillingControl | null = homeGrokBilling.showControl ? {
     active: homeGrokBilling.effectiveMode,
     keyStatus: launch.grokKey.status,
@@ -1472,8 +1551,8 @@ export default function HomeComposer({
       <HomeCloudSlot
         gate={cloudGate}
         accountNotice={effectiveCloudNotice}
-        sendHint={connectionBlock ?? sendHint}
-        onRetryHint={connectionBlock ? retryConnection :
+        sendHint={sitePrompt.waiting ? sitePrompt.hint : connectionBlock ?? sitePrompt.hint ?? sendHint}
+        onRetryHint={sitePrompt.waiting ? undefined : connectionBlock ? retryConnection :
           sendHint != null && sendHint === destinationsError ? onRetryDestinations : undefined}
         onAction={onCloudTrayAction}
       />
@@ -1548,6 +1627,7 @@ export default function HomeComposer({
       id: baseModelId,
       options: { ...baseOptions, fastMode: enabled },
       fastTier: tier ?? null,
+      speedOnly: modelChoice ? modelChoice.speedOnly : true,
     }),
     onDraftChange: (value: string) => setDraft(value),
     onClearDraft: () => {

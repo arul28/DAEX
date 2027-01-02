@@ -455,6 +455,21 @@ them in PostHog and update this list in the same branch.
   are counted from the first site deploy after 2027-01-01
   (`marketingEngagement.ts`). Before it, scroll depth can only be guessed from
   heatmap positions.
+- **The hero prompt box test** runs from the first site deploy after
+  2027-01-02 on the home page, `/free`, `/cloud` and `/ios-apps`.
+  `apps/web/index.html` picks `box` or `classic` once per browser, 50/50,
+  before first paint (`apps/web/src/lib/homeBox.ts`; `classic` when storage is
+  off), and every site event then carries `home_box_group`. The exposure is
+  `ade_marketing_prompt_box` with `action: seen`, in both groups, with the page
+  in `screen`. The server's `ade_signed_up` and the app's events do not carry the
+  group: compare them per person, as the "Hero test" cards do, since the web app
+  links the site's anonymous id (`daex_aid`) to the account at sign-up. A
+  visitor with site analytics off sends nothing and has no such link. A
+  sign-up from the box keeps `signup_entry: site_cloud_cta`, the same value as
+  the classic cloud button, so tell them apart by the group. The box's words never
+  reach an event: they wait in the browser for 7 days at most (`homePrompt.ts`)
+  and go to the web app after the `#` of the address
+  (`apps/desktop/src/shared/sitePrompt.ts`).
 - **`ade_signed_up` has `signup_surface`, `signup_source` and
   `signup_entry`** from the first account-directory deploy after 2026-11-30;
   earlier sign-ups, and reconcile backfills, have none or `unknown`. Desktop

@@ -35,7 +35,7 @@ import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
 import { refreshAccountProjectList } from "../../state/accountProjectListClient";
-import { useAddProjectRequest, type AddProjectIntent, type AddProjectRequest } from "../../state/addProjectRequest";
+import { useAddProjectRequest, type AddProjectIntent, type AddProjectRequest, type ChosenProject } from "../../state/addProjectRequest";
 import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
@@ -60,7 +60,7 @@ import { SamplePrompts, samplePromptsShownFor } from "../home/SamplePrompts";
 import { greetingFor, HomeAction, WelcomeHero, useMachineRows } from "./ProjectWelcomeHome";
 import { BotsCluster } from "../bots/BotsCluster";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
-import { HomeWidgetGrid, useHomeGridMetrics } from "../home/HomeWidgetGrid";
+import { HomeWidgetGrid, useHomeGridMetrics, type WidgetRenderContext } from "../home/HomeWidgetGrid";
 import { gridMetrics } from "../home/homeGridPack";
 import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
 import { homeComposerDraftStore, layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
@@ -84,14 +84,16 @@ import {
 } from "../../lib/homePromptHandoff";
 import { useHomeComposerSend } from "./useHomeComposerSend";
 import { arePathsEqual } from "../../lib/pathUtils";
+import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { openExternalUrl } from "../../lib/openExternal";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { useAccountStatus } from "../../lib/account";
 import { AdeWordmark } from "../ui/AdeWordmark";
-import { adeFreeModelByAlias } from "../../../shared/adeFreeModels";
-import { PREVIEW_SITE_PROMPT, SIMPLE_HOME_PREVIEW } from "../home/simpleHomePreview";
-import { SimpleHomeCards } from "../home/SimpleHomeCards";
-import { useHomeFreePick } from "../home/homeFreePick";
+import { homeFirstPageGroupFor, MOCK_FIRST_PAGE } from "../home/homeFirstPage";
+import { useHomeChecklist } from "../home/homeChecklist";
+import { HomeChecklistCard, SimpleHomeCards, type HomeChecklistActions } from "../home/SimpleHomeCards";
+import { useOpenSettingsRoute } from "../settings/useOpenSettingsRoute";
+import { useSitePromptHome } from "../home/useSitePrompt";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import {
   useDirectoryUnavailableAutoRetry,
@@ -106,7 +108,7 @@ import type {
 } from "../../../shared/types";
 import "./ProjectWelcomePage.css";
 import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
-import { useDesktopFirstAccountTab, useHomeAccountProjects } from "./useHomeAccountProjects";
+import { skipDesktopFirstAccountTab, useDesktopFirstAccountTab, useHomeAccountProjects } from "./useHomeAccountProjects";
 import {
   ADE_DOWNLOAD_PAGE_URL,
   DesktopDownloadCard,
@@ -127,7 +129,9 @@ import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import {
+  captureHomeCodeImport,
   captureHomeLandingSeen,
+  noteHomeFirstPage,
   captureWebNoMachineCtaClicked,
   captureWebNoMachineHomeSeen,
   type WebNoMachineHomeSurface,
@@ -161,11 +165,17 @@ function isOpenBinding(opened: OpenProjectBinding): boolean {
   return useAppStore.getState().projectBinding?.key === opened.key;
 }
 
+/** The caret in Home's prompt box (its stand-in while the box loads). */
+function focusHomePrompt(): void {
+  document.querySelector<HTMLElement>(".ade-home-composer [data-chat-composer-text], .ade-home-first-draft")?.focus();
+}
+
 export function ProjectWelcomePage() {
   useEffect(() => {
     notifyDesktopWindowReady();
   }, []);
   const navigate = useNavigate();
+  const openSettingsRoute = useOpenSettingsRoute();
   const upstreamReaches = useUpstreamReaches();
   const workspace = useOptionalWebWorkspace();
   const webMode = isWebClientMode() && workspace != null;
@@ -247,7 +257,7 @@ export function ProjectWelcomePage() {
   // The width the grid actually packed to (fewer, centred columns on a wide
   // window), so the hero's buttons end where the cards end.
   const packedGridWidth = useHomeGridMetrics((s) => s.packedWidth);
-  const homeMode = useHomeLayoutStore((s) => s.layout.mode);
+  const homeMode = useSitePromptHome(useHomeLayoutStore((s) => s.layout.mode));
   const homeItems = useHomeLayoutStore((s) => s.layout.items);
   const switchChatDashboard = useHomeLayoutStore((s) => s.switchChatDashboard);
   const editingHome = useHomeLayoutStore((s) => s.editing);
@@ -885,23 +895,64 @@ export function ProjectWelcomePage() {
 
   const emptyHome = !homeRows.length && !homeList.hiddenRows.length && !recentListError;
   const firstPrompt = homeMode === "chat" && emptyHome && !editingHome;
-  const simpleHome = SIMPLE_HOME_PREVIEW && firstPrompt;
-  // The preview has no account behind it, so it is told what a new web user starts on: DAEX Cloud.
+  // Half of accounts get the new first page (`homeFirstPageGroupFor`). With no account there is no half: the classic one.
+  const firstPageGroup = accountStatus.userId ? homeFirstPageGroupFor(accountStatus.userId) : MOCK_FIRST_PAGE;
+  const newFirstPage = firstPrompt && firstPageGroup === "new";
+  const simpleHome = newFirstPage && destinationsHydrated;
+  // The account gets the new page, but its projects are still loading: neither page shows yet, so none has to go again.
+  const firstPageWaits = newFirstPage && !destinationsHydrated && !(accountListFailed && (webMode || accountStatus.signedIn));
+  const shownFirstPage = emptyHome && destinationsHydrated && !accountStatusLoading && accountStatus.userId ? firstPageGroup : null;
   useEffect(() => {
-    if (!simpleHome || !isWebClientMode()) return;
+    if (shownFirstPage) noteHomeFirstPage(shownFirstPage);
+  }, [shownFirstPage]);
+  // A preview has no account behind it, so it is told what a new web user starts on: DAEX Cloud.
+  useEffect(() => {
+    if (!simpleHome || !MOCK_FIRST_PAGE || !isWebClientMode()) return;
     const target = { ...DEFAULT_HOME_NEW_PROJECT_SELECTION, keepLocalOnly: false };
     useHomeComposerDraftStore.setState({
       restoredDestination: { target, machine: { project: target.id, key: HOME_CLOUD_OPTION_ID } },
     });
   }, [simpleHome]);
-  const draftOwner = useHomeComposerDraftStore((state) => state.ownerUserId);
+
+  // A repository or folder from the first page: its window opens with it, the person confirms, and the
+  // prompt box has that project selected. Home stays open.
+  const openChooseProject = useCallback((request: Omit<AddProjectRequest, "choose">) => {
+    if (request.repoUrl || request.folderPath) captureHomeCodeImport("opened", request.repoUrl ? "repo" : "folder");
+    skipDesktopFirstAccountTab();
+    setProjectRequest({ ...request, choose: true });
+  }, []);
+  const [chosenAccountProject, setChosenAccountProject] = useState<string | null>(null);
+  const [focusPromptWanted, setFocusPromptWanted] = useState(false);
+  const takeChosenProject = useCallback((chosen: ChosenProject) => {
+    captureHomeCodeImport("completed", chosen.kind === "account" ? "repo" : "folder");
+    setFocusPromptWanted(true);
+    if (chosen.kind === "account") {
+      setChosenAccountProject(chosen.projectId);
+      return;
+    }
+    handleSelectComposerTarget({
+      kind: "local-folder",
+      id: `folder:${chosen.rootPath}`,
+      rootPath: chosen.rootPath,
+      displayName: basenameCrossPlatform(chosen.rootPath) || chosen.rootPath,
+    });
+  }, [handleSelectComposerTarget]);
+  // The account's list brings the added project a moment later.
   useEffect(() => {
-    if (!simpleHome || !draftOwner || !PREVIEW_SITE_PROMPT) return;
-    setComposerDraft(PREVIEW_SITE_PROMPT.prompt);
-    const model = adeFreeModelByAlias(PREVIEW_SITE_PROMPT.model);
-    if (model) useHomeComposerDraftStore.getState().requestModel(model.id);
-    if (PREVIEW_SITE_PROMPT.machine === "mac") useHomeFreePick.getState().ask("mac");
-  }, [draftOwner, setComposerDraft, simpleHome]);
+    const item = chosenAccountProject ? pickerItems.find((entry) => entry.row.kind === "account" && entry.row.key === chosenAccountProject) : null;
+    if (!item) return;
+    setChosenAccountProject(null);
+    handleSelectComposerTarget(item);
+  }, [chosenAccountProject, handleSelectComposerTarget, pickerItems]);
+  useEffect(() => {
+    if (!focusPromptWanted || projectRequest) return undefined;
+    // After the closed window gave the focus back to what had it.
+    const timer = window.setTimeout(() => {
+      setFocusPromptWanted(false);
+      focusHomePrompt();
+    }, 50);
+    return () => window.clearTimeout(timer);
+  }, [focusPromptWanted, projectRequest]);
 
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
     if (!manualSelection && restoredTarget?.kind === "project") {
@@ -986,7 +1037,8 @@ export function ProjectWelcomePage() {
   const freeGithubGateRaw = (cloudAccount as { freeGithubGate?: "on" | "open" } | null)?.freeGithubGate;
   const freeGithubGateMode = freeGithubGateRaw === "open" || freeGithubGateRaw === "on" ? freeGithubGateRaw : "unknown";
   // Half of new accounts see the sample prompts. No account read yet: neither group.
-  const samplePromptGroup = homeMode === "chat" && emptyHome && destinationsHydrated && !accountStatusLoading && accountStatus.userId
+  // The new first page has none, so its accounts are in neither group.
+  const samplePromptGroup = homeMode === "chat" && emptyHome && firstPageGroup !== "new" && destinationsHydrated && !accountStatusLoading && accountStatus.userId
     ? samplePromptsShownFor(accountStatus.userId) ? "shown" as const : "hidden" as const
     : null;
   const landingSeenReportedRef = useRef<string | null>(null);
@@ -994,7 +1046,7 @@ export function ProjectWelcomePage() {
     if (homeMode !== "chat" || !homeHydrated) return;
     // An empty Home waits for the account, so its one event carries the sample group.
     if (emptyHome && (!destinationsHydrated || accountStatusLoading)) return;
-    const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}:${samplePromptGroup ?? ""}`;
+    const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}:${samplePromptGroup ?? ""}:${shownFirstPage ?? ""}`;
     if (landingSeenReportedRef.current === key) return;
     landingSeenReportedRef.current = key;
     captureHomeLandingSeen({
@@ -1002,8 +1054,28 @@ export function ProjectWelcomePage() {
       projectCount: homeProjectCount,
       freeGithubGateMode,
       samplePromptGroup,
+      firstPageGroup: shownFirstPage,
     });
-  }, [accountStatusLoading, destinationsHydrated, emptyHome, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup]);
+  }, [accountStatusLoading, destinationsHydrated, emptyHome, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup, shownFirstPage]);
+
+  const webDirectoryLoading = workspace?.directoryLoading === true;
+  const checklist = useHomeChecklist({
+    userId: firstPageGroup === "new" ? accountStatus.userId ?? "preview" : null,
+    web: isWebClientMode(),
+    emptyHome: simpleHome,
+    hasProject: homeProjectCount > 0 ? true : destinationsHydrated ? false : null,
+    hasDesktopApp: webMode && ownWebMachines.length > 0 ? true : webDirectoryLoading ? null : false,
+  });
+  const checklistActions = useMemo((): HomeChecklistActions => ({
+    project: focusHomePrompt,
+    // Providers, where every plan signs in and every key is added. It starts no computer.
+    plan: () => openSettingsRoute("/settings?tab=agents"),
+    app: () => {
+      captureWebNoMachineCtaClicked("download_desktop_focus_pill");
+      openExternalUrl(ADE_DOWNLOAD_PAGE_URL);
+    },
+    phone: () => openConnectionsPanel("mobile"),
+  }), [openSettingsRoute]);
 
   const clearComposerAfterWorktreeSend = useCallback(() => {
     setComposerDraft("");
@@ -1106,6 +1178,14 @@ export function ProjectWelcomePage() {
     visibleProjectGroups,
     renderProjects: projectsCard,
   });
+
+  // The setup list keeps its place once a project is here: it takes Contributions' card until it is done or closed.
+  const checklistStays = homeMode === "chat" && !editingHome && checklist.stays;
+  const renderFocusWidget = useCallback((ctx: WidgetRenderContext) => (
+    checklistStays && ctx.item.type === "heatmap" && !ctx.preview
+      ? <HomeChecklistCard checklist={checklist} actions={checklistActions} closable />
+      : renderWidget(ctx)
+  ), [checklist, checklistActions, checklistStays, renderWidget]);
 
   // "Send your first chat" is done only by a real chat: the account's usage
   // read (the one the Activity widget already makes, so no extra poll) counts
@@ -1271,7 +1351,7 @@ export function ProjectWelcomePage() {
       {/* Fixed top-right utility cluster: identical spot across Focus, Hybrid, and Dashboard.
           In Dashboard/Hybrid edit mode, HomeEditTools moves into normal flow above the grid
           so it never overlaps the greeting or widgets on narrow windows. */}
-      {!simpleHome && (!editingHome || homeMode === "chat") ? (
+      {!simpleHome && !firstPageWaits && (!editingHome || homeMode === "chat") ? (
         <div className="ade-home-corner-tools" data-editing={editingHome ? "true" : undefined}>
           {editingHome ? (
             <Suspense fallback={null}>
@@ -1341,7 +1421,7 @@ export function ProjectWelcomePage() {
                 <div className="ade-home-chat-wordmark">
                   <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
                 </div>
-                <h1 className="ade-home-chat-greeting">
+                <h1 className="ade-home-chat-greeting" style={firstPageWaits ? { visibility: "hidden" } : undefined}>
                   {simpleHome
                     ? "What do you want to build?"
                     : `${greetingFor(new Date().getHours())}${firstName ? `, ${firstName}` : ""}.`}
@@ -1434,25 +1514,21 @@ export function ProjectWelcomePage() {
               {simpleHome ? (
                 <SimpleHomeCards
                   web={isWebClientMode()}
+                  account={cloudAccount}
+                  checklist={checklist}
+                  actions={checklistActions}
                   onNewProject={() => openProjectWindow("project-create")}
-                  onImport={() => openProjectWindow("project-clone")}
-                  onOpenFolder={() => openProjectWindow("project-add")}
-                  onStart={() => document.querySelector<HTMLElement>(".ade-home-composer [contenteditable=true], .ade-home-composer textarea")?.focus()}
-                  onOpenAgents={() => navigate("/settings?tab=agents")}
-                  onAddPhone={() => openConnectionsPanel("mobile")}
-                  onGetDesktopApp={() => {
-                    captureWebNoMachineCtaClicked("download_desktop_focus_pill");
-                    openExternalUrl(ADE_DOWNLOAD_PAGE_URL);
-                  }}
+                  onAddRepo={(repoUrl) => openChooseProject({ intent: "project-clone", repoUrl })}
+                  onOpenFolder={(folderPath) => openChooseProject({ intent: "project-browse", folderPath })}
                 />
-              ) : (
+              ) : firstPageWaits ? null : (
                 <div
                   className="ade-home-chat-widgets"
                   data-multi={layoutCells(homeItems).length > 2 ? "true" : undefined}
                 >
                   <HomeWidgetGrid
                     style={appearanceStyle}
-                    renderWidget={renderWidget}
+                    renderWidget={renderFocusWidget}
                     minColumnWidth={260}
                     fillWidth
                   />
@@ -1460,7 +1536,7 @@ export function ProjectWelcomePage() {
               )}
 
               {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
-              {webMode && !simpleHome && !hasOwnComputer && homeRows.length === 0 ? (
+              {webMode && !simpleHome && !firstPageWaits && !hasOwnComputer && homeRows.length === 0 ? (
                 <button
                   type="button"
                   className="ade-home-install-link"
@@ -1709,6 +1785,8 @@ export function ProjectWelcomePage() {
             onOpenChange={(open) => { if (!open) setProjectRequest(null); }}
             intent={projectRequest.intent}
             repoUrl={projectRequest.repoUrl}
+            folderPath={projectRequest.folderPath}
+            onChoose={projectRequest.choose ? takeChosenProject : undefined}
           />
         </Suspense>
       ) : null}

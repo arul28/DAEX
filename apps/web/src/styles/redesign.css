@@ -91,6 +91,16 @@
     linear-gradient(160deg, #2a1d5c 0%, #1a1238 55%, #120d26 100%);
 }
 
+/* The prompt box test (`lib/homeBox.ts`). The prerendered page holds both heroes; `index.html` picked one before first paint. */
+[data-home-box="box"], :root[data-home-box-group="box"] [data-home-box="classic"] { display: none; }
+:root[data-home-box-group="box"] [data-home-box="box"] { display: flex; }
+/* Where the home hero's app starts until `DuskHero` measures the words: under the box, not behind it. */
+:root[data-home-box-group="box"] [data-layer="app"] { --dx-rise-from: calc(var(--dx-nav-h) + clamp(22px, 3.6vh, 54px) + 1.96 * clamp(46px, min(6.45vw, 9.8vh), 100px) + 196px); }
+
+/* A menu or popup arriving. */
+@keyframes dx-pop { from { opacity: 0; transform: translateY(6px); } }
+@media (prefers-reduced-motion: no-preference) { .dx-pop { animation: dx-pop 160ms var(--dx-ease, ease-out); } }
+
 /* Hero. Keep the stack intact without a pin, including with reduced motion. */
 .dx-rise { --p: 0; --pa: min(1, calc(var(--p) * 1.5)); }
 .dx-free-banner {
