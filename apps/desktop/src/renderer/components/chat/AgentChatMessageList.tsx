@@ -6947,6 +6947,8 @@ const MAX_CHAINED_AUTO_OLDER_PAGES = 1;
  * a load moved the position at all.
  */
 const MAX_CHAINED_OLDER_WALK_LOADS = 8;
+/** Synchronous first-window fill passes before handing off to the async measure flush timer. */
+const MAX_FIRST_FILL_SYNC_PASSES = 12;
 /** Quiet time after a chat opens before its older history starts filling in by itself. */
 const OLDER_HISTORY_AUTO_FILL_DELAY_MS = 1_500;
 /** Longest an older-history backfill page waits for an idle slot before it runs anyway. */
@@ -10830,14 +10832,21 @@ function AgentChatMessageListMain({
   // can run high, and the observer reports the rows' own heights only after
   // this commit. The mounted rows are read together (one layout), so a window
   // that leaves part of the pane empty grows now, in a render before paint. It
-  // stops when the pane is full or a pass finds no new height. A parked
-  // surface has no layout to read, so there the estimates decide.
+  // stops when the pane is full, a pass finds no new height, or the sync pass
+  // cap is reached (handing off to the existing async measure flush timer so a
+  // transcript of tiny rows can never hit React's nested-update depth limit). A
+  // parked surface has no layout to read, so there the estimates decide.
   const firstFillPendingRef = useRef(false);
+  const firstFillSyncPassesRef = useRef(0);
   useLayoutEffect(() => {
-    if (narrowFirstWindow) firstFillPendingRef.current = true;
+    if (narrowFirstWindow) {
+      firstFillPendingRef.current = true;
+      firstFillSyncPassesRef.current = 0;
+    }
     if (!firstFillPendingRef.current) return;
     if (!shouldVirtualize || !stickToBottom) {
       firstFillPendingRef.current = false;
+      firstFillSyncPassesRef.current = 0;
       return;
     }
     if (endIndex <= startIndex || windowContainerHeight <= 0) return;
@@ -10867,12 +10876,17 @@ function AgentChatMessageListMain({
         setFirstWindowWidened(true);
         return;
       }
-      if (measuredHeightsVersionRef.current !== versionBefore) {
+      if (
+        measuredHeightsVersionRef.current !== versionBefore
+        && firstFillSyncPassesRef.current < MAX_FIRST_FILL_SYNC_PASSES
+      ) {
+        firstFillSyncPassesRef.current += 1;
         setMeasurementTick((value) => value + 1);
         return;
       }
     }
     firstFillPendingRef.current = false;
+    firstFillSyncPassesRef.current = 0;
   }, [narrowFirstWindow, startIndex, endIndex, windowContainerHeight, rowHeight, timelineRowGapPx, shouldVirtualize, stickToBottom, groupedRowKeys, handleMeasureBatch, measurementTick]);
 
   // The rest of the overscan: in the first task after the narrow window's

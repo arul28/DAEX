@@ -6,6 +6,7 @@ import { ChatTeardropText } from "@phosphor-icons/react";
 import type { AgentChatFileRef, ChatReactionEmoji, OpenProjectBinding } from "../../../shared/types";
 import type { ChatThreadComment, ChatThreadCommentAnchor } from "../../../shared/threadComments";
 import { cssZoomOf } from "../../lib/webZoom";
+import { useStateSkippingSameValue } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { AssistantOutputSelectionToolbar } from "./AssistantOutputSelectionToolbar";
@@ -259,13 +260,17 @@ export function ThreadCommentLayer({
   // By `threadCommentKey`, so what is open stays open when the host saves it.
   const [openCommentKey, setOpenCommentKey] = useState<string | null>(null);
   const [openPopoverPos, setOpenPopoverPos] = useState<{ left: number; top: number } | null>(null);
+  const openPopoverPosRef = useRef(openPopoverPos);
+  openPopoverPosRef.current = openPopoverPos;
   const { editingKey, stopEditing } = actions;
   const [resolved, setResolved] = useState<Resolved[]>([]);
   const [geometryTick, setGeometryTick] = useState(0);
-  const [marginWidth, setMarginWidth] = useState(0);
+  const [marginWidth, setMarginWidth] = useStateSkippingSameValue(0);
   const [rowButton, setRowButton] = useState<{ row: HTMLTableRowElement; rect: DOMRect } | null>(null);
   const [cardHeights, setCardHeights] = useState<Readonly<Record<string, number>>>({});
   const [cardLayout, setCardLayout] = useState<Array<{ comment: ChatThreadComment; top: number }>>(EMPTY_CARD_LAYOUT);
+  const cardLayoutRef = useRef(cardLayout);
+  cardLayoutRef.current = cardLayout;
 
   const marginMode = marginWidth >= MIN_MARGIN_PX;
   const marginModeRef = useRef(marginMode);
@@ -339,7 +344,7 @@ export function ThreadCommentLayer({
     const previous = new Map(resolvedRef.current.map((entry) => [threadCommentKey(entry.comment), entry]));
     const next: Resolved[] = [];
     const nextUnresolvedKeys = new Set<string>();
-    let changed = resolvedRef.current.length !== commentsRef.current.length;
+    let changed = false;
     let messageIndex: Map<string, HTMLElement> | null = null;
     const collapsedCache = new Map<HTMLElement, CollapsedText>();
     const lookupMessage = (messageKey: string): HTMLElement | null => {
@@ -407,7 +412,20 @@ export function ThreadCommentLayer({
       next.push({ comment, range });
     }
     unresolvedKeysRef.current = nextUnresolvedKeys;
-    if (!changed && next.every((entry, index) => entry.comment === resolvedRef.current[index]?.comment)) return;
+    if (
+      !changed
+      && next.length === resolvedRef.current.length
+      && next.every((entry, index) => {
+        const prev = resolvedRef.current[index];
+        return prev !== undefined
+          && entry.comment === prev.comment
+          && entry.range === prev.range
+          && entry.media?.element === prev.media?.element
+          && entry.media?.box === prev.media?.box;
+      })
+    ) {
+      return;
+    }
     resolvedRef.current = next;
     setResolved(next);
   }, [rootRef]);
@@ -500,7 +518,7 @@ export function ThreadCommentLayer({
   const hasComments = comments.length > 0;
   useLayoutEffect(() => {
     if (!hasComments) {
-      setMarginWidth((current) => (current === 0 ? current : 0));
+      setMarginWidth(0);
       return undefined;
     }
     const scroll = scrollRef.current;
@@ -524,7 +542,7 @@ export function ThreadCommentLayer({
       observer?.disconnect();
       stopUnparked();
     };
-  }, [contentRef, hasComments, scrollRef]);
+  }, [contentRef, hasComments, scrollRef, setMarginWidth]);
 
   // ── Paint highlights ──
   const layerId = useId();
@@ -722,7 +740,9 @@ export function ThreadCommentLayer({
   useLayoutEffect(() => {
     const content = contentRef.current;
     if (!marginMode || !content || !resolved.length) {
-      setCardLayout((prev) => (prev.length === 0 ? prev : EMPTY_CARD_LAYOUT));
+      if (cardLayoutRef.current.length === 0) return;
+      cardLayoutRef.current = EMPTY_CARD_LAYOUT;
+      setCardLayout(EMPTY_CARD_LAYOUT);
       return;
     }
     if (isInParkedSurface(content)) return;
@@ -738,7 +758,9 @@ export function ThreadCommentLayer({
       placed.push({ comment: entry.comment, top });
       floor = top + (cardHeights[threadCommentKey(entry.comment)] ?? 64) + CARD_GAP_PX;
     }
-    setCardLayout((prev) => (sameCardLayout(prev, placed) ? prev : placed));
+    if (sameCardLayout(cardLayoutRef.current, placed)) return;
+    cardLayoutRef.current = placed;
+    setCardLayout(placed);
   }, [cardHeights, contentRef, geometryTick, marginMode, resolved]);
 
   const openComment = openCommentKey ? comments.find((comment) => threadCommentKey(comment) === openCommentKey) ?? null : null;
@@ -748,11 +770,16 @@ export function ThreadCommentLayer({
   // Measure the narrow-thread popover anchor after commit instead of during render.
   useLayoutEffect(() => {
     if (marginMode || !openComment || !openRange) {
+      if (openPopoverPosRef.current === null) return;
+      openPopoverPosRef.current = null;
       setOpenPopoverPos(null);
       return;
     }
     const next = placeNear(openRange.getBoundingClientRect(), "below");
-    setOpenPopoverPos((prev) => (prev && prev.left === next.left && prev.top === next.top ? prev : next));
+    const prev = openPopoverPosRef.current;
+    if (prev && prev.left === next.left && prev.top === next.top) return;
+    openPopoverPosRef.current = next;
+    setOpenPopoverPos(next);
   }, [geometryTick, marginMode, openComment, openRange]);
 
   return (
