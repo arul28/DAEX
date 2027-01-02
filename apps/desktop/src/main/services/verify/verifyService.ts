@@ -91,6 +91,8 @@ type Live = { runId: string; prNumber: number; startedAt: number; step: VerifySt
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
 /** How long closing waits for what a review started to end. */
 const DISPOSE_MS = 4_000;
+/** Longer than any review can take: a folder older than this was left behind. */
+const LEFTOVER_MS = 3 * 60 * 60_000;
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
 
@@ -170,6 +172,8 @@ export function createVerifyService(deps: VerifyServiceDeps) {
   const newWorkDir = async (name: string): Promise<string> => {
     mine.add(name);
     await fs.promises.mkdir(root, { recursive: true });
+    // Made at once, so another DAEX that opens this project sees it is in use.
+    if (isAtOwnPlace(projectRoot, root)) await fs.promises.mkdir(path.join(root, name), { recursive: true });
     return isAtOwnPlace(projectRoot, root) ? path.join(root, name) : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-verify-")), name);
   };
   const removeWorkDir = async (dir: string): Promise<void> => {
@@ -252,7 +256,11 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       problem = null;
       watching = claim.watch;
       if (!claim.assignment) return claim.watch ? WATCH_MS : IDLE_MS;
-      if (disposed) return IDLE_MS;
+      if (disposed) {
+        // It came after DAEX began to close. Said now, or it would hold a place until the server gives the computer up.
+        await client.verifyUpdate(claim.assignment.run.id, { status: "failed", error: "DAEX closed during the review." }).catch((error: unknown) => warn("verify.update_failed", error));
+        return IDLE_MS;
+      }
       void track(runOne(claim.assignment)).finally(() => void check());
     }
   }
@@ -338,9 +346,11 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       try {
         return await client.verifyPublish(runId);
       } catch (error) {
-        if (tries >= 2 || (error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.status !== 429)) throw error;
+        // An earlier review of the pull request may still be on its way out, which ends within its two minutes.
+        const busy = error instanceof CloudApiError && error.status === 429;
+        if (tries >= (busy ? 11 : 2) || (!busy && error instanceof CloudApiError && error.status >= 400 && error.status < 500)) throw error;
         warn("verify.publish_retried", error, { runId });
-        await wait(5_000 * 2 ** tries);
+        await wait(Math.min(5_000 * 2 ** tries, 15_000));
       }
     }
   }
@@ -480,13 +490,23 @@ export function createVerifyService(deps: VerifyServiceDeps) {
   const unsubscribe = deps.takesReviews ? deps.subscribeToSignIn?.(() => void check()) : undefined;
   if (deps.takesReviews && deps.chat) {
     // What a review left when DAEX was closed in the middle of it. One may have started meanwhile, so its own names are left out.
-    later(20_000, () => {
-      void (async () => {
-        for (const name of await fs.promises.readdir(root).catch(() => [] as string[])) if (!mine.has(name)) await removeWorkDir(path.join(root, name));
-        const stale = await runGit(["for-each-ref", "--format=%(refname)", "refs/daex/verify"], { cwd: projectRoot, timeoutMs: 15_000 });
-        await dropRefs(stale.stdout.split("\n").map((line) => line.trim()).filter((ref) => ref && !mine.has(ref.split("/")[3] ?? "")));
-      })().catch((error: unknown) => warn("verify.startup_cleanup_failed", error)).finally(() => void check());
-    });
+    // A second DAEX with this project open may be at work too: what is younger than any review can be is left for later.
+    const sweep = async (): Promise<void> => {
+      const inUse = new Set(mine);
+      let young = false;
+      for (const name of await fs.promises.readdir(root).catch(() => [] as string[])) {
+        if (mine.has(name)) continue;
+        const made = await fs.promises.lstat(path.join(root, name)).catch(() => null);
+        if (made && Date.now() - Math.max(made.birthtimeMs, made.mtimeMs) < LEFTOVER_MS) {
+          inUse.add(name);
+          young = true;
+        } else await removeWorkDir(path.join(root, name));
+      }
+      const stale = await runGit(["for-each-ref", "--format=%(refname)", "refs/daex/verify"], { cwd: projectRoot, timeoutMs: 15_000 });
+      await dropRefs(stale.stdout.split("\n").map((line) => line.trim()).filter((ref) => ref && !inUse.has(ref.split("/")[3] ?? "")));
+      if (young && !disposed) later(LEFTOVER_MS, () => void sweep().catch((error: unknown) => warn("verify.cleanup_failed", error)));
+    };
+    later(20_000, () => void sweep().catch((error: unknown) => warn("verify.startup_cleanup_failed", error)).finally(() => void check()));
   }
 
   return {
@@ -533,7 +553,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       booting?.abort.abort(new Error("DAEX closed."));
       for (const entry of live.values()) entry.abort.abort(new Error("DAEX closed."));
       // An app under test is a process of its own on macOS and Linux and would outlive DAEX.
-      if (working.size) await Promise.race([Promise.all(working), wait(DISPOSE_MS)]);
+      if (working.size || checking) await Promise.race([Promise.all([...working, checking]), wait(DISPOSE_MS)]);
     },
   };
 }

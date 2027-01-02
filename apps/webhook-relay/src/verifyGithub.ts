@@ -133,7 +133,7 @@ async function writeCheck(api: Api, repo: string, sha: string, runId: string, li
   return written.body.id;
 }
 
-async function publish(env: RelayEnv, { run, findings, config, runLink }: VerifyPublishRequest): Promise<VerifyPublishResult> {
+async function publish(env: RelayEnv, { run, findings, fixedEarlier, config, runLink }: VerifyPublishRequest): Promise<VerifyPublishResult> {
   const installation = await installationFor(env, run.repo);
   if (!installation) throw new PublishRefused("DAEX for GitHub is not installed on this repository.", 409);
   const { api, checksWrite } = installation;
@@ -157,7 +157,7 @@ async function publish(env: RelayEnv, { run, findings, config, runLink }: Verify
     const whole = endLine !== undefined && Array.from({ length: Math.min(endLine - finding.line, 1_000) + 1 }, (_, at) => finding.line + at).every((line) => shown.has(line));
     return whole ? finding : oneLine;
   });
-  const plan = (maxInline?: number) => planVerifyGithubPublish(run, placed, threads, config, checksWrite, { runLink, priorSummary, maxInline });
+  const plan = (maxInline?: number) => planVerifyGithubPublish(run, placed, threads, config, checksWrite, { runLink, priorSummary, fixedEarlier, maxInline });
   let planned = plan();
   if (planned.inlineComments.length) {
     const count = planned.inlineComments.length;
@@ -211,7 +211,7 @@ export async function handleVerifyPublish(request: Request, env: RelayEnv): Prom
   let ask: VerifyPublishRequest;
   try {
     ask = JSON.parse(text.length > MAX_BODY_BYTES ? "" : text) as VerifyPublishRequest;
-    if (!/^[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+$/.test(ask.run.repo) || !Number.isSafeInteger(ask.run.prNumber) || !Array.isArray(ask.findings) || !ask.config || !ask.runLink.startsWith("https://")) throw new TypeError();
+    if (!/^[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+$/.test(ask.run.repo) || !Number.isSafeInteger(ask.run.prNumber) || !Array.isArray(ask.findings) || !Array.isArray(ask.fixedEarlier) || !ask.config || !ask.runLink.startsWith("https://")) throw new TypeError();
   } catch {
     return json({ ok: false, error: "That review could not be read." }, { status: 400 });
   }

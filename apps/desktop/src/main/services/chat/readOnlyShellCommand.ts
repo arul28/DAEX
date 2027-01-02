@@ -242,6 +242,12 @@ const READING_OPTIONS = {
     long: ["basic-regexp", "extended-regexp", "fixed-strings", "perl-regexp", "regexp", "file", "ignore-case", "word-regexp", "line-regexp", "no-messages", "invert-match", "max-count", "byte-offset", "line-number", "line-buffered", "with-filename", "no-filename", "label", "only-matching", "quiet", "silent", "binary-files", "text", "devices", "include", "exclude", "exclude-dir", "recursive", "files-without-match", "files-with-matches", "count", "initial-tab", "null", "after-context", "before-context", "context", "color", "colour"],
   },
 } satisfies Readonly<Record<string, { short: RegExp; long: readonly string[] }>>;
+/** Options that make a listing go through links it meets on its way, to names outside a checkout. GNU programs take a shortened `--dereference`, PowerShell any parameter. */
+const POWERSHELL_THROUGH_LINKS = /^-fol/i;
+const LISTS_THROUGH_LINKS: Readonly<Record<string, RegExp>> = {
+  ls: /^(-[^-]*L|--de|-fol)/, du: /^(-[^-]*L|--de)/, find: /^-(L|follow)$/, tree: /^-[^-]*l/,
+  "get-childitem": POWERSHELL_THROUGH_LINKS, gci: POWERSHELL_THROUGH_LINKS, dir: POWERSHELL_THROUGH_LINKS,
+};
 /** `gh auth status -t` prints the GitHub token. */
 const GH_TOKEN_OPTIONS = /^(-[^-]*t|--show-token)/;
 /**
@@ -937,6 +943,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
   if (options.refuseOwnStatus === "checkout-only" && (program === "ade" || program === "gh")) return false;
   if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args, options.refuseOwnStatus === true);
+  if (options.refuseOwnStatus === "checkout-only" && args.some((word) => LISTS_THROUGH_LINKS[program]?.test(word))) return false;
   // `-o` is "or" here.
   if (program === "find") return operandsWithReadingOptions("find", args) !== null;
   if (args.some((word) => WRITING_OPTIONS.test(word))) return false;

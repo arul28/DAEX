@@ -79,6 +79,10 @@ in the apps and the iPhone screens are not built yet.
   posted has no HTML, mention or image of its own, and `publicText` takes out
   keys and this computer's folders. Anyone can type a marker, so a client checks
   that the App wrote the comment before it shows a card.
+- **Only a push is read in part**, from the last whole review. Other path filters
+  or another target branch make the next review read everything.
+- **One review of a pull request is posted at a time**, and the relay looks at the
+  newest commit after that turn is taken, so an older one never writes last.
 - **Reviews stay out of the person's work.** Their lanes have
   `createdBy.kind: "verify"` and their chats `surface: "verify"` and
   `verifyRunId`. The host leaves them out of every list. Only the newest ten

@@ -49,13 +49,15 @@ create table if not exists cloud_verify_runs (
   -- The computer that took it.
   machine_key text,
   lane_id text,
+  -- The path filters it read with, set when a computer takes it: after a change of these the next review reads everything.
+  scope_json text,
   credits_milli integer not null default 0,
   -- What an hour costs, and what the whole time cap would: a live review holds that much of the month's cap.
   rate_milli integer not null default 0,
   reserved_milli integer not null default 0,
   error text,
   superseded_by text,
-  -- Set while the review is being posted: two posts at once would each miss what the other writes.
+  -- Set while the review is being posted: two posts on one pull request at once would each miss what the other writes.
   publishing_at integer,
   created_at integer not null,
   started_at integer,

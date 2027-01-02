@@ -6784,7 +6784,8 @@ export function createLaneService({
                 if (extraTip) savedExtraRemoteTips.set(extraRemote, extraTip);
               }
             }
-            progress.savedWork = await saveDeletedLaneSnapshot({
+            // A review's lane holds no work of the person's, so it never shows under Recently deleted.
+            progress.savedWork = isVerifyLaneRow(row.created_by_json) ? null : await saveDeletedLaneSnapshot({
               projectRoot,
               laneId,
               laneName: row.name,

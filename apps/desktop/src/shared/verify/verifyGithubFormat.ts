@@ -208,14 +208,14 @@ export function planVerifyGithubPublish(
   priorThreads: readonly VerifyPriorThread[],
   config: Pick<VerifyRepoConfig, "proofPolicy" | "checkRunMode" | "commentOnCleanPr" | "singleUpdatingSummary" | "autoResolveFixedThreads">,
   hasChecksWrite: boolean,
-  { runLink, priorSummary = null, maxInline = VERIFY_MAX_INLINE_COMMENTS }: { runLink: string; priorSummary?: VerifyPriorSummary | null; maxInline?: number },
+  { runLink, priorSummary = null, fixedEarlier = [], maxInline = VERIFY_MAX_INLINE_COMMENTS }: { runLink: string; fixedEarlier?: readonly string[]; priorSummary?: VerifyPriorSummary | null; maxInline?: number },
 ): VerifyPublishPlan {
   const open = visibleVerifyFindings(findings, config);
   const failed = run.status === "failed";
   const incomplete = verifyIsIncomplete(run, config.proofPolicy);
   const unsure = failed || (!open.length && incomplete);
   const openIds = new Set(open.map((finding) => finding.id));
-  const fixed = new Set(run.rechecks.filter((entry) => entry.status === "fixed" && !openIds.has(entry.findingId)).map((entry) => entry.findingId));
+  const fixed = new Set([...run.rechecks.filter((entry) => entry.status === "fixed").map((entry) => entry.findingId), ...fixedEarlier].filter((id) => !openIds.has(id)));
   // A thread that is open, or that a person resolved, already says it.
   const threaded = new Set(priorThreads.filter((thread) => !thread.isResolved || !thread.resolvedByVerify).map((thread) => thread.findingId));
   // Posted again after it got stuck halfway, a review has used some of its room already.

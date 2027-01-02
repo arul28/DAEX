@@ -65,7 +65,7 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); });
 
 const publish = async (findings: VerifyFinding[], secret = "s") => await handleRequest(new Request("https://relay.test/github/verify/publish", {
-  method: "POST", headers: { "x-ade-event-wake-secret": secret }, body: JSON.stringify({ run, findings, config: defaultVerifyRepoConfig(), runLink: "https://daex.test/open?type=verify&run=run-2" }),
+  method: "POST", headers: { "x-ade-event-wake-secret": secret }, body: JSON.stringify({ run, findings, fixedEarlier: ["older", "new"], config: defaultVerifyRepoConfig(), runLink: "https://daex.test/open?type=verify&run=run-2" }),
 }), env);
 
 it("posts for a directory with the shared secret only", async () => {
@@ -79,12 +79,14 @@ it("puts a bug on its line, the rest in the one summary, and resolves what is fi
     // Somebody copied the marker into a comment of their own: it is never written over.
     { id: 31, body: summaryMark, user: { login: "mallory", type: "User" } },
   ];
+  // Fixed in an earlier review that never got to GitHub.
+  threads.push({ id: "T-older", isResolved: false, body: marked("older"), author: APP });
   threads.push({ id: "T-fake", isResolved: false, body: marked("old"), author: { __typename: "User", login: "mallory" } });
   const { outcome, threads: known } = await (await publish([finding("new", 2), finding("far", 90)])).json() as VerifyPublishResult;
-  expect(outcome).toMatchObject({ checkRunId: 9, checksPermissionMissing: false, summaryCommentId: 44, inlineCount: 1, resolvedThreadCount: 1 });
+  expect(outcome).toMatchObject({ checkRunId: 9, checksPermissionMissing: false, summaryCommentId: 44, inlineCount: 1, resolvedThreadCount: 2 });
   expect(posts(/\/reviews$/)[0]!.body).toMatchObject({ commit_id: HEAD, event: "COMMENT", comments: [{ path: "src/a.ts", line: 2, side: "RIGHT" }] });
   expect(posts(/\/issues\/comments\/30$/)[0]!.body.body).toContain("Bug far");
-  expect(posts(/^\/graphql$/).filter((entry) => String(entry.body.query).startsWith("mutation")).map((entry) => entry.body.variables.id)).toEqual(["T-old"]);
+  expect(posts(/^\/graphql$/).filter((entry) => String(entry.body.query).startsWith("mutation")).map((entry) => entry.body.variables.id)).toEqual(["T-old", "T-older"]);
   expect(known).toContainEqual({ findingId: "new", threadId: "T-new-0" });
   // Asked again, as after a lost answer: the bug has its thread already.
   sent = [];

@@ -58,19 +58,24 @@ export async function verifyPushAccess(env: GithubAppEnv, userId: string, repo: 
   return typeof name === "string" ? { state: "ok", value: { repo: name, push: permissions?.push === true } } : { state: "unavailable" };
 }
 
-/** The repositories the DAEX GitHub App reaches and the account can push to. */
-export async function verifyAvailableRepos(env: GithubAppEnv, userId: string): Promise<Answer<VerifyAvailableRepo[]>> {
+/** The repositories the DAEX GitHub App reaches and the account can push to. `complete` is false when GitHub did not list some of them. */
+export async function verifyAvailableRepos(env: GithubAppEnv, userId: string): Promise<Answer<{ repos: VerifyAvailableRepo[]; complete: boolean }>> {
   const get = await reader(env, userId);
   if (get.state !== "ok") return get;
   const installed = await get.value("/user/installations?per_page=100");
   if (installed.state !== "ok") return { state: "unavailable" };
-  const ids = ((installed.value as { installations?: Array<{ id?: unknown }> }).installations ?? [])
-    .flatMap(({ id }) => (typeof id === "number" && Number.isSafeInteger(id) ? [id] : [])).slice(0, MAX_INSTALLATIONS);
+  const ids = ((installed.value as { installations?: Array<{ id?: unknown; suspended_at?: unknown }> }).installations ?? [])
+    .flatMap(({ id, suspended_at: suspended }) => (typeof id === "number" && Number.isSafeInteger(id) && !suspended ? [id] : [])).slice(0, MAX_INSTALLATIONS);
+  let complete = true;
   const repos = (await Promise.all(ids.map(async (id) => {
     const all: RepoBody[] = [];
     for (let page = 1; page <= REPO_PAGES; page += 1) {
       const answer = await get.value(`/user/installations/${id}/repositories?per_page=100&page=${page}`);
-      const found = answer.state === "ok" ? (answer.value as { repositories?: RepoBody[] }).repositories ?? [] : [];
+      if (answer.state !== "ok") {
+        complete = false;
+        break;
+      }
+      const found = (answer.value as { repositories?: RepoBody[] }).repositories ?? [];
       all.push(...found);
       if (found.length < 100) break;
     }
@@ -78,9 +83,9 @@ export async function verifyAvailableRepos(env: GithubAppEnv, userId: string): P
   }))).flat();
   return {
     state: "ok",
-    value: repos.flatMap((entry) => (typeof entry.full_name === "string" && entry.permissions?.push === true
+    value: { complete, repos: repos.flatMap((entry) => (typeof entry.full_name === "string" && entry.permissions?.push === true
       ? [{ repo: entry.full_name, private: entry.private === true, defaultBranch: typeof entry.default_branch === "string" ? entry.default_branch : null }] : []))
-      .sort((a, b) => a.repo.localeCompare(b.repo)),
+      .sort((a, b) => a.repo.localeCompare(b.repo)) },
   };
 }
 

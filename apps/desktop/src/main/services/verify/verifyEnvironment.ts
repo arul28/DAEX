@@ -4,6 +4,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { quoteShellArg } from "../../../shared/shell";
 import type { LaneTemplate } from "../../../shared/types";
 import {
   VERIFY_LIMITS,
@@ -77,8 +78,8 @@ export function detectVerifyEnvironment(root: string, template: LaneTemplate | n
 
   const install: string[] = [];
   for (const dependency of template?.dependencies ?? []) {
-    const command = dependency.command.map((part) => (/^[\w@%+=:,./-]+$/.test(part) ? part : `"${part}"`)).join(" ");
-    if (command) install.push(dependency.cwd ? `cd "${dependency.cwd}" && ${command}` : command);
+    const command = dependency.command.map((part) => (/^[\w@%+=:,./-]+$/.test(part) ? part : quoteShellArg(part))).join(" ");
+    if (command) install.push(dependency.cwd ? `cd ${quoteShellArg(dependency.cwd)} && ${command}` : command);
   }
   if (install.length) found(`The lane template “${template!.name}” installs the dependencies.`);
   else if (lock) { install.push(lock.install); found(`${lock.file} is there, so ${lock.manager} installs the dependencies.`); }

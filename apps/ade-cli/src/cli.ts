@@ -2816,6 +2816,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
 
   Flags:
     --repo <owner/name>    Another repository than this project's (enable, disable, run, runs).
+                           Its reviews start only while that computer has it open as a project.
     --machine-key <key>    The computer that runs the reviews. Default: this one.
 
   Notes:

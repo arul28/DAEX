@@ -335,7 +335,8 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
     case "verifyFeedback": {
       const feedback = call.feedback === null ? null : VERIFY_FEEDBACK.find((entry) => entry === call.feedback);
       if (feedback === undefined) throw new InvalidCall("Say whether the finding is intended behavior or helpful.");
-      const note = text(call.note, VERIFY_LIMITS.memoryRuleText);
+      const note = text(call.note, VERIFY_LIMITS.feedbackNote);
+      if (!note && typeof call.note === "string" && call.note.trim()) throw new InvalidCall(`Keep the note to ${VERIFY_LIMITS.feedbackNote} characters.`);
       return await api.verifyFeedback(id(call.runId, "review"), id(call.findingId, "finding"), { feedback, ...(note ? { note } : {}) });
     }
     case "verifyDeleteRule":

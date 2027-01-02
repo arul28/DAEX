@@ -59,7 +59,7 @@ type RunRow = {
   run_id: string; user_id: string; repo_key: string; repo: string; pr_number: number; pr_title: string; author: string | null; is_fork: number;
   head_sha: string; base_sha: string; head_ref: string; base_ref: string; trigger_kind: VerifyRunTrigger; status: VerifyRunStatus;
   target_json: string; steps_json: string; chats_json: string; rechecks_json: string; publish_json: string | null;
-  machine_key: string | null; lane_id: string | null; credits_milli: number; error: string | null; superseded_by: string | null;
+  machine_key: string | null; lane_id: string | null; scope_json: string | null; credits_milli: number; error: string | null; superseded_by: string | null;
   created_at: number; started_at: number | null; ended_at: number | null; updated_at: number;
 };
 type FindingRow = { finding_id: string; finding_json: string; thread_id: string | null; feedback: VerifyFeedback; resolved_at: number | null };
@@ -208,9 +208,9 @@ async function verifyHome(env: VerifyEnv, userId: string, now: number): Promise<
       runsThisMonth: counted?.runs ?? 0, bugsFound: counted?.found ?? 0, bugsProven: counted?.proven ?? 0, bugsFixed: counted?.fixed ?? 0,
       creditsThisMonthMilli: [...spent.values()].reduce((sum, row) => sum + row.credits, 0),
     } satisfies VerifyStats,
-    availableRepos: available.state === "ok" ? available.value.filter((entry) => !known.has(entry.repo.toLowerCase())) : [],
+    availableRepos: available.state === "ok" ? available.value.repos.filter((entry) => !known.has(entry.repo.toLowerCase())) : [],
     cloudRates: verifyCloudRates(),
-    github: available.state === "ok" ? "ok" : available.state === "not_connected" ? "not_connected" : "unavailable",
+    github: available.state === "ok" ? (available.value.complete ? "ok" : "unavailable") : available.state === "not_connected" ? "not_connected" : "unavailable",
   };
 }
 
@@ -231,10 +231,10 @@ async function saveRepo(env: VerifyEnv, userId: string, asked: string, body: Rec
   const config = read.value;
   let repo = was?.row.repo ?? asked;
   let accessAt = was?.row.access_checked_at ?? 0;
+  const keys = new Set([config.computeConfig.target, ...config.computeConfig.pathBasedMachines.map((entry) => entry.target)].flatMap((target) => (target.kind === "own_machine" ? [target.machineKey] : [])));
   if (config.enabled) {
     const refusal = verifyComputeRefusal(config);
     if (refusal) return fail("verify_cloud_unavailable", refusal, 409);
-    const keys = new Set([config.computeConfig.target, ...config.computeConfig.pathBasedMachines.map((entry) => entry.target)].flatMap((target) => (target.kind === "own_machine" ? [target.machineKey] : [])));
     for (const key of keys) {
       const wrong = await machineRefusal(env, userId, key);
       if (wrong) return badRequest(wrong);
@@ -257,7 +257,10 @@ async function saveRepo(env: VerifyEnv, userId: string, asked: string, body: Rec
         .bind(userId, key, repo, config.enabled ? 1 : 0, JSON.stringify(kept), accessAt, now, now),
       // A rule left out is kept: only its own delete removes it, so a page that was open a while can't lose a new one.
       ...(body.memoryRules === undefined ? [] : memoryRules.map((rule) => saveRule(env, userId, key, rule, now))),
-      ...(config.enabled ? [] : [endAll(env, userId, key, "Verify was turned off.", now)]),
+      // A review that waits for a computer Verify no longer uses would wait for nothing. One that runs goes on.
+      config.enabled ? env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = 'Verify now uses another computer. Start the review again.', ended_at = ?, updated_at = ?
+          where user_id = ? and repo_key = ? and status = 'queued' and json_extract(target_json, '$.machineKey') not in (select value from json_each(?))`).bind(now, now, userId, key, JSON.stringify([...keys]))
+        : endAll(env, userId, key, "Verify was turned off.", now),
     ]);
   } catch (error) {
     if (!/UNIQUE constraint failed: cloud_verify_repos\.repo_key/i.test(String(error instanceof Error ? error.message : error))) throw error;
@@ -416,11 +419,12 @@ async function claimRun(env: VerifyEnv, userId: string, body: Record<string, unk
   if (access !== "ok") return json({ assignment: null, watch: access === "unavailable" } satisfies VerifyClaim);
   await closeLost(env, userId, now);
   const { config, row: { repo_key: key } } = saved;
-  const row = await env.DB.prepare(`update cloud_verify_runs set status = 'running', machine_key = ?1, started_at = ?2, updated_at = ?2
+  const scope = JSON.stringify([config.filters.pathInclude, config.filters.pathExclude]);
+  const row = await env.DB.prepare(`update cloud_verify_runs set status = 'running', machine_key = ?1, started_at = ?2, updated_at = ?2, scope_json = ?7
       where run_id = (select run_id from cloud_verify_runs where user_id = ?3 and repo_key = ?4 and status = 'queued' and (?5 is null or run_id = ?5)
           and json_extract(target_json, '$.machineKey') = ?1 order by created_at, rowid limit 1)
         and (select count(*) from cloud_verify_runs where user_id = ?3 and repo_key = ?4 and status = 'running') < ?6
-      returning *`).bind(machineKey, now, userId, key, runId, config.computeConfig.maxConcurrentRuns).first<RunRow>();
+      returning *`).bind(machineKey, now, userId, key, runId, config.computeConfig.maxConcurrentRuns, scope).first<RunRow>();
   if (!row) return json({ assignment: null, watch: true } satisfies VerifyClaim);
   const run = runOf(row);
   const last = await env.DB.prepare(`select * from cloud_verify_runs where user_id = ? and repo_key = ? and pr_number = ? and status = 'completed' order by created_at desc, run_id limit 1`)
@@ -434,8 +438,9 @@ async function claimRun(env: VerifyEnv, userId: string, body: Record<string, unk
     assignment: {
       run, config, sandbox: verifySandboxPolicy(config, run),
       priorFindings: prior.filter((finding) => !finding.resolvedAt && finding.feedback !== "intended_behavior"),
-      // Only a push is reviewed in part. Someone who asks wants all of it read again, and so does a review that left something unread.
-      lastReviewedSha: config.incrementalDeltaOnPush && run.trigger === "push" && last && last.head_sha !== run.headSha && !verifyIsIncomplete(runOf(last), config.proofPolicy) ? last.head_sha : null,
+      // Only a push is reviewed in part. Someone who asks wants all of it read again, and so does a review that left
+      // something unread, other path filters, or another target branch.
+      lastReviewedSha: config.incrementalDeltaOnPush && run.trigger === "push" && last && last.head_sha !== run.headSha && last.scope_json === scope && last.base_ref === run.baseRef && !verifyIsIncomplete(runOf(last), config.proofPolicy) ? last.head_sha : null,
     },
     watch: true,
   } satisfies VerifyClaim);
@@ -503,8 +508,12 @@ async function publishRun(env: VerifyEnv, userId: string, runId: string, now: nu
   if (access !== "ok") return accessRefusal(access);
   const secret = env.CLOUD_EVENT_WAKE_SECRET?.trim();
   if (!env.WEBHOOK_RELAY || !secret) return fail("unavailable", "Posting to GitHub is not set up on this server.", 503);
-  const claimed = await env.DB.prepare("update cloud_verify_runs set publishing_at = ? where run_id = ? and (publishing_at is null or publishing_at < ?)").bind(now, runId, now - PUBLISH_CLAIM_MS).run();
-  if (!claimed.meta.changes) return fail("verify_publishing", "That review is being posted already.", 429);
+  // One at a time for the pull request: an older review that is still being posted must not write over this one's summary.
+  // The relay looks at the pull request's newest commit only after this.
+  const claimed = await env.DB.prepare(`update cloud_verify_runs set publishing_at = ?1 where run_id = ?2
+      and not exists (select 1 from cloud_verify_runs other where other.user_id = ?3 and other.repo_key = ?4 and other.pr_number = ?5 and other.publishing_at >= ?6)`)
+    .bind(now, runId, userId, row.repo_key, row.pr_number, now - PUBLISH_CLAIM_MS).run();
+  if (!claimed.meta.changes) return fail("verify_publishing", "A review of that pull request is being posted already.", 429);
   try {
     return await postRun(env, saved.config, row, secret, now);
   } finally {
@@ -516,8 +525,12 @@ async function publishRun(env: VerifyEnv, userId: string, runId: string, now: nu
 async function postRun(env: VerifyEnv, config: VerifyRepoConfig, row: RunRow, secret: string, now: number): Promise<Response> {
   const { user_id: userId, run_id: runId } = row;
   const { proofPolicy, checkRunMode, commentOnCleanPr, singleUpdatingSummary, autoResolveFixedThreads } = config;
+  // Bugs that earlier reviews saw fixed. One of those may not have been posted, and then its thread is still open.
+  const { results: fixed } = await env.DB.prepare(`select distinct finding_id from cloud_verify_findings where user_id = ?1 and repo_key = ?2 and pr_number = ?3 and resolved_at is not null
+      and finding_id not in (select finding_id from cloud_verify_findings where user_id = ?1 and repo_key = ?2 and pr_number = ?3 and resolved_at is null)`)
+    .bind(userId, row.repo_key, row.pr_number).all<Pick<FindingRow, "finding_id">>();
   const ask: VerifyPublishRequest = {
-    run: runOf(row), findings: await findingsOf(env, userId, runId), runLink: verifyDeeplink({ kind: "run", runId }),
+    run: runOf(row), findings: await findingsOf(env, userId, runId), fixedEarlier: (fixed ?? []).map((entry) => entry.finding_id), runLink: verifyDeeplink({ kind: "run", runId }),
     config: { proofPolicy, checkRunMode, commentOnCleanPr, singleUpdatingSummary, autoResolveFixedThreads },
   };
   let answer: VerifyPublishResult;
@@ -554,7 +567,7 @@ async function saveFeedback(env: VerifyEnv, userId: string, runId: string, findi
   if (!row || !finding) return noRun();
   const { title, file } = findingOf(finding);
   const ruleId = intendedRuleId(findingId);
-  const note = clippedText(body?.note, 300);
+  const note = clippedText(body?.note, VERIFY_LIMITS.feedbackNote);
   await env.DB.batch([
     env.DB.prepare("update cloud_verify_findings set feedback = ? where user_id = ? and repo_key = ? and pr_number = ? and finding_id = ?").bind(feedback, userId, row.repo_key, row.pr_number, findingId),
     feedback === "intended_behavior"

@@ -715,7 +715,9 @@ function staysInCheckout(root: string, asked: unknown): boolean {
   try {
     for (const spelling of [asked, asked.replace(/^@/, "")]) resolvePathWithinRoot(root, path.resolve(root, spelling), { allowMissing: true });
     return true;
-  } catch {
+  } catch (error) {
+    // The disk could not say where the path leads: nothing is read, and the model is told why.
+    if ((error as NodeJS.ErrnoException | null)?.code) throw error;
     return false;
   }
 }

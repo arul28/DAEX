@@ -130,6 +130,7 @@ export const VERIFY_LIMITS = {
   listItem: 200,
   memoryRules: 100,
   memoryRuleText: 500,
+  feedbackNote: 300,
   secretNames: 50,
   findingsPerRun: 30,
   title: 200,
@@ -468,6 +469,8 @@ export type VerifyIngressResult = {
 export type VerifyPublishRequest = {
   run: VerifyRun;
   findings: VerifyFinding[];
+  /** Bugs an earlier review saw fixed, whose threads may still be open. */
+  fixedEarlier: string[];
   config: Pick<VerifyRepoConfig, "proofPolicy" | "checkRunMode" | "commentOnCleanPr" | "singleUpdatingSummary" | "autoResolveFixedThreads">;
   runLink: string;
 };

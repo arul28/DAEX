@@ -148,6 +148,10 @@ it("gives a run once, to the computer named for it, and no more at once than all
   const later = NOW + 11 * MINUTE;
   expect((await claim("mac-1", later)).assignment?.run.prNumber).toBe(8);
   expect((await runs(later)).find((run) => run.prNumber === 7)).toMatchObject({ status: "failed", error: "The computer stopped answering." });
+  // Another computer is picked: what waits for the old one ends, and what it runs goes on.
+  await deliver({ prNumber: 9 }, "s", later);
+  await turnOn({ computeConfig: { target: { kind: "own_machine", machineKey: "mac-2" } } });
+  expect(Object.fromEntries((await runs(later)).map((run) => [run.prNumber, run.status]))).toMatchObject({ 8: "running", 9: "cancelled" });
 });
 
 it("bills DAEX Cloud at the full rate for every size, and the person's own computer at nothing", async () => {
@@ -217,11 +221,22 @@ it("keeps findings, their threads and what the person said about them over the n
   expect((await read<VerifyRunDetail>(call("GET", `/cloud/verify/runs/${first}`))).findings.find((entry) => entry.id === "f1")?.resolvedAt).toBe(NOW + 1);
   expect((await read<VerifyRunDetail>(call("GET", `/cloud/verify/runs/${assignment!.run.id}`))).findings[0]?.feedback).toBe("intended_behavior");
   expect((await call("DELETE", `/cloud/verify/repos/kite/app/memory/${said.memoryRules[0]!.id}`)).status).toBe(200);
+  // Another push is read in part, but not once other files are to be read. The fixed bug is named again, in case that post never came.
+  await deliver({ headSha: sha("e") }, "s", NOW + 1);
+  const again = (await claim("mac-1", NOW + 1)).assignment!.run.id;
+  await call("POST", `/cloud/verify/runs/${again}/update`, { findings: [], status: "completed", steps: pendingVerifySteps().map((step) => ({ ...step, status: "done" })) }, { at: NOW + 1 });
+  expect((await call("POST", `/cloud/verify/runs/${again}/publish`, undefined, { at: NOW + 1 })).status).toBe(200);
+  expect(published.at(-1)!.fixedEarlier).toEqual(["f1"]);
+  await turnOn({ filters: { pathExclude: ["docs/**"] } });
+  await deliver({ headSha: sha("f"), changedPaths: ["src/a.ts"] }, "s", NOW + 1);
+  const wider = (await claim("mac-1", NOW + 1)).assignment!;
+  expect(wider.lastReviewedSha).toBeNull();
+  await call("POST", `/cloud/verify/runs/${wider.run.id}/update`, { findings: [], status: "completed" }, { at: NOW + 1 });
   // A review that failed after it posted keeps its bugs' ids for the next one, which still reads from the last whole review.
-  await deliver({ headSha: sha("c") }, "s", NOW + 2);
+  await deliver({ headSha: sha("c"), changedPaths: ["src/a.ts"] }, "s", NOW + 2);
   const failed = (await claim("mac-1", NOW + 2)).assignment!.run.id;
   await call("POST", `/cloud/verify/runs/${failed}/update`, { findings: [finding({ id: "f3" })], status: "failed" }, { at: NOW + 2 });
-  await deliver({ headSha: sha("d") }, "s", NOW + 3);
+  await deliver({ headSha: sha("d"), changedPaths: ["src/a.ts"] }, "s", NOW + 3);
   expect((await claim("mac-1", NOW + 3)).assignment!.priorFindings.map((entry) => entry.id)).toEqual(["f3"]);
 });
 
@@ -233,6 +248,12 @@ it("posts a review once at a time", async () => {
   expect(both.map((answer) => answer.status).sort()).toEqual([200, 429]);
   expect(published).toHaveLength(1);
   expect((await call("POST", `/cloud/verify/runs/${runId}/publish`)).status).toBe(200);
+  // Nor beside another review of the same pull request, whose summary it would write over.
+  sql.exec(`update cloud_verify_runs set publishing_at = ${NOW}, status = 'completed' where run_id = '${runId}'`);
+  const next = await read<{ runId: string }>(deliver({ headSha: sha("b") }));
+  await claim();
+  expect((await call("POST", `/cloud/verify/runs/${next.runId}/publish`)).status).toBe(429);
+  expect((await call("POST", `/cloud/verify/runs/${next.runId}/publish`, undefined, { at: NOW + 3 * MINUTE })).status).toBe(200);
 });
 
 it("shows nothing of one account to another, and keeps nothing of a deleted one", async () => {

@@ -116,7 +116,8 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
 
   /** Ignored files and folders that are there before any script ran, the installed dependencies among them. */
   let installed: ReadonlySet<string> | null = null;
-  const clean = async (appRuns: boolean): Promise<void> => {
+  const clean = async (appRuns: boolean, signal?: AbortSignal): Promise<void> => {
+    const at = { cwd: dir, timeoutMs: GIT_MS, ...(signal ? { signal } : {}) };
     await runGitOrThrow([...quiet, "reset", "--quiet", "--hard", sha], at);
     // On Windows a file that the running app holds can't go, and that is no reason to prove nothing.
     await runGit([...quiet, "clean", "-fdq"], at);
@@ -143,7 +144,7 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
       for (let turn = 0; turn < 2; turn += 1) {
         options.signal?.throwIfAborted();
         // Before each run: what the first one left behind must not decide the second.
-        await clean(options.appRuns === true);
+        await clean(options.appRuns === true, options.signal);
         let file: string;
         try {
           file = resolvePathWithinRoot(dir, path.join(dir, script.fileName), { allowMissing: true });
@@ -230,7 +231,13 @@ export async function startVerifyApp(options: {
   // A secret the app prints must not reach a finding.
   const shown = () => withoutSecrets(output, options.secrets);
   let stopped: Promise<void> | null = null;
-  const stop = () => stopped ??= terminateProcessTreeAsync(child, "SIGKILL").then(() => undefined, () => undefined).finally(() => { portsTaken.delete(options.port); });
+  // Also when the review is stopped: DAEX may close before the review gets to it, and on macOS and Linux the app would stay.
+  const onAbort = () => void stop();
+  const stop = () => stopped ??= terminateProcessTreeAsync(child, "SIGKILL").then(() => undefined, () => undefined).finally(() => {
+    options.signal?.removeEventListener("abort", onAbort);
+    portsTaken.delete(options.port);
+  });
+  options.signal?.addEventListener("abort", onAbort, { once: true });
   while (Date.now() < until && ended === null && !options.signal?.aborted) {
     if (await probeLocalhostPort(options.port)) {
       const ready = options.readyUrl ? await answers(options.readyUrl, options.signal) : null;

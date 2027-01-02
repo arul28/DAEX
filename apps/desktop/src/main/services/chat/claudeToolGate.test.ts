@@ -342,8 +342,8 @@ describe("claude tool CALL fences", () => {
       fs.symlinkSync(path.join(top, "private"), path.join(root, "docs"), "junction");
       const may = (command: string) => claudeToolCallAllowedInVerify("Bash", { command }, { cwd: root, root });
       expect(may("cat src/a")).toBe(true);
-      expect(may("cd src && cat a")).toBe(true);
-      for (const command of ["cat docs/key", "ls docs", "cd docs && cat key", "cat src/../docs/key", "rg -L x", "rg x docs", "grep -R x .", "cat */key", "ls -L */"]) expect(may(command), command).toBe(false);
+      for (const command of ["cd src && cat a", "ls -lR .", "find . -name a", "tree -a ."]) expect(may(command), command).toBe(true);
+      for (const command of ["cat docs/key", "ls docs", "cd docs && cat key", "cat src/../docs/key", "rg -L x", "rg x docs", "grep -R x .", "cat */key", "ls -L */", "ls -RL .", "ls -R --dereference .", "find -L .", "find . -follow", "tree -l .", "du -aL ."]) expect(may(command), command).toBe(false);
       for (const tool of ["Read", "Grep"]) expect(claudeToolCallAllowedInVerify(tool, tool === "Read" ? { file_path: path.join(root, "docs", "key") } : { pattern: "x", path: "docs" }, { cwd: root, root }), tool).toBe(false);
     } finally {
       fs.rmSync(top, { recursive: true, force: true });
