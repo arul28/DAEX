@@ -159,8 +159,16 @@ describe("Free Models & Gravity Ads hardening", () => {
     harness.exec("update cloud_free_model_meters set no_fill_streak = 11 where user_id = ?", OWNER);
     inferenceReply = () => sseAnswer();
 
-    // Reaching 400 calls while `noAdsHere` + `card_at != null` refuses with honest `free_models_no_ads` (never `free_models_no_cards`).
+    // Reaching 400 calls while `noAdsHere` + `card_at != null` waits with retryable 429 when
+    // the turn's own ad request is still in flight, and refuses with honest 403 `free_models_no_ads` otherwise.
     harness.exec("update cloud_free_model_meters set calls = 400 where user_id = ?", OWNER);
+    harness.insert("cloud_sponsored_turns", {
+      user_id: OWNER, chat_id: "chat-1", turn_id: "inflight-ad-check", ad_json: null, reason: "pending", placement_id: "ade-desktop-below-reply", format: "below_reply", created_at: clock,
+    });
+    const waitingForAd = await chat();
+    expect([waitingForAd.status, ((await waitingForAd.json()) as { error: Row }).error.code]).toEqual([429, "free_models_no_ads"]);
+    expect(waitingForAd.headers.get("retry-after")).toBeTruthy();
+    harness.exec("delete from cloud_sponsored_turns where user_id = ? and turn_id = 'inflight-ad-check'", OWNER);
     const zeroFillPaused = await chat();
     expect([zeroFillPaused.status, ((await zeroFillPaused.json()) as { error: Row }).error.code]).toEqual([403, "free_models_no_ads"]);
 

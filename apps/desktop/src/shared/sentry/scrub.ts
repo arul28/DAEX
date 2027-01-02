@@ -91,11 +91,41 @@ const TRUNCATED_NOTE = /… \[truncated (?:0|[1-9]\d{0,15}) chars\]$/;
 /** Exact placeholder {@link scrubValue} writes for a {@link CONTENT_KEY}, kept idempotent across re-scrubs. */
 const CONTENT_PLACEHOLDER = /^\[content: (?:0|[1-9]\d{0,15}) (?:chars|items|keys)\]$/;
 
+const COVERED_CONTROL_MARKERS: readonly { prefix: string; suffix: string }[] = [
+  {
+    prefix: "The observed control is covered by ",
+    suffix: ". Observe again before clicking.",
+  },
+  {
+    prefix: "Matching element is covered by ",
+    suffix: " and cannot be clicked. Dismiss the covering element or scroll before clicking.",
+  },
+];
+
 export function scrubCoveredControlDetails(message: string): string {
   // verifyAgentElementTarget includes the covering element's role, label and
   // selector for local guidance. Page text can span lines or mimic the suffix,
-  // and the message may already be truncated, so discard the entire tail.
-  return message.replace(/((?:The observed control|Matching element) is covered by )[\s\S]*/, `$1${REDACTED}`);
+  // and the message may already be truncated, so redact through the last
+  // expected suffix (keeping subsequent stderr lines and stack frames) and
+  // discard the entire tail when no suffix is present.
+  let output = message;
+  for (const { prefix, suffix } of COVERED_CONTROL_MARKERS) {
+    let cursor = 0;
+    for (;;) {
+      const start = output.indexOf(prefix, cursor);
+      if (start === -1) break;
+      const detailStart = start + prefix.length;
+      const end = output.lastIndexOf(suffix);
+      if (end >= detailStart) {
+        output = `${output.slice(0, detailStart)}${REDACTED}${output.slice(end + suffix.length)}`;
+        cursor = detailStart + REDACTED.length;
+      } else {
+        output = `${output.slice(0, detailStart)}${REDACTED}`;
+        break;
+      }
+    }
+  }
+  return output;
 }
 
 export function scrubString(input: string, options?: { maxLength?: number }): string {
@@ -299,7 +329,21 @@ export function scrubValue(value: unknown, depth = 0, key?: string): unknown {
   if (typeof value === "function" || typeof value === "symbol") return undefined;
   if (depth >= MAX_DEPTH) return "[depth limit]";
   if (value instanceof Error) {
-    return { name: value.name, message: scrubString(value.message), stack: value.stack ? scrubString(value.stack) : undefined };
+    const message = scrubString(value.message);
+    let stack: string | undefined;
+    if (value.stack) {
+      const header = value.message ? `${value.name}: ${value.message}` : value.name;
+      if (value.stack.startsWith(`${header}\n`)) {
+        const scrubbedHeader = scrubString(header);
+        const remaining = MAX_STRING_LENGTH - scrubbedHeader.length;
+        stack = remaining > 0
+          ? `${scrubbedHeader}${scrubString(value.stack.slice(header.length), { maxLength: remaining })}`
+          : scrubbedHeader;
+      } else {
+        stack = scrubString(value.stack);
+      }
+    }
+    return { name: value.name, message, stack };
   }
   if (Array.isArray(value)) {
     return value.slice(0, MAX_ARRAY_ITEMS).map((item) => scrubValue(item, depth + 1));

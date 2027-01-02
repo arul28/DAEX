@@ -69,6 +69,43 @@ describe("resolveWindowsEditorExecutable", () => {
     expect(resolveWindowsEditorExecutable("webstorm", io)).toBe(
       "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\WebStorm\\ch-0\\bin\\webstorm64.exe",
     );
+
+    // Toolbox 1.x stores IntelliJ under IDEA-U / IDEA-C with `<build>\bin\idea64.exe` (newest build wins).
+    const toolbox1Io = fakeIo({
+      files: [
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-U\\ch-0\\242.20224.300\\bin\\idea64.exe",
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-U\\ch-0\\243.21565.193\\bin\\idea64.exe",
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-C\\ch-0\\243.21565.193\\bin\\idea64.exe",
+      ],
+      dirs: {
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-U": ["ch-0"],
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-U\\ch-0": [
+          "242.20224.300",
+          "243.21565.193",
+          "243.21565.193.plugins",
+          ".channel.settings.json",
+        ],
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-C": ["ch-0"],
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-C\\ch-0": ["243.21565.193"],
+      },
+    });
+    expect(resolveWindowsEditorExecutable("intellij-idea", toolbox1Io)).toBe(
+      "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-U\\ch-0\\243.21565.193\\bin\\idea64.exe",
+    );
+
+    const communityIo = fakeIo({
+      files: [
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-C\\ch-1\\243.21565.193\\bin\\idea64.exe",
+      ],
+      dirs: {
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-C": ["ch-0", "ch-1"],
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-C\\ch-0": [],
+        "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-C\\ch-1": ["243.21565.193"],
+      },
+    });
+    expect(resolveWindowsEditorExecutable("intellij-idea", communityIo)).toBe(
+      "C:\\Users\\me\\AppData\\Local\\JetBrains\\Toolbox\\apps\\IDEA-C\\ch-1\\243.21565.193\\bin\\idea64.exe",
+    );
   });
 
   it("finds a system JetBrains install by versioned folder prefix", () => {

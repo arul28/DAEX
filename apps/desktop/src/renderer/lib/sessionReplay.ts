@@ -30,7 +30,11 @@
  */
 import type { PostHog, PostHogConfig } from "posthog-js/dist/module.slim.no-external";
 import { scrubFreeText } from "../../shared/sentry/scrub";
-import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
+import {
+  normalizeReplaySessionId,
+  type ProductAnalyticsReplayConfig,
+  type ProductAnalyticsReplayConfigResult,
+} from "../../shared/types/productAnalytics";
 import { productAnalyticsScreenForPathname } from "../components/app/AppShell";
 import { rootAppStoreApi, workViewStoreForProject, type AppState } from "../state/appStore";
 import { captureError } from "../../shared/sentry/capture";
@@ -309,6 +313,8 @@ function isIdentifiedDistinctId(distinctId: string): boolean {
 
 /** Recheck consent and identity this often while recording. One IPC, no disk scan. */
 const RECHECK_WHILE_RECORDING_MS = 60_000;
+/** Short retry when main reports transient analytics state-lock contention while consent is on. */
+const BUSY_RETRY_MS = 5_000;
 
 /**
  * The one posthog-js client this window ever makes. A second client in the
@@ -329,6 +335,7 @@ let client: ReplayClient | null = null;
 let syncing: Promise<void> | null = null;
 let syncAgain = false;
 let recheckTimer: number | null = null;
+let busyRetryTimer: number | null = null;
 let started = false;
 let startFailed = false;
 let lastPublishedReplaySessionId: string | null = null;
@@ -357,10 +364,26 @@ function publishReplaySessionId(sessionId: string | null, force = false): void {
   void window.ade?.analytics?.setReplaySessionId?.(normalized)?.catch(() => undefined);
 }
 
-function replayBridge(): (() => Promise<ProductAnalyticsReplayConfig | null>) | null {
+function replayBridge(): (() => Promise<ProductAnalyticsReplayConfigResult>) | null {
   if (typeof window === "undefined" || window.__adeBrowserMock) return null;
   if (isWebClientMode()) return getWebClientReplayConfig;
   return window.ade?.analytics?.getReplayConfig ?? null;
+}
+
+function clearBusyRetry(): void {
+  if (busyRetryTimer !== null) {
+    window.clearTimeout(busyRetryTimer);
+    busyRetryTimer = null;
+  }
+}
+
+function scheduleBusyRetry(forcePublish: boolean): void {
+  if (forcePublish) syncForcePublish = true;
+  if (busyRetryTimer !== null) return;
+  busyRetryTimer = window.setTimeout(() => {
+    busyRetryTimer = null;
+    void syncSessionReplay();
+  }, BUSY_RETRY_MS);
 }
 
 function setRechecking(on: boolean): void {
@@ -373,6 +396,7 @@ function setRechecking(on: boolean): void {
 }
 
 function stopRecording(): void {
+  clearBusyRetry();
   setRechecking(false);
   publishReplaySessionId(null);
   if (!client || !client.allowed.value) return;
@@ -539,9 +563,14 @@ async function createClient(config: ProductAnalyticsReplayConfig, endpointKey: s
 let syncForcePublish = false;
 
 async function syncOnce(forcePublish: boolean): Promise<void> {
+  if (startFailed && !client) {
+    clearBusyRetry();
+    setRechecking(false);
+    return;
+  }
   const bridge = replayBridge();
   if (!bridge) return;
-  let config: ProductAnalyticsReplayConfig | null = null;
+  let config: ProductAnalyticsReplayConfigResult = null;
   try {
     config = await bridge();
   } catch {
@@ -551,6 +580,17 @@ async function syncOnce(forcePublish: boolean): Promise<void> {
     stopRecording();
     return;
   }
+  if ("busy" in config) {
+    // Analytics consent is confirmed on, but another process held the shared
+    // state lock. Keep any active recording and the 60s recheck timer alive,
+    // and retry promptly if startup or a forced refresh needs the identity now.
+    setRechecking(true);
+    if (!client || !client.allowed.value || forcePublish) {
+      scheduleBusyRetry(forcePublish);
+    }
+    return;
+  }
+  clearBusyRetry();
   const endpointKey = `${config.projectToken}\n${config.apiHost}`;
   if (!client) {
     if (startFailed) return;

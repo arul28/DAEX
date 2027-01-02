@@ -752,6 +752,9 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       void keep(markThrottle(env, userId, throttle, now).then((first) => (first ? countStatement(env, utcDay(now), ALL, `fm_${throttle}`).run() : null)));
     }
     if (throttle === "paused") {
+      if (zeroFillThrottled && await cardRequestOut(env, userId, chatId, now)) {
+        return retryAfter(refuse("free_models_no_ads", AD_CHECK_MESSAGE, 429), AD_CHECK_WAIT_SECONDS * 1000);
+      }
       await serveCards();
       if (zeroFillThrottled) captureCloudSafety(env, waitUntil, userId, "zero_fill_sustained_pause", "throttle", now, { operation: "free_models" });
       return zeroFillThrottled

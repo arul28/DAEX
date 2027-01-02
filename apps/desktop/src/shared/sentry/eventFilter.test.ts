@@ -26,7 +26,7 @@ import { codedError } from "../codedError";
 import { AdeExpectedError, markExpected } from "../expectedError";
 import { runtimeActionReplyError } from "../runtimeActionReplyError";
 import { isExpectedOutcome } from "./expectedFailure";
-import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString } from "./scrub";
+import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString, scrubValue } from "./scrub";
 
 type TestEvent = Record<string, any>;
 
@@ -115,6 +115,39 @@ describe("createSentryEventHooks", () => {
     }
     expect(mirrored).toHaveLength(2);
     expect(mirrored.join("")).not.toContain("private-");
+
+    // Multi-line stderr tails keep later fatal lines after a covered-control
+    // warning while still redacting a subsequent truncated covered-control line.
+    const tail = scrubOutputTail(
+      [
+        `[warn] The observed control is covered by ${blocker}. Observe again before clicking.`,
+        "[error] FATAL: driver crashed with signal 11",
+      ].join("\n"),
+      { maxLines: 5, lineChars: 200 },
+    );
+    expect(tail).toEqual([
+      "[warn] The observed control is covered by [redacted]",
+      "[error] FATAL: driver crashed with signal 11",
+    ]);
+    const truncatedTail = scrubOutputTail(
+      [
+        `[warn] The observed control is covered by ${blocker}. Observe again before clicking.`,
+        `[warn] The observed control is covered by div "private-leak"`,
+      ].join("\n"),
+      { maxLines: 5, lineChars: 200 },
+    );
+    expect(truncatedTail.join("\n")).not.toContain("private-");
+    // Error stacks preserve frames for both complete and truncated covered-control messages.
+    const completeErr = new Error(`The observed control is covered by ${blocker}. Observe again before clicking.`);
+    completeErr.stack = `Error: ${completeErr.message}\n    at clickTarget (app.ts:42:5)`;
+    const scrubbedCompleteErr = scrubValue(completeErr) as { message: string; stack?: string };
+    expect(scrubbedCompleteErr.stack).toContain("at clickTarget (app.ts:42:5)");
+    expect(scrubbedCompleteErr.stack).not.toContain("private-");
+    const truncatedErr = new Error(`The observed control is covered by ${blocker}`);
+    truncatedErr.stack = `Error: ${truncatedErr.message}\n    at clickTarget (app.ts:43:5)`;
+    const scrubbedTruncatedErr = scrubValue(truncatedErr) as { message: string; stack?: string };
+    expect(scrubbedTruncatedErr.stack).toContain("at clickTarget (app.ts:43:5)");
+    expect(scrubbedTruncatedErr.stack).not.toContain("private-");
   });
 
   it("redacts the media server's path token in URLs and span paths", () => {
