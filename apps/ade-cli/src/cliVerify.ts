@@ -90,6 +90,7 @@ function prNumberOf(args: string[]): number {
 export function buildVerifyPlan(args: string[]): CliPlan {
   const subcommand = firstPositional(args) ?? "status";
   if (subcommand === "help") return { kind: "help", text: HELP_BY_COMMAND.verify ?? topLevelHelpText() };
+  if (subcommand !== "enable" && readValue(args, ["--machine-key"])) throw new CliUsageError("--machine-key only goes with `daex verify enable`. A review runs on the computer set there.");
   const one = (label: string, action: string, input: JsonObject, formatText: (result: unknown) => string): CliPlan =>
     ({ kind: "execute", label: `verify ${label}`, steps: [actionStep("result", VERIFY_DOMAIN, action, input)], formatText });
 

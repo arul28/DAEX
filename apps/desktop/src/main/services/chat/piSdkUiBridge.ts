@@ -16,7 +16,7 @@ import { QUESTION_UNANSWERED_MODEL_MESSAGE, withTypedReplyNote } from "../../../
 import { OPTION_PREVIEW_TOOL_DESCRIPTION } from "../../../shared/questionOptions";
 import { PI_APPROVAL_ALLOW, PI_APPROVAL_ALLOW_SESSION } from "./piSdkEventMapper";
 import { shellCommandIsReadOnly, shellCommandIsReadOnlyInShell, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
-import { resolvePathWithinRoot } from "../shared/utils";
+import { pathEntryExists, resolvePathWithinRoot } from "../shared/utils";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import { PI_SHELL_TOOLS } from "../../../shared/piTools";
 import {
@@ -701,25 +701,36 @@ export function withPiCheckoutOnly(definition: PiToolDefinitionLike, root: strin
     ...definition,
     execute: async (toolCallId, params, signal, onUpdate, ctx) => {
       const asked = params && typeof params === "object" ? (params as Record<string, unknown>).path : undefined;
-      if (asked !== undefined && asked !== null && !staysInCheckout(root, asked)) {
-        throw new Error("This chat only reads files in this checkout.");
-      }
-      return definition.execute(toolCallId, params, signal, onUpdate, ctx);
+      // Pi gets the place that was checked, not the spelling it was asked with.
+      const held = asked === undefined || asked === null ? params : { ...(params as Record<string, unknown>), path: placeInCheckout(root, asked) };
+      return definition.execute(toolCallId, held, signal, onUpdate, ctx);
     },
   };
 }
 
-function staysInCheckout(root: string, asked: unknown): boolean {
+/** What Pi takes for an ordinary space. */
+const PI_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/**
+ * The real place `asked` names, as Pi reads it. Throws when that is outside the checkout, and when
+ * nothing is there: Pi then tries other spellings of the name, which nobody would have checked.
+ */
+function placeInCheckout(root: string, asked: unknown): string {
+  const refused = () => new Error("This chat only reads files in this checkout.");
   // Pi takes `@file` for `file`, and `~` and a `file:` address for places of their own.
-  if (typeof asked !== "string" || /^@?\s*(?:~|file:)/i.test(asked.trim())) return false;
+  const spelling = typeof asked === "string" ? asked.replace(PI_SPACES, " ").replace(/^@/, "") : null;
+  if (spelling === null || /^\s*(?:~|file:)/i.test(spelling)) throw refused();
+  let place: string;
   try {
-    for (const spelling of [asked, asked.replace(/^@/, "")]) resolvePathWithinRoot(root, path.resolve(root, spelling), { allowMissing: true });
-    return true;
+    place = resolvePathWithinRoot(root, path.resolve(root, spelling), { allowMissing: true });
   } catch (error) {
     // The disk could not say where the path leads: nothing is read, and the model is told why.
-    if ((error as NodeJS.ErrnoException | null)?.code) throw error;
-    return false;
+    throw (error as NodeJS.ErrnoException | null)?.code ? error : refused();
   }
+  if (!pathEntryExists(place)) throw new Error("There is no such file in this checkout.");
+  // A name with one of those spaces can't be opened under its own name.
+  if (place.replace(PI_SPACES, " ") !== place) throw refused();
+  return place;
 }
 
 export function piApprovalRequest(toolName: string, args: unknown): PiSdkUiRequestPayload {

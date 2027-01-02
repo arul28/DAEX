@@ -5,6 +5,7 @@
  * work here. They only read the run's lane, and the engine runs what they wrote.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { runGit, runGitOrThrow } from "../git/git";
@@ -15,21 +16,34 @@ import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { runReapedCommand } from "../shared/runReapedCommand";
 import { stripHostRuntimeEnv } from "../shared/hostRuntimeEnv";
 import { resolvePathWithinRoot } from "../shared/utils";
-import type { VerifyReproScript, VerifyRun } from "../../../shared/verify/verifyTypes";
+import type { VerifyBootRecipe, VerifyReproScript, VerifyRun } from "../../../shared/verify/verifyTypes";
 import type { ScriptRun } from "./verifyFindings";
 
 const GIT_MS = 120_000;
 const OUTPUT_KEPT = 6_000;
 
-/** Names of values a command of the pull request must not see, whatever this computer's own shell has. */
-const PRIVATE_ENV = /TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|ACCESS_KEY|PRIVATE_KEY|_AUTH$|^AUTH|COOKIE|CONNECTION_STRING|DATABASE_URL|^(?:ADE|DAEX|GH|GITHUB|CLAUDE|ANTHROPIC|OPENAI|CODEX|AWS|AZURE|GOOGLE|GCP|SSH|GIT|NPM_CONFIG|CLERK|SENTRY|POSTHOG|STRIPE|CLOUDFLARE|CF|VERCEL|LINEAR|JIRA|SLACK)_/i;
+/**
+ * What a command that runs code under review gets of this computer's environment: where things are, and
+ * how to reach the network. A list of what it may have, since a key or an address of a database can have any name.
+ */
+const SHARED_ENV = new RegExp(`^(?:${[
+  "PATH|HOME|USER|LOGNAME|SHELL|TERM|LANG|LANGUAGE|LC_[A-Z]+|TZ|TMPDIR|TMP|TEMP|XDG_(?:CACHE|CONFIG|DATA|STATE)_HOME|XDG_RUNTIME_DIR|__CF_USER_TEXT_ENCODING",
+  "PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|OS|USERPROFILE|USERNAME|USERDOMAIN|COMPUTERNAME|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|ALLUSERSPROFILE|PUBLIC|DRIVERDATA",
+  "(?:COMMON)?PROGRAM(?:FILES(?:\\(X86\\))?|W6432)|PROCESSOR_[A-Z0-9]+|NUMBER_OF_PROCESSORS|PSMODULEPATH",
+  "(?:ALL|HTTPS?|NO)_PROXY|NODE_EXTRA_CA_CERTS|(?:NIX_)?SSL_CERT_(?:FILE|DIR)|(?:CURL|REQUESTS)_CA_BUNDLE|DOCKER_(?:HOST|CONTEXT|CERT_PATH|TLS_VERIFY)",
+  // Where tools are and keep their downloads.
+  "GO(?:PATH|ROOT|BIN|CACHE|MODCACHE)|NODE_PATH|VIRTUAL_ENV|NVM_(?:BIN|INC|SYMLINK)|FNM_MULTISHELL_PATH|NIX_(?:PATH|PROFILES)|PKG_CONFIG_PATH|CHROME_PATH|PLAYWRIGHT_BROWSERS_PATH|DEVELOPER_DIR|CONDA_PREFIX",
+  "(?:JAVA|JDK|ANDROID(?:_(?:SDK|NDK|USER|AVD))?|GRADLE(?:_USER)?|MAVEN|M2|CARGO|RUSTUP|DOTNET|DENO|BUN|NVM|FNM|VOLTA|ASDF|ASDF_DATA|MISE|MISE_DATA|PNPM|COREPACK|PYENV|POETRY|RBENV|RVM|GEM|BUNDLE|COMPOSER|FLUTTER|PUB|VCPKG|HOMEBREW)_(?:HOME|ROOT|DIR|PATH|INSTALL|PREFIX|CACHE|CACHE_DIR|CELLAR|REPOSITORY)",
+].join("|")})$`, "i");
+/** An address with a sign-in in it, such as a proxy's. */
+const SIGNED_ADDRESS = /:\/\/[^/\s]*@/;
 
 /**
- * The environment of a command that runs code under review: this computer's, without the names
- * above, and with git and gh pointed away from the person's sign-ins. Only what `extra` names is added.
+ * The environment of a command that runs code under review: the names above, with git and gh
+ * pointed away from the person's sign-ins. Only what `extra` names is added.
  */
 export function verifyCommandEnv(extra: Record<string, string> = {}, host: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env = stripHostRuntimeEnv(Object.fromEntries(Object.entries(host).filter(([name]) => !PRIVATE_ENV.test(name))) as NodeJS.ProcessEnv, host);
+  const env = stripHostRuntimeEnv(Object.fromEntries(Object.entries(host).filter(([name, value]) => SHARED_ENV.test(name) && !SIGNED_ADDRESS.test(value ?? ""))) as NodeJS.ProcessEnv, host);
   const nowhere = process.platform === "win32" ? "NUL" : "/dev/null";
   return {
     ...env, CI: "1", GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", GIT_CONFIG_GLOBAL: nowhere, GIT_CONFIG_SYSTEM: nowhere,
@@ -60,7 +74,8 @@ export async function commitOf(projectRoot: string, ref: string): Promise<string
   return result.exitCode === 0 ? result.stdout.trim() : null;
 }
 
-export type VerifyCommits = { head: string; base: string; refs: string[] };
+/** `base` is where the pull request began, `target` the newest commit of the branch it goes to. */
+export type VerifyCommits = { head: string; base: string; target: string; refs: string[] };
 
 /** Brings the pull request's two commits here, under refs of this run that no branch list shows. */
 export async function fetchVerifyCommits(projectRoot: string, run: Pick<VerifyRun, "id" | "prNumber" | "headSha" | "baseRef" | "baseSha">, signal?: AbortSignal): Promise<VerifyCommits> {
@@ -73,7 +88,7 @@ export async function fetchVerifyCommits(projectRoot: string, run: Pick<VerifyRu
   const merge = await runGit(["merge-base", head, refs[1]!], { cwd: projectRoot, timeoutMs: 30_000 });
   const base = (merge.exitCode === 0 && merge.stdout.trim()) || await commitOf(projectRoot, run.baseSha);
   if (!base) throw new Error("The pull request shares no history with its target branch.");
-  return { head, base, refs };
+  return { head, base, target: await commitOf(projectRoot, refs[1]!) ?? base, refs };
 }
 
 /** Takes a review's refs away. Names those git would not delete. */
@@ -86,12 +101,44 @@ export async function dropVerifyRefs(projectRoot: string, refs: readonly string[
   return kept;
 }
 
+/** Whether `target` still holds all that `sha` held, so nothing older can have come into the pull request. */
+export async function verifyTargetMovedOn(projectRoot: string, sha: string | null, target: string): Promise<boolean> {
+  return sha !== null && (await runGit(["merge-base", "--is-ancestor", sha, target], { cwd: projectRoot, timeoutMs: 30_000 })).exitCode === 0;
+}
+
 export async function verifyDiffText(projectRoot: string, from: string, to: string): Promise<string> {
   return runGitOrThrow(["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", from, to], { cwd: projectRoot, timeoutMs: GIT_MS, maxOutputBytes: 40 * 1024 * 1024 });
 }
 
+/* ---- Services of Docker Compose ---- */
+
+export const COMPOSE_FILES = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"] as const;
+
+/**
+ * Takes away what Docker Compose made under `project`: a database that `up -d` started outlives its
+ * command, and holds its port against the next copy. Found by Compose's own label, so nothing of the
+ * person's is touched, not even a volume both use. False when something stayed.
+ */
+async function removeComposeProject(project: string): Promise<boolean> {
+  const docker = async (args: readonly string[]) => await runReapedCommand("docker", args, { cwd: process.cwd(), env: verifyCommandEnv(), timeoutMs: 30_000, maxBuffer: 1024 * 1024 });
+  for (const [list, remove] of [[["ps", "-aq"], ["rm", "-f", "-v"]], [["network", "ls", "-q"], ["network", "rm"]], [["volume", "ls", "-q"], ["volume", "rm", "-f"]], [["image", "ls", "-q"], ["image", "rm", "-f"]]] as const) {
+    const found = await docker([...list, "--filter", `label=com.docker.compose.project=${project}`]);
+    // No Docker here, or it is not running: then nothing of it runs either.
+    if (found.exitCode !== 0) return true;
+    const ids = [...new Set(found.stdout.split(/\s+/).filter(Boolean))];
+    if (ids.length && (await docker([...remove, ...ids])).exitCode !== 0) return false;
+  }
+  return true;
+}
+
 /** A copy of the repository at one commit, in a folder of its own. */
 export type VerifyCheckout = {
+  /** Goes to every command that runs in it. */
+  env: Record<string, string>;
+  /** Whether its commands may start services that two copies can't have at once. */
+  hasServices(recipe: VerifyBootRecipe | null): boolean;
+  /** Ends the services its commands started. False when Docker kept something. */
+  stopServices(): Promise<boolean>;
   dir: string;
   sha: string;
   /** Runs the recipe's install commands. Null when all passed, else what the failed one said. */
@@ -106,6 +153,8 @@ export type VerifyCheckout = {
 
 export async function createVerifyCheckout(projectRoot: string, dir: string, sha: string): Promise<VerifyCheckout> {
   await fs.promises.mkdir(path.dirname(dir), { recursive: true });
+  const project = `daex-verify-${randomUUID().slice(0, 13)}`;
+  const env = { COMPOSE_PROJECT_NAME: project };
   const at = { cwd: dir, timeoutMs: GIT_MS };
   // No hook of the person's template or of the code under review runs in it.
   // Git LFS would ask the address the code names for its files, and fails without a remote: pointers are enough.
@@ -129,12 +178,15 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
     for (const entry of ignored) if (!installed.has(entry)) await removeTreeOffProcess(path.join(dir, entry));
   };
 
+  let servicesSeen = false;
   return {
-    dir, sha,
+    dir, sha, env,
+    hasServices: (recipe) => servicesSeen ||= Boolean(recipe && /\bdocker\b/i.test([...recipe.install, recipe.start ?? "", ...recipe.smoke].join("\n"))) || COMPOSE_FILES.some((file) => fs.existsSync(path.join(dir, file))),
+    stopServices: async () => !servicesSeen || await removeComposeProject(project),
     async install(commands, options) {
       const until = Date.now() + options.timeoutMs;
       for (const command of commands) {
-        const result = await runVerifyCommand(command, { cwd: dir, timeoutMs: until - Date.now(), ...(options.signal ? { signal: options.signal } : {}) });
+        const result = await runVerifyCommand(command, { cwd: dir, env, timeoutMs: until - Date.now(), ...(options.signal ? { signal: options.signal } : {}) });
         if (result.exitCode !== 0) return `\`${command}\` ${result.timedOut ? "took too long" : "failed"}.\n${result.output.slice(-800)}`;
       }
       return null;
@@ -157,7 +209,7 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
         await fs.promises.mkdir(path.dirname(file), { recursive: true });
         try {
           await fs.promises.writeFile(file, script.content, { flag: "wx" });
-          runs.push(await runVerifyCommand(script.command, { cwd: dir, ...options }));
+          runs.push(await runVerifyCommand(script.command, { cwd: dir, ...options, env: { ...env, ...options.env } }));
         } finally {
           await fs.promises.rm(file, { force: true }).catch(() => undefined);
         }
@@ -202,7 +254,7 @@ const portsTaken = new Set<number>();
  * last output when it does not come up.
  */
 export async function startVerifyApp(options: {
-  cwd: string; command: string; port: number; readyUrl: string | null; secrets: Record<string, string>; timeoutMs: number; signal?: AbortSignal;
+  cwd: string; env: Record<string, string>; command: string; port: number; readyUrl: string | null; secrets: Record<string, string>; timeoutMs: number; signal?: AbortSignal;
 }): Promise<VerifyApp> {
   const until = Date.now() + options.timeoutMs;
   while (portsTaken.has(options.port) && Date.now() < until && !options.signal?.aborted) await pause(500, options.signal);
@@ -214,7 +266,7 @@ export async function startVerifyApp(options: {
     if (await probeLocalhostPort(options.port)) throw new Error(taken);
     const shell = shellOf(options.command);
     child = spawn(shell.file, shell.args, {
-      cwd: options.cwd, env: verifyCommandEnv({ ...options.secrets, PORT: String(options.port), BROWSER: "none" }), stdio: ["ignore", "pipe", "pipe"],
+      cwd: options.cwd, env: verifyCommandEnv({ ...options.secrets, ...options.env, PORT: String(options.port), BROWSER: "none" }), stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32", windowsHide: true, windowsVerbatimArguments: shell.verbatim,
     });
   } catch (error) {

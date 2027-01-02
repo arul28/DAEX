@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { verifySandboxPolicy } from "../../../shared/verify/verifyPolicy";
 import { defaultVerifyRepoConfig, pendingVerifySteps, type VerifyChatRole, type VerifyFinding, type VerifyRun, type VerifyRunAssignment } from "../../../shared/verify/verifyTypes";
 import { dedupeCandidates, judgedFindings, judgeVerdictsIn, type VerifyCandidate } from "./verifyFindings";
@@ -52,17 +52,18 @@ function assignment(change: Partial<VerifyRunAssignment> = {}, isFork = false): 
     steps: pendingVerifySteps(), chats: [], target: config.computeConfig.target, machineKey: "m", laneId: null, rechecks: [], publish: null, creditsMilli: 0, error: null, supersededBy: null,
     createdAt: 0, startedAt: 0, endedAt: null, updatedAt: 0,
   };
-  return { run, config, sandbox: verifySandboxPolicy(config, run), priorFindings: [], lastReviewedSha: null, ...change };
+  return { run, config, sandbox: verifySandboxPolicy(config, run), priorFindings: [], lastReviewedSha: null, lastReviewedBaseSha: base, ...change };
 }
 
 async function review(given: VerifyRunAssignment, answers: Partial<Record<VerifyChatRole, (prompt: string) => string>>) {
   const roles = new Map<string, VerifyChatRole>();
+  const inTime = (text: string) => !text.includes("OUT OF TIME");
   const agents: VerifyAgents = {
     open: async (role) => { const id = `chat-${roles.size}`; roles.set(id, role); return id; },
-    ask: async (id, prompt) => ({ text: answers[roles.get(id)!]?.(prompt) ?? "", finished: true }),
+    ask: async (id, prompt) => { const text = answers[roles.get(id)!]?.(prompt) ?? ""; return { text, finished: inTime(text) }; },
   };
   const result = await runVerifyReview(given, {
-    projectRoot: repo, workDir: fs.mkdtempSync(path.join(root, "work-")), commits: { head, base, refs: [] }, agents, readSecrets: () => ({}), report: () => undefined, signal: new AbortController().signal, log: () => undefined,
+    projectRoot: repo, workDir: fs.mkdtempSync(path.join(root, "work-")), commits: { head, base, target: base, refs: [] }, agents, readSecrets: () => ({}), report: () => undefined, signal: new AbortController().signal, log: () => undefined,
   }, createStepBoard(() => undefined));
   return { ...result, roles: [...roles.values()] };
 }
@@ -146,7 +147,20 @@ it("does not call a review done when the judge leaves a bug out, and reads a fil
   const seen: string[] = [];
   await review(moved, { detective: (prompt) => { seen.push(prompt); return "CHECKED moved.cjs"; } });
   expect(seen.length && seen.every((prompt) => prompt.includes("moved.cjs"))).toBe(true);
+  // Nothing new since the last review, but the target branch was wound back: what it held then may be in the pull request now.
+  const detective = vi.fn(() => "CHECKED moved.cjs");
+  await review(assignment({ lastReviewedSha: head }), { detective });
+  expect(detective).not.toHaveBeenCalled();
+  await review(assignment({ lastReviewedSha: head, lastReviewedBaseSha: head }), { detective });
+  expect(detective).toHaveBeenCalled();
 }, 60_000);
+
+it("does not call reviewers done that were stopped before they wrote down their bugs", async () => {
+  const stateOf = async (detective: (prompt: string) => string) => (await review(assignment(), { detective })).steps.find((step) => step.id === "detectives")?.status;
+  expect(await stateOf(() => "CHECKED sum.cjs\nOUT OF TIME")).toBe("failed");
+  let turns = 0;
+  expect(await stateOf(() => (turns++ < 3 ? "CHECKED sum.cjs\nOUT OF TIME" : "Nothing found."))).toBe("done");
+});
 
 it("puts the same bug together across reviewers and keeps two bugs on one line apart", () => {
   const candidate = (id: string, line: number, title: string, explanation: string, severity: VerifyCandidate["severity"] = "medium"): VerifyCandidate => ({ id, file: "a.ts", line, title, explanation, severity, votes: 1 });
@@ -167,7 +181,8 @@ it("lets the judge drop a proven bug only for a named reason, and needs its yes 
 });
 
 it("hides this computer's keys and sign-ins from code under review", () => {
-  const env = verifyCommandEnv({ PORT: "1" }, { PATH: "/bin", GITHUB_TOKEN: "x", ANTHROPIC_API_KEY: "x", MY_PASSWORD: "x", ADE_MACHINE_KEY: "x", DATABASE_URL: "x" });
-  expect(env).toMatchObject({ PATH: "/bin", PORT: "1", GIT_TERMINAL_PROMPT: "0" });
+  const env = verifyCommandEnv({ PORT: "1" }, { PATH: "/bin", GITHUB_TOKEN: "x", ANTHROPIC_API_KEY: "x", MY_PASSWORD: "x", ADE_MACHINE_KEY: "x", REDIS_URL: "x", DB_PASS: "x", HTTPS_PROXY: "http://me:x@proxy:1", "ProgramFiles(x86)": "P", JAVA_HOME: "/java" });
+  expect(Object.values(env).join()).not.toContain("me:x");
+  expect(env).toMatchObject({ PATH: "/bin", "ProgramFiles(x86)": "P", JAVA_HOME: "/java", PORT: "1", GIT_TERMINAL_PROMPT: "0" });
   expect(Object.values(env)).not.toContain("x");
 });

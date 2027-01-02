@@ -332,6 +332,8 @@ export type VerifyRunAssignment = {
   priorFindings: VerifyFinding[];
   /** The commit the last finished review covered, for a review of only what is new. */
   lastReviewedSha: string | null;
+  /** Where the target branch was then. A branch that was wound back since can put older code into the pull request. */
+  lastReviewedBaseSha: string | null;
 };
 
 /** `POST /cloud/verify/claim`: this computer asks for the next waiting run of a repository, or for one run. */
@@ -506,6 +508,10 @@ const list = (value: unknown, what: string, max: number = VERIFY_LIMITS.listItem
 const words = (value: unknown, what: string, fallback: string[], maxLength: number = VERIFY_LIMITS.listItem): string[] =>
   value === undefined ? fallback : [...new Set(list(value, what).map((entry) => textOf(entry, maxLength, what).trim()).filter(Boolean))];
 
+/** Commands in their order. The same one twice is run twice. */
+const commands = (value: unknown, what: string): string[] =>
+  value === undefined ? [] : list(value, what).map((entry) => textOf(entry, VERIFY_LIMITS.command, what).trim()).filter(Boolean);
+
 /** An environment variable's name: no `=`, so a value can't be saved here by mistake. */
 const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const MACHINE_KEY = /^[A-Za-z0-9._:-]{1,160}$/;
@@ -545,9 +551,9 @@ function recipeOf(value: unknown): VerifyBootRecipe | null {
   if (value == null) return null;
   const given = fieldsOf(value, "The start steps");
   return {
-    install: words(given.install, "The install commands", [], VERIFY_LIMITS.command),
+    install: commands(given.install, "The install commands"),
     start: optionalText(given.start, VERIFY_LIMITS.command, "The start command"),
-    smoke: words(given.smoke, "The smoke commands", [], VERIFY_LIMITS.command),
+    smoke: commands(given.smoke, "The smoke commands"),
     port: given.port == null ? null : whole(given.port, { min: 1, max: 65_535 }, 0, "The port"),
   };
 }

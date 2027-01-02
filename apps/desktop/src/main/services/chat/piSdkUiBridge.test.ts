@@ -270,8 +270,10 @@ describe("approval gating", () => {
   it("holds a Verify reviewer's file readers to the checkout", async () => {
     const execute = vi.fn(async () => ({ content: [] }));
     const read = (path?: string) => withPiCheckoutOnly(definition(execute), process.cwd()).execute("call", { path }, undefined, undefined, undefined);
-    for (const inside of [undefined, "package.json", "@package.json", "src/gone.ts"]) await read(inside);
+    for (const inside of [undefined, "package.json", "@package.json", "src"]) await read(inside);
     expect(execute).toHaveBeenCalledTimes(4);
+    // Pi would look for other spellings of a name that is not there, such as one with an ordinary space.
+    for (const gone of ["src/gone.ts", "package\u00A0json"]) await expect(read(gone)).rejects.toThrow("no such file");
     for (const outside of ["..", "src/../../x", "@../x", "~/.ssh/id_rsa", "@~/x", "file:///etc/passwd", path.parse(process.cwd()).root]) await expect(read(outside)).rejects.toThrow("only reads files in this checkout");
     expect(execute).toHaveBeenCalledTimes(4);
   });

@@ -31,7 +31,7 @@ import {
   type ScriptRun, type VerifyCandidate,
 } from "./verifyFindings";
 import { VERIFY_LENSES, WRAP_UP_PROMPT, detectivePrompt, judgePrompt, keepLookingPrompt, scientistPrompt, scriptFeedbackPrompt, type VerifyLens } from "./verifyPrompts";
-import { createVerifyCheckout, startVerifyApp, verifyDiffText, withoutSecrets, type VerifyApp, type VerifyCheckout, type VerifyCommits } from "./verifyWorkspace";
+import { createVerifyCheckout, startVerifyApp, verifyDiffText, verifyTargetMovedOn, withoutSecrets, type VerifyApp, type VerifyCheckout, type VerifyCommits } from "./verifyWorkspace";
 
 export type VerifyAgents = {
   /** A new read-only chat in the run's lane. */
@@ -108,6 +108,7 @@ async function openSide(assignment: VerifyRunAssignment, io: VerifyPipelineIo, n
   const { mode, bootRecipe: recipe, readyCheckUrl } = assignment.config.environmentConfig;
   const checkout: VerifyCheckout = await createVerifyCheckout(io.projectRoot, path.join(io.workDir, name), io.commits[name]);
   let problem: string | null = null;
+  const hasServices = checkout.hasServices(recipe);
   if (recipe?.install.length) problem = await checkout.install(recipe.install, { timeoutMs: until - Date.now(), signal: io.signal });
   const installed = Boolean(recipe?.install.length) && !problem;
   let app: VerifyApp | null = null;
@@ -116,7 +117,7 @@ async function openSide(assignment: VerifyRunAssignment, io: VerifyPipelineIo, n
     if (mode !== "code_and_ui" || !recipe?.start || !recipe.port || problem) return;
     try {
       app = await startVerifyApp({
-        cwd: checkout.dir, command: recipe.start, port: recipe.port, readyUrl: readyCheckUrl, secrets,
+        cwd: checkout.dir, env: checkout.env, command: recipe.start, port: recipe.port, readyUrl: readyCheckUrl, secrets,
         timeoutMs: Math.min(120_000, until - Date.now()), signal: io.signal,
       });
     } catch (error) {
@@ -126,7 +127,7 @@ async function openSide(assignment: VerifyRunAssignment, io: VerifyPipelineIo, n
   const chrome = mode === "code_and_ui" ? resolveHeadlessChromiumBinary() : null;
   let last: Promise<unknown> = Promise.resolve();
   return {
-    checkout, installed, chrome: Boolean(chrome), openApp,
+    checkout, installed, hasServices, chrome: Boolean(chrome), openApp,
     hasApp: () => app !== null,
     problem: () => problem,
     /** One script at a time: they share the checkout, and often a port. */
@@ -142,15 +143,17 @@ async function openSide(assignment: VerifyRunAssignment, io: VerifyPipelineIo, n
       last = next.catch(() => undefined);
       return next;
     },
-    async closeApp(): Promise<void> {
+    /** Ends the app and the services beside it. */
+    async close(): Promise<void> {
       await app?.stop();
       app = null;
+      if (!(await checkout.stopServices())) io.log("verify.services_kept", { side: name });
     },
   };
 }
 type Side = Awaited<ReturnType<typeof openSide>>;
 
-/** An agent's turn that ends in time: when its time is up it is told to write down what it has. */
+/** An agent's turn that ends in time: when its time is up it is told to write down what it has. `finished`: it got to do that. */
 async function askInTime(io: VerifyPipelineIo, sessionId: string, prompt: string, until: number): Promise<{ text: string; finished: boolean }> {
   const left = until - Date.now();
   if (left <= 0) return { text: "", finished: false };
@@ -162,21 +165,23 @@ async function askInTime(io: VerifyPipelineIo, sessionId: string, prompt: string
     io.log("verify.wrap_up_failed", { sessionId, error: String(error) });
     return { text: "", finished: false };
   });
-  return { text: `${first.text}\n${rest.text}`, finished: false };
+  return { text: `${first.text}\n${rest.text}`, finished: rest.finished };
 }
 
 async function detect(assignment: VerifyRunAssignment, io: VerifyPipelineIo, lens: VerifyLens, shard: VerifyShard, label: string, until: number) {
   const sessionId = await io.agents.open("detective", label);
   const first = await askInTime(io, sessionId, detectivePrompt(assignment, lens, shard, assignment.priorFindings), until);
-  let text = first.text;
+  let { text, finished } = first;
   const paths = shard.files.map((file) => file.path);
   const unread = () => { const checked = checkedFilesIn(text, paths); return paths.filter((file) => !checked.has(file)); };
   // A reviewer that found one good bug likes to stop there. It is sent back once for what it did not read.
   if (first.finished && unread().length && until - Date.now() > WRAP_UP_MS) {
-    text += `\n${(await askInTime(io, sessionId, keepLookingPrompt(unread()), until)).text}`;
+    const more = await askInTime(io, sessionId, keepLookingPrompt(unread()), until);
+    text += `\n${more.text}`;
+    finished = more.finished;
   }
-  // Stopped by the time limit, but with every file read, is done too.
-  return { candidates: candidatesIn(text), read: [...checkedFilesIn(text, paths)], done: first.finished || !unread().length };
+  // A file marked as read says nothing of bugs the reviewer did not get to write down.
+  return { candidates: candidatesIn(text), read: [...checkedFilesIn(text, paths)], done: finished };
 }
 
 type Tested = { candidate: VerifyCandidate; explanation: string; outcome: "static" | "on_head" | "dropped"; script: VerifyReproScript | null; head: ScriptRun[] | null; /** Nobody got to an answer. */ untested?: boolean };
@@ -221,7 +226,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
   const whole = parseVerifyDiff(await verifyDiffText(io.projectRoot, io.commits.base, io.commits.head));
   const reviewed = new Set(verifyReviewedPaths(whole.map((file) => file.path), config.filters));
   let files = whole.filter((file) => reviewed.has(file.path));
-  if (assignment.lastReviewedSha) {
+  if (assignment.lastReviewedSha && await verifyTargetMovedOn(io.projectRoot, assignment.lastReviewedBaseSha, io.commits.target)) {
     // Only what is new since the last review, and only files this pull request changes: a merge of the
     // target branch brings in other people's work.
     const since = await verifyDiffText(io.projectRoot, assignment.lastReviewedSha, io.commits.head).then(parseVerifyDiff).catch((error: unknown) => {
@@ -267,7 +272,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         board.set("snapshot_boot", problem ? "failed" : "done", problem ? publicText(problem, folders).slice(0, 280) : side.hasApp() ? "The app runs" : "Ready");
         return side;
       } catch (error) {
-        await (opened as Side | null)?.closeApp();
+        await (opened as Side | null)?.close();
         if (!io.signal.aborted) {
           io.log("verify.checkout_failed", { runId: run.id, error: String(error) });
           for (const finding of scripted) if (!rechecks.some((entry) => entry.findingId === finding.id)) rechecks.push({ findingId: finding.id, status: "unknown" });
@@ -344,8 +349,8 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         beside.push(opening);
         return opening;
       };
-      // Made ready meanwhile, unless the two apps would want the same port.
-      const early = side && config.environmentConfig.mode === "code_only" ? openBase() : null;
+      // Made ready meanwhile, unless the two apps, or their services, would want the same port.
+      const early = side && config.environmentConfig.mode === "code_only" && !side.hasServices ? openBase() : null;
       await runWithConcurrency(candidates, SCIENTISTS_AT_ONCE, async (candidate) => {
         try {
           if (Date.now() >= endOf("scientist")) throw new Error("The time was up before this one could be tested.");
@@ -360,7 +365,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       const shown = tested.filter((entry) => entry.outcome === "on_head");
       let untested = tested.filter((entry) => entry.untested).length;
       if (shown.length) {
-        await side!.closeApp();
+        await side!.close();
         const base = await (early ?? openBase());
         io.signal.throwIfAborted();
         await base?.openApp();
@@ -421,6 +426,6 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     return { findings: verifyFindingsThatFit([...news, ...open]), rechecks, steps: board.steps };
   } finally {
     over.abort();
-    for (const side of await Promise.all(beside)) await side?.closeApp().catch(() => undefined);
+    for (const side of await Promise.all(beside)) await side?.close().catch(() => undefined);
   }
 }

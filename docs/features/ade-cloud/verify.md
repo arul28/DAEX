@@ -69,8 +69,10 @@ in the apps and the iPhone screens are not built yet.
   does not mark its folder as trusted for the agent CLIs.
 - **Nothing of a fork is run.** Its review reads the diff in a lane of the base
   commit, with no secret. GitHub says whether it is a fork, never a client.
-- **No sign-in reaches the code under review.** Commands run without the names
-  in `PRIVATE_ENV`, with git and `gh` pointed away from the person's own. The
+- **No sign-in reaches the code under review.** Commands get only the
+  variables named in `SHARED_ENV` (where tools are, and how to reach the network),
+  with git and `gh` pointed away from the person's own. A project that needs
+  another one lists it as a project secret, which only the start command gets. The
   project secrets a repository lists go only to the app's start command. The
   settings hold their names, never a value.
 - That is not a sandbox. Code of a pull request from the repository itself runs
@@ -79,8 +81,12 @@ in the apps and the iPhone screens are not built yet.
   posted has no HTML, mention or image of its own, and `publicText` takes out
   keys and this computer's folders. Anyone can type a marker, so a client checks
   that the App wrote the comment before it shows a card.
-- **Only a push is read in part**, from the last whole review. Other path filters
-  or another target branch make the next review read everything.
+- **Only a push is read in part**, from the last whole review. Other path filters,
+  another target branch, or one that was wound back make the next review read
+  everything.
+- **What Docker Compose started goes with its checkout.** Each copy has a Compose
+  project name of its own, and `stopServices` removes what carries that label. A
+  recipe that sets another name (`docker compose -p`) has to clean up itself.
 - **One review of a pull request is posted at a time**, and the relay looks at the
   newest commit after that turn is taken, so an older one never writes last.
 - **Reviews stay out of the person's work.** Their lanes have

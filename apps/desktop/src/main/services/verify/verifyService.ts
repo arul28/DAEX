@@ -36,7 +36,7 @@ import type { AdeDb } from "../state/kvDb";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { detectVerifyEnvironment, testVerifyBoot } from "./verifyEnvironment";
 import { createStepBoard, publicText, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
-import { commitOf, createVerifyCheckout, dropVerifyRefs, fetchVerifyCommits } from "./verifyWorkspace";
+import { commitOf, createVerifyCheckout, dropVerifyRefs, fetchVerifyCommits, type VerifyCheckout } from "./verifyWorkspace";
 
 const MINUTE = 60_000;
 /** How often a computer that runs this repository's reviews asks without an event. */
@@ -184,6 +184,8 @@ export function createVerifyService(deps: VerifyServiceDeps) {
   let next: NodeJS.Timeout | null = null;
   let checking: Promise<void> | null = null;
   let askAgain = false;
+  /** A question put off by `UNWATCHED_MS` is planned. */
+  let askLater = false;
   let watching = false;
   let lastCheckedAt: number | null = null;
   let problem: string | null = null;
@@ -439,6 +441,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     const name = `boot-${randomUUID()}`;
     const ref = `refs/daex/verify/${name}`;
     let made: string | null = null;
+    let checkout: VerifyCheckout | null = null;
     try {
       const dir = made = await newWorkDir(name);
       const client = deps.api();
@@ -454,12 +457,12 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       await runGitWithGithubAuthFallbackOrThrow(["fetch", "--no-tags", "--no-write-fetch-head", "origin", `+refs/heads/${branch}:${ref}`], { cwd: projectRoot, timeoutMs: 120_000, signal: test.abort.signal });
       const sha = await commitOf(projectRoot, ref);
       if (!sha || !VERIFY_SHA.test(sha)) throw new AdeExpectedError(`The branch ${branch} was not found on GitHub.`, "user");
-      const checkout = await createVerifyCheckout(projectRoot, dir, sha);
+      checkout = await createVerifyCheckout(projectRoot, dir, sha);
       const secrets = Object.fromEntries(environment.verifySecretNames.flatMap((name) => { const value = deps.readProjectSecret(name); return value === null ? [] : [[name, value]]; }));
       const missing = environment.verifySecretNames.filter((name) => !(name in secrets));
       const result = missing.length
         ? { ok: false, tiers: [], detail: `This computer has no project secret named ${missing.join(", ")}.` }
-        : await testVerifyBoot({ cwd: checkout.dir, environment, secrets, timeoutMs: BOOT_TEST_MS, signal: test.abort.signal });
+        : await testVerifyBoot({ cwd: checkout.dir, env: checkout.env, environment, secrets, timeoutMs: BOOT_TEST_MS, signal: test.abort.signal });
       const shown: VerifyBootTest = {
         ok: result.ok, detail: result.detail && publicText(result.detail, [dir, projectRoot]),
         tiers: result.tiers.map((tier) => ({ ...tier, detail: tier.detail && publicText(tier.detail, [dir, projectRoot]) })),
@@ -472,6 +475,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       return shown;
     } finally {
       booting = null;
+      if (checkout && !(await checkout.stopServices())) logger.warn("verify.services_kept", {});
       await dropRefs([ref]);
       if (made) await removeWorkDir(made).catch((error: unknown) => warn("verify.cleanup_failed", error));
     }
@@ -514,7 +518,13 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     noteGithubEvent(eventName: string): void {
       if (!PR_EVENTS.has(eventName) || disposed || !deps.takesReviews) return;
       // Verify may have been turned on from another computer meanwhile, which costs a question now and then.
-      if (!watching && Date.now() - (lastCheckedAt ?? 0) < UNWATCHED_MS) return;
+      const since = Date.now() - (lastCheckedAt ?? 0);
+      if (!watching && since < UNWATCHED_MS) {
+        // Asked too lately: asked once more when the time is up, however many events come until then.
+        if (!askLater) later(UNWATCHED_MS - since, () => { askLater = false; void check(); });
+        askLater = true;
+        return;
+      }
       for (const ms of EVENT_DELAYS_MS) later(ms, () => void check());
     },
     getStatus(): VerifyEngineStatus {

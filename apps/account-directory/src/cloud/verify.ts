@@ -271,9 +271,10 @@ async function saveRepo(env: VerifyEnv, userId: string, asked: string, body: Rec
   return json({ repo: saved.row.repo, config: saved.config });
 }
 
-/** SQL: the pull request was not opened again after the time bound here. Part of the write, so a reopening that overtakes a close between two reads still wins; 0 is a close with no time. */
-const NOT_REOPENED = `not exists (select 1 from cloud_verify_pulls p where p.user_id = cloud_verify_runs.user_id and p.repo_key = cloud_verify_runs.repo_key
-        and p.pr_number = cloud_verify_runs.pr_number and p.closed = 0 and p.changed_at > nullif(?, 0))`;
+/** SQL: the pull request was not opened (0) or closed (1) after the time bound here. Part of the write, so a newer event that comes between two reads still wins; 0 is an event with no time. */
+const notSince = (closed: 0 | 1): string => `not exists (select 1 from cloud_verify_pulls p where p.user_id = cloud_verify_runs.user_id and p.repo_key = cloud_verify_runs.repo_key
+        and p.pr_number = cloud_verify_runs.pr_number and p.closed = ${closed} and p.changed_at > nullif(?, 0))`;
+const NOT_REOPENED = notSince(0);
 /** Stops the live reviews of a repository, or those of the pull request a close event names. */
 const endAll = (env: Db, userId: string, key: string, why: string, now: number, closed: PullPoint | null = null): D1PreparedStatement =>
   env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = ?, ${CHARGE_ENDED_RUN_SQL}, ended_at = ?, updated_at = ?
@@ -438,6 +439,7 @@ async function claimRun(env: VerifyEnv, userId: string, body: Record<string, unk
     assignment: {
       run, config, sandbox: verifySandboxPolicy(config, run),
       priorFindings: prior.filter((finding) => !finding.resolvedAt && finding.feedback !== "intended_behavior"),
+      lastReviewedBaseSha: last?.base_sha ?? null,
       // Only a push is reviewed in part. Someone who asks wants all of it read again, and so does a review that left
       // something unread, other path filters, or another target branch.
       lastReviewedSha: config.incrementalDeltaOnPush && run.trigger === "push" && last && last.head_sha !== run.headSha && last.scope_json === scope && last.base_ref === run.baseRef && !verifyIsIncomplete(runOf(last), config.proofPolicy) ? last.head_sha : null,
@@ -503,19 +505,24 @@ async function publishRun(env: VerifyEnv, userId: string, runId: string, now: nu
   if (!row) return noRun();
   const saved = await savedRepo(env, userId, row.repo_key);
   if (!saved?.config.enabled) return noRepo();
-  if (row.status === "queued" || row.status === "cancelled" || row.status === "skipped" || row.superseded_by) return fail("verify_superseded", "That review was replaced or stopped, so it is not posted.", 409);
+  const stopped = ({ status, superseded_by: by }: RunRow) => status === "queued" || status === "cancelled" || status === "skipped" || by !== null;
+  const refusal = () => fail("verify_superseded", "That review was replaced or stopped, so it is not posted.", 409);
+  if (stopped(row)) return refusal();
   const access = await pushAccess(env, saved.row, now);
   if (access !== "ok") return accessRefusal(access);
   const secret = env.CLOUD_EVENT_WAKE_SECRET?.trim();
   if (!env.WEBHOOK_RELAY || !secret) return fail("unavailable", "Posting to GitHub is not set up on this server.", 503);
   // One at a time for the pull request: an older review that is still being posted must not write over this one's summary.
   // The relay looks at the pull request's newest commit only after this.
-  const claimed = await env.DB.prepare(`update cloud_verify_runs set publishing_at = ?1 where run_id = ?2
-      and not exists (select 1 from cloud_verify_runs other where other.user_id = ?3 and other.repo_key = ?4 and other.pr_number = ?5 and other.publishing_at >= ?6)`)
-    .bind(now, runId, userId, row.repo_key, row.pr_number, now - PUBLISH_CLAIM_MS).run();
-  if (!claimed.meta.changes) return fail("verify_publishing", "A review of that pull request is being posted already.", 429);
+  const claimed = await env.DB.prepare(`update cloud_verify_runs set publishing_at = ?1 where run_id = ?2 and status in ('running', 'completed', 'failed') and superseded_by is null
+      and not exists (select 1 from cloud_verify_runs other where other.user_id = ?3 and other.repo_key = ?4 and other.pr_number = ?5 and other.publishing_at >= ?6) returning *`)
+    .bind(now, runId, userId, row.repo_key, row.pr_number, now - PUBLISH_CLAIM_MS).first<RunRow>();
+  // It may have been stopped since it was read above.
+  const current = claimed ?? await runRow(env, userId, runId);
+  if (!current || stopped(current)) return refusal();
+  if (!claimed) return fail("verify_publishing", "A review of that pull request is being posted already.", 429);
   try {
-    return await postRun(env, saved.config, row, secret, now);
+    return await postRun(env, saved.config, claimed, secret, now);
   } finally {
     await env.DB.prepare("update cloud_verify_runs set publishing_at = null where run_id = ? and publishing_at = ?").bind(runId, now).run()
       .catch((error: unknown) => reportCloudFailure("cloud.verify_publish_claim_kept", { error: error instanceof Error ? error.name : "unknown" }));
@@ -662,7 +669,7 @@ async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number)
   if (early.run && !event.changedPaths && verifyNeedsPaths(saved.config)) return { enabled: true, needsPaths: true };
   const decision = early.run ? verifyRunDecision(saved.config, event) : early;
   const writes = [
-    ...(event.kind === "opened" ? [env.DB.prepare("update cloud_verify_runs set pr_closed = 0 where user_id = ? and repo_key = ? and pr_number = ?").bind(userId, key, event.prNumber)] : []),
+    ...(event.kind === "opened" ? [env.DB.prepare(`update cloud_verify_runs set pr_closed = 0 where user_id = ? and repo_key = ? and pr_number = ? and ${notSince(1)}`).bind(userId, key, event.prNumber, event.pullUpdatedAt)] : []),
     // A push that starts no review of its own still ends the one of the older commit.
     ...(event.kind === "push" && !decision.run && saved.config.cancelStaleOnPush ? [cancelOlder(env, userId, key, event, now, null)] : []),
   ];

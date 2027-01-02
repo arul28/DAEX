@@ -14,7 +14,7 @@ import {
   type VerifyEnvironmentConfig,
   type VerifyEnvironmentProposal,
 } from "../../../shared/verify/verifyTypes";
-import { readVerifyPage, runVerifyCommand, startVerifyApp, withoutSecrets, type VerifyApp } from "./verifyWorkspace";
+import { COMPOSE_FILES, readVerifyPage, runVerifyCommand, startVerifyApp, withoutSecrets, type VerifyApp } from "./verifyWorkspace";
 
 const READ_LIMIT = 256 * 1024;
 
@@ -90,7 +90,7 @@ export function detectVerifyEnvironment(root: string, template: LaneTemplate | n
   let start: string | null = null;
   let port: number | null = null;
   const script = ["dev", "start", "serve", "preview"].find((name) => scripts[name]);
-  const composeFile = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"].find((name) => fs.existsSync(path.join(root, name)));
+  const composeFile = COMPOSE_FILES.find((name) => fs.existsSync(path.join(root, name)));
   const compose = composeFile ? readFile(root, composeFile) ?? "" : "";
   if (script) {
     start = `${manager} run ${script}`;
@@ -152,6 +152,8 @@ async function pageProblem(response: Response | null): Promise<string | null> {
  */
 export async function testVerifyBoot(options: {
   cwd: string;
+  /** Goes to every command (`VerifyCheckout.env`). */
+  env: Record<string, string>;
   environment: Pick<VerifyEnvironmentConfig, "bootRecipe" | "readyCheckUrl">;
   secrets: Record<string, string>;
   timeoutMs: number;
@@ -168,14 +170,14 @@ export async function testVerifyBoot(options: {
   });
   const during = signal ? { signal } : {};
   for (const command of recipe?.install ?? []) {
-    const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), ...during });
+    const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: options.env, ...during });
     if (run.exitCode !== 0) return result(`\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${run.output.slice(-800)}`);
   }
   if (!recipe?.start || !recipe.port) return result(recipe?.start ? "Say which port the app uses." : null);
 
   let app: VerifyApp;
   try {
-    app = await startVerifyApp({ cwd, command: recipe.start, port: recipe.port, readyUrl: null, secrets: options.secrets, timeoutMs: left(), ...during });
+    app = await startVerifyApp({ cwd, env: options.env, command: recipe.start, port: recipe.port, readyUrl: null, secrets: options.secrets, timeoutMs: left(), ...during });
   } catch (error) {
     tiers.push({ tier: "port", status: "failed", detail: error instanceof Error ? error.message : String(error) });
     return result();
@@ -197,7 +199,7 @@ export async function testVerifyBoot(options: {
       if (!ready?.ok) return result();
     }
     for (const command of recipe.smoke) {
-      const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: { DAEX_VERIFY_URL: app.url }, ...during });
+      const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: { ...options.env, DAEX_VERIFY_URL: app.url }, ...during });
       if (run.exitCode !== 0) {
         // The app holds the project's secrets and may have answered the command with one.
         tiers.push({ tier: "smoke", status: "failed", detail: `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${withoutSecrets(run.output, options.secrets).slice(-800)}` });
