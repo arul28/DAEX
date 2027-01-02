@@ -44,6 +44,7 @@ import {
   safeRelativePath,
   scrubVerifyProofCaption,
   scrubVerifyProofText,
+  sensitiveVerifySecretValues,
   type CapturedProofArtifact,
   type VerifyVisualCaptureResult,
   type VerifyVisualProofSpec,
@@ -365,11 +366,26 @@ function fillElementScript(selector: string, value: string): string {
 
 async function waitForPageReady(page: CdpCommandChannel, signal: AbortSignal, timeoutMs = 8_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!signal.aborted && Date.now() < deadline) {
+  // Wait for `document.readyState === "complete"` (bounded by 4s) so deferred / ES module scripts
+  // on client-rendered apps (Vite/Next/CRA) load and hydrate before capturing screenshots.
+  const loadDeadline = Math.min(deadline, Date.now() + 4_000);
+  while (!signal.aborted && Date.now() < loadDeadline) {
     const res = await page
       .send<{ result?: { value?: string } }>("Runtime.evaluate", { expression: "document.readyState", returnByValue: true })
       .catch(() => null);
-    if (res?.result?.value === "complete" || res?.result?.value === "interactive") break;
+    if (res?.result?.value === "complete") break;
+    await abortableSleep(100, signal);
+  }
+  // Then wait briefly (up to 2s) for visible rendered content so SPAs finish mounting `#root`.
+  const paintDeadline = Math.min(deadline, Date.now() + 2_000);
+  while (!signal.aborted && Date.now() < paintDeadline) {
+    const res = await page
+      .send<{ result?: { value?: boolean } }>("Runtime.evaluate", {
+        expression: `Boolean((document.body?.innerText || "").trim().length > 0 || document.querySelector("img, svg, canvas, input, button, main, [role='main'], h1, h2, p"))`,
+        returnByValue: true,
+      })
+      .catch(() => null);
+    if (res?.result?.value) break;
     await abortableSleep(100, signal);
   }
   if (!signal.aborted) {
@@ -617,7 +633,10 @@ export async function captureBrowserVisualProof(options: {
     });
     activePage.on("Log.entryAdded", (params) => {
       const entry = isRecord(params) && isRecord(params.entry) ? params.entry : null;
-      if (entry?.level === "error" && typeof entry.text === "string") pushConsoleError(entry.text);
+      if (entry?.level !== "error" || typeof entry.text !== "string") return;
+      // Ignore network-block messages caused by Verify's own non-loopback Fetch guard (e.g. fonts/CDNs).
+      if (/ERR_BLOCKED_BY_CLIENT/i.test(entry.text)) return;
+      pushConsoleError(entry.text);
     });
     for (const method of ["Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed"]) {
       activePage.on(method, (event) => recordBrowserNetworkEvent(networkLogState, method, event));
@@ -647,9 +666,7 @@ export async function captureBrowserVisualProof(options: {
       artifacts.push({ kind: "image", filePath, contentType: "image/png", caption: scrubCaption(caption), side: options.side, stage });
     };
 
-    const sensitiveValues = Object.values(options.secrets ?? {}).filter(
-      (value) => value.length >= 8 && !/^(?:localhost|development|production|staging|testing)$/i.test(value),
-    );
+    const sensitiveValues = sensitiveVerifySecretValues(options.secrets);
     const pageContainsSecret = async (): Promise<boolean> => {
       if (!sensitiveValues.length) return false;
       const read = await activePage
@@ -707,7 +724,13 @@ export async function captureBrowserVisualProof(options: {
 
     const collectNetworkErrors = () => networkLogState.networkLog
       .list()
-      .filter((entry) => entry.error !== null || (entry.status !== null && entry.status >= 400))
+      .filter((entry) => {
+        if (entry.error === null && (entry.status === null || entry.status < 400)) return false;
+        // Exclude external requests intentionally blocked by Verify's own loopback-only Fetch guard.
+        if (!isAllowedVerifyBrowserUrl(entry.url)) return false;
+        if (entry.error && /BlockedByClient|ERR_BLOCKED_BY_CLIENT/i.test(entry.error)) return false;
+        return true;
+      })
       .slice(-MAX_TRACE_ENTRIES)
       .map((entry) => {
         const cleanUrl = redactUrlUserInfoAndQuery(entry.url);
@@ -715,21 +738,33 @@ export async function captureBrowserVisualProof(options: {
         return scrub(`${entry.method ?? "GET"} ${cleanUrl} -> ${status}`).slice(0, 300);
       });
 
+    let deferredFrameData: string | null = null;
+    const queueScreencastFrame = (data: string) => {
+      if (!framesDir || signal.aborted || frameCount >= MAX_VIDEO_FRAMES) return;
+      const index = ++frameCount;
+      const framePath = path.join(framesDir, `frame-${String(index).padStart(4, "0")}.jpg`);
+      pendingFrameWrite = pendingFrameWrite
+        .then(() => fs.promises.writeFile(framePath, Buffer.from(data, "base64")))
+        .catch((error: unknown) => {
+          if (!signal.aborted) options.log?.("verify.screencast_frame_write_failed", { error: error instanceof Error ? error.message : String(error) });
+        });
+    };
+
     if (framesDir) {
       activePage.on("Page.screencastFrame", (params) => {
         if (!isRecord(params) || typeof params.sessionId !== "number" || typeof params.data !== "string") return;
         const sessionId = params.sessionId;
         const data = params.data;
         const now = Date.now();
-        if (!signal.aborted && frameCount < MAX_VIDEO_FRAMES && now - lastFrameAt >= VIDEO_MIN_FRAME_GAP_MS) {
-          lastFrameAt = now;
-          const index = ++frameCount;
-          const framePath = path.join(framesDir, `frame-${String(index).padStart(4, "0")}.jpg`);
-          pendingFrameWrite = pendingFrameWrite
-            .then(() => fs.promises.writeFile(framePath, Buffer.from(data, "base64")))
-            .catch((error: unknown) => {
-              if (!signal.aborted) options.log?.("verify.screencast_frame_write_failed", { error: error instanceof Error ? error.message : String(error) });
-            });
+        if (!signal.aborted && frameCount < MAX_VIDEO_FRAMES) {
+          if (now - lastFrameAt >= VIDEO_MIN_FRAME_GAP_MS) {
+            lastFrameAt = now;
+            deferredFrameData = null;
+            queueScreencastFrame(data);
+          } else {
+            // Keep the newest throttled frame so rapid final UI paints are flushed before encoding.
+            deferredFrameData = data;
+          }
         }
         void activePage.send("Page.screencastFrameAck", { sessionId }).catch(() => undefined);
       });
@@ -771,6 +806,7 @@ export async function captureBrowserVisualProof(options: {
     }
 
     let incompleteReason: string | null = null;
+    let secretBlockedMidFlow = false;
     for (const step of options.spec.steps) {
       signal.throwIfAborted();
       if (step.kind === "goto") {
@@ -864,6 +900,24 @@ export async function captureBrowserVisualProof(options: {
           }
         }
       }
+      // Check for rendered secrets after EVERY step so screencast recordings cannot leak a secret
+      // that appeared transiently on an intermediate page.
+      if (await pageContainsSecret()) {
+        secretBlockedMidFlow = true;
+        break;
+      }
+    }
+
+    if (secretBlockedMidFlow) {
+      await discardArtifacts();
+      options.log?.("verify.visual_proof_secret_blocked", { side: options.side, stage: "step" });
+      return {
+        artifacts: [],
+        pageText: "",
+        consoleErrors,
+        networkErrors: collectNetworkErrors(),
+        note: "Visual proof skipped: rendered page contained a configured project secret.",
+      };
     }
 
     if (incompleteReason) {
@@ -903,6 +957,11 @@ export async function captureBrowserVisualProof(options: {
     if (screencastActive && framesDir) {
       await activePage.send("Page.stopScreencast").catch(() => undefined);
       screencastActive = false;
+      if (deferredFrameData) {
+        const finalFrame = deferredFrameData;
+        deferredFrameData = null;
+        queueScreencastFrame(finalFrame);
+      }
       await pendingFrameWrite;
       const video = await encodeScreencastVideo(framesDir, frameCount, path.join(options.outputDir, `${options.side}-recording`), signal, options.log);
       if (video) {

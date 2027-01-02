@@ -29,8 +29,19 @@ export const MAX_VISUAL_STEPS = 12;
 export const MAX_IMAGE_PROOF_BYTES = 5 * 1024 * 1024;
 export const MAX_VIDEO_PROOF_BYTES = HOSTED_PR_PROOF_MAX_BYTES;
 export const VERIFY_PROOF_UPLOAD_TIMEOUT_MS = 30_000;
-/** Total proof files uploaded across all findings of a single review run (well below the 50/day R2 quota). */
-export const VERIFY_MAX_RUN_PROOF_UPLOADS = 18;
+/**
+ * Total proof files uploaded across all findings of a single review run.
+ * Kept well below the 50/day shared account R2 limit (`PR_PROOF_DAILY_MAX_FILES`) so automated
+ * reviews never starve the user's own `daex prs create` / `daex proof publish` uploads.
+ */
+export const VERIFY_MAX_RUN_PROOF_UPLOADS = 8;
+
+/** Non-trivial configured project secret values that must never appear in published screenshots/recordings. */
+export function sensitiveVerifySecretValues(secrets: Readonly<Record<string, string>> | undefined): string[] {
+  return Object.values(secrets ?? {}).filter(
+    (value) => value.length >= 8 && !/^(?:localhost|development|production|staging|testing)$/i.test(value),
+  );
+}
 
 const SAFE_RELATIVE_PATH_RE = /^\/(?!\/)[^\s\\]{0,499}$/;
 const SIMULATOR_UDID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -179,6 +190,8 @@ function parseVisualAction(raw: unknown): VerifyVisualAction | null {
     }
     case "press": {
       if (typeof raw.key !== "string") return null;
+      // Preserve single space (" ") — standard DOM KeyboardEvent.key for spacebar.
+      if (raw.key === " ") return { kind: "press", key: " " };
       // eslint-disable-next-line no-control-regex -- control chars are not key names
       const key = raw.key.replace(/[\u0000-\u001f\u007f]/g, "").trim();
       return key && key.length <= 40 ? { kind: "press", key } : null;
@@ -212,9 +225,17 @@ export function parseVerifyVisualProofSpec(raw: unknown): VerifyVisualProofSpec 
     width: clampInt(vp.width, VIEWPORT_DEFAULTS.width, VIEWPORT_BOUNDS.minWidth, VIEWPORT_BOUNDS.maxWidth),
     height: clampInt(vp.height, VIEWPORT_DEFAULTS.height, VIEWPORT_BOUNDS.minHeight, VIEWPORT_BOUNDS.maxHeight),
   };
-  const steps = Array.isArray(raw.steps)
-    ? raw.steps.map(parseVisualAction).filter((step): step is VerifyVisualAction => step !== null).slice(0, MAX_VISUAL_STEPS)
-    : [];
+  const steps: VerifyVisualAction[] = [];
+  if (raw.steps !== undefined) {
+    // Reject specs with non-array steps, >MAX_VISUAL_STEPS, or unparseable steps rather than silently
+    // dropping steps and posting an incomplete or wrong-state screenshot as proof.
+    if (!Array.isArray(raw.steps) || raw.steps.length > MAX_VISUAL_STEPS) return null;
+    for (const rawStep of raw.steps) {
+      const parsed = parseVisualAction(rawStep);
+      if (!parsed) return null;
+      steps.push(parsed);
+    }
+  }
   const captureBefore = typeof raw.captureBefore === "boolean" ? raw.captureBefore : steps.length > 0;
   const recordVideo = raw.recordVideo === true;
   const caption = typeof raw.caption === "string"
@@ -351,6 +372,12 @@ export async function collectVerifyProofFiles(
   },
 ): Promise<CapturedProofArtifact[]> {
   if (!isRealDirectory(proofDir)) return [];
+  // Withhold unchecked script-written images/videos when the booted app received project secrets,
+  // matching the DOM secret-leak guard on engine-captured browser screenshots/recordings.
+  if (sensitiveVerifySecretValues(options.secrets).length > 0) {
+    options.log?.("verify.script_proof_withheld_secrets", { side: options.side });
+    return [];
+  }
   if (options.trustedRoot && !isSafeProofDir(options.trustedRoot, proofDir, options.projectRoot)) {
     return [];
   }

@@ -85,14 +85,16 @@ export function shuffledFor<T extends { path: string }>(files: readonly T[], see
   return files.map((file) => ({ file, at: rank(file) })).sort((a, b) => (a.at < b.at ? -1 : 1)).map(({ file }) => file);
 }
 
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__|tests?|fixtures?|mocks?|stories)\/|\.(?:test|spec|stories|story)\.[a-z0-9]+$|Tests?\.swift$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__|tests?|fixtures?|mocks?|stories)\/|\.(?:test|spec|stories|story)\.[a-z0-9]+$|_test\.(?:go|py)$|(?:^|\/)test_[^/]+\.py$/i;
+/** Case-sensitive Swift test suffix so production files like `Latest.swift` or `Contest.swift` stay Tier 0. */
+const SWIFT_TEST_FILE_RE = /Tests?\.swift$/;
 const LOW_PRIORITY_FILE_RE = /(?:^|\/)docs\/|(?:^|\/)(?:changelog|license|copying|notice)(?:\.(?:md|txt|rst))?$|(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|Podfile\.lock|Gemfile\.lock|poetry\.lock|uv\.lock|go\.sum|composer\.lock|Package\.resolved|vitest\.durations\.json)$|\.(?:md|txt|rst|snap|lock|min\.js|min\.css)$/i;
 
 /** 0 = production code, 1 = tests/fixtures/stories, 2 = docs/lockfiles/snapshots. */
 export function verifyDiffFilePriority(filePath: string): 0 | 1 | 2 {
   const normalized = filePath.replace(/\\/g, "/").trim();
   if (LOW_PRIORITY_FILE_RE.test(normalized)) return 2;
-  if (TEST_FILE_RE.test(normalized)) return 1;
+  if (TEST_FILE_RE.test(normalized) || SWIFT_TEST_FILE_RE.test(normalized)) return 1;
   return 0;
 }
 

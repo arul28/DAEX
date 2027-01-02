@@ -185,12 +185,18 @@ export async function bootVerifyApp(options: {
   /** Run `bootRecipe.install` commands before booting (used by `testVerifyBoot`; pipeline installs once per checkout). */
   runInstall?: boolean;
   /**
+   * Check that `/` returns non-empty non-5xx HTML (default `true` for `testVerifyBoot`).
+   * Reviews pass `false` so API servers whose `/` returns 404 (while `readyCheckUrl` passes) or
+   * PRs that introduce a `/` 500 error stay booted for HEAD vs BASE reproduction scripts.
+   */
+  runContentCheck?: boolean;
+  /**
    * Run `bootRecipe.smoke` commands after port/content/health pass (default `true` for `testVerifyBoot`).
    * Reviews pass `false` so a PR that breaks a smoke check keeps the app running for HEAD vs BASE proof.
    */
   runSmoke?: boolean;
 }): Promise<VerifyAppBootResult> {
-  const { cwd, environment: { bootRecipe: recipe, readyCheckUrl }, signal, runInstall = false, runSmoke = true } = options;
+  const { cwd, environment: { bootRecipe: recipe, readyCheckUrl }, signal, runInstall = false, runContentCheck = true, runSmoke = true } = options;
   const until = Date.now() + options.timeoutMs;
   const remaining = () => until - Date.now();
   const boundedSignal = (capMs: number): AbortSignal => {
@@ -231,28 +237,30 @@ export async function bootVerifyApp(options: {
   let handedOff = false;
   try {
     tiers.push({ tier: "port", status: "passed", detail: `The app listens on port ${recipe.port}.` });
-    // A dev server often listens before its first page finishes building; retry until the shared boot
-    // deadline (or immediately stop if the app process dies or the run is aborted).
-    let problem: string | null = null;
-    while (true) {
-      if (signal?.aborted) {
-        problem = "Stopped.";
-        break;
+    if (runContentCheck) {
+      // A dev server often listens before its first page finishes building; retry until the shared boot
+      // deadline (or immediately stop if the app process dies or the run is aborted).
+      let problem: string | null = null;
+      while (true) {
+        if (signal?.aborted) {
+          problem = "Stopped.";
+          break;
+        }
+        if (remaining() <= 0) {
+          problem = "The app did not answer in time.";
+          break;
+        }
+        if (app.isAlive && !app.isAlive()) {
+          problem = "The app exited before its first page was ready.";
+          break;
+        }
+        problem = await pageProblem(await readVerifyPage(app.url, boundedSignal(5_000)));
+        if (!problem || remaining() <= 0) break;
+        await pause(Math.min(1_000, Math.max(100, remaining())), signal);
       }
-      if (remaining() <= 0) {
-        problem = "The app did not answer in time.";
-        break;
-      }
-      if (app.isAlive && !app.isAlive()) {
-        problem = "The app exited before its first page was ready.";
-        break;
-      }
-      problem = await pageProblem(await readVerifyPage(app.url, boundedSignal(5_000)));
-      if (!problem || remaining() <= 0) break;
-      await pause(Math.min(1_000, Math.max(100, remaining())), signal);
+      tiers.push({ tier: "content", status: problem ? "failed" : "passed", detail: problem ?? "The first page has content." });
+      if (problem) return finish(null, signal?.aborted ? "Stopped." : null);
     }
-    tiers.push({ tier: "content", status: problem ? "failed" : "passed", detail: problem ?? "The first page has content." });
-    if (problem) return finish(null, signal?.aborted ? "Stopped." : null);
     if (readyCheckUrl) {
       let ready: Response | null = null;
       while (true) {
@@ -347,24 +355,149 @@ export type VerifyIosSimulatorBootResult = {
   detail: string | null;
 };
 
-function pickIosRuntimeAndDevice(
+type SimctlRuntimeEntry = {
+  identifier?: string;
+  isAvailable?: boolean;
+  version?: string;
+  supportedDeviceTypes?: Array<{ identifier?: string; name?: string }>;
+};
+
+type SimctlDeviceTypeEntry = {
+  identifier?: string;
+  name?: string;
+  minRuntimeVersion?: number;
+  maxRuntimeVersion?: number;
+};
+
+/** Encodes a dotted iOS version string (e.g. "26.0") into simctl's packed integer (`major << 16 | minor << 8 | patch`). */
+function packSimRuntimeVersion(version: string | undefined): number | null {
+  if (!version) return null;
+  const parts = version.split(".").map((part) => Number(part));
+  if (!parts.length || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  const [major = 0, minor = 0, patch = 0] = parts;
+  return (major << 16) | (minor << 8) | patch;
+}
+
+/** Numeric iPhone generation rank (so `iPhone 17 Pro` > `iPhone 16` > `iPhone 11` > `iPhone Xs Max`). */
+function iphoneModelRank(entry: { identifier?: string; name?: string }): number {
+  const text = `${entry.name ?? ""} ${entry.identifier ?? ""}`;
+  const numbered = /\biPhone[\s-](\d+)\b/i.exec(text);
+  if (numbered) return Number(numbered[1]) * 10 + (/\bPro\b/i.test(text) ? 2 : /\bPlus|Max\b/i.test(text) ? 1 : 0);
+  if (/\bSE\b/i.test(text)) return 5;
+  return 1;
+}
+
+function compareIosDevices(a: { identifier?: string; name?: string }, b: { identifier?: string; name?: string }): number {
+  const rankDiff = iphoneModelRank(b) - iphoneModelRank(a);
+  if (rankDiff !== 0) return rankDiff;
+  return compareTextNatural(b.name ?? b.identifier ?? "", a.name ?? a.identifier ?? "");
+}
+
+/**
+ * Picks the newest available iOS runtime paired ONLY with an iPhone model that runtime actually
+ * supports (via `runtime.supportedDeviceTypes`, or `minRuntimeVersion`/`maxRuntimeVersion` bounds),
+ * ranking numbered iPhones ahead of legacy X-series models.
+ */
+export function pickIosRuntimeAndDevice(
   runtimesJson: string,
   deviceTypesJson: string,
 ): { runtimeId: string; deviceTypeId: string } | null {
   try {
-    const parsedRuntimes = JSON.parse(runtimesJson) as { runtimes?: Array<{ identifier?: string; isAvailable?: boolean; version?: string }> };
-    const parsedDevices = JSON.parse(deviceTypesJson) as { devicetypes?: Array<{ identifier?: string; name?: string }> };
+    const parsedRuntimes = JSON.parse(runtimesJson) as { runtimes?: SimctlRuntimeEntry[] };
+    const parsedDevices = JSON.parse(deviceTypesJson) as { devicetypes?: SimctlDeviceTypeEntry[] };
     const runtimes = (parsedRuntimes.runtimes ?? [])
       .filter((entry) => typeof entry.identifier === "string" && entry.identifier.startsWith("com.apple.CoreSimulator.SimRuntime.iOS-") && entry.isAvailable !== false)
       .sort((a, b) => compareTextNatural(b.version ?? b.identifier ?? "", a.version ?? a.identifier ?? ""));
-    const devices = (parsedDevices.devicetypes ?? [])
-      .filter((entry) => typeof entry.identifier === "string" && entry.identifier.startsWith("com.apple.CoreSimulator.SimDeviceType.iPhone-"))
-      .sort((a, b) => compareTextNatural(b.name ?? b.identifier ?? "", a.name ?? a.identifier ?? ""));
-    const runtimeId = runtimes[0]?.identifier;
-    const deviceTypeId = devices[0]?.identifier;
-    return runtimeId && deviceTypeId ? { runtimeId, deviceTypeId } : null;
+    const allIphones = (parsedDevices.devicetypes ?? [])
+      .filter((entry) => typeof entry.identifier === "string" && entry.identifier.startsWith("com.apple.CoreSimulator.SimDeviceType.iPhone-"));
+    const byId = new Map(allIphones.map((entry) => [entry.identifier!, entry]));
+
+    for (const runtime of runtimes) {
+      let candidates: Array<{ identifier?: string; name?: string }> = [];
+      if (Array.isArray(runtime.supportedDeviceTypes) && runtime.supportedDeviceTypes.length > 0) {
+        const supportedIphones = runtime.supportedDeviceTypes.filter(
+          (entry) => typeof entry.identifier === "string" && entry.identifier.startsWith("com.apple.CoreSimulator.SimDeviceType.iPhone-"),
+        );
+        // Intersect with `devicetypes` when populated, else use `supportedDeviceTypes` directly.
+        candidates = allIphones.length
+          ? supportedIphones.filter((entry) => byId.has(entry.identifier!)).map((entry) => byId.get(entry.identifier!) ?? entry)
+          : supportedIphones;
+      } else {
+        const packed = packSimRuntimeVersion(runtime.version);
+        candidates = allIphones.filter((device) => {
+          if (packed === null) return true;
+          if (typeof device.minRuntimeVersion === "number" && packed < device.minRuntimeVersion) return false;
+          if (typeof device.maxRuntimeVersion === "number" && packed > device.maxRuntimeVersion) return false;
+          return true;
+        });
+      }
+      candidates.sort(compareIosDevices);
+      const chosen = candidates[0]?.identifier;
+      if (chosen && runtime.identifier) return { runtimeId: runtime.identifier, deviceTypeId: chosen };
+    }
+    return null;
   } catch {
     return null;
+  }
+}
+
+const VERIFY_SIMULATOR_LABEL_RE = /^DAEX · Verify p(\d+)-/;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+async function deleteVerifySimulator(udid: string, cwd: string): Promise<void> {
+  if (!isValidSimulatorUdid(udid)) return;
+  await runReapedCommand("xcrun", ["simctl", "shutdown", udid], { cwd, timeoutMs: 15_000, maxBuffer: 512 * 1024 }).catch(() => undefined);
+  await runReapedCommand("xcrun", ["simctl", "delete", udid], { cwd, timeoutMs: 30_000, maxBuffer: 512 * 1024 }).catch(() => undefined);
+}
+
+async function deleteVerifySimulatorsByLabel(label: string, cwd: string): Promise<void> {
+  const listed = await runReapedCommand("xcrun", ["simctl", "list", "devices", "--json"], { cwd, timeoutMs: 15_000, maxBuffer: 4 * 1024 * 1024 }).catch(() => null);
+  if (listed?.exitCode !== 0) return;
+  try {
+    const parsed = JSON.parse(listed.stdout) as { devices?: Record<string, Array<{ udid?: string; name?: string }>> };
+    for (const group of Object.values(parsed.devices ?? {})) {
+      for (const device of group) {
+        if (device.name === label && isValidSimulatorUdid(device.udid)) {
+          await deleteVerifySimulator(device.udid, cwd);
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed simctl JSON.
+  }
+}
+
+/**
+ * Removes any stale `DAEX · Verify p<pid>-...` iOS Simulators left behind by a previously crashed
+ * or force-killed DAEX process. Never touches simulators owned by live processes or unrelated lanes.
+ */
+export async function sweepOrphanedVerifySimulators(cwd: string): Promise<void> {
+  if (process.platform !== "darwin") return;
+  const listed = await runReapedCommand("xcrun", ["simctl", "list", "devices", "--json"], { cwd, timeoutMs: 15_000, maxBuffer: 4 * 1024 * 1024 }).catch(() => null);
+  if (listed?.exitCode !== 0) return;
+  try {
+    const parsed = JSON.parse(listed.stdout) as { devices?: Record<string, Array<{ udid?: string; name?: string }>> };
+    for (const group of Object.values(parsed.devices ?? {})) {
+      for (const device of group) {
+        const match = typeof device.name === "string" ? VERIFY_SIMULATOR_LABEL_RE.exec(device.name) : null;
+        if (!match || !isValidSimulatorUdid(device.udid)) continue;
+        const ownerPid = Number(match[1]);
+        if (!isPidAlive(ownerPid)) {
+          await deleteVerifySimulator(device.udid, cwd);
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed simctl JSON.
   }
 }
 
@@ -401,27 +534,35 @@ export async function bootVerifyIosSimulator(options: {
   }
   const target = pickIosRuntimeAndDevice(runtimesRes.stdout, devicesRes.stdout);
   if (!target) {
-    return { ok: false, simulator: null, detail: "No available iOS Simulator runtime or iPhone device type found." };
+    return { ok: false, simulator: null, detail: "No available iOS Simulator runtime or supported iPhone device type found." };
   }
 
-  const label = `DAEX · Verify ${randomUUID().slice(0, 8)}`;
+  // Embed PID in the unique label so startup sweep can safely reclaim orphaned simulators after a crash
+  // without ever touching simulators owned by another running DAEX process.
+  const label = `DAEX · Verify p${process.pid}-${randomUUID().slice(0, 8)}`;
+  // Do NOT pass the review abort signal to `simctl create`: killing the CLI client mid-create can leave
+  // CoreSimulator finishing device creation without returning a UDID. Always let create finish (bounded
+  // by timeout) and immediately delete if aborted or if a timed-out create left a device with `label`.
   const created = await runReapedCommand("xcrun", ["simctl", "create", label, target.deviceTypeId, target.runtimeId], {
     cwd: options.cwd,
     timeoutMs: Math.min(20_000, left()),
     maxBuffer: 512 * 1024,
-    ...during,
   }).catch(() => null);
   const udid = created?.exitCode === 0 ? created.stdout.trim() : "";
   if (!isValidSimulatorUdid(udid)) {
+    await deleteVerifySimulatorsByLabel(label, options.cwd);
     return { ok: false, simulator: null, detail: "Could not create a Verify-owned iOS Simulator." };
+  }
+  if (options.signal?.aborted) {
+    await deleteVerifySimulator(udid, options.cwd);
+    return { ok: false, simulator: null, detail: "Stopped." };
   }
 
   let stopped: Promise<void> | null = null;
   const onAbort = () => void stop();
   const stop = (): Promise<void> => stopped ??= (async () => {
     options.signal?.removeEventListener("abort", onAbort);
-    await runReapedCommand("xcrun", ["simctl", "shutdown", udid], { cwd: options.cwd, timeoutMs: 15_000, maxBuffer: 512 * 1024 }).catch(() => undefined);
-    await runReapedCommand("xcrun", ["simctl", "delete", udid], { cwd: options.cwd, timeoutMs: 30_000, maxBuffer: 512 * 1024 }).catch(() => undefined);
+    await deleteVerifySimulator(udid, options.cwd);
   })();
   options.signal?.addEventListener("abort", onAbort, { once: true });
 

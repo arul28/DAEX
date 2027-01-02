@@ -36,7 +36,7 @@ import type { HostedPrProofUploader } from "../prs/prBodyProofStaging";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import type { AdeDb } from "../state/kvDb";
 import { AdeExpectedError } from "../../../shared/expectedError";
-import { detectVerifyEnvironment, testVerifyBoot } from "./verifyEnvironment";
+import { detectVerifyEnvironment, sweepOrphanedVerifySimulators, testVerifyBoot } from "./verifyEnvironment";
 import { createStepBoard, publicText, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
 import { COMPOSE_FILES, commitOf, createVerifyCheckout, dropVerifyRefs, fetchVerifyCommits, type VerifyCheckout } from "./verifyWorkspace";
 
@@ -533,6 +533,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
         }
       }
       await dropRefs(stale.stdout.split("\n").map((line) => line.trim()).filter((ref) => ref && !inUse.has(ref.split("/")[3] ?? "")));
+      await sweepOrphanedVerifySimulators(projectRoot);
       if (young && !disposed) later(LEFTOVER_MS, () => void sweep().catch((error: unknown) => warn("verify.cleanup_failed", error)));
     };
     later(20_000, () => void sweep().catch((error: unknown) => warn("verify.startup_cleanup_failed", error)).finally(() => void check()));

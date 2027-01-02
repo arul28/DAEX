@@ -8,7 +8,7 @@
  */
 import path from "node:path";
 import { runWithConcurrency } from "../../../shared/concurrency";
-import { verifyHasUiChanges, verifyReviewedPaths, verifyVisualProofPlan, type VerifyVisualProofPlan } from "../../../shared/verify/verifyPolicy";
+import { verifyHasUiChanges, verifyIsIosSimulatorStartCommand, verifyReviewedPaths, verifyVisualProofPlan, type VerifyVisualProofPlan } from "../../../shared/verify/verifyPolicy";
 import {
   VERIFY_LIMITS,
   pendingVerifySteps,
@@ -140,8 +140,10 @@ async function openSide(
           timeoutMs: Math.min(120_000, Math.max(5_000, until - Date.now())),
           signal: io.signal,
           runInstall: false,
-          // Keep the app running during PR reviews even if the PR broke a smoke check, so Scientist
-          // can still run HEAD vs BASE scripts against it.
+          // During PR reviews, keep the app running once its port listens and `readyCheckUrl` (if any)
+          // passes — API servers whose `/` returns 404 or PRs breaking `/` (500) or smoke checks must
+          // remain booted so Scientist can run HEAD vs BASE scripts against them.
+          runContentCheck: false,
           runSmoke: false,
         });
         if (booted.ok && booted.app) {
@@ -155,7 +157,7 @@ async function openSide(
       }
       return;
     }
-    if (proofPlan.surface === "ios_simulator" || process.platform === "darwin") {
+    if (proofPlan.surface === "ios_simulator" || (process.platform === "darwin" && verifyIsIosSimulatorStartCommand(recipe.start))) {
       try {
         const booted = await bootIosSimulatorFn({
           cwd: checkout.dir,
@@ -432,7 +434,19 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     const { candidate, script, head, browserTrace } = tested;
     const safeScript = script && publicText(script.content, folders) === script.content && publicText(script.command, folders) === script.command ? script : null;
     const headOut = outputOf(head, folders);
-    const combinedHead = browserTrace ? publicText([headOut, browserTrace].filter(Boolean).join("\n\n"), folders).slice(-VERIFY_LIMITS.output) : headOut;
+    let combinedHead = headOut;
+    if (browserTrace) {
+      const cleanTrace = publicText(browserTrace, folders);
+      if (!headOut) {
+        combinedHead = cleanTrace.slice(0, VERIFY_LIMITS.output);
+      } else {
+        // Always keep the script's own proof output intact; append browser trace only in remaining space.
+        const remainingForTrace = VERIFY_LIMITS.output - headOut.length - 2;
+        if (remainingForTrace > 40) {
+          combinedHead = `${headOut}\n\n${cleanTrace.slice(0, remainingForTrace)}`;
+        }
+      }
+    }
     return {
       id: candidate.id, tier, severity: candidate.severity, file: candidate.file, line: candidate.line, ...(candidate.endLine ? { endLine: candidate.endLine } : {}),
       inDiff: linesOf.get(candidate.file)?.has(candidate.endLine ?? candidate.line) ?? false,

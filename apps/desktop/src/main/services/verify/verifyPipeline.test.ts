@@ -12,10 +12,10 @@ import type { LaneTemplate } from "../../../shared/types";
 import { verifyConfigUsesSharedPorts, verifySandboxPolicy, verifyVisualProofPlan } from "../../../shared/verify/verifyPolicy";
 import { defaultVerifyRepoConfig, pendingVerifySteps, type VerifyChatRole, type VerifyFinding, type VerifyRun, type VerifyRunAssignment } from "../../../shared/verify/verifyTypes";
 import { prioritizeVerifyDiffFiles } from "./verifyDiff";
-import { bootVerifyApp, detectVerifyEnvironment } from "./verifyEnvironment";
+import { bootVerifyApp, detectVerifyEnvironment, pickIosRuntimeAndDevice } from "./verifyEnvironment";
 import { dedupeCandidates, judgedFindings, judgeVerdictsIn, type VerifyCandidate } from "./verifyFindings";
 import { VERIFY_DETECTIVE_CONCURRENCY, createStepBoard, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
-import { collectVerifyProofFiles, prepareSafeProofDir, uploadVerifyProofMedia, type CapturedProofArtifact } from "./verifyProof";
+import { collectVerifyProofFiles, parseVerifyVisualProofSpec, prepareSafeProofDir, uploadVerifyProofMedia, type CapturedProofArtifact } from "./verifyProof";
 import { isVerifyPortReserved, runVerifyCommand, verifyCommandEnv } from "./verifyWorkspace";
 
 let root: string;
@@ -259,11 +259,27 @@ it("routes 3-way proofMode cleanly across auto, always, code_only, and fork sand
   // Fork PRs never boot the app regardless of proofMode.
   expect(verifyVisualProofPlan({ ...webConfig, proofMode: "always" }, { runsCode: false, changedPaths: ["src/components/Checkout.tsx"], platform: "darwin" }))
     .toMatchObject({ bootApp: false, captureVisualProof: false, effectiveMode: "code_only" });
-  // Capitalized web UI folders (`src/Components/Checkout.tsx`, `src/Views/Button.tsx`) stay Web UI, never iOS-only.
-  expect(verifyVisualProofPlan({ ...webConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["src/Components/Checkout.tsx"], platform: "linux" }))
-    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "browser", runsLonger: true });
-  expect(verifyVisualProofPlan({ ...webConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["src/Views/Button.tsx"], platform: "darwin" }))
-    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "browser", runsLonger: true });
+  // Capitalized web UI folders (`src/Components/Checkout.tsx`, `src/Views/Button.tsx`), server templates,
+  // and real app routes under `docs/`/`tests/` stay Web UI and boot the app in `auto` mode.
+  for (const webPath of [
+    "src/Components/Checkout.tsx",
+    "src/Views/Button.tsx",
+    "app/views/cart/show.html.erb",
+    "views/cart.ejs",
+    "resources/views/cart.blade.php",
+    "apps/web/app/docs/page.tsx",
+    "src/pages/tests/index.tsx",
+  ]) {
+    expect(verifyVisualProofPlan({ ...webConfig, proofMode: "auto" }, { runsCode: true, changedPaths: [webPath], platform: "linux" }))
+      .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "browser", runsLonger: true });
+  }
+  // Portless non-iOS commands (like `node server.js` without a detected port) never route to `ios_simulator` on macOS.
+  const portlessNodeConfig = {
+    ...webConfig,
+    environmentConfig: { ...webConfig.environmentConfig, bootRecipe: { install: [], start: "node server.js", smoke: [], port: null } },
+  };
+  expect(verifyVisualProofPlan({ ...portlessNodeConfig, proofMode: "always" }, { runsCode: true, changedPaths: ["src/server.js"], platform: "darwin" }))
+    .toMatchObject({ bootApp: false, captureVisualProof: false, surface: null });
   // `always` boots the configured web app even when environmentConfig.mode is code_only and only Swift files changed.
   const codeOnlyWithWebRecipe = { ...webConfig, environmentConfig: { ...webConfig.environmentConfig, mode: "code_only" as const } };
   expect(verifyVisualProofPlan({ ...codeOnlyWithWebRecipe, proofMode: "always" }, { runsCode: true, changedPaths: ["apps/ios/ADE/Views/HomeView.swift"], platform: "darwin" }))
@@ -291,14 +307,22 @@ it("caps discovery concurrency and prioritizes production code ahead of tests, d
     { path: "package-lock.json" },
     { path: "docs/README.md" },
     { path: "src/auth.test.ts" },
+    { path: "src/a_test.go" },
+    { path: "src/test_account.py" },
     { path: "src/billing/license.ts" },
+    { path: "Sources/Latest.swift" },
+    { path: "Sources/Contest.swift" },
     { path: "apps/ios/ADETests/AuthTests.swift" },
     { path: "src/checkout.ts" },
   ]);
   expect(ordered.map((entry) => entry.path)).toEqual([
     "src/billing/license.ts",
+    "Sources/Latest.swift",
+    "Sources/Contest.swift",
     "src/checkout.ts",
     "src/auth.test.ts",
+    "src/a_test.go",
+    "src/test_account.py",
     "apps/ios/ADETests/AuthTests.swift",
     "package-lock.json",
     "docs/README.md",
@@ -378,7 +402,7 @@ it("cleans up booted app process and port lease on readiness failure or abort, a
         res.end(healthHits >= 6 ? "ok" : "warming");
         return;
       }
-      res.writeHead(200, { "content-type": "text/html" }); res.end("<h1>Slow App</h1>");
+      res.writeHead(404); res.end("");
     }).listen(Number(process.env.PORT), "127.0.0.1");
   `);
   const slowBoot = await bootVerifyApp({
@@ -390,17 +414,51 @@ it("cleans up booted app process and port lease on readiness failure or abort, a
     },
     secrets: {},
     timeoutMs: 12_000,
+    runContentCheck: false,
     runSmoke: false,
   });
   try {
     expect(slowBoot.ok).toBe(true);
     expect(slowBoot.app?.isAlive?.()).toBe(true);
+    expect(slowBoot.tiers.find((tier) => tier.tier === "content")?.status).toBe("skipped");
     expect(slowBoot.tiers.find((tier) => tier.tier === "health")?.status).toBe("passed");
     expect(slowBoot.tiers.find((tier) => tier.tier === "smoke")?.status).toBe("skipped");
   } finally {
     await slowBoot.app?.stop();
   }
   expect(isVerifyPortReserved(slowPort)).toBe(false);
+
+  // iOS Simulator picker pairs the newest runtime ONLY with a supported iPhone (never legacy iPhone Xs Max on iOS 26).
+  const picked = pickIosRuntimeAndDevice(
+    JSON.stringify({
+      runtimes: [{
+        identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-0",
+        version: "26.0",
+        isAvailable: true,
+        supportedDeviceTypes: [
+          { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-16", name: "iPhone 16" },
+          { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", name: "iPhone 17 Pro" },
+        ],
+      }],
+    }),
+    JSON.stringify({
+      devicetypes: [
+        { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-Xs-Max", name: "iPhone Xs Max" },
+        { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-16", name: "iPhone 16" },
+        { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", name: "iPhone 17 Pro" },
+      ],
+    }),
+  );
+  expect(picked).toEqual({
+    runtimeId: "com.apple.CoreSimulator.SimRuntime.iOS-26-0",
+    deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+  });
+
+  // Visual proof spec preserves spacebar press (" ") and rejects invalid or >12 steps instead of silently dropping them.
+  expect(parseVerifyVisualProofSpec({ path: "/", steps: [{ kind: "press", key: " " }] })?.steps)
+    .toEqual([{ kind: "press", key: " " }]);
+  expect(parseVerifyVisualProofSpec({ path: "/", steps: [{ kind: "fill", selector: "#qty", value: 5 }] })).toBeNull();
+  expect(parseVerifyVisualProofSpec({ path: "/", steps: Array.from({ length: 13 }, () => ({ kind: "wait", ms: 100 })) })).toBeNull();
 
   // Pre-aborted signal never leaks a port lease.
   const aborted = new AbortController();
@@ -430,6 +488,8 @@ it("cleans up booted app process and port lease on readiness failure or abort, a
   const collected = await collectVerifyProofFiles(proofDir, { side: "head", trustedRoot: workSandbox, folders: [root] });
   expect(collected).toHaveLength(1);
   expect(collected[0]!.filePath.endsWith("real-shot.png")).toBe(true);
+  // Script-saved media is withheld when configured project secrets were injected into the booted app.
+  expect(await collectVerifyProofFiles(proofDir, { side: "head", trustedRoot: workSandbox, secrets: { API_KEY: "SUPER_SECRET_1234" } })).toEqual([]);
 
   const symlinkedProofDir = path.join(workSandbox, "proof", "c2", "linked");
   fs.mkdirSync(path.dirname(symlinkedProofDir), { recursive: true });
@@ -558,7 +618,7 @@ it("provides DAEX_VERIFY_PROOF_DIR during saved script replay and threads ownedS
     iosGiven.config.environmentConfig = {
       ...iosGiven.config.environmentConfig,
       mode: "code_and_ui",
-      bootRecipe: { install: [], start: "true", smoke: [], port: null },
+      bootRecipe: { install: [], start: "daex apple launch", smoke: [], port: null },
     };
     const fakeUdid = "11111111-2222-3333-4444-555555555555";
     let simBootCalls = 0;

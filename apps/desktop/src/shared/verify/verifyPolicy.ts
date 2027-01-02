@@ -119,19 +119,28 @@ export function verifyMayRefreshSnapshot(
 
 /* ---- 3-way visual proof routing ---- */
 
-const NON_UI_FILE_RE = /(?:^|\/)(?:__tests__|tests?|fixtures?|mocks?|migrations?|scripts?|docs?)\/|\.(?:test|spec|stories|story|d)\.[a-z0-9]+$|\.(?:md|txt|sql|lock|ya?ml|toml|ini|env|gitignore|dockerignore)$/i;
-const WEB_UI_EXT_RE = /\.(?:tsx|jsx|css|scss|sass|less|styl|html?|vue|svelte|astro|mdx|svg)$/i;
+const TEST_OR_META_FILE_RE = /\.(?:test|spec|stories|story|d)\.[a-z0-9]+$|\.(?:md|txt|sql|lock|ya?ml|toml|ini|env|gitignore|dockerignore)$/i;
+const NON_UI_DIR_RE = /(?:^|\/)(?:__tests__|fixtures?|mocks?|migrations?)\//i;
+const AUX_NON_UI_DIR_RE = /(?:^|\/)(?:tests?|scripts?|docs?)\//i;
+const APP_ROUTE_DIR_RE = /(?:^|\/)(?:app|pages|routes|views|components)\//i;
+const WEB_UI_EXT_RE = /\.(?:tsx|jsx|css|scss|sass|less|styl|html?|vue|svelte|astro|mdx|svg|erb|ejs|hbs|handlebars|mustache|pug|jade|njk|twig|php|razor|cshtml|vbhtml|liquid|jinja|jinja2|j2|tmpl|gohtml|heex|leex|eex|haml|slim|ftl|vm)$/i;
 const WEB_UI_DIR_RE = /(?:^|\/)(?:renderer|frontend|client|web|components|views|screens|pages|layouts|styles|ui|public|assets)\//i;
 const WEB_UI_SCRIPT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
 const IOS_UI_EXT_RE = /\.(?:swift|storyboard|xib)$/i;
 const IOS_UI_DIR_RE = /(?:^|\/)(?:ios|apple)\//i;
 const IOS_DIR_UI_EXT_RE = /\.(?:swift|storyboard|xib|m|mm|h|metal)$/i;
+const IOS_SIMULATOR_CMD_RE = /\b(?:xcodebuild|simctl|daex\s+apple|ade\s+apple|expo\s+run:ios|react-native\s+run-ios|flutter\s+run)\b/i;
+
+/** Whether a portless `bootRecipe.start` command explicitly targets an iOS Simulator app (not a web/Node server missing a detected port). */
+export function verifyIsIosSimulatorStartCommand(command: string | null | undefined): boolean {
+  return Boolean(command && IOS_SIMULATOR_CMD_RE.test(command));
+}
 
 /** Whether any changed path looks like an iOS / Apple UI change. */
 export function verifyHasIosUiChanges(paths: readonly string[]): boolean {
   return paths.some((raw) => {
     const file = raw.replace(/\\/g, "/").trim();
-    if (!file || NON_UI_FILE_RE.test(file) || /Tests?\//.test(file) || /Tests?\.swift$/i.test(file)) return false;
+    if (!file || TEST_OR_META_FILE_RE.test(file) || NON_UI_DIR_RE.test(file) || /Tests?\//.test(file) || /Tests?\.swift$/.test(file)) return false;
     if (IOS_UI_EXT_RE.test(file)) return true;
     return IOS_UI_DIR_RE.test(file) && (IOS_DIR_UI_EXT_RE.test(file) || /\.xcassets\//i.test(file));
   });
@@ -142,9 +151,17 @@ export function verifyHasUiChanges(paths: readonly string[]): boolean {
   if (verifyHasIosUiChanges(paths)) return true;
   return paths.some((raw) => {
     const file = raw.replace(/\\/g, "/").trim();
-    if (!file || NON_UI_FILE_RE.test(file)) return false;
-    if (WEB_UI_EXT_RE.test(file)) return true;
-    if (WEB_UI_DIR_RE.test(file) && WEB_UI_SCRIPT_RE.test(file)) return true;
+    if (!file || TEST_OR_META_FILE_RE.test(file) || NON_UI_DIR_RE.test(file)) return false;
+    if (WEB_UI_EXT_RE.test(file)) {
+      // Allow real pages/templates under docs/ or scripts/ routes (e.g. apps/web/app/docs/page.tsx),
+      // while still excluding standalone test helper files under tests/ outside app/pages routes.
+      if (/(?:^|\/)tests?\//i.test(file) && !APP_ROUTE_DIR_RE.test(file)) return false;
+      return true;
+    }
+    if (WEB_UI_DIR_RE.test(file) && WEB_UI_SCRIPT_RE.test(file)) {
+      if (AUX_NON_UI_DIR_RE.test(file) && !APP_ROUTE_DIR_RE.test(file)) return false;
+      return true;
+    }
     return false;
   });
 }
@@ -153,7 +170,7 @@ export function verifyHasUiChanges(paths: readonly string[]): boolean {
 export function verifyConfigMayBootApp(config: Pick<VerifyRepoConfig, "proofMode" | "environmentConfig">): boolean {
   if (config.proofMode === "code_only") return false;
   const recipe = config.environmentConfig.bootRecipe;
-  const hasStart = Boolean(recipe?.start);
+  const hasStart = Boolean(recipe?.start && (recipe.port || verifyIsIosSimulatorStartCommand(recipe.start)));
   if (!hasStart) return false;
   return config.proofMode === "always" || config.environmentConfig.mode === "code_and_ui";
 }
@@ -233,7 +250,7 @@ export function verifyVisualProofPlan(
   }
   const recipe = config.environmentConfig.bootRecipe;
   const hasWebApp = Boolean(recipe?.start && recipe?.port);
-  const hasSimulatorBoot = Boolean(recipe?.start && !recipe?.port);
+  const hasSimulatorBoot = Boolean(recipe?.start && !recipe?.port && verifyIsIosSimulatorStartCommand(recipe.start));
   const envAllowsApp = config.environmentConfig.mode === "code_and_ui";
   const isMac = (options.platform ?? "linux") === "darwin";
   const iosUi = isMac && verifyHasIosUiChanges(options.changedPaths);
