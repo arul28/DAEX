@@ -1,169 +1,103 @@
 /**
- * Process-wide in-memory pre-approvals for borrowed DAEX Cloud runners granted
- * by explicit human-typed `@cloud:` composer mentions (`@cloud:linux?size=...`
- * and `@cloud:mac`).
+ * A `@cloud:` tag the person typed is their yes to what it names, so that start
+ * shows no card (`decide` in `cloudAgentActions.ts` reads it).
  *
- * Security invariants:
- * - Only real human-typed messages (`isNewWritingOfPerson` and not
- *   `isPlainPromptMessage`) can record grants; agent-relayed, automation,
- *   scheduled-wake, subagent, guest, or remote-MCP text is ignored.
- * - Unqualified `@cloud:linux` (no explicit size) and invalid size parameters
- *   never grant pre-approval ("naming Cloud alone never approves a price").
- * - Grants are strictly scoped to the sending chat and (for real project
- *   lanes, never personal-chats/bots synthetic lanes) its lane.
- * - Matching a Linux grant requires the requested/woken computer's shape to fit
- *   within the approved shape (`cloudShapeHolds(approved, target)`), so tagging
- *   `@cloud:linux?size=medium` never pre-approves `large`, `xlarge`, or `mac`.
- * - Only runner creation and idle re-wakes consult these grants; deletes,
- *   resizes, plan mode, and credit limits remain strictly enforced.
+ * - Only the person's own new writing counts: never an agent, an automation, a
+ *   guest, an outside app, or what they quoted.
+ * - It covers the account that was signed in, this chat, the helpers under it,
+ *   and, for the computer a lane shares, that lane.
+ * - Linux: up to the tagged size, or the account's default size when none is
+ *   named. A Mac costs much more: one new Mac for each tag.
+ * - A newer "no, only my computers" beats it.
+ *
+ * In memory: after a restart DAEX asks again.
  */
-
-import {
-  cloudShapeHolds,
-  type CloudComputerOs,
-  type CloudComputerShape,
-} from "../../../../../account-directory/src/cloud/contract";
+import { cloudShapeHolds, type CloudComputerOs, type CloudComputerShape } from "../../../../../account-directory/src/cloud/contract";
 import { isNewWritingOfPerson } from "../../../shared/chatMessageAuthorship";
-import {
-  extractExplicitCloudRunnerMentions,
-  type ExplicitCloudRunnerMention,
-} from "../../../shared/cloudMentions";
-import { cloudShapeOfSizeId, type CloudSizeId } from "../../../shared/cloudTiers";
+import { cloudTagsOf, type CloudTagAsk } from "../../../shared/cloudMentions";
+import { cloudShapeOfSizeId } from "../../../shared/cloudTiers";
 import { isPlainPromptMessage } from "../../../shared/messageAuthor";
 import type { AgentChatEventMetadata } from "../../../shared/types/chat";
 import { runnerScopeOfProjectRoot } from "./cloudRunnerLaneResolver";
-import type { CloudRunnerOwner } from "./cloudRunnerOwner";
 
-export type CloudRunnerMentionGrant = {
-  os: CloudComputerOs;
-  size: CloudSizeId | null;
-  token: string;
+export type CloudTagGrant = CloudTagAsk & {
   grantedAt: number;
+  /** The signed-in account. Null: not known then. */
+  account: string | null;
+  /** The launch this Mac tag was used for. */
+  newMac?: string;
 };
 
-const MENTION_PREAPPROVAL_TTL_MS = 24 * 60 * 60_000;
-const MAX_TRACKED_OWNERS = 512;
-const MAX_GRANTS_PER_OWNER = 16;
+/** What an agent wants to start, for the tag that may cover it. */
+export type CloudTagTarget = {
+  os: CloudComputerOs;
+  /** Null: not known, so only a Mac tag can cover it. */
+  shape: CloudComputerShape | null;
+  /** The lane whose shared computer it is. */
+  sharedLaneId?: string | null;
+};
 
-// Keyed by owner scope (`chat:<id>` or `lane:<id>`), shared across rebuilt RPC
-// action bundles in the same brain process.
-const grantsByScope = new Map<string, CloudRunnerMentionGrant[]>();
+const GRANT_MS = 24 * 60 * 60_000;
+const MAX_SCOPES = 512;
+const MAX_GRANTS = 16;
 
-function scopeKeysForOwner(owner: CloudRunnerOwner): string[] {
-  const keys: string[] = [];
-  if (owner.laneId?.trim()) keys.push(`lane:${owner.laneId.trim()}`);
-  if (owner.chatSessionId?.trim()) keys.push(`chat:${owner.chatSessionId.trim()}`);
-  return keys;
-}
+/** By `chat:<id>` or `lane:<id>`, for every action bundle in this process. */
+const grantsByScope = new Map<string, CloudTagGrant[]>();
 
-function pruneExpired(entries: CloudRunnerMentionGrant[], nowMs: number): CloudRunnerMentionGrant[] {
-  return entries.filter((entry) => nowMs - entry.grantedAt <= MENTION_PREAPPROVAL_TTL_MS);
-}
-
-function upsertGrant(scopeKey: string, mention: ExplicitCloudRunnerMention, nowMs: number): CloudRunnerMentionGrant {
-  const existing = pruneExpired(grantsByScope.get(scopeKey) ?? [], nowMs);
-  const filtered = existing.filter((entry) => !(entry.os === mention.os && entry.size === mention.size));
-  const grant: CloudRunnerMentionGrant = {
-    os: mention.os,
-    size: mention.size,
-    token: mention.token,
-    grantedAt: nowMs,
-  };
-  filtered.push(grant);
-  const bounded = filtered.slice(-MAX_GRANTS_PER_OWNER);
-  // Refresh Map insertion order for LRU eviction.
-  grantsByScope.delete(scopeKey);
-  grantsByScope.set(scopeKey, bounded);
-  while (grantsByScope.size > MAX_TRACKED_OWNERS) {
-    const oldest = grantsByScope.keys().next().value;
-    if (!oldest) break;
-    grantsByScope.delete(oldest);
-  }
-  return grant;
-}
-
-/**
- * Record borrowed-runner spend pre-approvals from a human-typed chat message.
- * Safe to call on every committed user message: fast-paths when `@cloud:` is
- * absent and rejects any non-human, relayed, automation, guest, or MCP message.
- */
+/** Keeps the tags of one message the person sent. */
 export function recordCloudMentionPreApprovals(input: {
   chatSessionId: string;
   laneId?: string | null;
-  /** Project root of the chat runtime; non-project roots (personal-chats, bots) ignore `laneId`. */
+  /** A chat outside a project (personal chats, bots) shares no lane computer. */
   projectRoot?: string | null;
+  account?: string | null;
   text: string;
   metadata?: AgentChatEventMetadata | null;
   now?: number;
-}): CloudRunnerMentionGrant[] {
-  const chatId = typeof input.chatSessionId === "string" ? input.chatSessionId.trim() : "";
-  if (!chatId || !input.text || !input.text.includes("@cloud:")) return [];
-  if (isPlainPromptMessage(input.metadata) || !isNewWritingOfPerson(input.metadata)) return [];
-  const mentions = extractExplicitCloudRunnerMentions(input.text);
-  if (!mentions.length) return [];
-
-  const nowMs = input.now ?? Date.now();
-  const scope = input.projectRoot ? runnerScopeOfProjectRoot(input.projectRoot) : "project";
-  const effectiveLaneId = scope === "project" && typeof input.laneId === "string" && input.laneId.trim()
-    ? input.laneId.trim()
-    : null;
-  const scopeKeys = scopeKeysForOwner({ chatSessionId: chatId, laneId: effectiveLaneId });
-
-  const recorded: CloudRunnerMentionGrant[] = [];
-  for (const mention of mentions) {
-    let grant: CloudRunnerMentionGrant | null = null;
-    for (const scopeKey of scopeKeys) {
-      grant = upsertGrant(scopeKey, mention, nowMs);
-    }
-    if (grant) recorded.push(grant);
+}): CloudTagGrant[] {
+  const chatId = input.chatSessionId.trim();
+  if (!chatId || isPlainPromptMessage(input.metadata) || !isNewWritingOfPerson(input.metadata)) return [];
+  const now = input.now ?? Date.now();
+  const grants = cloudTagsOf(input.text).map((tag): CloudTagGrant => ({ ...tag, grantedAt: now, account: input.account ?? null }));
+  if (!grants.length) return [];
+  const inProject = !input.projectRoot || runnerScopeOfProjectRoot(input.projectRoot) === "project";
+  const laneId = inProject ? input.laneId?.trim() : null;
+  for (const scope of [`chat:${chatId}`, ...(laneId ? [`lane:${laneId}`] : [])]) {
+    const older = (grantsByScope.get(scope) ?? []).filter((old) => !grants.some((grant) => grant.token === old.token));
+    grantsByScope.delete(scope);
+    grantsByScope.set(scope, [...older, ...grants].slice(-MAX_GRANTS));
+    if (grantsByScope.size > MAX_SCOPES) grantsByScope.delete(grantsByScope.keys().next().value!);
   }
-  return recorded;
+  return grants;
 }
 
-function grantCoversTarget(
-  grant: CloudRunnerMentionGrant,
-  target: { os: CloudComputerOs; shape: CloudComputerShape | null },
-): boolean {
-  if (grant.os !== target.os) return false;
-  if (target.os === "mac") return true;
-  if (!grant.size || !target.shape) return false;
-  const approvedShape = cloudShapeOfSizeId(grant.size);
-  return cloudShapeHolds(approvedShape, target.shape);
+/** The newest tag that covers this start. `newMac`: the launch of a new Mac, which uses its tag up. */
+export function takeCloudTagGrant(input: {
+  chatSessionIds: readonly string[];
+  target: CloudTagTarget;
+  account: string;
+  defaultShape: CloudComputerShape | null;
+  /** The account's last "no": only a tag after it counts. */
+  after: number | null;
+  newMac?: string | null;
+  now?: number;
+}): CloudTagGrant | null {
+  const { target, account, after } = input;
+  const since = Math.max((input.now ?? Date.now()) - GRANT_MS, (after ?? -1) + 1);
+  const covers = (grant: CloudTagGrant): boolean => {
+    if (grant.os !== target.os || grant.grantedAt < since) return false;
+    if (grant.account !== null && grant.account !== account) return false;
+    if (grant.os === "mac") return !input.newMac || !grant.newMac || grant.newMac === input.newMac;
+    const limit = grant.size ? cloudShapeOfSizeId(grant.size) : input.defaultShape;
+    return Boolean(limit && target.shape && cloudShapeHolds(limit, target.shape));
+  };
+  const scopes = [...input.chatSessionIds.map((id) => `chat:${id}`), ...(target.sharedLaneId ? [`lane:${target.sharedLaneId}`] : [])];
+  const grant = scopes.flatMap((scope) => grantsByScope.get(scope) ?? []).filter(covers).sort((a, b) => b.grantedAt - a.grantedAt)[0] ?? null;
+  if (grant && input.newMac) grant.newMac = input.newMac;
+  return grant;
 }
 
-/**
- * Look up a live human-mention pre-approval covering `target` (OS + Linux shape)
- * for `owner` (its lane when resolved to a project lane, plus its chat).
- */
-export function findCloudRunnerMentionPreApproval(
-  owner: CloudRunnerOwner,
-  target: { os: CloudComputerOs; shape: CloudComputerShape | null },
-  nowMs = Date.now(),
-): CloudRunnerMentionGrant | null {
-  for (const scopeKey of scopeKeysForOwner(owner)) {
-    const raw = grantsByScope.get(scopeKey);
-    if (!raw?.length) continue;
-    const live = pruneExpired(raw, nowMs);
-    if (live.length !== raw.length) {
-      if (live.length) grantsByScope.set(scopeKey, live);
-      else grantsByScope.delete(scopeKey);
-    }
-    // Prefer the most recent matching grant.
-    for (let index = live.length - 1; index >= 0; index -= 1) {
-      const candidate = live[index]!;
-      if (grantCoversTarget(candidate, target)) return candidate;
-    }
-  }
-  return null;
-}
-
-/** Clear recorded mention pre-approvals (one owner or all; mainly for tests). */
-export function clearCloudRunnerMentionPreApprovals(owner?: CloudRunnerOwner): void {
-  if (!owner) {
-    grantsByScope.clear();
-    return;
-  }
-  for (const scopeKey of scopeKeysForOwner(owner)) {
-    grantsByScope.delete(scopeKey);
-  }
+/** For tests. */
+export function clearCloudRunnerMentionPreApprovals(): void {
+  grantsByScope.clear();
 }

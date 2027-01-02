@@ -623,8 +623,9 @@ describe("@cloud: mention pre-approval for borrowed runners", () => {
     const notices: string[] = [];
     const ran: string[] = [];
     let nextId = 0;
+    const scope = `mention-preapprove-${Math.random()}`;
     const deps = {
-      accountScope: () => `mention-preapprove-${++nextId}-${Math.random()}`,
+      accountScope: () => scope,
       machines: {
         list: async () => ({ state: "ok", machines: boxes, account }),
         account: async () => account,
@@ -723,7 +724,7 @@ describe("@cloud: mention pre-approval for borrowed runners", () => {
     }
   });
 
-  it("enforces size/OS ceilings, rejects non-human/unqualified mentions, and keeps plan-mode and out-of-hours gates", async () => {
+  it("enforces size/OS ceilings, rejects non-human mentions, and keeps plan-mode and out-of-hours gates", async () => {
     clearCloudRunnerMentionPreApprovals();
     try {
       // Non-human, relayed, automation, guest, and remoteMcp text must never record pre-approvals.
@@ -744,11 +745,11 @@ describe("@cloud: mention pre-approval for borrowed runners", () => {
           metadata: metadata as never,
         })).toEqual([]);
       }
-      // Unqualified @cloud:linux and invalid size must never pre-approve spend.
+      // A size DAEX doesn't know asks for nothing.
       expect(recordCloudMentionPreApprovals({
         chatSessionId: "chat_auto",
         laneId: "lane_auto",
-        text: "Run on @cloud:linux and @cloud:linux?size=huge",
+        text: "Run on @cloud:linux?size=huge",
       })).toEqual([]);
 
       // Human @cloud:linux?size=medium does NOT pre-approve large, mac, or another lane.
@@ -758,9 +759,9 @@ describe("@cloud: mention pre-approval for borrowed runners", () => {
         text: "Use @cloud:linux?size=medium",
       });
       const env = makeBundle({ resolveRunnerLaneId: async (id) => (id === "chat_other" ? "lane_other" : "lane_med") });
-      await expect(env.actions.runner_ensure({ os: "linux", size: "large", approval: agentFor("chat_med") })).rejects.toThrow(/said no/i);
+      await expect(env.actions.runner_ensure({ os: "linux", size: "large", approval: agentFor("chat_med") })).rejects.toThrow(/closed the question/i);
       await expect(env.actions.runner_ensure({ os: "mac", approval: agentFor("chat_med") })).rejects.toThrow(/said no/i);
-      await expect(env.actions.runner_ensure({ os: "linux", size: "medium", approval: agentFor("chat_other") })).rejects.toThrow(/said no/i);
+      await expect(env.actions.runner_ensure({ os: "linux", size: "medium", approval: agentFor("chat_other") })).rejects.toThrow(/closed the question/i);
       expect(env.asked).toHaveLength(3);
 
       // Plan mode still refuses even with a valid mention pre-approval.

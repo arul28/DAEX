@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 /**
  * The `cloud` action domain's machine verbs, behind `ade cloud …`: status
  * (the whole account in one read), list, sleep, wake, resize, update,
@@ -74,6 +74,7 @@ import {
   type CloudAgentMaker,
   type CloudAlwaysAllow,
   type CloudCatalog,
+  cloudShapeById,
   describeCloudHoursUse,
   describeCloudMachineSize,
   formatCloudHoursRate,
@@ -117,10 +118,11 @@ import { clipReason, readApproval, record, text } from "./cloudActionArgs";
 import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
 import { moveCloudMachineOnServer } from "./cloudMachineCopy";
+import { takeCloudTagGrant, type CloudTagTarget } from "./cloudRunnerMentionApproval";
 import type { CloudRunnerLaneResolver } from "./cloudRunnerOwner";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
-import { cloudAllSizes, cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudSizeShortLabel, cloudSizeSpecs, cloudTierPriceText, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudShapeOfSizeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudSizeShortLabel, cloudSizeSpecs, cloudTierPriceText, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, cloudResizeRefusal, isCloudMacMachine } from "../../../shared/cloudMac";
@@ -873,13 +875,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       deviceWork?: CloudDeviceWork | null;
       /** The computer runs already, with the person's yes to it: only where `deviceWork` runs is still theirs to say. */
       running?: boolean;
-      /**
-       * Pre-approved by an explicit human-typed `@cloud:<os>` mention in this
-       * chat/lane (e.g. `@cloud:linux?size=medium` or `@cloud:mac`). Only
-       * honored for `action: "spend"` from a live chat agent (never deletes,
-       * resizes, MCP, CLI, or automation).
-       */
-      mentionPreApproved?: { token: string } | null;
+      /** What it starts, for a `@cloud:` tag the person typed (`cloudRunnerMentionApproval.ts`). */
+      tagTarget?: CloudTagTarget;
   };
   type Approved = {
     maker: CloudAgentMaker | null;
@@ -1005,7 +1002,21 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const oneQuestion = laneStart?.os === "linux" && callerIdentity && chatSessionId && approvals ? { chatSessionId, approvals, caller: callerIdentity } : null;
     const useQuestion = cloudUse(scope);
     useQuestion.noteAccount(saved);
-    const refusedAt = laneStart?.os === "linux" && !viaCli && !matchedAlwaysAllow ? normalizeCloudLinuxRefusedAt(saved?.linuxRefusedAt) : null;
+    // The person tagged this computer in their own message: that is their yes, unless they said no since.
+    // A "no" the account couldn't tell about counts as one: then the one question decides.
+    const noSince = (value: CloudAlwaysAllow | null, since: number): boolean =>
+      card.tagTarget?.os === "linux" && (!value || value.fallback === true || (cloudLinuxLastNoAt(value) ?? -1) >= since);
+    const tag = !matchedAlwaysAllow && !noSince(saved, Infinity) && card.action === "spend" && card.tagTarget && chatSessionId && approvals && !externalCaller && !automation
+      ? takeCloudTagGrant({
+          chatSessionIds: [chatSessionId, await (approvals.cloudUse ?? NO_CLOUD_USE_CHATS).rootOf(chatSessionId)],
+          target: card.tagTarget,
+          account: scope,
+          defaultShape: cloudShapeOfSizeId(readDefaultTier() ?? "small"),
+          after: card.tagTarget.os === "linux" ? cloudLinuxLastNoAt(saved) : null,
+          newMac: card.macStart && card.newMachine ? card.launchId ?? randomUUID() : null,
+        })
+      : null;
+    const refusedAt = laneStart?.os === "linux" && !viaCli && !matchedAlwaysAllow && !tag ? normalizeCloudLinuxRefusedAt(saved?.linuxRefusedAt) : null;
     if (refusedAt != null) {
       // Where the person said this kind of device work runs is their own, narrower answer.
       const picked = work != null && picks?.resolve({ kind: work.kind, chatSessionId, laneId: null })?.place === work.place;
@@ -1016,13 +1027,6 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     }
     // An outside app has no card to fall back on: a "no" that DAEX couldn't read must not become its yes.
     if (viaAdeMcp && laneStart?.os === "linux" && (!saved || saved.fallback === true)) throw new CloudDeclined(`${card.title}: ${CLOUD_USE_UNCHECKED_MESSAGE}`);
-    const preApprovedByMention = card.action === "spend"
-      && card.tierChange !== true
-      && card.mentionPreApproved != null
-      && !viaAdeMcp
-      && !viaCli
-      && !automation
-      && Boolean(chatSessionId && approvals);
     if (work && picks) {
       stillWanted?.();
       await pauseAdeToolDeadline(() => picks.authorize({
@@ -1033,21 +1037,21 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         why: work.why ?? null,
         // Its own card asks about the price (only when starting/waking); here a pick of another place stops it.
         ...(work.asksItself && !card.running ? { approved: true } : { paid: !card.running }),
-        alwaysAllowed: async () => (matchedAlwaysAllow != null || preApprovedByMention) && cloudUnattendedHoursBlock(await readAccount()) === null,
+        alwaysAllowed: async () => (matchedAlwaysAllow != null || tag != null) && cloudUnattendedHoursBlock(await readAccount()) === null,
       }));
       if (card.running || !work.asksItself) return { maker, choice: "confirm" };
       // That question can wait for minutes: the rule must still stand.
       if (laneStart) current = await deps.alwaysAllow.read(scope).catch(() => null);
-      if (matchedAlwaysAllow && !ruleIn(current)) {
+      if ((matchedAlwaysAllow && !ruleIn(current)) || (tag && noSince(current, tag.grantedAt))) {
         throw new CloudDeclined(`${card.title}: ${CLOUD_USE_UNCHECKED_MESSAGE}`);
       }
     }
-    if (oneQuestion && !matchedAlwaysAllow) return { maker, choice: "confirm", size: await askCloudUse(card, oneQuestion, current, scope, notice) };
+    if (oneQuestion && !matchedAlwaysAllow && !tag) return { maker, choice: "confirm", size: await askCloudUse(card, oneQuestion, current, scope, notice) };
     // Agents that act without a card for what doesn't need the person: a
     // full-auto chat, an automation, the terminal CLI, an outside app.
     const actsAlone = externalCaller || automation || level === "full-auto";
     let limitNotice: string | null = null;
-    if (matchedAlwaysAllow || preApprovedByMention || actsAlone) {
+    if (matchedAlwaysAllow || tag || actsAlone) {
       const where = viaAdeMcp
         ? `this app connected through ${BRAND.NAME} MCP`
         : viaCli
@@ -1068,7 +1072,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       // What only the person decides: [the line in the chat, what the agent reads]. Null: it may go ahead.
       const personDecides = ((): [string, string] | null => {
-        if (matchedAlwaysAllow || preApprovedByMention) return null;
+        if (matchedAlwaysAllow || tag) return null;
         if (card.action === "person_only") return ["only you can decide it.", `Only the person can decide it (Settings › ${BRAND.CLOUD_NAME}).`];
         // An automation never stops to ask: credits and the plan's computers are its caps.
         if (automation && (card.newMachine || card.macStart || card.phoneStart)) return null;
@@ -1094,8 +1098,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             const rule = describeCloudAlwaysAllowRule(matchedAlwaysAllow);
             // The person's own saved yes, named as theirs: what ran, which rule, and where to change it.
             notice(`${card.title}: done using your standing approval (${rule.title} · ${rule.osLabel}), so ${BRAND.NAME} didn't ask.${card.usesHours === false ? "" : " It uses credits while it runs."} Change it in Settings › ${BRAND.CLOUD_NAME}.`);
-          } else if (preApprovedByMention && card.mentionPreApproved) {
-            notice(`${card.title}: done using your ${card.mentionPreApproved.token} mention, so ${BRAND.NAME} didn't ask.${card.usesHours === false ? "" : " It uses credits while it runs."}`);
+          } else if (tag) {
+            notice(`${card.title}: you tagged ${tag.token}, so ${BRAND.NAME} didn't ask.${card.usesHours === false ? "" : " It uses credits while it runs."}`);
           } else {
             notice(`${BRAND.NAME} approved "${card.title}" for ${where}.`);
           }
@@ -1621,6 +1625,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           ? cloudMacRateText(offer, cloudUnitWords(all.account), cloudAdsViewOf(all.account))
           : all.account ? "5 credits a minute · 4 with ads" : null;
         const linux = linuxWakeAsk(box, all.account, text(args, "why"));
+        // An asleep computer may not list its resources; its shape says the same.
+        const wakeSize = isMac ? null : box.resources ?? (box.shapeId ? cloudShapeById(box.shapeId) : null);
         const specsLine = !isMac
           ? linux.specsLine
           : offer
@@ -1637,6 +1643,10 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           ...(isMac ? { macStart: true } : {}),
           ...(free ? { usesHours: false as const } : {}),
           personPlace: `Run it from a ${BRAND.NAME} chat, or wake it from Settings › ${BRAND.CLOUD_NAME}.`,
+          tagTarget: {
+            os: isMac ? "mac" : "linux",
+            shape: wakeSize ? { type: cloudInstanceType(kind), cpu: wakeSize.cpu, memoryGb: wakeSize.memoryGb } : null,
+          },
           // Every Linux computer is under the account's one question, with a lane or without (a chat's borrowed one).
           ...(!isMac ? { laneStart: linux } : (box as CloudLaneMachine).lane ? { laneStart: { ...linux, os: "mac" as const, specsLine } } : {}),
         }, beforeWake);
@@ -1962,6 +1972,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           macStart: true,
           launchId: launchId || null,
           personPlace: CLOUD_LANE_PERSON_PLACE,
+          tagTarget: { os: "mac", shape: null },
           laneStart: {
             os: "mac",
             projectOrigin: startArgs.originUrl,
@@ -2001,6 +2012,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         newMachine: true,
         launchId: launchId || null,
         personPlace: CLOUD_LANE_PERSON_PLACE,
+        tagTarget: { os: "linux", shape: tier },
         laneStart: {
           os: "linux",
           projectOrigin: startArgs.originUrl,
@@ -2477,6 +2489,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
 
   /** The one question's other half (`CloudUseHost`): an answer given after a restart, and what the person writes. */
   const cloudUseHost: CloudUseHost = {
+    account: accountNow,
+    onCloudTag(sessionId) {
+      void (deps.approvals?.cloudUse ?? NO_CLOUD_USE_CHATS).rootOf(sessionId)
+        .then((root) => cloudUse().onTag(root))
+        .catch((error: unknown) => logger.warn?.("cloud.use_question_tag_failed", { error: getErrorMessage(error) }));
+    },
     onPersonMessage(sessionId, text) {
       void (deps.approvals?.cloudUse ?? NO_CLOUD_USE_CHATS).rootOf(sessionId)
         .then((root) => cloudUse().onPersonMessage(root, text))

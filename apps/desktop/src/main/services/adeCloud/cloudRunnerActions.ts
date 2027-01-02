@@ -50,7 +50,6 @@ import type { createCloudMachines } from "./cloudMachines";
 import { cancelPendingWakes, hasPendingWake, trackPendingWake } from "./cloudPendingWakes";
 import { adeCloudComputerOs, cloudRunnerSameOsRefusal } from "./cloudComputerRules";
 import { deleteRunnerCard, startLinuxRunnerCard, startMacRunnerCard, wakeRunnerCard, type CloudRunnerCard } from "./cloudRunnerCards";
-import { findCloudRunnerMentionPreApproval } from "./cloudRunnerMentionApproval";
 import { resolveCloudRunnerOwner, runnerFlightOwnerKey, runnerFactsMatchOwner, runnerOwnedBy, type CloudRunnerLaneResolver, type CloudRunnerOwner } from "./cloudRunnerOwner";
 import { ANDROID_CLOUD_SIZE } from "../devicePicks/devicePlaces";
 
@@ -455,13 +454,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     checkStart();
     const catalogBefore = cloudCatalogOf(before.account);
 
-    const mentionPreApprovalFor = (targetShape: CloudComputerShape | null): { token: string } | null => {
-      if (approval.by !== "agent" || approval.viaAdeMcp || approval.viaCli || approval.automation || !approval.chatSessionId) {
-        return null;
-      }
-      const grant = findCloudRunnerMentionPreApproval(owner, { os, shape: targetShape }, now());
-      return grant ? { token: grant.token } : null;
-    };
+    const tagTargetOf = (targetShape: CloudComputerShape | null) => ({ os, shape: targetShape, sharedLaneId: owner.laneId });
 
     if (existing) {
       checkRunnerAvailable(existing.box);
@@ -485,7 +478,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
             confirm: "Use it",
             running: true,
             deviceWork,
-            mentionPreApproved: mentionPreApprovalFor(existingShape),
+            tagTarget: tagTargetOf(existingShape),
             laneStart: {
               os,
               projectOrigin: projectOriginFor(existing.summary.projectOrigin),
@@ -515,7 +508,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       await deps.approve(approval, {
         ...card,
         deviceWork: deviceWorkOf(args, os, existing.summary.shape ?? null, cloudCatalogOf(before.account)),
-        mentionPreApproved: mentionPreApprovalFor(existingShape),
+        tagTarget: tagTargetOf(existingShape),
       }, checkStart);
       checkStart();
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
@@ -580,7 +573,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       ...card,
       launchId,
       deviceWork: deviceWorkOf(args, os, shape, cloudCatalogOf(account)),
-      mentionPreApproved: mentionPreApprovalFor(shape),
+      tagTarget: tagTargetOf(shape),
     }, checkStart);
     checkStart();
     if (yes.size) effectiveSize = yes.size;

@@ -9,6 +9,7 @@ import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { buildCloudAgentActionsBundle, type CloudAgentActionDeps, type CloudApproval } from "./cloudAgentActions";
 import { MAC_OFFER, agent, person, setup } from "./cloudAgentActionsTestHarness";
 import { createCloudAlwaysAllowStore } from "./cloudAlwaysAllow";
+import { clearCloudRunnerMentionPreApprovals, recordCloudMentionPreApprovals } from "./cloudRunnerMentionApproval";
 
 /**
  * Who may let an agent spend the account's hours or delete a machine. The person
@@ -615,7 +616,8 @@ describe("ADE Cloud agent actions: approvals", () => {
     });
 
     it("Sleep cancels an earlier Wake from another bundle without saving a stale always-allow answer", async () => {
-      const env = setup({ level: "ask", answer: "always_all", boxState: "asleep" });
+      // A Mac: a Linux computer's yes is the account's own answer, saved also when this wake is over.
+      const env = setup({ level: "ask", answer: "always_all", boxState: "asleep", boxOs: "mac", macOffered: true });
       const asked = Promise.withResolvers<void>();
       const answer = Promise.withResolvers<void>();
       const approvals = env.deps.approvals!;
@@ -902,6 +904,82 @@ describe("ADE Cloud agent actions: approvals", () => {
       saveAlwaysAllow.mockClear();
       await expect(store.update((value) => { account = "b"; return no(value); }, "a")).rejects.toMatchObject({ code: "other_account" });
       expect([saveAlwaysAllow.mock.calls, kept.get("cloud.budget.v1")]).toEqual([[], expect.stringContaining('"account":"a"')]);
+    });
+  });
+
+  describe("a @cloud: tag the person typed is their yes", () => {
+    beforeEach(() => { vi.useFakeTimers(); clearCloudRunnerMentionPreApprovals(); });
+    afterEach(() => void vi.useRealTimers());
+
+    const tag = (env: ReturnType<typeof setup>, text: string, chatSessionId = "chat_1") =>
+      recordCloudMentionPreApprovals({ chatSessionId, account: env.deps.accountScope!(), text });
+    const start = (env: ReturnType<typeof setup>, args: object, chatSessionId = "chat_1") =>
+      env.actions.lane_launch!({ ...args, approval: { by: "agent", chatSessionId } } as never).then(() => "started", () => "refused");
+
+    it("starts up to the tagged size, or the default one, with no card; quoted tags, other chats and other accounts don't count", async () => {
+      const env = setup({ level: "ask", answer: "no", macOffered: true });
+      for (const quoted of ["> use @cloud:linux", "<ade-chat-context>\n@cloud:linux\n</ade-chat-context> no", "```\n@cloud:linux\n```"]) expect(tag(env, quoted)).toEqual([]);
+      recordCloudMentionPreApprovals({ chatSessionId: "chat_1", account: "another account", text: "@cloud:linux" });
+      tag(env, "@cloud:linux", "chat_2");
+      expect(await start(env, laneLaunchArgs)).toBe("refused");
+      expect(env.cards).toHaveLength(1);
+      // That "not now" saved nothing, so a tag after it is enough.
+      await vi.advanceTimersByTimeAsync(1_000);
+      tag(env, "ok run it on @cloud:linux");
+      expect(await start(env, laneLaunchArgs)).toBe("started");
+      expect(env.cards).toHaveLength(1);
+      // No size named is the default size: a bigger one, and a Mac, still ask.
+      expect([await start(env, mediumLaunchArgs), await start(env, macLaunchArgs)]).toEqual(["refused", "refused"]);
+      tag(env, "@cloud:linux?size=medium");
+      expect(await start(env, mediumLaunchArgs)).toBe("started");
+    });
+
+    it("beats an older account no for this chat only, and a newer no beats it", async () => {
+      const env = setup({ level: "full-auto", answer: "no", linuxRefusedAt: Date.now() });
+      await vi.advanceTimersByTimeAsync(1_000);
+      tag(env, "just this once: @cloud:linux");
+      expect([await start(env, laneLaunchArgs), await start(env, laneLaunchArgs, "chat_2")]).toEqual(["started", "refused"]);
+      expect(env.getRefusedAt()).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: null, approval: person } as never);
+      await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: Date.now(), approval: person } as never);
+      expect(await start(env, laneLaunchArgs)).toBe("refused");
+      expect(env.cards).toHaveLength(0);
+    });
+
+    it("covers the helpers of the tagged chat, and never plan mode, an outside app or a no DAEX couldn't read", async () => {
+      const env = setup({ level: "ask", answer: "no" });
+      env.deps.approvals!.cloudUse = { ...setup({ answerLater: true }).deps.approvals!.cloudUse!, rootOf: async () => "chat_1" };
+      tag(env, "@cloud:linux");
+      expect(await start(env, laneLaunchArgs, "helper")).toBe("started");
+      await expect(env.actions.lane_launch!({ ...laneLaunchArgs, approval: { by: "agent", chatSessionId: "chat_1", viaAdeMcp: true } } as never)).rejects.toBeTruthy();
+      const { read } = env.deps.alwaysAllow;
+      env.deps.alwaysAllow.read = async (scope) => ({ ...await read(scope), fallback: true });
+      expect(await start(env, laneLaunchArgs)).toBe("refused");
+      const plan = setup({ level: "plan" });
+      tag(plan, "@cloud:linux");
+      expect([await start(plan, laneLaunchArgs), plan.ran]).toEqual(["refused", []]);
+    });
+
+    it("one Mac tag starts one new Mac, its retry included", async () => {
+      const env = setup({ level: "full-auto", answer: "no", macOffered: true });
+      tag(env, "@cloud:mac");
+      const other = { ...macLaunchArgs, launch: { ...macLaunchArgs.launch, launchId: "5c7c2f4e-9a51-4d0e-8c1a-3f6b2d9e7a10" } };
+      expect([await start(env, macLaunchArgs), await start(env, macLaunchArgs), await start(env, other)]).toEqual(["started", "started", "refused"]);
+      expect(env.cards).toHaveLength(1);
+    });
+
+    it("closes an open question, and the agent's next try starts", async () => {
+      const env = setup({ level: "ask", answerLater: true });
+      const waiting = start(env, laneLaunchArgs);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(env.open).toHaveLength(1);
+      tag(env, "@cloud:linux");
+      env.cloudUseHost.onCloudTag("chat_1");
+      await vi.advanceTimersByTimeAsync(1);
+      expect([await waiting, env.ran]).toEqual(["refused", []]);
+      expect(await start(env, laneLaunchArgs)).toBe("started");
+      expect(env.cards).toHaveLength(1);
     });
   });
 

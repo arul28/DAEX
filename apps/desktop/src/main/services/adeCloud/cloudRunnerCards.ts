@@ -19,6 +19,7 @@ import {
 import { cloudAdsViewOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
 import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacRateText, isCloudMacMachine, type CloudComputerOs } from "../../../shared/cloudMac";
 import { borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
+import type { CloudTagTarget } from "./cloudRunnerMentionApproval";
 import { CLOUD_KIND_LABELS, cloudSizeNoun, isCloudTierId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { BRAND } from "../../../shared/brand";
@@ -43,12 +44,8 @@ export type CloudRunnerCard = {
   launchId?: string | null;
   deviceWork?: CloudDeviceWork | null;
   running?: boolean;
-  /**
-   * Pre-approved by an explicit human-typed `@cloud:<os>` mention in this
-   * chat/lane (e.g. `@cloud:linux?size=medium` or `@cloud:mac`). Never set
-   * for deletes, resizes, or non-human/automation/MCP callers.
-   */
-  mentionPreApproved?: { token: string } | null;
+  /** What it starts, for a `@cloud:` tag the person typed. */
+  tagTarget?: CloudTagTarget;
 };
 
 type MacOffer = NonNullable<ReturnType<typeof cloudMacOfferOf>>;

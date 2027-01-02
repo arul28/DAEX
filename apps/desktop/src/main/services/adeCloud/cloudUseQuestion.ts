@@ -100,7 +100,7 @@ export type CloudUseNewer = "yes" | "no" | "changed";
 export type CloudUseSaved = "saved" | "failed" | { newer: CloudUseNewer };
 type Save = (answer: "yes" | "no", lastNoAt: number | null) => Promise<CloudUseSaved>;
 
-type Answer = "yes" | "once" | "no" | "closed" | "changed";
+type Answer = "yes" | "once" | "no" | "closed" | "changed" | "tagged";
 type Settled = { answer: Answer; size: string | null };
 type Start = { waiting: number; turn: string | null };
 type Open = {
@@ -114,10 +114,10 @@ type Open = {
   chats: CloudUseChats;
   result: Promise<Settled>;
   /** Closes the card: the account's answer came from somewhere else. */
-  close: ((answer: CloudUseNewer) => void) | null;
+  close: ((answer: CloudUseNewer | "tagged") => void) | null;
 };
 /** A card a restart left open with nobody behind it, by its chat. */
-type Restored = { openedAt: number; lastNoAt: number | null; isOpen: () => boolean; close: (answer: CloudUseNewer) => void };
+type Restored = { openedAt: number; lastNoAt: number | null; isOpen: () => boolean; close: (answer: CloudUseNewer | "tagged") => void };
 type Account = {
   open: Map<string, Open>;
   restored: Map<string, Restored>;
@@ -181,6 +181,8 @@ const NOT_THIS_ONE_MESSAGE =
   `The person said yes to one other start on ${BRAND.CLOUD_NAME}, only that time, so yours did not run. If it still helps, run its command again and ${BRAND.NAME} asks them.`;
 const CHANGED_MESSAGE =
   `The person's answer about ${BRAND.CLOUD_NAME} changed somewhere else while this question was open, so nothing started. If it still helps, run the command again and ${BRAND.NAME} asks them.`;
+const TAGGED_MESSAGE =
+  `The person tagged ${BRAND.CLOUD_NAME} in the chat while this question was open, so it closed. Nothing started yet: run the command again if it still helps.`;
 export const CLOUD_USE_UNCHECKED_MESSAGE =
   `${BRAND.NAME} couldn't check the person's answer on their account just now, so nothing started. Run the command again in a moment.`;
 const PRICE_CHANGED_MESSAGE =
@@ -281,6 +283,7 @@ export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | n
       if (!(await chats.canTell(chatSessionId))) return;
       if (answer === "closed") await chats.note(chatSessionId, CLOSED_MESSAGE);
       else if (answer === "changed") await chats.tell(chatSessionId, CHANGED_MESSAGE);
+      else if (answer === "tagged") await chats.tell(chatSessionId, TAGGED_MESSAGE);
       else await chats.tell(chatSessionId, answer === "no" ? CLOUD_USE_NO_MESSAGE : covered ? yesMessage(answer === "once", size) : NOT_THIS_ONE_MESSAGE);
     } catch (error) {
       logger.warn?.("cloud.use_question_tell_failed", { chatSessionId, error: getErrorMessage(error) });
@@ -365,7 +368,7 @@ export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | n
     }
     if (!entry) {
       const closer = new AbortController();
-      let elsewhere: CloudUseNewer | null = null;
+      let elsewhere: CloudUseNewer | "tagged" | null = null;
       const created: Open = {
         root,
         openedAt: now(),
@@ -428,6 +431,7 @@ export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | n
     if (settled.answer === "no") return { state: "no", message: CLOUD_USE_NO_MESSAGE };
     if (settled.answer === "closed") return { state: "closed", message: CLOSED_MESSAGE };
     if (settled.answer === "changed") return { state: "closed", message: CHANGED_MESSAGE };
+    if (settled.answer === "tagged") return { state: "closed", message: TAGGED_MESSAGE };
     if (settled.answer === "once" && isOwner(entry, chatSessionId, key)) {
       const same = await input.samePrice(settled.size);
       if (same == null) return { state: "unchecked", message: CLOUD_USE_UNCHECKED_MESSAGE };
@@ -533,10 +537,16 @@ export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | n
     if (/\bcloud\b/i.test(text)) remember(account.mentioned, root, now());
   };
 
+  /** The person tagged a cloud computer here: an open question has its answer, and the tag lets the start go (`cloudRunnerMentionApproval.ts`). */
+  const onTag = (root: string): void => {
+    account.open.get(root)?.close?.("tagged");
+    account.restored.get(root)?.close("tagged");
+  };
+
   /** The person asked for the cloud in this conversation after their no. */
   const askedForCloudSince = (root: string, refusedAt: number): boolean => (account.mentioned.get(root) ?? 0) > refusedAt;
 
-  return { ask, hasOnce, claim, noteAccount, watchRestored, answerAfterRestart, onPersonMessage, askedForCloudSince };
+  return { ask, hasOnce, claim, noteAccount, watchRestored, answerAfterRestart, onPersonMessage, onTag, askedForCloudSince };
 }
 
 /**

@@ -14281,6 +14281,10 @@ export type DevicePickHost = {
 
 /** Answers "Can agents use DAEX Cloud?" where the chat service can't: after a restart, and when the person writes. */
 export type CloudUseHost = {
+  /** The signed-in account's id, or "". */
+  account(): string;
+  /** The person tagged a Linux cloud computer in this chat. */
+  onCloudTag(sessionId: string): void;
   /** The person wrote in this chat. Never in the way of the message itself. */
   onPersonMessage(sessionId: string, text: string): void;
   /** A restart left this card open: it closes once the account has a newer answer. */
@@ -34937,13 +34941,12 @@ export function createAgentChatService(args: {
     ) {
       noteRealHumanMessage(managed.session.id);
       if (!isDroppedSteerDeliveryState(decoratedEvent.deliveryState)) {
-        recordCloudMentionPreApprovals({
-          chatSessionId: managed.session.id,
-          laneId: managed.session.laneId ?? null,
-          projectRoot,
-          text: decoratedEvent.displayText ?? decoratedEvent.text,
-          metadata: decoratedEvent.metadata,
-        });
+        noteCloudTags(
+          managed.session.id,
+          managed.session.laneId ?? null,
+          decoratedEvent.displayText ?? decoratedEvent.text,
+          decoratedEvent.metadata,
+        );
       }
     }
     if (!options.historicalReceipt && decoratedEvent.type === "user_message" && isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
@@ -115567,6 +115570,12 @@ ${schedule.prompt}`
     return { sessionId, kind: args.kind, host: devicePickHost };
   };
 
+  /** A `@cloud:` tag the person sent is their yes to that computer. */
+  const noteCloudTags = (chatSessionId: string, laneId: string | null, text: string, metadata?: AgentChatEventMetadata | null): void => {
+    const tags = recordCloudMentionPreApprovals({ chatSessionId, laneId, projectRoot, account: cloudUseHost?.account() || null, text, metadata });
+    if (tags.some((tag) => tag.os === "linux")) cloudUseHost?.onCloudTag(chatSessionId);
+  };
+
   /** A new turn from the person: it may end a dismissed device card. */
   const noteDevicePickMessage = (sessionId: string, text: string): void => {
     const host = devicePickHost;
@@ -116440,12 +116449,7 @@ ${schedule.prompt}`
     /** Commit `@cloud:` pre-approvals only after a host-verified human CLI message is accepted. */
     recordCliPersonCloudMentions: ({ sessionId, text }: { sessionId: string; text: string }) => {
       if (!text?.includes("@cloud:") || !isTrackedAgentCliSession(sessionId)) return;
-      recordCloudMentionPreApprovals({
-        chatSessionId: sessionId,
-        laneId: sessionService.get(sessionId)?.laneId ?? null,
-        projectRoot,
-        text,
-      });
+      noteCloudTags(sessionId, sessionService.get(sessionId)?.laneId ?? null, text);
     },
     // Args only: a check never comes from outside this service.
     createScheduledWork: (args: AgentChatCreateScheduledWorkArgs) => createScheduledWork(args),

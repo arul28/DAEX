@@ -156,32 +156,30 @@ export function cloudMentionChipLabel(mention: CloudMention): string {
 
 export const CLOUD_MENTION_MAX_PER_MESSAGE = 4;
 
-export type ExplicitCloudRunnerMention =
-  | { os: "mac"; size: null; token: string }
-  | { os: "linux"; size: CloudSizeId; token: string };
+/** A computer a tag asks for. `size: null` on Linux: no size named, so the account's default one. */
+export type CloudTagAsk = { os: CloudMentionOs; size: CloudSizeId | null; token: string };
 
 /**
- * Extract explicit `@cloud:` mentions that pin a concrete runner spec
- * (`@cloud:mac` or `@cloud:linux?size=<validSize>`). Unqualified `@cloud:linux`
- * (`size === "auto"`) and unrecognized size parameters are excluded so naming
- * Cloud alone without choosing a size never pre-approves spend.
+ * The person's own words in a message: without what they quoted (an earlier
+ * answer, a review comment's quote, `>` lines) and without code blocks.
  */
-export function extractExplicitCloudRunnerMentions(text: string): ExplicitCloudRunnerMention[] {
+function withoutQuotes(text: string): string {
+  return text
+    .replace(/<(ade-chat-context|quote)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, "\n")
+    .replace(/^ {0,3}(```|~~~)[\s\S]*?(?:^ {0,3}\1|$(?![\s\S]))/gm, "\n")
+    .replace(/^ {0,3}>.*$/gm, "");
+}
+
+/** The cloud computers the person tagged in their own words. A tag with a size DAEX doesn't know asks for nothing. */
+export function cloudTagsOf(text: string): CloudTagAsk[] {
   if (!text || !text.includes("@cloud:")) return [];
-  const seen = new Set<string>();
-  const out: ExplicitCloudRunnerMention[] = [];
-  for (const mention of parseCloudMentions(text)) {
-    if (seen.has(mention.token)) continue;
-    seen.add(mention.token);
-    if (mention.ignoredSize) continue;
-    if (mention.os === "mac") {
-      out.push({ os: "mac", size: null, token: mention.token });
-    } else if (mention.size && mention.size !== "auto") {
-      out.push({ os: "linux", size: mention.size, token: mention.token });
-    }
-    if (out.length >= CLOUD_MENTION_MAX_PER_MESSAGE) break;
+  const out = new Map<string, CloudTagAsk>();
+  for (const mention of parseCloudMentions(withoutQuotes(text))) {
+    if (mention.ignoredSize || out.has(mention.token)) continue;
+    out.set(mention.token, { os: mention.os, size: mention.size === "auto" ? null : mention.size, token: mention.token });
+    if (out.size >= CLOUD_MENTION_MAX_PER_MESSAGE) break;
   }
-  return out;
+  return [...out.values()];
 }
 
 /**
@@ -213,7 +211,7 @@ export function buildCloudMentionDetail(
     ? `Mac uses ${BRAND.CLOUD_NAME} Mac's fixed spec.`
     : explicitSize
       ? `Use exact size \`${explicitSize}\`.`
-      : "No size selected. Pick the smallest size that fits the job (`small` for light scripts, `medium` for Electron/dev servers, `large` or `xlarge` for Docker, Android, or heavy monorepo builds).";
+      : `No size selected. Pick the smallest size that fits the job (\`small\` for light scripts, \`medium\` for Electron/dev servers, \`large\` or \`xlarge\` for Docker, Android, or heavy monorepo builds). The tag covers the person's default size; ${BRAND.NAME} may ask them about a bigger one.`;
   const androidRunsHere = normalized.os === "linux" && (!explicitSize || cloudShapeOfSizeId(explicitSize).type === "vm");
   const pinExamples = normalized.os === "mac"
     ? `\`${BRAND.CLI} devices use app@cloud --os mac\` (or \`screen@cloud --os mac\`, \`ios@cloud --os mac\`)`
