@@ -13195,6 +13195,9 @@ export function createPtyService({
               line = pinnedLaunchShellLine(pending.parts, cli);
             } catch (error) {
               reason = error instanceof Error ? error.message : String(error);
+              if (entry.disposed) {
+                logger.warn("pty.pinned_cli_relaunch_failed", { ptyId, sessionId, provider: pending.provider, reason });
+              }
             }
             if (entry.disposed) return false;
             if (!line) {

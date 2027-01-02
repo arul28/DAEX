@@ -43,7 +43,11 @@ async function readyChannels(env: Pick<CloudEnv, "DB">): Promise<{ stable: boole
   const floors = new Map((rows.results ?? []).map((row) => [row.key, row.value?.trim() || null]));
   return {
     stable: imageMeetsFloor(channelTemplate(targets, "stable"), floors.get(READY_KEYS.stable) ?? null),
-    beta: imageMeetsFloor(channelTemplate(targets, "beta"), floors.get(READY_KEYS.beta) ?? null),
+    // When `template_version_beta` is unset, `channelTemplate` falls back to the legacy Stable image.
+    beta: imageMeetsFloor(
+      channelTemplate(targets, "beta"),
+      floors.get(targets.beta ? READY_KEYS.beta : READY_KEYS.stable) ?? null,
+    ),
   };
 }
 

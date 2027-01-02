@@ -145,8 +145,8 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     expect((await post(TOKEN, {}, computer)).status).toBe(200);
 
     // If a redirected renewal target is disconnected just before the D1 batch commits,
-    // the sign-in row must not become `done` and the caller must receive `failed`.
-    const revokesBeforeRedirectRace = asked.filter((call) => call.path === "/oauth/revoke").length;
+    // the sign-in row must not become `done`, the caller must receive `failed`, and the newly issued login must be revoked.
+    const askedBeforeRedirectRace = asked.length;
     const rawBatch2 = harness.env.DB.batch.bind(harness.env.DB);
     let disconnectBeforeSaveBatch = true;
     harness.env.DB.batch = (async (statements: Parameters<typeof rawBatch2>[0]) => {
@@ -166,7 +166,10 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     expect(raceOutcome).toMatchObject({ state: "failed" });
     expect(String(raceOutcome.message ?? "")).toContain("disconnected");
     expect(await row()).toMatchObject({ saved: false });
-    expect(asked.filter((call) => call.path === "/oauth/revoke").length).toBeGreaterThan(revokesBeforeRedirectRace);
+    const revokedInRace = asked.slice(askedBeforeRedirectRace)
+      .filter((call) => call.path === "/oauth/revoke")
+      .map((call) => call.body.token);
+    expect(revokedInRace).toContain(`refresh-${issued}`);
   });
 
   it("gives the access token to the person's own Cloud computer only, and never the refresh token", async () => {
