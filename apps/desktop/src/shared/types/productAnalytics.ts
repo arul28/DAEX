@@ -434,6 +434,16 @@ export type ProductAnalyticsReplayConfig = {
   releaseChannel: string;
 };
 
+/**
+ * Result of `analytics.getReplayConfig`: a live config, `{ busy: true }` when
+ * consent is confirmed on but the shared analytics state lock is momentarily
+ * held by another process, or `null` when analytics/replay is off.
+ */
+export type ProductAnalyticsReplayConfigResult =
+  | ProductAnalyticsReplayConfig
+  | { busy: true }
+  | null;
+
 /** Closed set of surfaces visible on the Web "no machine" Home screen (`web_no_machine_home_seen`). */
 export const WEB_NO_MACHINE_HOME_SURFACES = [
   "focus_install_pill",

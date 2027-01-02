@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 
 import type { EditorTarget } from "../../../shared/editorTargets";
+import { compareTextNatural } from "../../../shared/formatting";
 import {
   resolveTrustedWindowsTool,
   TrustedWindowsToolError,
@@ -109,7 +110,7 @@ const WINDOWS_EDITOR_SPECS: Partial<Record<EditorTarget, WindowsEditorSpec>> = {
     displayNames: ["IntelliJ IDEA"],
     dirNames: [],
     exeNames: ["idea64.exe", "idea.exe"],
-    toolboxProducts: ["IntelliJIdea"],
+    toolboxProducts: ["IDEA-U", "IDEA-C", "IntelliJIdea"],
     jetbrainsDirPrefixes: ["IntelliJ IDEA"],
   },
   webstorm: {
@@ -283,11 +284,22 @@ function findViaJetBrainsToolbox(
   const appsDir = winJoin(localAppData, "JetBrains", "Toolbox", "apps");
   for (const product of spec.toolboxProducts) {
     const productDir = winJoin(appsDir, product);
-    const entries = listDirSafe(productDir, io);
-    const build = entries.find((entry) => /^ch-/i.test(entry));
-    if (!build) continue;
-    const exe = findExecutableInDir(winJoin(productDir, build), spec, io);
-    if (exe) return exe;
+    const channels = listDirSafe(productDir, io)
+      .filter((entry) => /^ch-/i.test(entry))
+      .sort(compareTextNatural);
+    for (const channel of channels) {
+      const channelDir = winJoin(productDir, channel);
+      const directExe = findExecutableInDir(channelDir, spec, io);
+      if (directExe) return directExe;
+      // Toolbox 1.x stores builds under `ch-0\<build>\bin\<exe>`; prefer the newest build.
+      const builds = listDirSafe(channelDir, io)
+        .filter((entry) => entry.length > 0 && !entry.startsWith(".") && !/\.plugins$/i.test(entry))
+        .sort((a, b) => compareTextNatural(b, a));
+      for (const build of builds) {
+        const exe = findExecutableInDir(winJoin(channelDir, build), spec, io);
+        if (exe) return exe;
+      }
+    }
   }
   return null;
 }

@@ -26,7 +26,7 @@ import { codedError } from "../codedError";
 import { AdeExpectedError, markExpected } from "../expectedError";
 import { runtimeActionReplyError } from "../runtimeActionReplyError";
 import { isExpectedOutcome } from "./expectedFailure";
-import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString } from "./scrub";
+import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString, scrubValue } from "./scrub";
 
 type TestEvent = Record<string, any>;
 
@@ -115,6 +115,54 @@ describe("createSentryEventHooks", () => {
     }
     expect(mirrored).toHaveLength(2);
     expect(mirrored.join("")).not.toContain("private-");
+
+    // Truncated covered-control messages that contain a page-supplied suffix
+    // must still fail closed and never leak text after the spoofed suffix.
+    const spoofed = `The observed control is covered by dialog. Observe again before clicking. private-leak ${"x".repeat(4_100)}. Observe again before clicking.`;
+    expect(scrubString(spoofed)).toBe("The observed control is covered by [redacted]");
+    expect(scrubString(spoofed.slice(0, 120))).toBe("The observed control is covered by [redacted]");
+
+    // Multi-line stderr tails keep later fatal lines after a covered-control
+    // warning while failing closed on covered-control lines (including truncated ones).
+    const singleLineBlocker = 'private-role "private-label" (#private-selector)';
+    const tail = scrubOutputTail(
+      [
+        `[warn] The observed control is covered by ${singleLineBlocker}. Observe again before clicking.`,
+        "[error] FATAL: driver crashed with signal 11",
+      ].join("\n"),
+      { maxLines: 5, lineChars: 200 },
+    );
+    expect(tail).toEqual([
+      "[warn] The observed control is covered by [redacted]",
+      "[error] FATAL: driver crashed with signal 11",
+    ]);
+    const truncatedTail = scrubOutputTail(
+      [
+        `[warn] The observed control is covered by ${singleLineBlocker}. Observe again before clicking.`,
+        `[warn] The observed control is covered by div. Observe again before clicking. private-leak`,
+      ].join("\n"),
+      { maxLines: 5, lineChars: 200 },
+    );
+    expect(truncatedTail.join("\n")).not.toContain("private-");
+    // Credentials wrapped across newlines are still redacted before splitting stderr tails.
+    const wrappedCredTail = scrubOutputTail(
+      ["Authorization: Bearer\nsuper_secret_token_123456", "api_key:\nmy_secret_key_7890", "[error] FATAL: crash"].join("\n"),
+      { maxLines: 5, lineChars: 200 },
+    );
+    expect(wrappedCredTail.join("\n")).not.toContain("super_secret_token_123456");
+    expect(wrappedCredTail.join("\n")).not.toContain("my_secret_key_7890");
+    expect(wrappedCredTail.at(-1)).toBe("[error] FATAL: crash");
+    // Error stacks preserve frames for both complete and truncated covered-control messages.
+    const completeErr = new Error(`The observed control is covered by ${blocker}. Observe again before clicking.`);
+    completeErr.stack = `Error: ${completeErr.message}\n    at clickTarget (app.ts:42:5)`;
+    const scrubbedCompleteErr = scrubValue(completeErr) as { message: string; stack?: string };
+    expect(scrubbedCompleteErr.stack).toContain("at clickTarget (app.ts:42:5)");
+    expect(scrubbedCompleteErr.stack).not.toContain("private-");
+    const truncatedErr = new Error(`The observed control is covered by ${blocker}`);
+    truncatedErr.stack = `Error: ${truncatedErr.message}\n    at clickTarget (app.ts:43:5)`;
+    const scrubbedTruncatedErr = scrubValue(truncatedErr) as { message: string; stack?: string };
+    expect(scrubbedTruncatedErr.stack).toContain("at clickTarget (app.ts:43:5)");
+    expect(scrubbedTruncatedErr.stack).not.toContain("private-");
   });
 
   it("redacts the media server's path token in URLs and span paths", () => {
@@ -734,6 +782,35 @@ describe("createSentryEventHooks", () => {
     expect(elsewhere?.tags).toBeDefined();
     expect(elsewhere?.tags).not.toHaveProperty("runtime_mode");
     expect(elsewhere?.tags).not.toHaveProperty("cause");
+  });
+
+  it("keeps only closed auto_save stage diagnostics, and only on auto_save stage failures", () => {
+    const send = (stage: string, kind: string, tags: Record<string, string>) => createSentryEventHooks().beforeSend({
+      fingerprint: ["desktop", stage, kind],
+      exception: { values: [{ type: "AdeProblem", value: "DAEX operation failed", mechanism: { type: "ade", handled: true } }] },
+      tags: { daex_isolated: "desktop_failure", area: "desktop", stage, failure_kind: kind, ...tags },
+    });
+    for (const op of ["remove", "add", "exclude", "restore"]) {
+      for (const cause of [
+        "timeout", "worktree_missing", "index_lock", "disk_full", "permission",
+        "missing_path", "filter_failed", "line_ending", "invalid_path", "unindexable_file", "other",
+      ]) {
+        expect(send("auto_save", "stage", { stage_op: op, stage_cause: cause })?.tags)
+          .toMatchObject({ stage_op: op, stage_cause: cause });
+      }
+    }
+    for (const event of [
+      send("auto_save", "stage", { stage_op: "add private-op", stage_cause: "permission private-path" }),
+      send("auto_save", "status", { stage_op: "add", stage_cause: "timeout" }),
+      send("auto_save", "write_tree", { stage_op: "add", stage_cause: "disk_full" }),
+      send("auto_save_sync", "push", { stage_op: "add", stage_cause: "timeout" }),
+      send("project_publish", "unexpected", { stage_op: "add", stage_cause: "other" }),
+    ]) {
+      expect(event?.tags.daex_isolated).toBe("desktop_failure");
+      expect(event?.tags).not.toHaveProperty("stage_op");
+      expect(event?.tags).not.toHaveProperty("stage_cause");
+      expect(JSON.stringify(event)).not.toContain("private-");
+    }
   });
 
   it("delivers each admitted fixed problem without ambient SDK scope or attachments, preserving ordinary diagnostics", async () => {

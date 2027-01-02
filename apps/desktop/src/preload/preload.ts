@@ -391,7 +391,7 @@ import type {
 import type {
   ProductAnalyticsCapture,
   ProductAnalyticsCaptureResult,
-  ProductAnalyticsReplayConfig,
+  ProductAnalyticsReplayConfigResult,
   ProductAnalyticsStatus,
 } from "../shared/types/productAnalytics";
 import type { DiskPressureSnapshot } from "../main/services/storage/diskPressure";
@@ -6826,7 +6826,7 @@ const adeBridge = {
     getStatus: bindInvoke<ProductAnalyticsStatus>(IPC.analyticsGetStatus),
     setEnabled: bindInvokeWithArg<boolean, ProductAnalyticsStatus>(IPC.analyticsSetEnabled),
     // This desktop window's own replay settings; no pin (see registerSessionReplayIpc).
-    getReplayConfig: bindInvoke<ProductAnalyticsReplayConfig | null>(IPC.analyticsGetReplayConfig),
+    getReplayConfig: bindInvoke<ProductAnalyticsReplayConfigResult>(IPC.analyticsGetReplayConfig),
     setReplaySessionId: bindInvokeWithArg<string | null, void>(IPC.analyticsSetReplaySessionId),
     // This desktop app's own in-app survey; no pin (see registerSurveyIpc).
     surveys: {

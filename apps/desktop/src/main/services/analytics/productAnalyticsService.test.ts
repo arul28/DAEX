@@ -511,7 +511,9 @@ describe("productAnalyticsService", () => {
 
       fs.mkdirSync(lock);
       expect(copy.service.getStatus()).toMatchObject({ enabled: true, effective: true });
-      expect(copy.service.getDistinctId()).toBeNull();
+      let busyWhenEnabled = false;
+      expect(copy.service.getDistinctId(() => { busyWhenEnabled = true; })).toBeNull();
+      expect(busyWhenEnabled).toBe(true);
       expect(copy.service.getInstalledAtMs()).toBeNull();
       expect(copy.service.getExportConsentSince()).toBeNull();
       expect(fs.readFileSync(file, "utf8")).toBe(saved);
@@ -527,7 +529,9 @@ describe("productAnalyticsService", () => {
       fs.writeFileSync(file, JSON.stringify({ ...adopted, enabled: false, enabledSinceMs: null }));
       fs.mkdirSync(lock);
       expect(copy.service.getStatus()).toMatchObject({ enabled: false, effective: false });
-      expect(copy.service.getDistinctId()).toBeNull();
+      let busyWhenDisabled = false;
+      expect(copy.service.getDistinctId(() => { busyWhenDisabled = true; })).toBeNull();
+      expect(busyWhenDisabled).toBe(false);
     } finally {
       await copy.service.shutdown();
       await original.service.shutdown();

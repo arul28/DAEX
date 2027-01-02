@@ -276,6 +276,40 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     expect(computer(harness, MAC)).toMatchObject({ status: "starting", mac_state: "queued", mac_start_failed: null });
   });
 
+  it("a superseded start's holdStart never overwrites the newer start's wait in cloud_macs", async () => {
+    setting("mac_template_drive_stable", "adem:template:stable");
+    seedMac({ ...HELD, mac_start_failed: null, mac_state_at: NOW });
+    // While the tick's start waits on NoMac, the person's Start takes the row and is held for a full line.
+    provider.during.start = async () => {
+      provider.startRefusal = "queue_full";
+      expect((await harness.send(OWNER, "POST", `/cloud/instances/${MAC}/start`)).status).toBe(200);
+      expect(waitRow()).toMatchObject({ queue_reason: "queue_full" });
+      provider.startRefusal = "label_busy";
+    };
+    await runMacTick(harness.env, clock);
+    expect(provider.starts).toHaveLength(2);
+    expect(waitRow()).toEqual({ queue_reason: "queue_full", drive_saving_until: null, queue_expires_at: NOW + HOUR });
+  });
+
+  it("a same-ms transition into starting clears an older wait, and a stop blocks concurrent wait writes", async () => {
+    // (a) queued -> starting in the same ms with no drive save clears the queued wait.
+    seedMac({ ...STARTING, mac_state: "queued", mac_state_at: NOW });
+    harness.insert("cloud_macs", { computer_id: MAC, wait_since: NOW, queue_reason: "drive_saving", queue_expires_at: NOW + HOUR, updated_at: NOW });
+    Object.assign(session, { state: "starting", ready_at: null, drive: {} });
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC).mac_state).toBe("starting");
+    expect(waitRow()).toEqual({ queue_reason: null, drive_saving_until: null, queue_expires_at: null });
+    expect(await message()).not.toContain(SAVING);
+
+    // (b) a concurrent stop marking mac_stopped_session_id blocks syncMac from writing a drive_saving wait.
+    Object.assign(session, { state: "starting", ready_at: null, drive: { waiting_for_save: { eta_seconds: 90 } } });
+    provider.during.read = async () => {
+      harness.exec("update cloud_computers set mac_stopped_session_id = 'ses_mac' where instance_id = ?", MAC);
+    };
+    await runMacTick(harness.env, clock);
+    expect(waitRow()).toEqual({ queue_reason: null, drive_saving_until: null, queue_expires_at: null });
+  });
+
   it("a Mac's cloud_macs row follows its reservation's id and goes with the computer", async () => {
     seedMac({ ...HELD, instance_id: "pending:1" });
     harness.insert("cloud_macs", { computer_id: "pending:1", updated_at: NOW });

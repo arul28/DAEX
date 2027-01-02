@@ -17573,6 +17573,7 @@ export function createAgentChatService(args: {
   };
 
   const eventSubscribers = new Set<(event: AgentChatEventEnvelope) => void>();
+  const internalLifecycleSubscribers = new Set<(event: AgentChatEventEnvelope) => void>();
 
   // In-memory ring buffer of recent chat events per session. Populated on every
   // emitted event (see emitChatEvent → commitChatEvent) and merged with the
@@ -35327,6 +35328,29 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Deliver an internal-only lifecycle event to opted-in in-process subscribers
+   * (such as `botTexting.ts`) without broadcasting to Desktop/Web/iOS UI clients.
+   */
+  const emitInternalLifecycleEvent = (sessionId: string, event: AgentChatEvent): void => {
+    if (draftWarmups.get(sessionId)?.managed.draftWarm || internalLifecycleSubscribers.size === 0) return;
+    const envelope: AgentChatEventEnvelope = {
+      sessionId,
+      timestamp: nowIso(),
+      event,
+    };
+    for (const subscriber of internalLifecycleSubscribers) {
+      try {
+        subscriber(envelope);
+      } catch (error) {
+        logger.warn("agent_chat.event_subscriber_failed", {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  };
+
+  /**
    * Tell every client the session's mode fields after the HOST changed them
    * (a plan approved or entered, not a composer pick).
    *
@@ -37470,9 +37494,14 @@ export function createAgentChatService(args: {
     };
     if (shown) {
       emitChatEvent(managed, event);
-    } else if ((status === "queued" || status === "started") && managed.session.identityKey === "cto") {
-      // Texting must know which texts wait in Claude's own queue, and when it gets to one (`botTexting.ts`). Nothing to draw or keep.
-      emitLiveOnlyChatEvent(managed, event);
+    } else if (managed.session.identityKey === "cto") {
+      if (status === "queued" || status === "started") {
+        // Texting must know which texts wait in Claude's own queue, and when it gets to one (`botTexting.ts`). Nothing to draw or keep.
+        emitLiveOnlyChatEvent(managed, event);
+      } else if (status === "cancelled" || status === "discarded") {
+        // Notify in-process subscribers (`botTexting.ts`) without broadcasting a transient UI pill or duplicate cancel row to Desktop/Web/iOS.
+        emitInternalLifecycleEvent(managed.session.id, event);
+      }
     }
     if (
       status === "started"
@@ -116766,10 +116795,15 @@ ${schedule.prompt}`
       linearIssueTracker,
     }),
     openDevinCloudChat,
-    subscribeToEvents(callback: (event: AgentChatEventEnvelope) => void) {
+    subscribeToEvents(
+      callback: (event: AgentChatEventEnvelope) => void,
+      options?: { includeInternalLifecycle?: boolean },
+    ) {
       eventSubscribers.add(callback);
+      if (options?.includeInternalLifecycle) internalLifecycleSubscribers.add(callback);
       return () => {
         eventSubscribers.delete(callback);
+        internalLifecycleSubscribers.delete(callback);
       };
     },
     /** Clean up temp attachment files older than 7 days. Call on app startup. */
