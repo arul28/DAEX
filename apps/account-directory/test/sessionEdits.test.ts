@@ -577,7 +577,7 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     await putSession("cli-sub-1", {
       kind: "cli",
       cliHistoryRevision: "1".repeat(32),
-      cliRoute: { credentialId: "default", inheritedUnattended: true, extra: "ignored" },
+      cliRoute: { credentialId: "default", extra: "ignored" },
       title: "impl:fix",
       toolType: "codex",
       parentChatId: "main",
@@ -623,7 +623,7 @@ describe("changes to a chat whose cloud computer is not awake", () => {
 
     expect(byId.get("cli-current")?.cliHistoryRevision).toBe("a".repeat(32));
     expect(byId.get("cli-sub-1")?.cliHistoryRevision).toBeUndefined();
-    expect(byId.get("cli-sub-1")?.cliRoute).toEqual({ credentialId: "default", inheritedUnattended: true });
+    expect(byId.get("cli-sub-1")?.cliRoute).toEqual({ credentialId: "default" });
     expect(byId.get("cli-sub-1")).toMatchObject({
       kind: "cli",
       parentChatId: "main",

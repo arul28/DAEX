@@ -321,11 +321,9 @@ function parseChatLaunchChat(value: unknown): ChatLaunchChatArgs {
   const automationRunId = asTrimmedString(rawCreate.automationRunId);
   const create: ChatLaunchChatArgs["create"] = {
     ...parseAgentChatCreateFields(rawCreate),
-    // Cloud runs open on the Work surface. The receiving brain needs their
-    // run identity to enforce unattended sign-in rules on every turn.
+    // Cloud runs open on the Work surface and keep the run they belong to.
     ...(automationId ? { automationId, ...(rawCreate.surface === "automation" ? { surface: "automation" as const } : {}) } : {}),
     ...(automationRunId ? { automationRunId } : {}),
-    ...(rawCreate.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
     // A title the caller chose for the chat (`daex chat launch --title`); the
     // chat keeps it instead of an AI title. The launch's own `title` is only its label.
     ...(asTrimmedString(rawCreate.title) ? { title: asTrimmedString(rawCreate.title)! } : {}),
@@ -442,7 +440,6 @@ export function parseChatLaunchArgs(value: unknown): ChatLaunchArgs {
     // Only the boot host may restore a parent, spawn kind or report mode from its grant.
     const workGroup = readRequestedWorkGroup(raw.workGroup);
     cli = {
-      ...(raw.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
       ...((provider === "antigravity" || provider === "copilot" || provider === "grok") && raw.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
       ...(raw.cloudKeyVersion !== undefined ? { cloudKeyVersion: requireCloudKeyVersion(raw.cloudKeyVersion) } : {}),
       ...(raw.connectionKeyVersion !== undefined ? { connectionKeyVersion: cliConnectionKeyVersion(raw.connectionKeyVersion) } : {}),

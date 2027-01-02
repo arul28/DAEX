@@ -808,7 +808,6 @@ import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import { isServedRouteMismatch } from "./servedModelMismatch";
 import { createPiWorkerExitTracker } from "./piWorkerExits";
 import {
-  harnessPreflightEnv,
   resolveLaunchBrain,
   type HarnessPresetLaunchPlan,
 } from "./harnessPresetLaunch";
@@ -2385,8 +2384,8 @@ import type { TurnUsageLedger } from "../usage/turnUsageLedger";
 import type { ModelRouterService } from "../router/modelRouterService";
 import { scheduleTurnUsageFollowUps } from "../usage/turnUsageReconcilers";
 import { noteSpendCapAmendment, noteSpendCapTurn } from "../usage/spendCapAccount";
-import { claudeUnattendedRouteAllowed, claudeUnattendedRouteAllowedSync, hasClaudeOAuthToken, unattendedSubscriptionRefusal, unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
-import { createChatSpendCapGate, isAgentOrAutomationSend, isLocalScoutChat, isUnattendedSession, mcpWorkTurn, type ChatSpendCapCheck } from "./chatSpendCapGate";
+import { claudeUsesApiRoute, claudeUsesApiRouteSync, codexUsesApiRoute, hasClaudeOAuthToken } from "../ai/apiBilledRoute";
+import { createChatSpendCapGate, type ChatSpendCapCheck } from "./chatSpendCapGate";
 import { noteCopilotCreditsSpent } from "../usage/extraProviderQuota";
 import { findUsageAccount, usageAccountId, usageAccountIdForInstance } from "../usage/usageAccountId";
 import {
@@ -3796,9 +3795,6 @@ type PersistedChatState = OpenCodeLaunchPin & {
   botAskInFlight?: BotAskInFlight | null;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
-  inheritedUnattended?: true;
-  /** Only a host-identified MCP launch without any other unattended origin. */
-  mcpStartedWork?: true;
   /** A deliberate assignment supersedes legacy notices. A restored peer may have no local parent copy. */
   parentLinkOrigin?: "assigned" | "restored_elsewhere";
   automationId?: string | null;
@@ -7162,7 +7158,6 @@ type ForkLaneNaming = {
 };
 
 type ManagedChatSession = {
-  mcpStartedWork?: true;
   parentLinkOrigin?: PersistedChatState["parentLinkOrigin"];
   openingKeyVersion?: string;
   /** Only the first launch of an eligible new chat may choose a stored Copilot token. */
@@ -16893,7 +16888,7 @@ export function createAgentChatService(args: {
       return cloudSubscriptionRefusalMessage(provider);
     }
     if (provider === "claude" && (!instanceId?.trim() || instanceId.trim() === defaultProviderInstanceId("claude"))
-      && claudeUnattendedRouteAllowedSync(cloudClaudeEnv(root), root)) return null;
+      && claudeUsesApiRouteSync(cloudClaudeEnv(root), root)) return null;
     return cloudSubscriptionRefusalMessage(provider);
   };
 
@@ -16906,7 +16901,7 @@ export function createAgentChatService(args: {
     }
     if (provider === "claude") {
       const base = !instanceId?.trim() || instanceId.trim() === defaultProviderInstanceId("claude");
-      return base && await claudeUnattendedRouteAllowed(cloudClaudeEnv(root), root) ? null : cloudSubscriptionRefusalMessage(provider);
+      return base && await claudeUsesApiRoute(cloudClaudeEnv(root), root) ? null : cloudSubscriptionRefusalMessage(provider);
     }
     const store = getMachineProviderInstanceStore();
     const trimmedInstance = instanceId?.trim();
@@ -16921,7 +16916,7 @@ export function createAgentChatService(args: {
       stripUnboundCloudKeys("codex", checkEnv);
       const staleLogin = await cloudCodexKeyFileRefusal(checkEnv);
       if (staleLogin) return staleLogin;
-      if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return null;
+      if (await codexUsesApiRoute(checkEnv)) return null;
     }
     return cloudSubscriptionRefusalMessage(provider);
   };
@@ -28982,8 +28977,6 @@ export function createAgentChatService(args: {
       ...(managed.session.surface === "personal" && managed.session.personalProfile
         ? { personalProfile: managed.session.personalProfile }
         : {}),
-      ...(managed.session.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
-      ...(managed.mcpStartedWork ? { mcpStartedWork: true as const } : {}),
       ...(managed.parentLinkOrigin ? { parentLinkOrigin: managed.parentLinkOrigin } : {}),
       ...(managed.session.automationId ? { automationId: managed.session.automationId } : {}),
       ...(managed.session.automationRunId ? { automationRunId: managed.session.automationRunId } : {}),
@@ -29877,8 +29870,6 @@ export function createAgentChatService(args: {
         ...(surface === "personal" && normalizePersonalProfile(record.personalProfile)
           ? { personalProfile: normalizePersonalProfile(record.personalProfile)! }
           : {}),
-        ...(record.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
-        ...(record.mcpStartedWork === true ? { mcpStartedWork: true as const } : {}),
         ...(record.parentLinkOrigin === "assigned" || record.parentLinkOrigin === "restored_elsewhere"
           ? { parentLinkOrigin: record.parentLinkOrigin } : {}),
         ...(typeof record.automationId === "string" && record.automationId.trim().length
@@ -35380,35 +35371,8 @@ export function createAgentChatService(args: {
     }
   };
 
-  const lookupChatAncestor = (id: string) => {
-    const local = managedSessions.get(id)?.session ?? readPersistedStateReadOnly(id);
-    if (local) return local;
-    // A worker can launch through a different project or computer, or from
-    // an agent CLI. Neither has local chat JSON here. Detaching the child
-    // drops reporting, but must preserve the caller's billing restrictions.
-    if (externalChatContext(id)?.inheritedUnattended) return { inheritedUnattended: true as const };
-    const row = sessionService.get(id);
-    return row?.inheritedUnattended || row?.resumeMetadata?.inheritedUnattended
-      ? { inheritedUnattended: true as const } : null;
-  };
-  // Use the same reporting rules for new descendants, handoffs and route changes
-  // as for a turn. A launch request has no existing Work surface to relink.
-  const hasUnattendedLineage = (session: Parameters<typeof isUnattendedSession>[0]): boolean =>
-    isUnattendedSession(session, lookupChatAncestor, !isAdeCloudComputer());
-  // Keep automation provenance portable even when a parent stays behind.
-  // A person's own Scout instead follows the rules of its current computer.
-  const carriesUnattendedWork = (session: AgentChatSession | PersistedChatState): boolean =>
-    !isLocalScoutChat(session, true) && hasUnattendedLineage(session);
-  const isUnattendedActor = (actor: AgentChatRuntimeActor | null | undefined): boolean =>
-    actor?.kind === "cto"
-    || (actor?.kind === "agent"
-      && Boolean(actor.chatSessionId?.trim())
-      && hasUnattendedLineage({ launchedBySessionId: actor.chatSessionId!.trim() }));
-
   /** The spend cap's check before a turn starts (`chatSpendCapGate.ts`). */
   const spendCap = createChatSpendCapGate<ManagedChatSession>({
-    localScoutChats: !isAdeCloudComputer(),
-    lookupParent: lookupChatAncestor,
     check: spendCapGate,
     logger,
     resolveLaunchPlan: (managed) => resolveSessionLaunchPlan(managed),
@@ -42734,7 +42698,6 @@ export function createAgentChatService(args: {
     // reconstruction, builds a minimal record that carries no verdict at all.
 
     const managed: ManagedChatSession = {
-      mcpStartedWork: persisted?.mcpStartedWork,
       parentLinkOrigin: persisted?.parentLinkOrigin,
       session: {
         id: sessionId,
@@ -42779,7 +42742,6 @@ export function createAgentChatService(args: {
         ...(persisted?.permissionMode ? { permissionMode: persisted.permissionMode } : {}),
         ...(persisted?.identityKey ? { identityKey: persisted.identityKey } : {}),
         ...(persisted?.identityKey && persisted.botId ? { botId: persisted.botId } : {}),
-        ...(persisted?.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
         automationId: persisted?.automationId ?? null,
         automationRunId: persisted?.automationRunId ?? null,
         ...(persisted?.surface ? { surface: persisted.surface } : {}),
@@ -72989,7 +72951,6 @@ export function createAgentChatService(args: {
     personalProfile: requestedPersonalProfile,
     automationId,
     automationRunId,
-    inheritedUnattended,
     requestedCwd,
     attachmentRoots: requestedAttachmentRoots,
     runtimeMode,
@@ -73379,8 +73340,8 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("Choose one Copilot GitHub account, token, or preset.", "user");
     }
     // Only a new interactive chat can adopt a billing route implicitly.
-    const mayPickKey = !disableAutomaticApiKey && !isUnattendedActor(runtimeActor)
-      && !(isAdeCloudComputer() && runtimeActor?.kind === "agent") && !identityKey && !requestedBotId && !automationId && !automationRunId && !inheritedUnattended
+    const mayPickKey = !disableAutomaticApiKey && runtimeActor?.kind !== "cto"
+      && !(isAdeCloudComputer() && runtimeActor?.kind === "agent") && !identityKey && !requestedBotId && !automationId && !automationRunId
       && !recoveredFromSessionId && !requestedOrchestrationParentSessionId && !requestedLaunchedBySessionId
       && !requestedAgentLaunched && !importedStartedAt && !importedLastActivityAt && !draftWarmSink
       && !(normalizedIdempotencyKey && sessionService.get(sessionId));
@@ -74001,10 +73962,6 @@ export function createAgentChatService(args: {
     }
 
     let managed: ManagedChatSession = {
-      ...(runtimeActor?.kind === "cto" && runtimeActor.remoteMcp && !isAdeCloudComputer()
-        && !inheritedUnattended && !identityKey && !automationId && !automationRunId
-        && !normalizedParentSessionId && !requestedLaunchedBySessionId && !recoveredFromSessionId
-        && (surface ?? "work") === "work" ? { mcpStartedWork: true as const } : {}),
       allowAutomaticCopilotPat: effectiveProvider === "copilot" && mayPickKey && !trimmedPresetId
         && !effectiveCredentialId && requestedGithubUserId == null && !requestedInstanceId?.trim(),
       session: {
@@ -74090,10 +74047,6 @@ export function createAgentChatService(args: {
         ...(surface === "personal" && normalizePersonalProfile(requestedPersonalProfile)
           ? { personalProfile: normalizePersonalProfile(requestedPersonalProfile)! }
           : {}),
-        ...(inheritedUnattended || isUnattendedActor(runtimeActor) || hasUnattendedLineage({
-          orchestrationParentSessionId: requestedOrchestrationParentSessionId,
-          launchedBySessionId: requestedLaunchedBySessionId ?? undefined,
-        }) ? { inheritedUnattended: true as const } : {}),
         automationId: automationId?.trim() ? automationId.trim() : null,
         automationRunId: automationRunId?.trim() ? automationRunId.trim() : null,
         capabilityMode,
@@ -74744,8 +74697,8 @@ export function createAgentChatService(args: {
     const provider = providerFromTool(row.toolType);
     if ((provider !== "claude" && provider !== "codex")
       || (row.resumeMetadata && row.resumeMetadata.provider !== provider)) return null;
-    const route = cliMoveRoute(row);
-    if (route.inheritedUnattended || route.presetId || route.credentialId || route.requiresLocalKey
+    const route = cliSessionRoute(row);
+    if (route.presetId || route.credentialId || route.requiresLocalKey
       || route.openCodeSelection || route.connectionKeyVersion || row.resumeMetadata?.openCodeSelection !== undefined) return null;
     return provider;
   };
@@ -74810,21 +74763,6 @@ export function createAgentChatService(args: {
       recheck();
     };
   };
-  const unattendedHandoffRefusal = async (provider: string, root: string, route?: HandoffSignIn, mode: "chat" | "cli" = "chat") => {
-    if (provider !== "claude" && provider !== "codex") return null;
-    const plan = await prepareLaunchPreview({ provider, ...route, mode });
-    if (plan?.status === "unsupported") return plan.unsupported;
-    const env = harnessPreflightEnv(provider, plan?.env, plan?.instanceId ?? route?.instanceId);
-    return unattendedSubscriptionTurnRefusal(provider, env, root, { codexConfigToml: plan?.codexConfigToml });
-  };
-  const guardAutomationHandoff = async (
-    args: AgentChatHandoffArgs, provider: string, laneId: string, route?: HandoffSignIn,
-  ) => {
-    if ((!args.automationId && !args.automationRunId) || (provider !== "claude" && provider !== "codex")) return;
-    const refusal = await unattendedHandoffRefusal(provider, laneService.getLaneBaseAndBranch(laneId).worktreePath, route);
-    if (refusal) throw new AdeExpectedError(refusal, "user");
-  };
-
   /**
    * Handoff and fork from a tracked agent CLI terminal (Claude Code, Codex, …)
    * into a new chat. A fork whose CLI conversation ADE knows copies it whole
@@ -74999,7 +74937,6 @@ export function createAgentChatService(args: {
         throw new AdeExpectedError(refusal, "user");
       }
     }
-    await guardAutomationHandoff(args, targetProvider, targetLaneId, signIn);
     const cliTargetLaneChanged = targetLaneId !== row.laneId;
     if (cliTargetLaneChanged) {
       const targetLaneSummary = await laneService.getSummary(targetLaneId, { includeStatus: false }).catch(() => null);
@@ -75103,13 +75040,10 @@ export function createAgentChatService(args: {
       if (
         args.automationId?.trim()
         || args.automationRunId?.trim()
-        || isUnattendedActor(args.runtimeActor)
-        || hasUnattendedLineage({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId })
       ) {
         const importedManaged = ensureManagedSession(imported.chatSessionId);
         if (args.automationId?.trim()) importedManaged.session.automationId = args.automationId.trim();
         if (args.automationRunId?.trim()) importedManaged.session.automationRunId = args.automationRunId.trim();
-        importedManaged.session.inheritedUnattended = true;
         persistChatState(importedManaged);
       }
       recheckHandoff?.(ensureManagedSession(imported.chatSessionId).session);
@@ -75156,8 +75090,6 @@ export function createAgentChatService(args: {
       surface: args.automationId ? "automation" : "work",
       automationId: args.automationId,
       automationRunId: args.automationRunId,
-      ...(hasUnattendedLineage({ orchestrationParentSessionId: row.resumeMetadata?.orchestrationParentSessionId })
-        ? { inheritedUnattended: true as const } : {}),
     }, undefined, recheckHandoff);
     if (attempt) {
       attempt.createdId = created.id;
@@ -75415,7 +75347,7 @@ export function createAgentChatService(args: {
     }
     if (recoveryFork) {
       confirmedOpenCodeReconnect(recoveryFor(managed), args, true);
-      if (targetProvider !== "opencode" || targetDescriptor.id !== baseId || hasUnattendedLineage(managed.session)
+      if (targetProvider !== "opencode" || targetDescriptor.id !== baseId
         || managed.session.sideChatParentSessionId || reconnectingOpenCode.has(sourceId)) {
         throw new AdeExpectedError("Choose the same OpenCode model and a Console key for this fork.", "user");
       }
@@ -75479,9 +75411,6 @@ export function createAgentChatService(args: {
     }
     // Before the provider copies its history, which a refusal would leave behind.
     if (forkGithubUserId != null) await assertGithubAccountTakesNewChat(forkGithubUserId);
-    await guardAutomationHandoff(args, targetProvider, targetLaneId, {
-      instanceId: forkInstanceId, presetId: forkPreset, credentialId: forkKey,
-    });
     // A recovery fork checks its confirmed key when the chat is created. It
     // makes no provider fork.
     let openCodePin: OpenCodeLaunchPin = {};
@@ -75718,7 +75647,6 @@ export function createAgentChatService(args: {
       surface: args.automationId ? "automation" : managed.session.surface,
       automationId: args.automationId ?? managed.session.automationId,
       automationRunId: args.automationRunId ?? managed.session.automationRunId,
-      ...(hasUnattendedLineage(managed.session) ? { inheritedUnattended: true as const } : {}),
     });
 
     const createdManaged = ensureManagedSession(created.id);
@@ -75920,7 +75848,6 @@ export function createAgentChatService(args: {
     sideChatAnsweringFor,
   } = createSideChatService({
     logger,
-    isUnattended: (managed, actor) => hasUnattendedLineage(managed.session) || isUnattendedActor(actor),
     loadedSession: (sessionId: string) => managedSessions.get(sessionId),
     ensureManagedSession: (sessionId) => ensureManagedSession(sessionId),
     sessionRowExists: (sessionId) => sessionService.get(sessionId) != null,
@@ -76071,7 +75998,7 @@ export function createAgentChatService(args: {
     if (launch.model != null) portable(launch.model, 300, "model");
     if (launch.reasoningEffort != null) portable(launch.reasoningEffort, 100, "reasoning effort");
     if (launch.presetId != null) portable(launch.presetId, isConnectionRoute(launch.presetId) ? 512 : 300, "preset");
-    const refusal = cliMoveRefusal(readCliSessionRoute({ ...launch, inheritedUnattended: capsule.source.inheritedUnattended }));
+    const refusal = cliMoveRefusal(readCliSessionRoute(launch));
     if (refusal) throw new Error(refusal);
     if (cli.conversation !== undefined) {
       if (cli.conversation.kind !== "claude-jsonl" && cli.conversation.kind !== "codex-rollout") {
@@ -76139,9 +76066,6 @@ export function createAgentChatService(args: {
     }
     if (capsule.source.orchestrationParentSessionId != null) {
       assertPortableText(capsule.source.orchestrationParentSessionId, 300, "source parent chat");
-    }
-    if (capsule.source.inheritedUnattended !== undefined && capsule.source.inheritedUnattended !== true) {
-      throw new Error("The handoff capsule has an invalid automation origin.");
     }
     if (capsule.source.spawnKind != null && capsule.source.spawnKind !== "subagent" && capsule.source.spawnKind !== "peer") {
       throw new Error("The handoff capsule has an invalid source spawn type.");
@@ -76461,13 +76385,7 @@ export function createAgentChatService(args: {
           }
         }
         if (isConnectionRoute(managed.session.presetId)) await prepareSessionLaunch(managed);
-        const reason = await launchRouteBlockReason(managed);
-        if (reason) return reason;
-        return capsule.source.inheritedUnattended || carriesUnattendedWork(original)
-          ? unattendedHandoffRefusal(original.provider, managed.laneWorktreePath, {
-            instanceId: original.instanceId ?? undefined, credentialId: original.credentialId ?? undefined,
-            presetId: original.presetId ?? undefined,
-          }) : null;
+        return launchRouteBlockReason(managed);
       },
       readChatRow: (sessionId) => {
         const row = sessionService.get(sessionId);
@@ -76505,7 +76423,7 @@ export function createAgentChatService(args: {
         const source = managed?.session ?? readPersistedState(row.id);
         return {
           row,
-          lineage: source && carriesUnattendedWork(source) ? { ...source, inheritedUnattended: true as const } : source,
+          lineage: source,
           blockedKind: managed ? resolveHandoffBlockedReason(managed)?.kind ?? null : null,
           permissionLevel: managed ? sessionPermissionLevel(managed.session, "ask") : null,
         };
@@ -76535,7 +76453,6 @@ export function createAgentChatService(args: {
               presetId: source.presetId,
               credentialId: source.credentialId,
               githubUserId: source.githubUserId,
-              inheritedUnattended: source.inheritedUnattended,
             },
             blockedKind: source.awaitingInput ? "awaiting_input" : source.turnActive ? "turn_active" : null,
             permissionLevel: source.permissionLevel,
@@ -77164,7 +77081,6 @@ export function createAgentChatService(args: {
         headSha,
         originUrl,
         workGroup: sourceWorkGroup ?? null,
-        ...(carriesUnattendedWork(managed.session) ? { inheritedUnattended: true as const } : {}),
         ...(managed.session.orchestrationParentSessionId?.trim()
           ? {
             orchestrationParentSessionId: managed.session.orchestrationParentSessionId.trim(),
@@ -77420,17 +77336,8 @@ export function createAgentChatService(args: {
     return descriptor?.id ?? `${provider}/cli`;
   };
 
-  const cliMoveRoute = (row: TerminalSessionSummary): CliSessionRoute => {
-    const route = cliSessionRoute(row);
-    if (hasUnattendedLineage({
-      orchestrationParentSessionId: row.orchestrationParentSessionId ?? row.resumeMetadata?.orchestrationParentSessionId,
-      launchedBySessionId: row.launchedBySessionId ?? row.resumeMetadata?.launchedBySessionId,
-    })) route.inheritedUnattended = true;
-    return route;
-  };
-
   const assertCliMovable = (row: TerminalSessionSummary): void => {
-    const refusal = cliMoveRefusal(cliMoveRoute(row));
+    const refusal = cliMoveRefusal(cliSessionRoute(row));
     if (refusal) throw new AdeExpectedError(refusal, "user");
   };
 
@@ -77440,7 +77347,7 @@ export function createAgentChatService(args: {
     const live = typeof ptyService?.hasLivePty === "function" ? ptyService.hasLivePty(row.id) : row.status === "running";
     const runtimeState = live && ptyService ? ptyService.getRuntimeState(row.id, row.status) : null;
     return {
-      ...cliMoveRoute(row),
+      ...cliSessionRoute(row),
       sessionId: row.id,
       isWorkChat: !row.archivedAt,
       turnActive: live && agentCliWakeDeferred(row.id) && runtimeState !== "waiting-input",
@@ -77539,7 +77446,7 @@ export function createAgentChatService(args: {
     if (stopped.stopped) cliStoppedByMove.set(row.id, handoffId);
     const current = stopped.row;
     const metadata = current.resumeMetadata ?? null;
-    const route = cliMoveRoute(current);
+    const route = cliSessionRoute(current);
     const routed = Boolean(route.credentialId || route.presetId || route.requiresLocalKey);
     const conversationId = metadata?.provider === provider ? metadata.targetId?.trim() || null : null;
     let instanceId = metadata?.instanceId?.trim() || metadata?.launch?.instanceId?.trim() || null;
@@ -77635,7 +77542,6 @@ export function createAgentChatService(args: {
         headSha,
         originUrl,
         workGroup: row.workGroup ?? null,
-        ...(route.inheritedUnattended ? { inheritedUnattended: true } : {}),
         ...(parentId ? { orchestrationParentSessionId: parentId, spawnKind: metadata?.spawnKind ?? "subagent" } : {}),
       },
       sourceLane: batchMove?.sourceLane ?? { laneId: lane.id, parentLaneId: null, name: sourceLaneName },
@@ -77815,7 +77721,7 @@ export function createAgentChatService(args: {
     let modelAvailable = Boolean(cliToolType);
     if (cliToolType) {
       const refusal = cliMoveRefusal(readCliSessionRoute({
-        credentialId: args.targetCredentialId, presetId: args.targetPresetId, inheritedUnattended: args.inheritedUnattended,
+        credentialId: args.targetCredentialId, presetId: args.targetPresetId,
       }));
       if (refusal) return {
         providerAuthorized: false, modelAvailable: false,
@@ -77854,10 +77760,7 @@ export function createAgentChatService(args: {
       // A visible model or signed-in CLI is insufficient for a Cloud Chat.
       // Do this before fetching, fast-forwarding, or creating a lane. Accept
       // derives these fields from its own capsule rather than a prior preview.
-      const refusal = await moveRouteRefusal(targetProvider, args)
-        ?? (args.inheritedUnattended ? await unattendedHandoffRefusal(targetProvider, projectRoot, {
-          presetId: args.targetPresetId, credentialId: args.targetCredentialId,
-        }) : null);
+      const refusal = await moveRouteRefusal(targetProvider, args);
       if (refusal) {
         return {
           providerAuthorized: false, modelAvailable: false,
@@ -78453,7 +78356,6 @@ export function createAgentChatService(args: {
    * the history import skips the events it already has.
    */
   const restoreSavedCloudChat = async (restoreArgs: SavedChatConnection & {
-    inheritedUnattended?: true;
     sessionId: string;
     laneId: string;
     modelId: string;
@@ -78499,7 +78401,6 @@ export function createAgentChatService(args: {
       sessionId,
       laneId: restoreArgs.laneId,
       disableAutomaticApiKey: true,
-      inheritedUnattended: restoreArgs.inheritedUnattended ?? restoreArgs.capsule?.source.inheritedUnattended,
       credentialId: restoreArgs.credentialId,
       presetId: restoreArgs.presetId,
       ...(pin ? { connectionKeyVersion: pin.connectionKeyVersion } : {}),
@@ -78701,8 +78602,7 @@ export function createAgentChatService(args: {
     }
     const route = cliRoute ? copy : saved;
     sessionConnectionRoute({ provider, ...route, mode: "cli", model: cli?.launch?.model });
-    const inheritedUnattended = copy.inheritedUnattended || saved.inheritedUnattended || capsule?.source.inheritedUnattended;
-    return { provider, cli, route, inheritedUnattended, toolType };
+    return { provider, cli, route, toolType };
   };
 
   const checkSavedCliRoute = async (provider: NonNullable<ReturnType<typeof cliMoveProvider>>, route: CliSessionRoute) => {
@@ -78773,7 +78673,7 @@ export function createAgentChatService(args: {
     clientMessageId: string;
   }): Promise<{ sessionId: string; restoredWith: "capsule" | "fresh" | "earlier" }> => {
     const sessionId = restoreArgs.sessionId.trim();
-    const { provider, cli, route, inheritedUnattended, toolType } = savedCliSignIn(restoreArgs.toolType, restoreArgs.cliRoute, restoreArgs.capsule);
+    const { provider, cli, route, toolType } = savedCliSignIn(restoreArgs.toolType, restoreArgs.cliRoute, restoreArgs.capsule);
     const routed = Boolean(route.credentialId || route.presetId || route.connectionKeyVersion);
     const hasPrompt = restoreArgs.prompt.trim().length > 0;
     if (provider === "opencode" && !cli && !routed && hasPrompt) {
@@ -78814,9 +78714,8 @@ export function createAgentChatService(args: {
           || (route.githubUserId != null && running.githubUserId !== route.githubUserId)
           || running.credentialId !== route.credentialId || running.presetId !== route.presetId
           || running.connectionKeyVersion !== route.connectionKeyVersion || running.nativeKeyVersion !== route.nativeKeyVersion
-          || running.model !== route.model
-          || (inheritedUnattended && !running.inheritedUnattended)) {
-          throw new Error("The running CLI no longer matches its saved sign-in or automation settings. Open the CLI before sending another message.");
+          || running.model !== route.model) {
+          throw new Error("The running CLI no longer matches its saved sign-in. Open the CLI before sending another message.");
         }
         if (route.connectionKeyVersion || route.nativeKeyVersion) await checkSavedCliRoute(provider, route);
         await typeMessage();
@@ -78832,10 +78731,6 @@ export function createAgentChatService(args: {
     if (routed) {
       const plan = await checkSavedCliRoute(provider, route);
       home = plan?.env[provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"] ?? null;
-    }
-    if (inheritedUnattended) {
-      const refusal = await unattendedHandoffRefusal(provider, lane.worktreePath, { ...route, instanceId: instanceId ?? undefined }, "cli");
-      if (refusal) throw new Error(refusal);
     }
     let resumeTargetId: string | null = null;
     if (cli?.continuation === "resume" && cli.conversation) {
@@ -78896,7 +78791,6 @@ export function createAgentChatService(args: {
           ...(instanceId ? { instanceId } : {}),
         },
         ...restoredRoute,
-        ...(inheritedUnattended ? { inheritedUnattended: true } : {}),
         ...(instanceId ? { instanceId } : {}),
       },
       resumeTargetId,
@@ -79352,7 +79246,6 @@ export function createAgentChatService(args: {
     const destinationPreflight = await preflightCrossMachineDestination({
       targetModelId: capsule.target.targetModelId,
       ...crossMachinePreflightRoute(readCrossMachineRoute(capsule.route)),
-      inheritedUnattended: capsule.source.inheritedUnattended,
       sourceBranchRef: branchRef,
       sourceHeadSha: capsule.source.headSha,
       ...(capsule.mode === "fork"
@@ -79513,7 +79406,6 @@ export function createAgentChatService(args: {
         : null;
       const session = await createSessionInternal({
         disableAutomaticApiKey: true,
-        inheritedUnattended: capsule.source.inheritedUnattended,
         laneId: destinationLane.id,
         provider: targetProvider,
         model: targetModel,
@@ -80222,7 +80114,6 @@ export function createAgentChatService(args: {
         connectionKeyVersion: managed.session.connectionKeyVersion,
         openCodeSelection: managed.session.openCodeSelection,
         githubUserId: managed.session.provider === "copilot" ? managed.session.githubUserId : undefined,
-        inheritedUnattended: carriesUnattendedWork(managed.session) ? true : undefined,
         instanceId: managed.session.provider === "codex" && !managed.session.presetId && !managed.session.credentialId
           ? managed.session.instanceId ?? resolveSessionInstance(managed)?.id
           : managed.session.instanceId,
@@ -88075,8 +87966,11 @@ export function createAgentChatService(args: {
       ? parseSideSlashCommand(args.text)
       : null;
     if (sideCommand) {
-      if (args.metadata?.automationRun) throw new AdeExpectedError("Automations cannot open a side chat. Choose a model for a new automation chat.", "user");
-      await startSideChat({ sessionId: args.sessionId, text: sideCommand.prompt });
+      await startSideChat({
+        sessionId: args.sessionId,
+        text: sideCommand.prompt,
+        ...(args.metadata?.automationRun ? { automationRun: args.metadata.automationRun } : {}),
+      });
       emitLiveOnlyChatEvent(managed, {
         type: "system_notice",
         noticeKind: "info",
@@ -88702,11 +88596,6 @@ export function createAgentChatService(args: {
       });
     leadReports.accepted = true;
     if (!prepared) return;
-    // Change what newly launched children inherit only after the send passed
-    // every refusal, including the spend cap.
-    const mcpTurn = mcpWorkTurn(managed, args, !isAdeCloudComputer());
-    if (mcpTurn === "owner") delete managed.session.inheritedUnattended;
-    else if (mcpTurn === "unattended") managed.session.inheritedUnattended = true;
     if (options?.recheckHandoff) prepared.recheckHandoff = options.recheckHandoff;
     prepared.managed.acceptedSends = (prepared.managed.acceptedSends ?? 0) + 1;
     clearUserTurnMarkers();
@@ -89601,23 +89490,6 @@ export function createAgentChatService(args: {
     if (hasTurnStartInFlight(sessionId)) await waitForTurnStartInFlight(sessionId, undefined, sentByUser ? queueClearsAtStart : undefined);
     refuseIfChatEnded();
     const managed = ensureManagedSession(sessionId);
-    if (isAgentOrAutomationSend(expandedArgs)) {
-      const refusal = await spendCap.unattendedRefusal(managed, expandedArgs);
-      refuseIfChatEnded();
-      if (refusal) throw new AdeExpectedError(refusal, "user");
-    }
-    // Inline dispatch bypasses sendMessage. Restore inheritance only once
-    // the provider takes an outside instruction, never on a refused steer.
-    const outsideSteer = mcpWorkTurn(managed, expandedArgs, !isAdeCloudComputer()) === "unattended";
-    const acceptOutsideSteer = (): void => {
-      if (!outsideSteer || managed.session.inheritedUnattended || managed.deleted) return;
-      managed.session.inheritedUnattended = true;
-      persistChatState(managed);
-    };
-    if (outsideSteer) {
-      const accepted = options?.onAcceptedDispatch;
-      options = { ...options, onAcceptedDispatch: () => { acceptOutsideSteer(); accepted?.(); } };
-    }
     assertUsageLimitReleased(managed, options?.releasingHeldSteer);
     assertContinuityDispatchAllowed(managed);
     // After the last await above: the turn the caller named is still the one.
@@ -90672,7 +90544,6 @@ export function createAgentChatService(args: {
         }
         throw error;
       }
-      acceptOutsideSteer();
       if (midTask.wrapped && runtime.activeTurnId === deliveredTurnId) grantCtoMidTaskReply(managed);
       return { steerId, queued: false };
     }
@@ -90805,7 +90676,6 @@ export function createAgentChatService(args: {
             ...(sentByUser === true ? { sentByUser: true } : {}),
           };
           await dispatchClaudeSteerMessage(managed, runtime, immediateSteer, dispatchMode);
-          acceptOutsideSteer();
           if (claudeMidTask.wrapped && dispatchMode === "inline") grantCtoMidTaskReply(managed);
           return { steerId, queued: false };
         }
@@ -96141,11 +96011,6 @@ export function createAgentChatService(args: {
         && (liveSession?.personalProfile ?? persisted?.personalProfile)
         ? { personalProfile: liveSession?.personalProfile ?? persisted?.personalProfile }
         : {}),
-      // Older child chats can inherit the restriction only through a parent.
-      // Match the host's reconnect check before offering the key picker.
-      ...(((liveSession ?? persisted)?.inheritedUnattended
-        || (openCodeRecovery && chainSource && hasUnattendedLineage(chainSource)))
-        ? { inheritedUnattended: true as const } : {}),
       automationId: liveSession?.automationId ?? persisted?.automationId ?? null,
       automationRunId: liveSession?.automationRunId ?? persisted?.automationRunId ?? null,
       capabilityMode: liveSession?.capabilityMode ?? persisted?.capabilityMode ?? inferCapabilityMode(provider),
@@ -96582,7 +96447,6 @@ export function createAgentChatService(args: {
       provider?: string | null;
       model?: string | null;
       openCodeRecovery?: AgentChatSession["openCodeRecovery"];
-      inheritedUnattended?: true;
       lastActivityAt?: string | null;
       startedAt?: string | null;
       activeBackgroundTaskCount?: number | null;
@@ -96701,8 +96565,6 @@ export function createAgentChatService(args: {
         provider,
         model,
         openCodeRecovery,
-        ...(openCodeRecovery && source && hasUnattendedLineage(source)
-          ? { inheritedUnattended: true as const } : {}),
         lastActivityAt: liveSession?.lastActivityAt ?? persisted?.lastActivityAt ?? persisted?.updatedAt ?? row.endedAt ?? row.startedAt,
         ...(row.startedAt ? { startedAt: row.startedAt } : {}),
         activeBackgroundTaskCount,
@@ -101973,30 +101835,17 @@ export function createAgentChatService(args: {
     getAccountUsage,
     detectAuth,
     providerSetUpHere: async (provider) => (await readProviderModelsHere(provider)).length > 0,
-    async unattendedTargetRefusal(managed, target) {
+    async targetRefusal(managed, target) {
       const { provider, presetId } = target;
       if (isConnectionRoute(managed.session.presetId) && managed.session.presetId !== presetId) {
         return "Choose a different connection explicitly before changing this chat’s payer.";
       }
-      const directPlan = isConnectionRoute(presetId)
-        ? await prepareLaunchPreview({ ...target, mode: "chat" }) : null;
-      if (!isProviderInstanceProvider(provider)) return null;
+      if (isConnectionRoute(presetId)) await prepareLaunchPreview({ ...target, mode: "chat" });
+      if (!isProviderInstanceProvider(provider) || !isAdeCloudComputer()) return null;
       // A model-only move leaves the preset but keeps a key on the same provider.
       const credentialId = presetId ? undefined : target.credentialId
         || (provider === managed.session.provider ? managed.session.credentialId : undefined);
-      if (isAdeCloudComputer()) {
-        const refusal = await cloudSubscriptionRefusal(provider, presetId ?? "", credentialId ?? "", target.instanceId);
-        if (refusal) return refusal;
-      }
-      if (isLocalScoutChat(managed.session, !isAdeCloudComputer()) || !hasUnattendedLineage(managed.session)) return null;
-      const plan = directPlan ?? (presetId || credentialId
-        ? resolveLaunchBrain({ provider, presetId, credentialId, mode: "chat", model: target.modelId }, { writeConfig: false })
-        : null);
-      if (plan?.status === "unsupported") return plan.unsupported;
-      const instance = getMachineProviderInstanceStore().resolve(provider, plan?.instanceId ?? target.instanceId).instance;
-      return unattendedSubscriptionTurnRefusal(provider, {
-        ...process.env, ...providerInstanceEnvPatch(instance), ...plan?.env,
-      }, managed.laneWorktreePath, { codexConfigToml: plan?.codexConfigToml });
+      return cloudSubscriptionRefusal(provider, presetId ?? "", credentialId ?? "", target.instanceId);
     },
     launchRouteUsableHere: (provider, route) => {
       const presetId = route.presetId?.trim();
@@ -107351,7 +107200,7 @@ export function createAgentChatService(args: {
       if (isManagedChatPermanentlyClosed(managed) || session.modelId !== baseId
         || managed.awaitingInputAtLoad || (session.surface ?? "work") !== "work"
         || originalRuntime !== managed.runtime || originalId !== resumeId() || session.sideChatParentSessionId
-        || hasUnattendedLineage(session) || hasTurnStartInFlight(id)
+        || hasTurnStartInFlight(id)
         || runtimeMidTurn(managed) || hasLivePendingInput(managed) || accountSwitchesInFlight.has(id)
         || resolveHandoffBlockedReason(managed) || managed.usageLimitHeldSteers?.length
         || (managed.runtime && (managed.runtime.kind !== "opencode" || managed.runtime.pendingSteers.length))
@@ -107505,7 +107354,7 @@ export function createAgentChatService(args: {
     const sourceOpenCodeAtPick = managed.session.openCodeSelection;
     const sourceGithubAtPick = managed.session.githubUserId;
     const cannotChangePayerForNonTurnReason = () => Boolean(runtimeActor || managed.session.sideChatParentSessionId
-      || hasUnattendedLineage(managed.session) || accountSwitchesInFlight.has(sessionId)
+      || accountSwitchesInFlight.has(sessionId)
       || hasOpenQuestion(managed));
     const isMidTurnForPayer = () => Boolean(hasTurnStartInFlight(sessionId) || runtimeMidTurn(managed)
       || resolveHandoffBlockedReason(managed)?.kind === "turn_active");
@@ -113069,8 +112918,7 @@ export function createAgentChatService(args: {
     // Check the prior message's origin before retracting its history. A
     // refusal must leave the old turn intact and never append a duplicate.
     if (isConnectionRoute(managed.session.presetId)) await prepareSessionLaunch(managed);
-    const rerunRefusal = await launchRouteBlockReason(managed, resend.metadata)
-      ?? await spendCap.unattendedRefusal(managed, resend);
+    const rerunRefusal = await launchRouteBlockReason(managed, resend.metadata);
     if (rerunRefusal) throw new AdeExpectedError(rerunRefusal, "user");
     const capRefusal = await spendCap.refuse(managed, null);
     if (capRefusal) throw new Error(capRefusal);
@@ -113378,8 +113226,7 @@ export function createAgentChatService(args: {
           // route after registering the collector so Stop and shutdown win.
           if (sessionTurnCollectors.get(sessionId) !== collector) return;
           if (isConnectionRoute(managed.session.presetId)) await prepareSessionLaunch(managed);
-          const refusal = await launchRouteBlockReason(managed, metadata)
-            ?? await spendCap.unattendedRefusal(managed, { text, metadata, runtimeActor });
+          const refusal = await launchRouteBlockReason(managed, metadata);
           if (sessionTurnCollectors.get(sessionId) !== collector) return;
           if (refusal) throw new AdeExpectedError(refusal, "user");
           return executePreparedSendMessage(prepared);
@@ -116259,17 +116106,13 @@ ${schedule.prompt}`
     // The restore service moves the account copy before creating the new
     // thread. Check the receiving host before it takes ownership.
     async preflightSavedCloudCli(tool: string, saved: CliSessionRoute | undefined, capsule: AgentChatCrossMachineHandoffCapsule | null) {
-      const { provider, route, inheritedUnattended } = savedCliSignIn(tool, saved, capsule);
+      const { provider, route } = savedCliSignIn(tool, saved, capsule);
       await checkSavedCliRoute(provider, route);
-      if (inheritedUnattended) {
-        const block = await unattendedHandoffRefusal(provider, projectRoot, route, "cli");
-        if (block) throw new AdeExpectedError(block, "user");
-      }
       if (route.openCodeSelection) {
         return { openCodeSelection: route.openCodeSelection, connectionKeyVersion: route.connectionKeyVersion };
       }
     },
-    async preflightSavedCloudChat(modelId: string, route: SavedChatConnection & { requiresLocalKey?: true; inheritedUnattended?: true } = {}) {
+    async preflightSavedCloudChat(modelId: string, route: SavedChatConnection & { requiresLocalKey?: true } = {}) {
       const descriptor = connectionDescriptor(route.presetId, modelId) ?? getModelById(modelId) ?? resolveModelAlias(modelId);
       if (!descriptor || descriptor.deprecated) {
         throw new Error(`This chat's model '${modelId}' is not available on this computer.`);
@@ -116284,10 +116127,6 @@ ${schedule.prompt}`
       const direct = sessionConnectionRoute({ provider, ...route, model: modelId, mode: "chat" });
       if (direct) await prepareHarnessLaunch({ provider, presetId, model: modelId, mode: "chat" });
       else await requireSharedRestoreKey(provider, presetId, credentialId);
-      if (route.inheritedUnattended) {
-        const block = await unattendedHandoffRefusal(provider, projectRoot, { presetId, credentialId: credentialId || undefined });
-        if (block) throw new AdeExpectedError(block, "user");
-      }
       if (credentialId && provider === "antigravity") {
         const key = newChatKeySummary("antigravity-gemini");
         if (key?.source !== "store" || key.rejectedAt || key.baseUrl) {
@@ -117332,13 +117171,6 @@ ${schedule.prompt}`
      * skipped there. Null when the chat has not had a turn here.
      */
     remoteTurnIdOf: (sessionId: string): string | null => lastTurnStartedAtBySession.get(sessionId) ?? null,
-    /** Include tracked CLI descendants, including callers from another machine. */
-    isUnattendedCaller: (sessionId: string): boolean => {
-      if (externalChatContext(sessionId)?.inheritedUnattended) return true;
-      const row = sessionService.get(sessionId);
-      if (row?.inheritedUnattended || row?.resumeMetadata?.inheritedUnattended) return true;
-      return isUnattendedActor({ kind: "agent", chatSessionId: sessionId });
-    },
     /**
      * The permission level a chat in this service runs at, or null when it is
      * not one of this service's chats. The brain records it for a child it

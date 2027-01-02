@@ -2000,7 +2000,6 @@ struct WorkOpenChatPayers<Content: View>: View {
           (summary.identityKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
           (summary.automationId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
           (summary.automationRunId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
-          summary.inheritedUnattended != true,
           (summary.surface ?? "work") == "work"
     else { return nil }
     return WorkOpenChatPayer(

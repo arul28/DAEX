@@ -16,7 +16,6 @@ import { cloudMacCliGuidance, isAdeCloudComputer, laneForNewWork } from "../adeC
 import type { createPtyService } from "../pty/ptyService";
 import { awaitCliProviderLogin } from "../providerLogins/providerLoginHooks";
 import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { harnessPreflightEnv } from "./harnessPresetLaunch";
 import { readPresetLaunchTarget } from "./chatLaunchRoute";
 import { clampEffortToLadder, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
@@ -186,7 +185,7 @@ async function startCli(
 
   let implicitGrokKeyFallback = false;
   if (provider === "grok" && !native && !history
-    && !arg.runtimeActor && !arg.inheritedUnattended && !arg.automationId && !arg.automationRunId && arg.surface !== "automation"
+    && !arg.runtimeActor && !arg.automationId && !arg.automationRunId && arg.surface !== "automation"
     && !selection.disableAutomaticApiKey && !selection.presetId && !selection.credentialId
     && !selection.instanceId && !selection.connectionKeyVersion && !selection.cloudKeyVersion) {
     const laneEnv = (await deps.ptyService.getLaneRuntimeEnv?.(laneId)) ?? {};
@@ -264,14 +263,6 @@ async function startCli(
     });
     // Re-resolve after renewal without counting a second smart balance assignment.
     instance = resolveLaunchAccount();
-  }
-  const unattended = arg.inheritedUnattended || arg.automationId || arg.automationRunId || arg.surface === "automation";
-  if (unattended && (provider === "claude" || provider === "codex")) {
-    const { unattendedSubscriptionTurnRefusal } = await import("../bots/unattendedClaude");
-    // The reservation or login renewal may have selected a different home.
-    const env = harnessPreflightEnv(provider, presetPlan?.env, instance?.id);
-    const refusal = await unattendedSubscriptionTurnRefusal(provider, env, worktreePath);
-    if (refusal) throw new Error(refusal);
   }
   const presetTarget = arg.presetId && !direct
     ? readPresetLaunchTarget(arg.presetId, resolveMachineAdeDir())
@@ -366,7 +357,6 @@ async function startCli(
   connectionAdmission?.recheck();
   const result = await deps.ptyService.create({
     sessionId,
-    ...(unattended ? { inheritedUnattended: true } : {}),
     ...(launchedBySessionId ? { launchedBySessionId } : {}),
     allowNewSessionId: true,
     chatSessionId: sessionId,

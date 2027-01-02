@@ -17,7 +17,8 @@ import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { retryCloudAccountRead, useCloudAccount, useCloudAccountReadFailed } from "../../state/cloudAccountStore";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice/Banner";
-import { unattendedProviderOf, useUnattendedKey } from "../shared/UnattendedSignIn";
+import { nativeKeyedProviderOf } from "../../../shared/backgroundModel";
+import { useHomeKey } from "../shared/HomeApiKey";
 import { BotBrainPicker, useBotHomeModelOptions } from "./BotBrainPicker";
 import { useBotWhereOptions, type BotWhereOption } from "./botWhereOptions";
 import { SCOUT_CLOUD_SIZE_DEFAULT, ScoutCloudSizePick, scoutCloudSizeBlock, withScoutCloudSize } from "./ScoutCloudSize";
@@ -157,8 +158,8 @@ export function useScoutSetupForm({
   const cloudFull = cloudLine?.full ?? false;
   // A Cloud Scout cannot open the subscription CLI. Resolve the selected
   // key before provisioning its computer, even if the key was since removed.
-  const keyProvider = cloudPicked && brain ? unattendedProviderOf(brain.modelId) : null;
-  const cloudKey = useUnattendedKey(keyProvider ?? "codex", "cloud", Boolean(keyProvider && brain?.useApiKey));
+  const keyProvider = cloudPicked && brain ? nativeKeyedProviderOf(brain.modelId) : null;
+  const cloudKey = useHomeKey(keyProvider ?? "codex", "cloud", Boolean(keyProvider && brain?.useApiKey));
   const needsKey = keyProvider !== null && (!brain?.useApiKey || cloudKey.status !== "ready");
   const homeBlocked = !disabledHome && (needsKey || !where || cloudFull || cloudState !== "known" || (cloudPicked && scoutCloudSizeBlock(cloudAccount, cloudSizeId) != null));
 

@@ -19,8 +19,8 @@ export function isCloudSubscriptionRefusal(text: string): boolean {
     || /subscriptions on (?:DAEX|ADE) Cloud can only run in a CLI session/i.test(text);
 }
 
-/** Carry work restrictions across the Cloud boundary independently of who may approve a computer. */
-export function cloudLaunchIsUnattended(request: {
+/** An automation runs on the key its rule names. It never adopts the saved default key, which costs money per use. */
+export function cloudLaunchIsAutomated(request: {
   madeBy?: { kind: string; agent?: string };
   launch?: Record<string, unknown>;
 }): boolean {
@@ -28,17 +28,8 @@ export function cloudLaunchIsUnattended(request: {
   if (madeBy?.kind === "automation" || (madeBy?.kind === "agent" && madeBy.agent === "automation")) return true;
   if ((launch?.createdBy as { kind?: unknown } | undefined)?.kind === "automation") return true;
   const controls = (launch?.cli ?? (launch?.chat as { create?: unknown } | undefined)?.create) as
-    { inheritedUnattended?: unknown; automationId?: unknown; automationRunId?: unknown; surface?: unknown } | undefined;
-  return controls?.inheritedUnattended === true || controls?.surface === "automation"
-    || Boolean(controls?.automationId || controls?.automationRunId);
-}
-
-/** A new computer cannot use an interactive subscription to run an unattended helper. */
-export function unattendedCloudCliRefusal(provider: unknown, controls?: unknown): string | null {
-  if (provider !== "claude" && provider !== "codex") return null;
-  const route = controls as { presetId?: unknown; credentialId?: unknown } | undefined;
-  if ([route?.presetId, route?.credentialId].some(id => typeof id === "string" && id.trim())) return null;
-  return "Automations can't use a Claude or ChatGPT subscription, even in a CLI session. Choose an API key or another model before starting this worker.";
+    { automationId?: unknown; automationRunId?: unknown; surface?: unknown } | undefined;
+  return controls?.surface === "automation" || Boolean(controls?.automationId || controls?.automationRunId);
 }
 
 /** Cloud key ids, plus "claude" for legacy refusal and removal only. */

@@ -1,12 +1,13 @@
 import { useId, useMemo, useRef, useState } from "react";
 import { CaretDown, Timer } from "@phosphor-icons/react";
-import { defaultUnattendedModelId as defaultModelId } from "../../../../shared/unattendedModel";
+import { defaultBackgroundModelId, nativeKeyedProviderOf } from "../../../../shared/backgroundModel";
 import type { ModelConfig, OpenProjectBinding, ThinkingLevel } from "../../../../shared/types";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
 import { useAccountScope } from "../../../state/accountScopedStorage";
 import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../../state/cloudModelCatalog";
+import { isCloudChatPin } from "../../../state/cloudSavedChats";
 import { useAppStore } from "../../../state/appStore";
-import { AutomationKeyLine, UnattendedKeySheet, unattendedProviderOf, type UnattendedProvider } from "../../shared/UnattendedSignIn";
+import { AutomationKeyLine, HomeKeySheet, type NativeKeyProvider } from "../../shared/HomeApiKey";
 import { ModelPicker, type ModelPickerOpenTarget } from "../../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../../shared/ModelPicker/ReasoningEffortPicker";
 import { labelCls } from "../designTokens";
@@ -20,12 +21,13 @@ import { VariableInput, VariableTextarea } from "./VariableMenu";
 
 function PermissionPicker({
   step,
+  modelId,
   onChange,
 }: {
   step: WorkflowStep;
+  modelId: string;
   onChange: (next: WorkflowStep) => void;
 }) {
-  const modelId = step.modelConfig?.modelId ?? defaultModelId();
   if (!permissionControlsForModel(modelId)) return null;
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -125,23 +127,21 @@ export function AgentStepEditor({
   onCloud?: boolean;
   onChange: (next: WorkflowStep) => void;
 }) {
-  const modelId = step.modelConfig?.modelId ?? defaultModelId();
+  const modelId = step.modelConfig?.modelId ?? defaultBackgroundModelId(onCloud);
   const fieldId = useId();
 
   const tabPin = useAppStore(state => state.projectBinding);
   const home = onCloud ? "cloud" : runtimePin ?? tabPin;
   const { catalog } = useCloudModelCatalog(onCloud);
   const cloudModelIds = useMemo(() => onCloud ? resolveAdeCloudDraftModelIds(catalog) : [], [catalog, onCloud]);
-  // A lane named by a trigger variable is known only when the rule runs.
-  const laneId = step.targetLaneId && !step.targetLaneId.includes("{{") ? step.targetLaneId : null;
   const credentialId = step.modelConfig?.credentialId;
   const usesDefaultKey = credentialId === DEFAULT_API_CREDENTIAL_ID;
   // A custom setup or a named key is its own route and needs nothing here.
-  const keyProvider = step.modelConfig?.presetId || (credentialId && !usesDefaultKey) ? null : unattendedProviderOf(modelId);
-  const [keySheet, setKeySheet] = useState<{ provider: UnattendedProvider; scope: string; fromPicker: boolean } | null>(null);
+  const keyProvider = step.modelConfig?.presetId || (credentialId && !usesDefaultKey) ? null : nativeKeyedProviderOf(modelId);
+  const [keySheet, setKeySheet] = useState<{ provider: NativeKeyProvider; scope: string; fromPicker: boolean } | null>(null);
   // An open sheet and a chosen key belong to one account and computer: neither follows the step to another.
   const keyScope = JSON.stringify([useAccountScope(), home === "cloud" ? home : home?.key ?? null]);
-  const [chosenKeys, setChosenKeys] = useState<{ scope: string; providers: readonly UnattendedProvider[] }>({ scope: keyScope, providers: [] });
+  const [chosenKeys, setChosenKeys] = useState<{ scope: string; providers: readonly NativeKeyProvider[] }>({ scope: keyScope, providers: [] });
   const keysInUse = [...new Set([
     ...(chosenKeys.scope === keyScope ? chosenKeys.providers : []),
     ...(usesDefaultKey && keyProvider ? [keyProvider] : []),
@@ -160,9 +160,13 @@ export function AgentStepEditor({
   };
   // Only this puts the job on a key: saving one does not. It covers the model
   // the step already has, and the provider's others until the computer changes.
-  const chooseKey = (provider: UnattendedProvider) => {
+  const chooseKey = (provider: NativeKeyProvider) => {
     setChosenKeys({ scope: keyScope, providers: [...new Set([...keysInUse, provider])] });
     if (provider === keyProvider && !usesDefaultKey) setModel(modelId, { credentialId: DEFAULT_API_CREDENTIAL_ID });
+  };
+  const stopKey = (provider: NativeKeyProvider) => {
+    setChosenKeys({ scope: keyScope, providers: keysInUse.filter((entry) => entry !== provider) });
+    setModel(modelId);
   };
   const setEffort = (effort: string | null) => {
     const next: ModelConfig = {
@@ -209,9 +213,9 @@ export function AgentStepEditor({
               modelsFromAccount: true, skipRuntimeCatalogFilter: true,
               availableModelIds: cloudModelIds, constrainToAvailableModelIds: cloudModelIds.length > 0,
             } : runtimePin ? { runtimePin } : {})}
-            unattendedKeys={{
+            // On a computer the plan works, so the key notes show only for a job on a key.
+            automationKeys={home !== "cloud" && !isCloudChatPin(home) && keysInUse.length === 0 ? null : {
               home,
-              laneId,
               keysInUse,
               onUseKey: chooseKey,
               onOpenKey: (provider) => setKeySheet({ provider, scope: keyScope, fromPicker: true }),
@@ -231,7 +235,7 @@ export function AgentStepEditor({
             triggerClassName="w-full [&>svg:last-child]:ml-auto"
           />
         </div>
-        <PermissionPicker step={step} onChange={onChange} />
+        <PermissionPicker step={step} modelId={modelId} onChange={onChange} />
       </div>
 
       {keyProvider ? (
@@ -239,14 +243,14 @@ export function AgentStepEditor({
           key={`${keyProvider}:${keyScope}`}
           provider={keyProvider}
           home={home}
-          laneId={laneId}
           selected={usesDefaultKey}
           onUse={() => chooseKey(keyProvider)}
+          onStop={() => stopKey(keyProvider)}
           onOpenKey={() => setKeySheet({ provider: keyProvider, scope: keyScope, fromPicker: false })}
         />
       ) : null}
       {keySheet && home && keySheet.scope === keyScope ? (
-        <UnattendedKeySheet
+        <HomeKeySheet
           provider={keySheet.provider}
           home={home}
           // Back to the list the key was added from, which now offers it.

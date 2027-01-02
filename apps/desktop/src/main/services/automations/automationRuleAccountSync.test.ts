@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createAccountSettingsStore } from "../../../../../ade-cli/src/services/account/accountSettingsStore";
 import { createProjectConfigService } from "../config/projectConfigService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import { applyStepsToDraft, draftToSteps } from "../../../renderer/components/automations/builder/draftBridge";
 import { automationCloudHomeProblem } from "../../../shared/automationCloud";
 import { createAutomationRuleAccountStore } from "./automationRuleAccountStore";
 import { scopeAutomationAdeActionArgs } from "./automationService";
@@ -481,6 +482,30 @@ describe("automation rules that follow the account", () => {
     expect(account.get(SCOPE, "automations.rule.other")).toBeUndefined();
     // The person's own copy still works.
     expect(readWith({ ownScope: SCOPE, accountUserId: "user-1" })).toEqual(["saved"]);
+  });
+
+  // Unmarked, a rule's words count as the person's: they lift a Scout's wake
+  // limit and a paused schedule.
+  it.each([
+    ["messageSession", "metadata", { automationRun: { automationId: "rule-1" } }],
+    ["armWait", "sendMetadata", { automationRun: { automationId: "rule-1" } }],
+    ["startSideChat", "automationRun", { automationId: "rule-1" }],
+  ])("marks what a rule writes with %s as the rule's", (action, field, mark) => {
+    const args: Record<string, unknown> = { sessionId: "chat-1", text: "Go", sendMetadata: { forged: true }, automationRun: { automationId: "forged" } };
+    scopeAutomationAdeActionArgs("chat", args, "rule-1", action);
+    expect(args[field]).toEqual(mark);
+  });
+
+  it("bills a saved key only for the step it was chosen for when a rule grows", () => {
+    const key = { modelId: "anthropic/claude-opus-5-6", credentialId: "default" };
+    const solo = { execution: { kind: "agent-session" }, prompt: "First", modelConfig: key } as never;
+    const grown = applyStepsToDraft(solo, [...draftToSteps(solo), { kind: "agent-session", prompt: "Second" }]);
+    expect(grown.modelConfig).toBeUndefined();
+    expect(draftToSteps(grown).map((step) => step.modelConfig?.credentialId)).toEqual(["default", undefined]);
+
+    // A rule saved with a key of its own runs unnamed steps on it, so the editor shows it there.
+    const inherited = { execution: { kind: "built-in", builtIn: { actions: [{ type: "agent-session", prompt: "Only" }] } }, modelConfig: key } as never;
+    expect(draftToSteps(inherited)[0]!.modelConfig).toEqual(key);
   });
 
   it("refuses agent-saved rules on DAEX Cloud (including staysOnCloud edits) while keeping legacy and person cloud rules", async () => {
