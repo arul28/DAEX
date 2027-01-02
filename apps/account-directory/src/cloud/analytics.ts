@@ -27,6 +27,7 @@ export type CloudActionOrigin = "person" | "agent" | "system" | "stripe_backstop
 /** The refusals worth counting, as the codes and reasons the routes answer with. */
 export type CloudRefusal =
   | "out_of_hours"
+  | "free_github_hold"
   /** Past the hidden cap on computers awake at once (never a plan limit). */
   | "awake_cap"
   /** Past the plan's computer limit (Pricing v2, `computer_limit`). */
@@ -666,6 +667,7 @@ export type CloudSafetyStep =
   | "burst_hold" | "blocked_email_domain" | "blocked_route_hit"
   | "scripted_ad_scraper" | "synthetic_chat_cap" | "bucket_rate_limited"
   | "zero_fill_cooldown" | "zero_fill_sustained_pause" | "zero_fill_recovered"
+  | "ad_price_zero_fill_refused"
   | "fallback_spend_warn" | "fallback_hard_cap";
 
 export type CloudSafetyOperation =

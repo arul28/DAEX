@@ -16,9 +16,11 @@ import { readCloudSettings, type CloudSettings } from "./settings";
 import { readConsent, requestNetwork, sponsoredRequester, yesHolds, type ConsentRow, type SponsoredRequester } from "./sponsoredConsent";
 import { gravitySwitches, type Switches } from "./sponsoredSwitch";
 import { adCopyPlace, adsOnHere, adsOnOf, cloudNetworkOf, countAdProof, nextProofDayAt, noteCloudNetworkProof, noteUnverified, type ProofAnswer } from "./adPrice";
+import { adPriceZeroFillReason, noteFreeNetwork } from "./freeNetworks";
+import { isFreeGithubHeld, settleIfFreeGithubHeld } from "./freePlanGithub";
 import { ROUTED_AFTER_NO_CARD_MS, claimCardSlot, owedRoutedCard, owedSidebarCard, releaseCardSlot, slotRetryInMs, slotWaitMs, type CardRules, type CardSlot } from "./sponsoredCards";
 import { saveTurn } from "./sponsoredTurns";
-import { loadAccount, reportCloudFailure, type AccountRow, type ComputerRow } from "./store";
+import { accountRules, loadAccount, reportCloudFailure, type AccountRow, type ComputerRow } from "./store";
 
 /** A timed, routed, or sidebar ask the server could not answer in time, or whose proof it could not write: the app asks again this soon. */
 export const CARD_RETRY_MS = 60_000;
@@ -171,10 +173,16 @@ async function serveBackgroundCard(
     return none("limit", { ...resolved.meta, retryInMs: nextProofDayAt(now) - now });
   }
   if (network === "cloud") await noteCloudNetworkProof(env, account, asn, now, waitUntil);
+  await noteFreeNetwork(env, request, account, now);
+  await settleIfFreeGithubHeld(env, account, { now, waitUntil });
+  const freeGithubHeld = isFreeGithubHeld(account);
+  const zeroFillAdPrice = !freeGithubHeld && accountRules(account) === "free"
+    ? await adPriceZeroFillReason(env, request, account, now)
+    : null;
 
   let proved = false;
   const writeProof = resolved.writeProof;
-  if (writeProof) {
+  if (writeProof && !freeGithubHeld && !zeroFillAdPrice) {
     const proof = await writeCardProof(env, userId, resolved.slotChatId, key, () => writeProof(key));
     if (!proof) {
       await releaseCardSlot(env, userId, resolved.slotChatId, key);
@@ -201,6 +209,10 @@ async function serveBackgroundCard(
     kind: "card",
   };
   const answer = await deps.askGravity(env, request, cardAsk, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };
+  if (writeProof && !freeGithubHeld && zeroFillAdPrice != null && answer.ad != null && !answer.ad.test) {
+    const proof = await writeCardProof(env, userId, resolved.slotChatId, key, () => writeProof(key));
+    if (proof) proved = proof.proved;
+  }
   await saveTurn(env, userId, resolved.slotChatId, key, now, answer, { sessionChatId: chatId });
   return json({ ...answer, key, ...resolved.meta, proved } satisfies CloudSponsoredAdAnswer);
 }

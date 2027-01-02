@@ -27,6 +27,7 @@ import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, rea
 import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { accountTokenStaleResponse } from "../machineGrants";
 import { isCloudBlocked, newWorkRefusal } from "./blocks";
+import { isFreeAccountNetworkBlocked } from "./freeNetworks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
 import { deleteThroughGate } from "./deleteGate";
 import { cleanupBusy } from "./jobs";
@@ -1081,7 +1082,7 @@ async function fireSchedule(env: RelayEnv, row: CronRow, deps: AutomationDeps): 
   const claimed = await env.DB.prepare("update cloud_automations set next_fire_at = ? where user_id = ? and rule_id = ? and next_fire_at = ?")
     .bind(next, rule.user_id, rule.rule_id, rule.next_fire_at).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return;
-  if (await isCloudBlocked(env, rule.user_id)) return;
+  if (await isCloudBlocked(env, rule.user_id) || await isFreeAccountNetworkBlocked(env, rule.user_id, now)) return;
   const due = rule.next_fire_at;
   if (due < rule.starts_at) return;
   if (now - due >= CATCH_UP_MS) {
@@ -1097,8 +1098,8 @@ async function moveRunOn(env: RelayEnv, row: CronRow, deps: AutomationDeps): Pro
   const run = row.run_id ? await readRun(env, row.run_id) : null;
   if (!run) return;
   const rule = await readRule(env, run.user_id, run.rule_id);
-  // A blocked account's waiting or starting run never makes a computer. No email: the account is blocked.
-  if ((run.state === "queued" || run.state === "starting") && await isCloudBlocked(env, run.user_id)) {
+  // A blocked account's (or owner-IP-blocked Free peer's) waiting or starting run never makes a computer.
+  if ((run.state === "queued" || run.state === "starting") && (await isCloudBlocked(env, run.user_id) || await isFreeAccountNetworkBlocked(env, run.user_id, now))) {
     return failRun(env, { run }, run.run_id, "DAEX Cloud is turned off for this account.", now);
   }
   if (run.state === "queued") {
@@ -1181,7 +1182,7 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
     logCloud("cloud.automation_delivery_refused", { ruleId });
     return refused();
   }
-  if (await isCloudBlocked(env, rule.user_id)) return fail("gone", "This webhook doesn't run on DAEX Cloud any more.", 410);
+  if (await isCloudBlocked(env, rule.user_id) || await isFreeAccountNetworkBlocked(env, rule.user_id, now)) return fail("gone", "This webhook doesn't run on DAEX Cloud any more.", 410);
   let delivery: Record<string, unknown>;
   try {
     const parsed = JSON.parse(text) as unknown;
