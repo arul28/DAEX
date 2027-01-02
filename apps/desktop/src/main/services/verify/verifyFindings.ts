@@ -160,6 +160,8 @@ export type ScientistAnswer = {
   explanation: string;
   script: VerifyReproScript | null;
   visualProof?: VerifyVisualProofSpec | null;
+  /** True when the model supplied a `visualProof` object that was rejected by parser validation. */
+  visualProofRejected?: boolean;
 };
 
 export function scientistAnswerIn(text: string): ScientistAnswer | null {
@@ -170,12 +172,14 @@ export function scientistAnswerIn(text: string): ScientistAnswer | null {
     const content = typeof raw.content === "string" && raw.content.length <= VERIFY_LIMITS.reproScript ? raw.content : "";
     const command = typeof raw.command === "string" && raw.command.length <= VERIFY_LIMITS.command && !/[\r\n\0]/.test(raw.command) ? raw.command.trim() : "";
     const script = fileName && content.trim() && command ? { fileName, content, command } : null;
-    const visualProof = parseVerifyVisualProofSpec(raw.visualProof);
+    const suppliedVisualProof = raw.visualProof !== undefined && raw.visualProof !== null;
+    const visualProof = suppliedVisualProof ? parseVerifyVisualProofSpec(raw.visualProof) : null;
     return {
       verdict: verdict === "repro" && !script ? "static" : verdict,
       explanation: textOf(raw.explanation, VERIFY_LIMITS.explanation),
       script: verdict === "repro" ? script : null,
       ...(visualProof ? { visualProof } : {}),
+      ...(suppliedVisualProof && !visualProof ? { visualProofRejected: true } : {}),
     };
   }
   return null;

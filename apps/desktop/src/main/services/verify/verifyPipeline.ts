@@ -8,7 +8,7 @@
  */
 import path from "node:path";
 import { runWithConcurrency } from "../../../shared/concurrency";
-import { verifyHasUiChanges, verifyIsIosSimulatorStartCommand, verifyReviewedPaths, verifyVisualProofPlan, type VerifyVisualProofPlan } from "../../../shared/verify/verifyPolicy";
+import { verifyHasIosUiChanges, verifyHasUiChanges, verifyIsIosSimulatorStartCommand, verifyReviewedPaths, verifyVisualProofPlan, type VerifyVisualProofPlan } from "../../../shared/verify/verifyPolicy";
 import {
   VERIFY_LIMITS,
   pendingVerifySteps,
@@ -318,6 +318,7 @@ type Tested = {
   script: VerifyReproScript | null;
   head: ScriptRun[] | null;
   visualProof?: VerifyVisualProofSpec | null;
+  visualProofRejected?: boolean;
   headArtifacts?: CapturedProofArtifact[];
   browserTrace?: string;
   /** Nobody got to an answer. */
@@ -350,7 +351,12 @@ async function test(
     const answer = scientistAnswerIn(text);
     if (!answer) return { ...tested, untested: true };
     const visualProof = proofPlan.captureVisualProof ? answer.visualProof ?? tested.visualProof ?? null : null;
-    tested = { ...tested, explanation: answer.explanation || tested.explanation, ...(visualProof ? { visualProof } : {}) };
+    const visualProofRejected = proofPlan.captureVisualProof && !visualProof && (answer.visualProofRejected || tested.visualProofRejected);
+    tested = {
+      ...tested,
+      explanation: answer.explanation || tested.explanation,
+      ...(visualProof ? { visualProof, visualProofRejected: false } : visualProofRejected ? { visualProofRejected: true } : {}),
+    };
     if (answer.verdict === "refuted") return { ...tested, outcome: "dropped", untested: false };
     if (answer.verdict === "static" || !answer.script || !side) return { ...tested, outcome: "static" };
     const head = await side.runTwice(answer.script, scriptProofDir) ?? [];
@@ -376,7 +382,14 @@ async function test(
 function effectiveVisualProofSpec(tested: Tested, proofPlan: VerifyVisualProofPlan): VerifyVisualProofSpec | null {
   if (!proofPlan.captureVisualProof || !proofPlan.surface) return null;
   if (tested.visualProof) return tested.visualProof;
-  if (proofPlan.effectiveMode === "always" && verifyHasUiChanges([tested.candidate.file])) {
+  // Never replace an invalid/rejected Scientist spec with an unrelated fallback screenshot of `/`.
+  if (tested.visualProofRejected) return null;
+  // Only fall back when the candidate's file matches the planned visual surface (e.g. never capture a
+  // web browser screenshot of `/` for a bug in an iOS `.swift` file).
+  const candidateOnSurface = proofPlan.surface === "browser"
+    ? !verifyHasIosUiChanges([tested.candidate.file]) && verifyHasUiChanges([tested.candidate.file])
+    : verifyHasUiChanges([tested.candidate.file]);
+  if (proofPlan.effectiveMode === "always" && candidateOnSurface) {
     return {
       surface: proofPlan.surface,
       path: "/",
@@ -522,10 +535,17 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       let failed: unknown = null;
       let answered = 0;
       let stopped = 0;
+      // Split the detective stage budget evenly across concurrency rounds so queued shards in multi-part
+      // diffs always get time to run from their lens instead of starving behind the first 4 reviewers.
+      const detectiveRounds = Math.max(1, Math.ceil(jobs.length / VERIFY_DETECTIVE_CONCURRENCY));
+      const detectiveStageEnd = endOf("detectives");
+      const perDetectiveRoundMs = Math.max(25_000, Math.floor(Math.max(0, detectiveStageEnd - Date.now()) / detectiveRounds));
       await runWithConcurrency(jobs, VERIFY_DETECTIVE_CONCURRENCY, async ({ lens, shard, label }) => {
         try {
-          if (Date.now() >= endOf("detectives")) throw new Error("The time was up before this reviewer could start.");
-          const result = await detect(assignment, io, lens, shard, label, endOf("detectives"));
+          const now = Date.now();
+          if (now >= detectiveStageEnd) throw new Error("The time was up before this reviewer could start.");
+          const jobDeadline = detectiveRounds === 1 ? detectiveStageEnd : Math.min(detectiveStageEnd, now + perDetectiveRoundMs);
+          const result = await detect(assignment, io, lens, shard, label, jobDeadline);
           answered += 1;
           if (!result.done) stopped += 1;
           found.push(...result.candidates);

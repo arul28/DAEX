@@ -2,12 +2,14 @@
  * How a project starts, for reviews that look at the running app: a proposal read from its files
  * (`detectVerifyEnvironment`), and a test that the steps work on a clean checkout (`testVerifyBoot`).
  */
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { compareTextNatural } from "../../../shared/formatting";
 import { quoteShellArg } from "../../../shared/shell";
 import type { LaneTemplate } from "../../../shared/types";
+import { verifyIsIosSimulatorStartCommand } from "../../../shared/verify/verifyPolicy";
 import {
   VERIFY_LIMITS,
   type VerifyBootRecipe,
@@ -16,10 +18,10 @@ import {
   type VerifyEnvironmentConfig,
   type VerifyEnvironmentProposal,
 } from "../../../shared/verify/verifyTypes";
-import { quoteWindowsCmdArg } from "../shared/processExecution";
+import { quoteWindowsCmdArg, terminateProcessTreeAsync } from "../shared/processExecution";
 import { runReapedCommand } from "../shared/runReapedCommand";
 import { isValidSimulatorUdid } from "./verifyProofMedia";
-import { COMPOSE_FILES, readVerifyPage, runVerifyCommand, startVerifyApp, withoutSecrets, type VerifyApp } from "./verifyWorkspace";
+import { COMPOSE_FILES, readVerifyPage, runVerifyCommand, startVerifyApp, verifyCommandEnv, withoutSecrets, type VerifyApp } from "./verifyWorkspace";
 
 const READ_LIMIT = 256 * 1024;
 
@@ -238,16 +240,18 @@ export async function bootVerifyApp(options: {
   try {
     tiers.push({ tier: "port", status: "passed", detail: `The app listens on port ${recipe.port}.` });
     if (runContentCheck) {
-      // A dev server often listens before its first page finishes building; retry until the shared boot
-      // deadline (or immediately stop if the app process dies or the run is aborted).
+      // A dev server often listens before its first page finishes building; retry briefly (up to 15s,
+      // bounded by the shared deadline) and preserve the last real HTTP/body problem instead of
+      // overwriting it with a generic timeout message.
+      const contentUntil = Math.min(until, Date.now() + 15_000);
       let problem: string | null = null;
       while (true) {
         if (signal?.aborted) {
           problem = "Stopped.";
           break;
         }
-        if (remaining() <= 0) {
-          problem = "The app did not answer in time.";
+        if (Date.now() >= contentUntil) {
+          problem ??= "The app did not answer in time.";
           break;
         }
         if (app.isAlive && !app.isAlive()) {
@@ -255,8 +259,8 @@ export async function bootVerifyApp(options: {
           break;
         }
         problem = await pageProblem(await readVerifyPage(app.url, boundedSignal(5_000)));
-        if (!problem || remaining() <= 0) break;
-        await pause(Math.min(1_000, Math.max(100, remaining())), signal);
+        if (!problem || Date.now() >= contentUntil) break;
+        await pause(Math.min(1_000, Math.max(100, contentUntil - Date.now())), signal);
       }
       tiers.push({ tier: "content", status: problem ? "failed" : "passed", detail: problem ?? "The first page has content." });
       if (problem) return finish(null, signal?.aborted ? "Stopped." : null);
@@ -335,6 +339,65 @@ export async function testVerifyBoot(options: {
   timeoutMs: number;
   signal?: AbortSignal;
 }): Promise<VerifyBootTest> {
+  const recipe = options.environment.bootRecipe;
+  // Support testing portless iOS Simulator recipes (xcodebuild / simctl / daex apple / expo run:ios / flutter run).
+  if (recipe?.start && !recipe.port && verifyIsIosSimulatorStartCommand(recipe.start)) {
+    const until = Date.now() + options.timeoutMs;
+    const remaining = () => until - Date.now();
+    const during = options.signal ? { signal: options.signal } : {};
+    for (const command of recipe.install) {
+      const leftMs = remaining();
+      if (leftMs <= 0) {
+        return { ok: false, tiers: TIERS.map((tier) => ({ tier, status: "skipped", detail: null })), detail: `\`${command}\` took too long.` };
+      }
+      const run = await runVerifyCommand(command, { cwd: options.cwd, timeoutMs: leftMs, env: options.env, ...during });
+      if (run.exitCode !== 0) {
+        return {
+          ok: false,
+          tiers: TIERS.map((tier) => ({ tier, status: "skipped", detail: null })),
+          detail: `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${run.output.slice(-800)}`,
+        };
+      }
+    }
+    const booted = await bootVerifyIosSimulator({
+      cwd: options.cwd,
+      env: options.env,
+      startCommand: recipe.start,
+      secrets: options.secrets,
+      timeoutMs: Math.max(5_000, remaining()),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    try {
+      const tiers: VerifyBootTier[] = [
+        { tier: "port", status: booted.ok ? "passed" : "failed", detail: booted.ok ? "The Verify-owned iOS Simulator started." : booted.detail ?? "The iOS Simulator could not start." },
+        { tier: "content", status: "skipped", detail: null },
+        { tier: "health", status: "skipped", detail: null },
+        { tier: "smoke", status: "skipped", detail: null },
+      ];
+      if (!booted.ok || !booted.simulator) return { ok: false, tiers, detail: booted.detail };
+      for (const command of recipe.smoke) {
+        const leftMs = remaining();
+        if (leftMs <= 0) {
+          tiers[3] = { tier: "smoke", status: "failed", detail: `\`${command}\` took too long.` };
+          return { ok: false, tiers, detail: null };
+        }
+        const run = await runVerifyCommand(command, {
+          cwd: options.cwd,
+          timeoutMs: leftMs,
+          env: { ...options.env, DAEX_VERIFY_SIMULATOR_UDID: booted.simulator.udid },
+          ...during,
+        });
+        if (run.exitCode !== 0) {
+          tiers[3] = { tier: "smoke", status: "failed", detail: `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${withoutSecrets(run.output, options.secrets).slice(-800)}` };
+          return { ok: false, tiers, detail: null };
+        }
+      }
+      if (recipe.smoke.length) tiers[3] = { tier: "smoke", status: "passed", detail: "The smoke commands passed." };
+      return { ok: true, tiers, detail: null };
+    } finally {
+      await booted.simulator?.stop().catch(() => undefined);
+    }
+  }
   const booted = await bootVerifyApp({ ...options, runInstall: true });
   try {
     return { ok: booted.ok, tiers: booted.tiers, detail: booted.detail };
@@ -558,13 +621,22 @@ export async function bootVerifyIosSimulator(options: {
     return { ok: false, simulator: null, detail: "Stopped." };
   }
 
+  let runnerChild: ChildProcess | null = null;
   let stopped: Promise<void> | null = null;
   const onAbort = () => void stop();
   const stop = (): Promise<void> => stopped ??= (async () => {
     options.signal?.removeEventListener("abort", onAbort);
+    if (runnerChild && runnerChild.exitCode === null) {
+      await terminateProcessTreeAsync(runnerChild, "SIGKILL").catch(() => undefined);
+    }
     await deleteVerifySimulator(udid, options.cwd);
   })();
   options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  // Output signals indicating a long-running attached mobile runner (`flutter run`, `expo run:ios`,
+  // `react-native run-ios`) has finished installing & launching the app on the simulator and is now
+  // waiting attached for hot-reload/Metro logs.
+  const IOS_RUNNER_READY_RE = /waiting for another flutter command|flutter run key commands|to hot reload|metro waiting on|logs for your project will appear|successfully launched|application has been launched|launched\s+\S+\s+on|opening\s+\S+\s+on/i;
 
   let handedOff = false;
   try {
@@ -588,26 +660,48 @@ export async function bootVerifyIosSimulator(options: {
     if (!ready || ready.exitCode !== 0 || options.signal?.aborted) {
       return { ok: false, simulator: null, detail: options.signal?.aborted ? "Stopped." : "The Verify-owned iOS Simulator did not finish booting in time." };
     }
-    const run = await runVerifyCommand(options.startCommand, {
+    // Spawn the start command detached so BOTH one-shot launch scripts (exiting 0) AND long-running
+    // attached mobile runners (`flutter run`, `expo run:ios`) succeed and stay alive until `stop()`.
+    const child = spawn("sh", ["-c", options.startCommand], {
       cwd: options.cwd,
-      timeoutMs: left(),
-      env: { ...options.secrets, ...options.env, DAEX_VERIFY_SIMULATOR_UDID: udid },
-      ...during,
+      env: verifyCommandEnv({ ...options.secrets, ...options.env, DAEX_VERIFY_SIMULATOR_UDID: udid }),
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+      windowsHide: true,
     });
-    const shownOutput = withoutSecrets(run.output, options.secrets);
-    if (run.exitCode !== 0 || options.signal?.aborted) {
+    runnerChild = child;
+    let output = "";
+    let runnerReady = false;
+    let exitCode: number | null = null;
+    let spawnErr: string | null = null;
+    const onData = (chunk: Buffer) => {
+      output = (output + chunk.toString("utf8")).slice(-8_000);
+      if (IOS_RUNNER_READY_RE.test(output)) runnerReady = true;
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+    child.once("error", (err) => { spawnErr = err.message; });
+    child.once("exit", (code) => { exitCode = code; });
+
+    while (Date.now() < until && !options.signal?.aborted && !runnerReady && exitCode === null && spawnErr === null) {
+      await pause(300, options.signal);
+    }
+    const shownOutput = () => withoutSecrets(output, options.secrets);
+    const succeeded = !options.signal?.aborted && spawnErr === null && (runnerReady || exitCode === 0);
+    if (!succeeded) {
+      const timedOut = !options.signal?.aborted && spawnErr === null && exitCode === null;
       return {
         ok: false,
         simulator: null,
         detail: options.signal?.aborted
           ? "Stopped."
-          : `\`${options.startCommand}\` ${run.timedOut ? "took too long" : "failed"}.\n${shownOutput.slice(-800)}`,
+          : `\`${options.startCommand}\` ${timedOut ? "took too long" : "failed"}.\n${(spawnErr ?? shownOutput()).slice(-800)}`,
       };
     }
     handedOff = true;
     return {
       ok: true,
-      simulator: { udid, output: () => shownOutput, stop },
+      simulator: { udid, output: shownOutput, stop },
       detail: null,
     };
   } finally {

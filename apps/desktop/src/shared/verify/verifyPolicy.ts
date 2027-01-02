@@ -123,7 +123,7 @@ const TEST_OR_META_FILE_RE = /\.(?:test|spec|stories|story|d)\.[a-z0-9]+$|\.(?:m
 const NON_UI_DIR_RE = /(?:^|\/)(?:__tests__|fixtures?|mocks?|migrations?)\//i;
 const AUX_NON_UI_DIR_RE = /(?:^|\/)(?:tests?|scripts?|docs?)\//i;
 const APP_ROUTE_DIR_RE = /(?:^|\/)(?:app|pages|routes|views|components)\//i;
-const WEB_UI_EXT_RE = /\.(?:tsx|jsx|css|scss|sass|less|styl|html?|vue|svelte|astro|mdx|svg|erb|ejs|hbs|handlebars|mustache|pug|jade|njk|twig|php|razor|cshtml|vbhtml|liquid|jinja|jinja2|j2|tmpl|gohtml|heex|leex|eex|haml|slim|ftl|vm)$/i;
+const WEB_UI_EXT_RE = /\.(?:tsx|jsx|css|scss|sass|less|styl|html?|vue|svelte|astro|mdx|svg|dart|erb|ejs|hbs|handlebars|mustache|pug|jade|njk|twig|php|razor|cshtml|vbhtml|liquid|jinja|jinja2|j2|tmpl|gohtml|heex|leex|eex|haml|slim|ftl|vm)$/i;
 const WEB_UI_DIR_RE = /(?:^|\/)(?:renderer|frontend|client|web|components|views|screens|pages|layouts|styles|ui|public|assets)\//i;
 const WEB_UI_SCRIPT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
 const IOS_UI_EXT_RE = /\.(?:swift|storyboard|xib)$/i;
@@ -297,7 +297,7 @@ export function verifyVisualProofPlan(
     };
   }
 
-  // `auto`: boot the app when UI/web/mobile files changed (or when prior scripted findings in a code_and_ui repo need rechecking).
+  // `auto`: boot the app when UI/web/mobile files changed (or when prior scripted findings need rechecking).
   if (envAllowsApp && hasWebApp && webUi) {
     return {
       bootApp: true,
@@ -308,14 +308,18 @@ export function verifyVisualProofPlan(
       reason: "Auto proof mode: UI changes detected; booting app for visual proof if needed (runs a little longer).",
     };
   }
-  if (iosUi && envAllowsApp && hasSimulatorBoot) {
+  // When an explicit iOS simulator recipe is configured (Swift, React Native, Expo, or Flutter) and
+  // `proofMode` is `auto`, boot the simulator for any UI change (Swift, TSX/JSX, Dart, etc.).
+  // Note: settings saves portless simulator recipes with `environmentConfig.mode: "code_only"`, so
+  // explicit `hasSimulatorBoot` does not require `envAllowsApp`.
+  if (isMac && hasSimulatorBoot && (iosUi || webUi)) {
     return {
       bootApp: true,
       captureVisualProof: true,
       effectiveMode: "auto",
       surface: "ios_simulator",
       runsLonger: true,
-      reason: "Auto proof mode: iOS UI changes detected with configured simulator environment (runs a little longer).",
+      reason: "Auto proof mode: mobile UI changes detected with configured simulator environment (runs a little longer).",
     };
   }
   if (envAllowsApp && hasWebApp && options.hasPriorScripted) {
@@ -328,7 +332,7 @@ export function verifyVisualProofPlan(
       reason: "Auto proof mode: booting app to recheck earlier findings.",
     };
   }
-  if (isMac && envAllowsApp && hasSimulatorBoot && options.hasPriorScripted) {
+  if (isMac && hasSimulatorBoot && options.hasPriorScripted) {
     return {
       bootApp: true,
       captureVisualProof: false,

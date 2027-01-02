@@ -206,8 +206,13 @@ it("sanitizes proof media URLs and captions, embeds visual proof in inline and s
   expect(parsedMulti).toHaveLength(7);
   expect(parsedMulti[6]).toEqual({ kind: "video", url: videoUrl, caption: "Second finding video" });
 
-  // Backwards compatibility: saved configs without proofMode default to "auto".
+  // Backwards compatibility: saved configs without proofMode default to "auto", EXCEPT repos with a
+  // bootable app recipe explicitly turned off (`environmentConfig.mode: "code_only"`) which stay `code_only`.
   const legacy = parseVerifyRepoConfig({ enabled: true });
   expect(legacy.ok && legacy.value.proofMode).toBe("auto");
+  const legacyCodeOnly = parseVerifyRepoConfig({
+    environmentConfig: { mode: "code_only", bootRecipe: { install: [], start: "npm run dev", smoke: [], port: 3000 } },
+  });
+  expect(legacyCodeOnly.ok && legacyCodeOnly.value.proofMode).toBe("code_only");
   expect(parseVerifyRepoConfig({ proofMode: "invalid" }).ok).toBe(false);
 });

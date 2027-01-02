@@ -156,7 +156,22 @@ export function safeRelativePath(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed) return "/";
-  const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  let candidate = trimmed;
+  // If a model passes a full URL (e.g. `http://localhost:5173/cart`), only accept loopback HTTP/HTTPS
+  // URLs by reducing them to their relative path; reject all other schemes instead of prefixing `/`.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const isLoopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]" || parsed.hostname === "::1";
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !isLoopback || parsed.username || parsed.password) {
+        return null;
+      }
+      candidate = `${parsed.pathname || "/"}${parsed.search}${parsed.hash}`;
+    } catch {
+      return null;
+    }
+  }
+  const normalized = candidate.startsWith("/") ? candidate : `/${candidate}`;
   // eslint-disable-next-line no-control-regex -- control characters are invalid in URL paths
   if (/[\u0000-\u001f\u007f]/.test(normalized) || !SAFE_RELATIVE_PATH_RE.test(normalized)) return null;
   return normalized;

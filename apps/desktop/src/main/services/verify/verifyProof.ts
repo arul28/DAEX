@@ -78,7 +78,7 @@ const VIDEO_FPS = 4;
 const VIDEO_MIN_FRAME_GAP_MS = Math.floor(1_000 / VIDEO_FPS);
 const IOS_RECORD_SECONDS = 3;
 const MAX_TRACE_ENTRIES = 25;
-const LINUX_SANDBOX_ERROR_PATTERN = /no usable sandbox|suid sandbox|setuid|user namespace|clone.*eperm|sandbox.*failed/i;
+const LINUX_SANDBOX_ERROR_PATTERN = /running as root without --no-sandbox|no usable sandbox|suid sandbox|setuid|user namespace|clone.*eperm|sandbox.*failed/i;
 
 type LogFn = (event: string, meta: Record<string, unknown>) => void;
 
@@ -670,20 +670,39 @@ export async function captureBrowserVisualProof(options: {
     const pageContainsSecret = async (): Promise<boolean> => {
       if (!sensitiveValues.length) return false;
       const read = await activePage
-        .send<{ result?: { value?: string } }>("Runtime.evaluate", {
+        .send<{ result?: { value?: { ok?: boolean; text?: string } } }>("Runtime.evaluate", {
           expression: `(() => {
-            const parts = [document.body?.innerText || ""];
-            for (const el of document.querySelectorAll("input, textarea")) {
-              if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-                if (typeof el.value === "string" && el.value) parts.push(el.value);
+            const parts = [];
+            const seen = new Set();
+            const collectRoot = (root) => {
+              if (!root || seen.has(root)) return;
+              seen.add(root);
+              // Use nodeType/tagName instead of instanceof so same-origin iframe realms are inspected too.
+              if (root.nodeType === 9 && root.body && typeof root.body.innerText === "string") parts.push(root.body.innerText);
+              else if (root.nodeType === 11 && typeof root.textContent === "string") parts.push(root.textContent);
+              const nodes = root.querySelectorAll ? root.querySelectorAll("*") : [];
+              for (const el of nodes) {
+                const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+                if ((tag === "INPUT" || tag === "TEXTAREA") && typeof el.value === "string" && el.value) {
+                  parts.push(el.value);
+                }
+                if (el.shadowRoot) collectRoot(el.shadowRoot);
+                if (tag === "IFRAME") {
+                  try {
+                    if (el.contentDocument) collectRoot(el.contentDocument);
+                  } catch { /* cross-origin iframe */ }
+                }
               }
-            }
-            return parts.join("\\n");
+            };
+            collectRoot(document);
+            return { ok: true, text: parts.join("\\n") };
           })()`,
           returnByValue: true,
         })
         .catch(() => null);
-      const rendered = read?.result?.value ?? "";
+      // Fail closed when project secrets are active and the DOM could not be inspected.
+      if (!read?.result?.value?.ok) return true;
+      const rendered = read.result.value.text ?? "";
       return Boolean(rendered && sensitiveValues.some((secret) => rendered.includes(secret)));
     };
 
@@ -949,11 +968,6 @@ export async function captureBrowserVisualProof(options: {
       : `${sideLabel}: ${baseCaption}`;
     await capturePng("after", afterCaption);
 
-    const readText = await activePage
-      .send<{ result?: { value?: { text?: string } } }>("Runtime.evaluate", { expression: readTextSource(null), returnByValue: true })
-      .catch(() => null);
-    pageText = scrub(readText?.result?.value?.text ?? "").slice(0, 2_000);
-
     if (screencastActive && framesDir) {
       await activePage.send("Page.stopScreencast").catch(() => undefined);
       screencastActive = false;
@@ -963,6 +977,28 @@ export async function captureBrowserVisualProof(options: {
         queueScreencastFrame(finalFrame);
       }
       await pendingFrameWrite;
+    }
+
+    // Re-check AFTER the screenshot and screencast stop so a late async render during capture/recording
+    // cannot sneak a project secret into the published PNG or MP4.
+    if (await pageContainsSecret()) {
+      await discardArtifacts();
+      options.log?.("verify.visual_proof_secret_blocked", { side: options.side, stage: "post_capture" });
+      return {
+        artifacts: [],
+        pageText: "",
+        consoleErrors,
+        networkErrors: collectNetworkErrors(),
+        note: "Visual proof skipped: rendered page contained a configured project secret.",
+      };
+    }
+
+    const readText = await activePage
+      .send<{ result?: { value?: { text?: string } } }>("Runtime.evaluate", { expression: readTextSource(null), returnByValue: true })
+      .catch(() => null);
+    pageText = scrub(readText?.result?.value?.text ?? "").slice(0, 2_000);
+
+    if (framesDir && frameCount >= 2) {
       const video = await encodeScreencastVideo(framesDir, frameCount, path.join(options.outputDir, `${options.side}-recording`), signal, options.log);
       if (video) {
         artifacts.push({
@@ -1074,6 +1110,16 @@ export async function captureIosSimulatorVisualProof(options: {
       consoleErrors: [],
       networkErrors: [],
       note: "iOS Simulator capture requires an explicit Verify-owned simulator UDID.",
+    };
+  }
+  if (sensitiveVerifySecretValues(options.secrets).length > 0) {
+    options.log?.("verify.ios_proof_withheld_secrets", { side: options.side });
+    return {
+      artifacts: [],
+      pageText: "",
+      consoleErrors: [],
+      networkErrors: [],
+      note: "Visual proof skipped: iOS Simulator capture is withheld when configured project secrets are injected.",
     };
   }
   const udid = options.ownedSimulatorUdid.trim();

@@ -296,9 +296,13 @@ it("routes 3-way proofMode cleanly across auto, always, code_only, and fork sand
     .toMatchObject({ bootApp: false, captureVisualProof: false, surface: null });
   const iosSimConfig = {
     ...webConfig,
-    environmentConfig: { ...webConfig.environmentConfig, bootRecipe: { install: [], start: "daex apple launch", smoke: [], port: null } },
+    environmentConfig: { ...webConfig.environmentConfig, mode: "code_only" as const, bootRecipe: { install: [], start: "npx expo run:ios", smoke: [], port: null } },
   };
   expect(verifyVisualProofPlan({ ...iosSimConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["apps/ios/ADE/Views/HomeView.swift"], platform: "darwin" }))
+    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "ios_simulator", runsLonger: true });
+  expect(verifyVisualProofPlan({ ...iosSimConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["src/screens/Home.tsx"], platform: "darwin" }))
+    .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "ios_simulator", runsLonger: true });
+  expect(verifyVisualProofPlan({ ...iosSimConfig, proofMode: "auto" }, { runsCode: true, changedPaths: ["lib/home.dart"], platform: "darwin" }))
     .toMatchObject({ bootApp: true, captureVisualProof: true, surface: "ios_simulator", runsLonger: true });
 });
 
@@ -454,9 +458,11 @@ it("cleans up booted app process and port lease on readiness failure or abort, a
     deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
   });
 
-  // Visual proof spec preserves spacebar press (" ") and rejects invalid or >12 steps instead of silently dropping them.
-  expect(parseVerifyVisualProofSpec({ path: "/", steps: [{ kind: "press", key: " " }] })?.steps)
-    .toEqual([{ kind: "press", key: " " }]);
+  // Visual proof spec preserves spacebar press (" "), reduces loopback full URLs to relative paths,
+  // rejects external URLs, and rejects invalid or >12 steps instead of silently dropping them.
+  expect(parseVerifyVisualProofSpec({ path: "http://localhost:5173/cart?promo=1", steps: [{ kind: "press", key: " " }] }))
+    .toMatchObject({ path: "/cart?promo=1", steps: [{ kind: "press", key: " " }] });
+  expect(parseVerifyVisualProofSpec({ path: "https://evil.example/cart", steps: [] })).toBeNull();
   expect(parseVerifyVisualProofSpec({ path: "/", steps: [{ kind: "fill", selector: "#qty", value: 5 }] })).toBeNull();
   expect(parseVerifyVisualProofSpec({ path: "/", steps: Array.from({ length: 13 }, () => ({ kind: "wait", ms: 100 })) })).toBeNull();
 

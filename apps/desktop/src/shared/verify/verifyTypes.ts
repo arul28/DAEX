@@ -627,6 +627,22 @@ export function parseVerifyRepoConfig(raw: unknown, base: VerifyRepoConfig = def
     const environment = fieldsOf(given.environmentConfig, "The environment");
     const secretNames = list(environment.verifySecretNames, "The secret names", VERIFY_LIMITS.secretNames).map((name) =>
       typeof name === "string" && SECRET_NAME.test(name) ? name : refuse("Save only the names of secrets here, never their values."));
+    const environmentConfig: VerifyEnvironmentConfig = {
+      mode: oneOf(environment.mode, VERIFY_ENVIRONMENT_MODES, base.environmentConfig.mode, "The environment"),
+      bootRecipe: environment.bootRecipe === undefined ? base.environmentConfig.bootRecipe : recipeOf(environment.bootRecipe),
+      verifyMd: environment.verifyMd === undefined ? base.environmentConfig.verifyMd : optionalText(environment.verifyMd, VERIFY_LIMITS.verifyMd, "VERIFY.md"),
+      readyCheckUrl: environment.readyCheckUrl === undefined ? base.environmentConfig.readyCheckUrl : readyUrlOf(environment.readyCheckUrl),
+      verifySecretNames: environment.verifySecretNames === undefined ? base.environmentConfig.verifySecretNames : [...new Set(secretNames)],
+      snapshotRefreshPolicy: oneOf(environment.snapshotRefreshPolicy, VERIFY_SNAPSHOT_REFRESH_POLICIES, base.environmentConfig.snapshotRefreshPolicy, "The snapshot refresh"),
+    };
+    // Backwards compatibility for pre-proofMode repositories: if a saved config omits `proofMode`
+    // while carrying a bootable app recipe explicitly switched to `environmentConfig.mode: "code_only"`,
+    // preserve `proofMode: "code_only"` so saving app settings does not silently re-enable app booting.
+    const legacyCodeOnlyApp = given.proofMode === undefined
+      && given.environmentConfig !== undefined
+      && environmentConfig.mode === "code_only"
+      && Boolean(environmentConfig.bootRecipe?.start && environmentConfig.bootRecipe?.port);
+    const defaultProofMode: VerifyProofMode = legacyCodeOnlyApp ? "code_only" : base.proofMode;
     return {
       ok: true,
       value: {
@@ -638,7 +654,7 @@ export function parseVerifyRepoConfig(raw: unknown, base: VerifyRepoConfig = def
         singleUpdatingSummary: flag(given.singleUpdatingSummary, base.singleUpdatingSummary, "One summary"),
         commentOnCleanPr: flag(given.commentOnCleanPr, base.commentOnCleanPr, "Comment on a clean pull request"),
         proofPolicy: oneOf(given.proofPolicy, VERIFY_PROOF_POLICIES, base.proofPolicy, "The proof policy"),
-        proofMode: oneOf(given.proofMode, VERIFY_PROOF_MODES, base.proofMode, "The visual proof mode"),
+        proofMode: oneOf(given.proofMode, VERIFY_PROOF_MODES, defaultProofMode, "The visual proof mode"),
         checkRunMode: oneOf(given.checkRunMode, VERIFY_CHECK_RUN_MODES, base.checkRunMode, "The check"),
         filters: {
           branches: words(filters.branches, "The branches", base.filters.branches),
@@ -665,14 +681,7 @@ export function parseVerifyRepoConfig(raw: unknown, base: VerifyRepoConfig = def
           monthlyCreditCap: compute.monthlyCreditCap === undefined ? base.computeConfig.monthlyCreditCap
             : compute.monthlyCreditCap === null ? null : whole(compute.monthlyCreditCap, VERIFY_LIMITS.monthlyCreditCap, 0, "The monthly credit cap"),
         },
-        environmentConfig: {
-          mode: oneOf(environment.mode, VERIFY_ENVIRONMENT_MODES, base.environmentConfig.mode, "The environment"),
-          bootRecipe: environment.bootRecipe === undefined ? base.environmentConfig.bootRecipe : recipeOf(environment.bootRecipe),
-          verifyMd: environment.verifyMd === undefined ? base.environmentConfig.verifyMd : optionalText(environment.verifyMd, VERIFY_LIMITS.verifyMd, "VERIFY.md"),
-          readyCheckUrl: environment.readyCheckUrl === undefined ? base.environmentConfig.readyCheckUrl : readyUrlOf(environment.readyCheckUrl),
-          verifySecretNames: environment.verifySecretNames === undefined ? base.environmentConfig.verifySecretNames : [...new Set(secretNames)],
-          snapshotRefreshPolicy: oneOf(environment.snapshotRefreshPolicy, VERIFY_SNAPSHOT_REFRESH_POLICIES, base.environmentConfig.snapshotRefreshPolicy, "The snapshot refresh"),
-        },
+        environmentConfig,
         customInstructions: given.customInstructions === undefined ? base.customInstructions : textOf(given.customInstructions, VERIFY_LIMITS.customInstructions, "The instructions"),
         memoryRules: given.memoryRules === undefined ? base.memoryRules : parseVerifyMemoryRules(given.memoryRules),
       },
