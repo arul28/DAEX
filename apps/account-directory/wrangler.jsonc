@@ -56,7 +56,8 @@
   // answers 503 and the status menu reads the minute tick's record only.
   //
   // OPTIONAL SECRET — RESEND_API_KEY (ADE Cloud)
-  // Sends hours warnings, deletion warnings and owner alerts. Unset, those log
+  // Sends hours warnings, deletion warnings, billing notices, referral rewards,
+  // new-device sign-in alerts and owner alerts. Unset, those log
   // `cloud.email_skipped` (reason `no_resend_key`) and carry on. Recipients
   // come from CLERK_SECRET_KEY above; owner alerts go to CLOUD_ALERT_EMAIL.
   // It also sends the day-2 getting-started email (src/welcomeEmail.ts, a
@@ -64,6 +65,18 @@
   // CLERK_SECRET_KEY, BILLING_RETURN_ORIGIN (the unsubscribe link's host) and
   // CLOUD_CHAT_MASTER_KEY (signs that link). The var WELCOME_EMAILS="0" stops
   // those sends without a deploy (`wrangler secret put` or the dashboard).
+  //
+  // OPTIONAL SECRET — RESEND_WEBHOOK_SIGNING_SECRET (Resend delivery webhook)
+  // The `whsec_…` Svix signing secret of the Resend webhook pointing at
+  // `https://<this worker>/webhooks/resend`, subscribed to `email.failed`,
+  // `email.bounced` and `email.complained` (src/resendWebhook.ts, migration
+  // 0179). Unset, that route answers 503.
+  //
+  // OPTIONAL VAR — RESEND_MONTHLY_QUOTA (paid Resend plan monthly allowance)
+  // Defaults to `50000` (Resend Pro 50k). Alerts the owner at 80%/95%, pauses
+  // welcome/lifecycle campaigns at 90%, and reserves the final 2% (up to 1,000
+  // emails) exclusively for owner alerts, security, billing and credits emails.
+  // Set `"off"` to disable monthly soft holds when on a higher plan/overages.
   //
   // OPTIONAL SECRET — CLOUD_EVENT_WAKE_SECRET (ADE Cloud)
   // Proves that a call to `/cloud/internal/event-wake` comes from the webhook

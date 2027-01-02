@@ -16,15 +16,15 @@ import {
   type CloudInviteRefusalReason,
   type CloudReferralSummary,
 } from "./contract";
-import { readClerkUser } from "./email";
+import { OPEN_CLOUD_SETTINGS_URL, readClerkUser, sendCloudEmail } from "./email";
 import { ACCOUNT_DELETED_MESSAGE, DELETION_RECORDED_SQL, deletionRecorded } from "./deletedAccount";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { isCloudBlocked } from "./blocks";
 import { NETWORK_COUNTS, noteFreeNetwork } from "./freeNetworks";
 import { isUnverifiedFreeAccount } from "./freePlanGithub";
 import type { GravityEnv } from "./gravity";
-import { SHOWN_CREDIT_MILLI } from "./plans";
-import { pricingV3Mode } from "./sponsoredSwitch";
+import { CREDIT_SCALE, SHOWN_CREDIT_MILLI } from "./plans";
+import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { AGE_UNKNOWN_MESSAGE, computerPaidAnother, openPromoCode, payPromoQuietly, promoUseOf, promoUsedMessage, readPromoUse, redeemPromoCode } from "./promoCodes";
 import { checkDeviceRateLimit } from "../deviceAuthorization";
 import { GRANT_LANDED_SQL, PAID_RULES_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
@@ -451,6 +451,47 @@ export async function rewardReferralIfDue(env: CloudEnv, friendId: string, ctx: 
   captureCloudReferral(env, ctx.waitUntil, friendId, { step: "reward_paid", role: "friend", referrerRewarded }, "reward", ctx.now);
   if (!referrerGone) captureCloudReferral(env, ctx.waitUntil, referrerId, { step: "reward_paid", role: "referrer", referrerRewarded }, friendId, ctx.now);
   if (referrerRewarded) await noteCap(env, referrerId, ctx);
+  // Best-effort celebratory emails so both people know their bonus credits landed.
+  try {
+    const formatReward = async (userId: string) => {
+      const scale = await pricingV3Reaches(env as GravityEnv, userId, await pricingV3Mode(env as GravityEnv)) ? CREDIT_SCALE : 1;
+      return (Math.round((CLOUD_REFERRAL_REWARD_MILLI * scale) / 100) / 10).toLocaleString("en-US");
+    };
+    const friendLabel = await formatReward(friendId);
+    await sendCloudEmail(env, {
+      userId: friendId,
+      kind: "referral_reward",
+      badge: { label: "REFERRAL BONUS", tone: "green" },
+      subject: `Your ${friendLabel} referral bonus credits are ready`,
+      preheader: `${friendLabel} bonus DAEX Cloud credits were added to your account.`,
+      rows: [
+        { title: "Bonus added", detail: `+${friendLabel} credits` },
+        { title: "Expiration", detail: "Never expires" },
+      ],
+      text: `Your referral bonus of ${friendLabel} DAEX Cloud credits has been added to your account. Bonus credits never expire and apply automatically after your monthly credits.`,
+      action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+      idempotencyKey: `referral-reward/friend/${friendId}`,
+    });
+    if (referrerRewarded && !referrerGone) {
+      const referrerLabel = await formatReward(referrerId);
+      await sendCloudEmail(env, {
+        userId: referrerId,
+        kind: "referral_reward",
+        badge: { label: "REFERRAL BONUS", tone: "green" },
+        subject: `You earned ${referrerLabel} bonus DAEX Cloud credits`,
+        preheader: `A friend you invited started on DAEX Cloud — +${referrerLabel} bonus credits added.`,
+        rows: [
+          { title: "Reward earned", detail: `+${referrerLabel} credits` },
+          { title: "Expiration", detail: "Never expires" },
+        ],
+        text: `A friend you invited just ran their first DAEX Cloud chat, so ${referrerLabel} bonus credits have been added to your account. Bonus credits never expire.`,
+        action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+        idempotencyKey: `referral-reward/referrer/${friendId}`,
+      });
+    }
+  } catch (error) {
+    reportCloudFailure("cloud.referral_reward_email_failed", { userId: friendId, message: error instanceof Error ? error.message : "unknown" }, "cloud-referrals");
+  }
   return "rewarded";
 }
 

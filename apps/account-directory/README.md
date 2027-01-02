@@ -835,15 +835,21 @@ message replaced by `<address>`; the Sentry warnings carry them as extra data.
 **The day's emails** (`src/cloud/resendBudget.ts`). Resend's free plan sends 100
 emails a UTC day for everything together, then refuses until midnight UTC. Every
 email goes through `postToResend` (`src/cloud/email.ts`), which keeps the day's
-count in `cloud_settings` (`resend_day`): Resend's own (`x-resend-daily-quota`,
-free plan only), so emails sent elsewhere count too, or one more when an answer
-has none. The welcome email and the lifecycle campaigns can wait, so they stop
-until the next UTC day once the count reaches the switch `resend_daily_soft_cap`
-(start: 50; `off` lifts it), or once Resend says the daily or monthly quota is
-used up. The wait spends no try (`welcome_email.waiting`,
-`lifecycle_email.waiting`, warn, with the reason); a row still ends as stale two
-days past due, and a campaign with a time window can miss it. The owner's
-campaign send answers 503 `emails_paused`, or stops on the way with `paused`: the
+count in `cloud_settings` (`resend_day`: `x-resend-daily-quota`, free plan only)
+and the month's count in `cloud_settings` (`resend_month`:
+`x-resend-monthly-quota`). On a paid Resend plan, `resend_day` is removed on the
+first send, lifting the daily soft cap automatically; `RESEND_MONTHLY_QUOTA`
+(default `50000`, `"off"` disables monthly soft holds) alerts the owner once at
+80% and 95%, holds welcome/lifecycle campaigns at 90%, and reserves the final 2%
+(up to 1,000 emails) exclusively for owner alerts, security (`new_device`),
+billing, and credits notices. On Free, the welcome email and lifecycle campaigns
+wait until the next UTC day once the count reaches `resend_daily_soft_cap`
+(start: 50; `off` lifts it) or once Resend says the quota is spent, and idle
+cleanup skips retries while the quota is spent. The wait spends no try
+(`welcome_email.waiting`, `lifecycle_email.waiting`, warn, with the reason); a
+row still ends as stale two days past due, and a campaign with a time window can
+miss it. The owner's campaign send answers 503 `emails_paused`, or stops on the
+way with `paused`: the
 same page is the next one, and a list's accounts it didn't reach are
 `retry_later`. Every other email (new device, credits, billing,
 deletion warnings, invites, owner alerts) is always tried. A used-up quota is one
@@ -2123,7 +2129,10 @@ To set up either one:
      `scripts/register-agent37-webhook.mjs`).
    - `CLOUD_CHAT_MASTER_KEY` (saved copies, the queue, the per-computer free
      plan key) and `CLOUD_LAUNCH_JOIN_KEY` (the server launcher).
-   - `RESEND_API_KEY` and `CLOUD_ALERT_EMAIL` (else `cloud.email_skipped`).
+   - `RESEND_API_KEY`, `CLOUD_ALERT_EMAIL` (else `cloud.email_skipped`), and
+     optional `RESEND_WEBHOOK_SIGNING_SECRET` for `POST /webhooks/resend`
+     (Svix-signed `email.failed`, `email.bounced`, `email.complained` →
+     `email_suppressions`, migration 0179).
    - `CLOUD_EVENT_WAKE_SECRET`, the same value on the webhook relay. It
      also lets the webhook relay read the list of deleted account IDs.
    - `CLOUD_OWNER_TOKEN`, and the Stripe secrets.

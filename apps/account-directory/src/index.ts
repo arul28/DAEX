@@ -92,6 +92,7 @@ import { runGithubAppCron } from "./githubApp/grants";
 import { retryGithubChecks } from "./cloud/freePlanGithub";
 import { runStripeBackstopCron } from "./cloud/stripeBackstop";
 import { handleUnsubscribeRequest, isUnsubscribeRequest, runWelcomeEmails, type WelcomeEmailEnv } from "./welcomeEmail";
+import { handleResendWebhookRequest, isResendWebhookRequest, type ResendWebhookEnv } from "./resendWebhook";
 import { runGravityAdvertiserCron } from "./cloud/gravityAdvertiser";
 import { handleOwnerLifecycleRequest, isOwnerLifecycleRequest, runLifecycleEmails, type LifecycleEmailEnv } from "./lifecycleEmail/engine";
 import {
@@ -103,7 +104,7 @@ import {
 
 type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDeveloperTokenEnv & JevBonusEnv & DaexVoiceEnv
   & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv & CopilotGithubEnv
-  & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
+  & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv & ResendWebhookEnv;
 
 const WORKER_NAME = "ade-account-directory";
 
@@ -180,6 +181,10 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // Clerk's sign-up webhook: Svix-signed, POST only, no CORS (Clerk is the
   // only caller). It records one `ade_signed_up` per account.
   if (isSignupAnalyticsRequest(url)) return handleSignupAnalyticsRequest(request, env, held.waitUntil);
+  // Resend's delivery webhook: Svix-signed, POST only, no CORS. Records
+  // permanent bounces/complaints in `email_suppressions` and reports async
+  // delivery failures to Sentry.
+  if (isResendWebhookRequest(url)) return handleResendWebhookRequest(request, env);
   // The getting-started email's unsubscribe link (`welcomeEmail.ts`): signed,
   // no bearer, no CORS. GET shows a button; only POST records the opt-out.
   if (isUnsubscribeRequest(url)) return handleUnsubscribeRequest(request, env);
