@@ -32262,8 +32262,11 @@ function AgentChatPaneContent({
               : recovery.blocked ?? payerBlock ?? openCodeSendBlockReason ?? cloudClaudeBlock ?? sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
             onSendBlocked={recovery.blocked ? undefined
               : payerBlock && payerBlock === connectionPicker?.error ? refreshConnections
+              : payerBlock && connectionPicker?.machineRead?.status === "partial" ? connectionPicker.machineRead.retry
               : retryPayerKeptSeparate
-              ?? (payerBlock || cloudClaudePaused ? undefined : openCodeSendBlockReason ? (openCodeKeyElsewhere ? undefined : askForOpenCodeKey) : handleSendBlocked)}
+              ?? (grokUnsettledBlock && draftKeyStatus === "unknown" ? draftKeys.refresh
+                : payerBlock || cloudClaudePaused ? undefined
+                : openCodeSendBlockReason ? (openCodeKeyElsewhere ? undefined : askForOpenCodeKey) : handleSendBlocked)}
             sendBlockExempt={recovery.blocked || openCodeSendBlockReason || payerBlock || cloudClaudePaused ? undefined : sendRunsWithoutSignIn}
             onOpenLinearSettings={openLinearSettings}
             launchPromptClipboardEnabled={launchPromptClipboardEnabled}

@@ -29,7 +29,7 @@ import {
   type ProviderLoginStatus,
 } from "../../../../../shared/types/providerLogins";
 import { cloudChoiceKey } from "../../../../../shared/providerLoginsCloudSetting";
-import { isPlanProvider, savedPlanRuns, type PlanProvider, type ProviderPlanRow } from "../../../../../shared/providerPlans";
+import { isPlanProvider, planNeedsSignIn, savedPlanRuns, type PlanProvider, type ProviderPlanRow } from "../../../../../shared/providerPlans";
 import { formatPiProviderLabel } from "../../../../../shared/modelRegistry";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine } from "../../../../../shared/whereScope";
 import { BRAND } from "../../../../../shared/brand";
@@ -327,7 +327,7 @@ function cloudRow(provider: ProviderLoginProvider, computer: SignInComputer, acc
   if (isPlanProvider(provider)) {
     const plan = computer.plans?.[provider];
     if (savedPlanRuns(plan)) return row([SAVED_PLAN], null);
-    const signIn = gap("none", !plan?.enabled ? "Sign in on each Cloud computer" : plan.needsSignIn ? "Sign-in ended" : "Sign in once for all Cloud computers");
+    const signIn = gap("none", !plan?.enabled ? "Sign in on each Cloud computer" : planNeedsSignIn(plan) ? "Sign-in ended" : "Sign in once for all Cloud computers");
     const savedKey = Object.entries(account.cloud.inUse).some(([place, key]) =>
       key === "key" && (place === provider || place.startsWith(`${provider}:`)));
     return savedKey ? row([SAVED_KEY], null) : row([], signIn);

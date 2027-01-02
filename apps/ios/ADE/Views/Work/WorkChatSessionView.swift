@@ -1144,6 +1144,8 @@ final class WorkChatSessionActions {
   var onUseGrokSignIn: (@MainActor () async -> Void)?
   /// Moves a Cloud chat from an API key that failed to the Claude or ChatGPT subscription.
   var onUsePlan: (@MainActor () async -> Void)?
+  /// Opens the Claude or ChatGPT Cloud subscription sheet when the switch is on but no subscription is signed in yet.
+  var onConnectPlan: (() -> Void)?
   var onUndoHeldModel: (() -> Void)?
   var onOpenCloudCliDraft: (() -> Void)?
   var onOpenLane: (() -> Void)?
@@ -1435,6 +1437,7 @@ final class WorkChatSessionActions {
     if openCodeKey != nil { mask |= 1 << 55 }
     if onUseGrokSignIn != nil { mask |= 1 << 56 }
     if onUsePlan != nil { mask |= 1 << 57 }
+    if onConnectPlan != nil { mask |= 1 << 58 }
     return mask
   }
 }
@@ -5334,7 +5337,13 @@ struct WorkChatSessionView: View, Equatable {
         Text(actions.onUseGrokSignIn == nil ? "Use subscription" : "Use Grok Build sign-in").frame(minHeight: 44).contentShape(Rectangle())
       }
       .disabled(modelUpdateInFlight)
-      .accessibilityIdentifier("Work.Chat.Billing.UseGrokSignIn")
+      .accessibilityIdentifier(actions.onUseGrokSignIn == nil ? "Work.Chat.Billing.UseSubscription" : "Work.Chat.Billing.UseGrokSignIn")
+    }
+    if reason != .subscription, actions.onUseGrokSignIn == nil, actions.onUsePlan == nil, let connect = actions.onConnectPlan {
+      Button(action: connect) {
+        Text("Connect subscription").frame(minHeight: 44).contentShape(Rectangle())
+      }
+      .accessibilityIdentifier("Work.Chat.Billing.ConnectSubscription")
     }
     if reason != .subscription, let review = actions.onReviewCloudKey {
       Button(action: review) {

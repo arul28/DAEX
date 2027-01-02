@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { Key, Warning } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { nativeKeyedProviderOf } from "../../../shared/backgroundModel";
-import { savedPlanRuns } from "../../../shared/providerPlans";
+import { planNeedsSignIn, savedPlanRuns } from "../../../shared/providerPlans";
 import { settingsRouteFor } from "../../../shared/settingsManifest";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { nativeKeyProvider, providerKeyEligible } from "../../../shared/types/apiCredentials";
@@ -114,11 +114,12 @@ export function useHomeKey(provider: NativeKeyProvider, target: SignInHome | nul
  * - `ready`: saved for every Cloud computer.
  * - `missing` and `ended`: the job waits for a sign-in on its computer.
  */
-type CloudPlan = "off" | "ready" | "missing" | "ended";
+type CloudPlan = "checking" | "off" | "ready" | "missing" | "ended";
 
 function cloudPlanOf(plan: ProviderPlanState): CloudPlan {
+  if (!plan.known) return "checking";
   if (!plan.enabled) return "off";
-  return savedPlanRuns(plan) ? "ready" : plan.needsSignIn ? "ended" : "missing";
+  return savedPlanRuns(plan) ? "ready" : planNeedsSignIn(plan) ? "ended" : "missing";
 }
 
 function connectPlanText(provider: NativeKeyProvider, plan: "missing" | "ended"): string {
@@ -185,6 +186,9 @@ function automationKeyState(provider: NativeKeyProvider, status: KeyStatus, plan
       pickerText: problem ?? inUse,
       stepText: problem ?? (status === "endpoint" ? "Uses your saved key and its endpoint" : status === "ready" ? `Billed to your ${name}` : null),
     };
+  }
+  if (plan === "checking") {
+    return { ...base, action: null, needsPerson: false, pickerText: null, stepText: "Checking your sign-ins…" };
   }
   if (plan === "missing" || plan === "ended") {
     return { ...base, action: { kind: "connect", label: `Connect ${SUBSCRIPTION[provider]}` }, needsPerson: true, pickerText: null, stepText: connectPlanText(provider, plan) };
@@ -381,7 +385,7 @@ function KeyRow({ provider, home, selected, disabled, compact = false, onChange 
               ? selectedText(status, name, home ? placeOf(home) : null)
               : plan === "ready" ? `Runs on your ${SUBSCRIPTION[provider]} subscription.`
                 : plan === "missing" || plan === "ended" ? connectPlanText(provider, plan)
-                  : !saved.known ? "Checking your sign-ins…"
+                  : plan === "checking" ? "Checking your sign-ins…"
                   : `On ${BRAND.CLOUD_NAME}, ${SUBSCRIPTION[provider]} sign-in works in the CLI. Scouts run in Chat.${status === "unknown" ? " Couldn’t check for an API key." : ""}`}
           </span>
         </span>
@@ -390,7 +394,7 @@ function KeyRow({ provider, home, selected, disabled, compact = false, onChange 
         {unsaved ? (
           <button type="button" className="kit-btn" data-size="sm" onClick={connect}>Connect {SUBSCRIPTION[provider]}</button>
         ) : null}
-        {!selected && status === "ready" ? (
+        {plan === "checking" ? null : !selected && status === "ready" ? (
           <button type="button" className={cn("kit-btn", plan !== "off" && "kit-btn-ghost")} data-size="sm" disabled={disabled} onClick={() => onChange(true)}>
             Use {name} API key
           </button>

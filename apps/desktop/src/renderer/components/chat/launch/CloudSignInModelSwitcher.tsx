@@ -155,9 +155,18 @@ export function CloudSignInModelSwitcher({
 
   const catalogReady = catalog != null && availableModelIds.length > 0;
   if (catalogError && !catalogReady) {
-    return <span role="alert" className="text-xs text-muted-fg">
-      Couldn’t load models. <button type="button" className="underline" onClick={() => void retry()}>Retry</button>
-    </span>;
+    return (
+      <Banner
+        layout="inline"
+        model={{
+          id: "cloud-sign-in-model-catalog-error",
+          tone: "error",
+          title: "Couldn’t load models.",
+          actions: [{ label: "Retry", onClick: () => void retry() }],
+          report: { surface: "cloud_sign_in_model_switcher", code: "cloud_model_catalog_load_failed" },
+        }}
+      />
+    );
   }
   const triggerDisabled = Boolean(disabled) || busy || !catalogReady;
 

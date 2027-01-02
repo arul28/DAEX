@@ -15,6 +15,7 @@ import {
 import { isWebClientMode } from "../../lib/webClientMode";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../../state/accountScopedStorage";
 import { SignInCodePanel, useEnterOpensSignInPage } from "../settings/providers/signInSheetParts";
+import { Banner } from "../ui/notice/Banner";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import "./cloudPlanConnection.css";
 
@@ -98,12 +99,18 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
   // Kept until it is used, so a code step closed and opened again shows the same code.
   const [newId, setNewId] = useState(() => newPlanAccountId(provider));
   const [error, setError] = useState("");
+  const [serverError, setServerError] = useState("");
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
   const inFlight = useRef(false);
+  const mountedRef = useRef(true);
+  const stepGenRef = useRef(0);
+  useEffect(() => () => { mountedRef.current = false; }, []);
   const chat = Boolean(signIn);
   function go(next: typeof step, nextTarget: Target = main) {
+    stepGenRef.current += 1;
     setError("");
+    setServerError("");
     setNotice("");
     setTarget(nextTarget);
     setStep(next);
@@ -113,7 +120,8 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
     const already = provider === "codex" && savedAs !== target.id;
     go(chat && !already ? "saved" : "start");
     if (already) setNotice(`This ChatGPT account was already connected. Its sign-in is renewed.${chat ? " To use it here, choose it in the model picker." : ""}`);
-    onSaved?.();
+    // When a chat sign-in renewed a different slot, keep the card open so the user sees the model-picker hint instead of retrying the still-signed-out slot.
+    if (!(chat && already)) onSaved?.();
   }
   /** Saves a token or, with null, disconnects. */
   async function submit(token: string | null, name?: string) {
@@ -122,22 +130,23 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
     inFlight.current = true;
     setSaving(true);
     setError("");
+    setServerError("");
     try {
       const next = await change(target.id, token, name);
-      if (!isAccountReadCurrent(stamp)) return;
+      if (!mountedRef.current || !isAccountReadCurrent(stamp)) return;
       if (next !== (token !== null)) throw new Error("The account did not confirm the sign-in change.");
       // The change is confirmed. A read that fails now shows it on the next one.
       await refreshed();
-      if (!isAccountReadCurrent(stamp)) return;
+      if (!mountedRef.current || !isAccountReadCurrent(stamp)) return;
       if (token === null) go("start");
       else finish(target.id);
     } catch (cause) {
       // The form's value never goes with the report.
       captureError(cause, { level: "warning", handled: true, fingerprint: ["cloud-plan", provider, token === null ? "remove" : "save"] });
-      setError("Couldn’t confirm the change. Check your connection and try again.");
+      if (mountedRef.current) setServerError("Couldn’t confirm the change. Check your connection and try again.");
     } finally {
       inFlight.current = false;
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }
   const back = <button type="button" className="ccc-back" disabled={saving} onClick={() => go("start")}><ArrowLeft /> Back</button>;
@@ -158,8 +167,9 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
       <div className="ccc-row">{back}<b>{target.adding ? "Add a ChatGPT account" : target.name || saved ? words.again.title : "Connect all Cloud computers"}</b></div>
       <CodexCode accountId={target.id} onDone={async savedAs => {
         const stamp = accountReadStamp();
+        const gen = stepGenRef.current;
         await refreshed();
-        if (isAccountReadCurrent(stamp)) finish(savedAs);
+        if (mountedRef.current && stepGenRef.current === gen && isAccountReadCurrent(stamp)) finish(savedAs);
       }} />
     </> : step === "setup" ? <>
       <div className="ccc-row">{back}<b>{target.adding ? "Add a Claude account" : target.name ? `Replace ${target.name}’s token` : saved ? "Replace setup token" : "Connect all Cloud computers"}</b></div>
@@ -200,6 +210,17 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
     </>}
     {notice && <small role="status">{notice}</small>}
     {error && <small role="alert">{error}</small>}
+    {serverError && (
+      <Banner
+        layout="inline"
+        model={{
+          id: `cloud-plan-error-${provider}`,
+          tone: "error",
+          title: serverError,
+          report: { surface: "cloud_plan_connection", code: "cloud_plan_change_failed" },
+        }}
+      />
+    )}
   </div>;
 }
 
@@ -265,6 +286,7 @@ function CodexCode({ accountId, onDone }: { accountId: string; onDone: (savedAs:
     let timer: number | undefined;
     let over = false;
     let reading = false;
+    let transientFailures = 0;
     let read: (() => Promise<void>) | null = null;
     const end = (message: string) => {
       over = true;
@@ -291,11 +313,15 @@ function CodexCode({ accountId, onDone }: { accountId: string; onDone: (savedAs:
           done.current(answer.result.accountId ?? accountId);
         } else if (answer?.ok && answer.result.state !== "waiting") {
           end(answer.result.message ?? "This code has expired.");
-        } else if (answer && !answer.ok && [403, 404, 409, 410].includes(answer.status)) {
+        } else if (answer && !answer.ok && [400, 401, 403, 404, 409, 410].includes(answer.status)) {
           end(answer.message);
         } else {
-          // Not yet, or a read that failed: the next one may have the answer.
-          timer = window.setTimeout(() => void read?.(), Math.max(2, intervalSec) * 1000);
+          // Not yet, or a transient read failure: back off boundedly on repeated network/5xx/429 failures.
+          if (answer && !answer.ok) transientFailures += 1;
+          else transientFailures = 0;
+          const baseMs = Math.max(2, intervalSec) * 1000;
+          const delayMs = transientFailures > 0 ? Math.min(30_000, baseMs * 2 ** Math.min(transientFailures - 1, 4)) : baseMs;
+          timer = window.setTimeout(() => void read?.(), delayMs);
         }
       };
       timer = window.setTimeout(() => void read?.(), Math.max(2, intervalSec) * 1000);
@@ -310,10 +336,18 @@ function CodexCode({ accountId, onDone }: { accountId: string; onDone: (savedAs:
     };
   }, [accountId, attempt]);
   return <div ref={root} className="ccc-code">
-    {problem ? <>
-      <small role="alert">{problem}</small>
-      <button type="button" className="kit-btn" onClick={() => setAttempt(value => value + 1)}>Get a new code</button>
-    </> : !code ? <small role="status">Getting a code from ChatGPT…</small> : <>
+    {problem ? (
+      <Banner
+        layout="inline"
+        model={{
+          id: `codex-code-error-${accountId}`,
+          tone: "error",
+          title: problem,
+          actions: [{ label: "Get a new code", onClick: () => setAttempt(value => value + 1) }],
+          report: { surface: "cloud_plan_codex_code", code: "codex_device_code_failed" },
+        }}
+      />
+    ) : !code ? <small role="status">Getting a code from ChatGPT…</small> : <>
       <SignInCodePanel url={code.verificationUrl} deviceCode={code.userCode} open={openExternalUrl} openLabel="Open ChatGPT" focusOpen
         hint="Sign in on ChatGPT’s page and enter this code. This finishes by itself." />
       <small>ChatGPT refuses the code? Turn on device code sign-in for Codex in ChatGPT › Settings › Security. In a workspace, an admin may have to allow it.</small>

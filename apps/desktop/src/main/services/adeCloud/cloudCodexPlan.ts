@@ -4,7 +4,7 @@ import path from "node:path";
 import type { CodexPlanToken } from "../../../shared/providerPlans";
 import { codexCustomProviderRouteConfiguredSync } from "../ai/codexCustomProviderRoute";
 import { codexCredentialsStore } from "../ai/codexKeyringAuth";
-import { pathsEqual } from "../shared/pathCompare";
+import { pathKey, pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
 import { refreshProviderPlan, type SavedPlans } from "./providerPlanSwitch";
 
@@ -75,8 +75,8 @@ export async function readyCodexPlan(home: string, { starting = false } = {}): P
   const plans = active;
   if (!plans) return;
   const usable = !starting && plans.usable(home);
-  // With no sign-in here, the person may have saved one a moment ago.
-  const ready = refreshProviderPlan("codex", undefined, usable || starting ? undefined : 3_000).then(() => plans.renewDue()).catch(() => undefined);
+  // On a new start, check fresh so a recently disconnected or newly saved account is observed immediately.
+  const ready = refreshProviderPlan("codex", undefined, usable ? undefined : (starting ? 0 : 3_000)).then(() => plans.renewDue()).catch(() => undefined);
   if (!usable) await ready;
 }
 
@@ -95,6 +95,8 @@ export function createCloudCodexPlans({ fetchToken, now = Date.now, onError, onS
 }) {
   let wanted: readonly CodexPlanHome[] = [];
   const retryAt = new Map<string, number>();
+  /** Accounts the server reported disconnected / ended / switched off for a given `savedAt`, so polls stop hammering `/token`. */
+  const endedAt = new Map<string, number | null>();
   let queue: Promise<unknown> = Promise.resolve();
   /** One change at a time: two writers could leave an older token in the file. */
   const inTurn = <T>(run: () => Promise<T>): Promise<T> => {
@@ -112,24 +114,29 @@ export function createCloudCodexPlans({ fetchToken, now = Date.now, onError, onS
     const auth = readAuth(account.home);
     if (auth.kind === "own") return false;
     const held = auth.kind === "ours" ? auth.held : null;
+    const homeKey = pathKey(account.home);
+    if (!rejected && endedAt.has(account.id) && endedAt.get(account.id) === account.savedAt) return false;
     if (held && !rejected && held.savedAt === account.savedAt && now() < held.renewAt) return false;
-    if (held && !rejected && now() < (retryAt.get(account.home) ?? 0) && held.expiresAt - now() > USABLE_MS) return false;
+    if (held && !rejected && now() < (retryAt.get(homeKey) ?? 0) && held.expiresAt - now() > USABLE_MS) return false;
     let token: CodexPlanToken | null;
     try {
       token = await fetchToken(account.id, rejected && held ? createHash("sha256").update(held.accessToken).digest("hex") : undefined);
     } catch (error) {
       // 404, 409 and 410: disconnected, ended by ChatGPT, or switched off. Anything else can pass.
       if ([404, 409, 410].includes((error as { status?: number }).status ?? 0)) {
-        if (!uninstall(account.home)) return false;
-        onSignedOut?.(account.id);
-        return true;
+        const newlyEnded = !endedAt.has(account.id) || endedAt.get(account.id) !== account.savedAt;
+        endedAt.set(account.id, account.savedAt);
+        const removed = uninstall(account.home);
+        if (removed || newlyEnded) onSignedOut?.(account.id);
+        return removed;
       }
-      retryAt.set(account.home, now() + RETRY_MS);
+      retryAt.set(homeKey, now() + RETRY_MS);
       onError?.(error);
       return false;
     }
     if (!token) return false;
-    retryAt.delete(account.home);
+    endedAt.delete(account.id);
+    retryAt.delete(homeKey);
     // Someone may have signed in here while the answer was on its way.
     if (readAuth(account.home).kind === "own") return false;
     writeTextAtomic(authFile(account.home), `${JSON.stringify({
@@ -151,12 +158,18 @@ export function createCloudCodexPlans({ fetchToken, now = Date.now, onError, onS
   return {
     /** Signs these homes out, where DAEX signed them in. True when one changed. */
     signOut: (homes: readonly string[]): Promise<boolean> => inTurn(async () => {
-      wanted = wanted.filter((account) => !homes.includes(account.home));
+      wanted = wanted.filter((account) => {
+        const drop = homes.some((home) => pathsEqual(home, account.home));
+        if (drop) endedAt.delete(account.id);
+        return !drop;
+      });
       return homes.map(uninstall).some(Boolean);
     }),
     /** Signs these accounts in and keeps them signed in. True when one changed. */
     signIn: (accounts: readonly CodexPlanHome[]): Promise<boolean> => inTurn(async () => {
       wanted = accounts;
+      const keepIds = new Set(accounts.map((account) => account.id));
+      for (const id of endedAt.keys()) if (!keepIds.has(id)) endedAt.delete(id);
       return (await Promise.all(accounts.map((account) => install(account)))).some(Boolean);
     }),
     /** ChatGPT refused the token in this home. True when a different one is in place now. */

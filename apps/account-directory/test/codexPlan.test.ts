@@ -20,6 +20,8 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
   let issued: number;
   /** Runs while ChatGPT hands out a new login. */
   let duringExchange: (() => Promise<unknown>) | null;
+  /** Runs while ChatGPT renews a refresh token. */
+  let duringRenew: (() => Promise<unknown>) | null;
 
   const jwt = (claims: object) => `h.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.s`;
   const tokens = (who: { email: string; account: string }) => ({
@@ -38,6 +40,7 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
       await duringExchange?.();
       return Response.json(tokens(person!));
     }
+    if (body.grant_type === "refresh_token") await duringRenew?.();
     if (renewal === "down") return new Response("<html>blocked</html>", { status: 401 });
     return renewal === "refused" ? Response.json({ error: { code: "refresh_token_reused" } }, { status: 401 }) : Response.json(tokens({ email: "me@example.com", account: "personal" }));
   }
@@ -49,6 +52,7 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     renewal = "ok";
     issued = 0;
     duringExchange = null;
+    duringRenew = null;
     const token = await mintToken({ sub: OWNER });
     vi.spyOn(Date, "now").mockImplementation(() => clock);
     harness = buildCloudHarness({ getToken: () => token, getClock: () => clock });
@@ -129,7 +133,14 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     expect((await post(TOKEN, {})).status).toBe(403);
     expect((await post(TOKEN, {}, { ...computer, "x-ade-machine-key": "a-laptop" })).status).toBe(403);
     expect((await post(TOKEN, {}, { ...computer, origin: "https://app.ade.test" })).status).toBe(403);
-    harness.exec("update cloud_computers set user_id = ? where instance_id = ?", OTHER, INSTANCE);
+    // Before a Cloud computer binds its machine_key, sleeping computers and keys already belonging to another machine are refused.
+    harness.exec("update cloud_computers set machine_key = null, status = 'sleeping' where instance_id = ?", INSTANCE);
+    expect((await post(TOKEN, {}, { [CLOUD_INSTANCE_HEADER]: INSTANCE, "x-ade-machine-key": "fresh-boot-key" })).status).toBe(403);
+    harness.exec("update cloud_computers set status = 'running' where instance_id = ?", INSTANCE);
+    harness.exec("insert into machines (user_id, machine_key) values (?, 'a-laptop')", OWNER);
+    expect((await post(TOKEN, {}, { [CLOUD_INSTANCE_HEADER]: INSTANCE, "x-ade-machine-key": "a-laptop" })).status).toBe(403);
+    expect((await post(TOKEN, {}, { [CLOUD_INSTANCE_HEADER]: INSTANCE, "x-ade-machine-key": "fresh-boot-key" })).status).toBe(200);
+    harness.exec("update cloud_computers set user_id = ?, machine_key = 'cloud-key' where instance_id = ?", OTHER, INSTANCE);
     expect((await post(TOKEN, {}, computer)).status).toBe(403);
   });
 
@@ -150,12 +161,22 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     expect((await post(TOKEN, { rejectedSha256 }, computer)).body.accessToken).not.toBe(both[0].body.accessToken);
     expect(refreshes()).toHaveLength(2);
 
+    // A slow renewal that finishes past its lease window still saves on the same generation instead of revoking the rotated token.
+    clock += 9 * DAY + MINUTE;
+    duringRenew = async () => { clock += 95_000; };
+    const slow = await post(TOKEN, {}, computer);
+    duringRenew = null;
+    expect(slow.status).toBe(200);
+    expect(asked.filter((call) => call.path === "/oauth/revoke")).toEqual([]);
+    expect((await post(TOKEN, {}, computer)).body.accessToken).toBe(slow.body.accessToken);
+    expect(refreshes()).toHaveLength(3);
+
     // A block page is not an answer: the token in hand still works, and DAEX waits before it asks again.
     renewal = "down";
     clock += 9 * DAY + MINUTE;
     expect((await post(TOKEN, {}, computer)).status).toBe(200);
     expect((await post(TOKEN, {}, computer)).status).toBe(200);
-    expect(refreshes()).toHaveLength(3);
+    expect(refreshes()).toHaveLength(4);
     renewal = "refused";
     clock += 2 * MINUTE;
     // The last token works until it ends or ChatGPT refuses it too. The person is asked to sign in at once.

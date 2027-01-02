@@ -315,12 +315,20 @@ struct BotCloudKeyNotice: View {
           ADESettingsNotice(message: "Checking your \(provider.keyVendor) API key…", tone: .neutral)
         } else {
           ADESettingsNotice(message: message, actionTitle: "Check again", action: { Task { await check() } })
+          if let back = subscriptionAction(provider) {
+            Button("Use subscription", action: back)
+              .font(.footnote.weight(.medium))
+              .padding(.horizontal, 14)
+              .padding(.bottom, 8)
+          }
         }
       case .blocked(let provider, _):
+        ADESettingsNotice(message: message, actionTitle: "Provider settings", action: { settingsOpen = true })
         if let back = subscriptionAction(provider) {
-          ADESettingsNotice(message: message, actionTitle: "Use subscription", action: back)
-        } else {
-          ADESettingsNotice(message: message, actionTitle: "Provider settings", action: { settingsOpen = true })
+          Button("Use subscription", action: back)
+            .font(.footnote.weight(.medium))
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
         }
       }
     }

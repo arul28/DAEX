@@ -9,7 +9,7 @@ import type {
 } from "../../../../../shared/accountCloudLaunches";
 import type { CloudMachine } from "../../../../../shared/adeCloud";
 import { isOpenCodeApiConnectionProviderId } from "../../../../../shared/apiConnections";
-import { isPlanProvider, PLAN_PROVIDERS, savedPlanRuns } from "../../../../../shared/providerPlans";
+import { isPlanProvider, PLAN_PROVIDERS, planNeedsSignIn, savedPlanRuns } from "../../../../../shared/providerPlans";
 import { refreshConnectionPreferences } from "../../../../hooks/useConnectionPreferences";
 import { useCloudModelCatalog } from "../../../../state/cloudModelCatalog";
 import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
@@ -439,7 +439,7 @@ function accountTile(
   const codex = provider.provider === "codex";
   if (facts.plan?.enabled || codex) {
     const words = !facts.plan?.enabled ? "Signs in on each cloud computer"
-      : facts.plan.needsSignIn ? "Sign-in ended. Connect it again" : "Sign in once for every cloud computer";
+      : planNeedsSignIn(facts.plan) ? "Sign-in ended. Connect it again" : "Sign in once for every cloud computer";
     return { state: "unknown", chipLabel: null, chipTone: undefined, fact: codex ? `${words}, or save an OpenAI API key` : words, key: codex, signsIn: false };
   }
   if (provider.provider === "antigravity") {

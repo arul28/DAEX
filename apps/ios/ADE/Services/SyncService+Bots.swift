@@ -237,11 +237,13 @@ enum BotCloudKeys {
     return store.accountSignIns?.launchKeyState(provider.rawValue) ?? .unknown
   }
 
-  /// Whether the subscription's switch is on for this account.
+  /// Whether the subscription's switch is on for this account (fails closed until a current, non-unknown read lands).
   static func planOn(_ plan: CloudPlanProvider) -> Bool {
     #if DEBUG
     if fixture != nil { return false }
     #endif
+    let store = AccountCloudLaunchStore.shared
+    guard store.hasCurrentAccountSignIns, store.accountSignIns?.unknown == false else { return false }
     return CloudPlan.isOn(plan.rawValue)
   }
 

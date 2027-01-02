@@ -64,6 +64,14 @@ export function isCodexPlanId(id: unknown): id is string {
   return id === CODEX_PLAN_ID || planAccountProvider(id) === "codex";
 }
 
+/** A plan sign-in id accepted by `/cloud/sign-ins/:id`: main (`claude-setup` / `codex-plan`) or an added `*-cloud-*` id. */
+export type CloudPlanSignInId = typeof CLAUDE_SETUP_ID | typeof CODEX_PLAN_ID | PlanAccountId;
+
+export function parseCloudPlanSignInId(value: unknown): CloudPlanSignInId | null {
+  if (value === CLAUDE_SETUP_ID || value === CODEX_PLAN_ID || isPlanAccountId(value)) return value;
+  return null;
+}
+
 /** One provider's row in `GET /cloud/sign-ins`. A list without it (an older server) reads as off. */
 export type ProviderPlanRow = {
   id: string; enabled?: boolean; saved?: boolean; savedAt?: number | null; name?: string; needsSignIn?: boolean;
@@ -91,6 +99,11 @@ export function providerPlanRow<T extends { id: string }>(rows: readonly T[] | n
 export function savedPlanRuns(row: Omit<ProviderPlanRow, "id"> | null | undefined): boolean {
   return row?.enabled === true
     && ((row.saved === true && !row.needsSignIn) || row.accounts?.some((account) => !account.needsSignIn) === true);
+}
+
+/** Whether any saved subscription (main or added) needs the person to sign in again. */
+export function planNeedsSignIn(row: Omit<ProviderPlanRow, "id"> | null | undefined): boolean {
+  return Boolean(row?.needsSignIn || row?.accounts?.some((account) => account.needsSignIn));
 }
 
 /** Whether a sign-in list has this account: a main id or an added account. Undefined from a server that doesn't say. */

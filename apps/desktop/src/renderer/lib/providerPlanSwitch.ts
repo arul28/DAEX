@@ -1,6 +1,6 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import { isPlanProvider, PLAN_PROVIDERS, planAccountProvider, providerPlanMainId, providerPlanRow, savedPlanRuns, type PlanAccount, type PlanProvider, type ProviderPlanRow } from "../../shared/providerPlans";
-import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../state/accountScopedStorage";
+import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScope } from "../state/accountScopedStorage";
 import { isWebClientMode } from "./webClientMode";
 
 /**
@@ -22,6 +22,7 @@ const ALL_UNKNOWN: Readonly<Record<PlanProvider, ProviderPlanState>> = { claude:
 let states = ALL_UNKNOWN;
 let scope: string | null | undefined;
 let read = 0;
+let scopeWatching = false;
 const listeners = new Set<() => void>();
 
 function set(next: typeof states): void {
@@ -108,9 +109,27 @@ const load = () => {
   });
 };
 
+function applyAccountScope(next: string | null | undefined): void {
+  if (scope === next) return;
+  scope = next;
+  read++;
+  retryIn = RETRY_MS;
+  window.clearTimeout(retry);
+  set(ALL_UNKNOWN);
+  if (next && listeners.size > 0) load();
+}
+
+function ensureScopeWatch(): void {
+  if (scopeWatching || typeof window === "undefined") return;
+  scopeWatching = true;
+  applyAccountScope(accountScope());
+  onAccountScope((next) => applyAccountScope(next));
+}
+
 // Every open chat reads this, so they share one set of window listeners.
 let stop: (() => void) | null = null;
 function subscribe(listener: () => void): () => void {
+  ensureScopeWatch();
   listeners.add(listener);
   if (!stop) {
     window.addEventListener("focus", load);
@@ -132,16 +151,7 @@ function subscribe(listener: () => void): () => void {
 
 /** Both providers, for a list that shows more than one. */
 export function useProviderPlans(): Readonly<Record<PlanProvider, ProviderPlanState>> {
-  const account = useAccountScope();
-  useEffect(() => {
-    if (scope === account) return;
-    scope = account;
-    read++;
-    retryIn = RETRY_MS;
-    window.clearTimeout(retry);
-    set(ALL_UNKNOWN);
-    if (account) load();
-  }, [account]);
+  ensureScopeWatch();
   return useSyncExternalStore(subscribe, () => states, () => ALL_UNKNOWN);
 }
 

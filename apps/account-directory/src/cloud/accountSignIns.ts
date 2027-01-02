@@ -36,7 +36,7 @@ import { planProvidersOn } from "./planSwitch";
 import { codexPlansOn, listCodexPlans, readCodexSignIn, removeCodexPlan, serveCodexToken, startCodexSignIn } from "../codexPlan/plan";
 import { requestMachineKey } from "../machineGrants";
 import { reportOperationalFailure } from "../operationalFailures";
-import { CLOUD_INSTANCE_HEADER } from "./contract";
+import { CLOUD_INSTANCE_HEADER, CLOUD_INSTANCE_ID } from "./contract";
 import type { CloudAccountSignIn, CloudAccountSignInId, CloudAccountSignInsWithCarried, CloudCarriedSignIns, CloudCarriedSignInsOn } from "./contract";
 import {
   FOR_CLOUD_HEADERS,
@@ -48,7 +48,7 @@ import {
   type VaultKeyRecord,
 } from "./accountVault";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "./http";
-import { logCloud, takeRequest } from "./store";
+import { logCloud, reportCloudFailure, takeRequest } from "./store";
 
 /**
  * The account's ADE Cloud sign-ins, for the web (`/cloud/sign-ins`). The push
@@ -212,7 +212,7 @@ async function statusOf(env: RelayEnv, authorization: string, userId: string, no
     readCloudSignInSetting(env, authorization),
     planProvidersOn(env, userId, now),
     listCodexPlans(env, userId, now).catch((error: unknown) => {
-      logCloud("codex_plan.list_failed", { userId, error: error instanceof Error ? error.name : "unknown" });
+      reportCloudFailure("codex_plan.list_failed", { userId, error: error instanceof Error ? error.name : "unknown" });
       return null;
     }),
   ]);
@@ -300,7 +300,7 @@ async function statusOf(env: RelayEnv, authorization: string, userId: string, no
     id: "claude", label: "Claude Code", providers: ["claude"], method: "key", keyName: "Anthropic API key",
     keyUrl: null, saved: true, savedAt: null, ...eligibility("claude", true),
   });
-  return { signIns, unknown: items === null || (codex === null && plansOn.codex) || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
+  return { signIns, unknown: items === null || codex === null || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
 }
 
 /** One write of one item through the relay. True when it landed. */
@@ -441,27 +441,42 @@ function signInIdOf(raw: string | undefined): CloudAccountSignInId | null {
  * Cloud computer only, its current access token. Disconnecting is in
  * `routeAccountSignIns`, and works with the switch off.
  */
-async function routeCodexPlan(request: Request, [id, action, signInId]: string[], env: RelayEnv, userId: string, now: number): Promise<Response> {
+async function routeCodexPlan(request: Request, rest: string[], env: RelayEnv, userId: string, now: number): Promise<Response> {
+  const [id, action, signInId] = rest;
   const notFound = () => fail("not_found", "DAEX Cloud has no such sign-in.", 404);
-  if (request.method !== "POST" || !id) return notFound();
+  if (request.method !== "POST" || !id || (rest.length !== 2 && rest.length !== 3)) return notFound();
   // A computer that asks for a token knows the plans, so only the switch counts.
   if (!(action === "token" ? codexPlansOn(env) : (await planProvidersOn(env, userId, now)).codex)) return fail("switched_off", "ChatGPT sign-ins for all Cloud computers are off right now. Sign in to Codex on each Cloud computer.", 410);
-  if (action === "sign-in" && signInId) {
-    const status = /^[0-9a-f]{32}$/.test(signInId) ? await readCodexSignIn(env, userId, signInId, now) : null;
+  if (action === "sign-in" && rest.length === 3 && signInId) {
+    const status = /^[0-9a-f]{32}$/.test(signInId) ? await readCodexSignIn(env, userId, id, signInId, now) : null;
     return status ? json(status) : notFound();
   }
-  if (action === "sign-in") {
+  if (action === "sign-in" && rest.length === 2) {
     if (!await takeRequest(env, userId, "codex_plan_sign_ins", now)) return tooManyRequests();
     const started = await startCodexSignIn(env, userId, id, now);
     return started.ok ? json(started.signIn) : fail(started.code, started.message, started.status);
   }
-  if (action !== "token") return notFound();
-  const instanceId = request.headers.has("origin") ? null : request.headers.get(CLOUD_INSTANCE_HEADER)?.trim();
-  const computer = instanceId ? await env.DB.prepare(
-    "select machine_key from cloud_computers where user_id = ? and instance_id = ? and deleted_at is null",
-  ).bind(userId, instanceId).first<{ machine_key: string | null }>() : null;
-  // A new computer's key is registered a moment after it starts.
-  if (!computer || (computer.machine_key && computer.machine_key !== requestMachineKey(request))) {
+  if (action !== "token" || rest.length !== 2) return notFound();
+  const instanceId = request.headers.has("origin") ? null : request.headers.get(CLOUD_INSTANCE_HEADER)?.trim() ?? null;
+  const callerMachineKey = requestMachineKey(request);
+  const computer = instanceId && CLOUD_INSTANCE_ID.test(instanceId) && callerMachineKey ? await env.DB.prepare(
+    "select machine_key, status from cloud_computers where user_id = ? and instance_id = ? and deleted_at is null",
+  ).bind(userId, instanceId).first<{ machine_key: string | null; status: string }>() : null;
+  // A new computer's key is registered a moment after it starts; reject sleeping/stopped computers and known personal machines in that window.
+  let allowed = Boolean(computer && callerMachineKey);
+  if (allowed && computer) {
+    if (computer.machine_key) {
+      allowed = computer.machine_key === callerMachineKey;
+    } else if (!["running", "provisioning", "waking", "starting", "restarting", "updating"].includes(computer.status)) {
+      allowed = false;
+    } else {
+      const knownMachine = await env.DB.prepare(
+        "select 1 as found from machines where user_id = ? and machine_key = ?",
+      ).bind(userId, callerMachineKey).first<{ found: number }>();
+      if (knownMachine) allowed = false;
+    }
+  }
+  if (!allowed) {
     return fail("forbidden", "Only a DAEX Cloud computer can use this sign-in.", 403);
   }
   const body = await readJson(request);
@@ -513,7 +528,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
         if (!name) return fail("bad_request", "Give this Claude account a name of up to 40 characters.", 400);
         if (held === null) {
           const listed = await readVaultKeyList(env, authorization, SCOPE, KEY_KIND);
-          const keys = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization) : null;
+          const keys = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization, { forCloud: true }) : null;
           if (!keys) return unavailable();
           const added = keys.filter((row) => row.kind === KEY_KIND && typeof row.key === "string" && cloudClaudeAccountOfKey(row.key)).length;
           if (added >= MAX_PLAN_ACCOUNTS - 1) {

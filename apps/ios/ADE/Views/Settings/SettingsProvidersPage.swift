@@ -610,15 +610,23 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
         if connected { fact = "API connected" }
         else if let plan, signIns?.planRuns(plan) == true { fact = "All Cloud computers" }
         else if saved { fact = entry.id == "copilot" ? "Token saved" : "Key saved" }
+        else if let plan, signIns?.planOn(plan.rawValue) == true {
+          fact = CloudPlan.ended(plan) ? "Sign in ended" : "Sign in once"
+        }
         else if entry.id == "copilot" { fact = "GitHub sign-in" }
         else if item.remoteSignIn == "terminal" || item.remoteSignIn == "url_paste" || provider.isPerComputer { fact = "Per computer" }
         else if item.remoteSignIn == "desktop" { fact = "Desktop sign-in" }
         else if item.remoteSignIn == "api_key" { fact = "API key" }
         else { fact = nil }
         provider.cloudDetail = [models, fact].compactMap { $0 }.joined(separator: " · ")
-        // Only a key or connection the account has now puts OpenCode on the cloud.
+        // Only a key or connection the account has now puts OpenCode on the cloud;
+        // a connected Claude/ChatGPT plan reaches Cloud even with no own computer linked (`cloudStatus == nil`).
         if provider.isOpenCode, connected || saved, let cloud = computers.first(where: { $0.kind == .cloud }) {
           provider.places.append(Place(computer: cloud, state: .connected, fact: fact, account: nil, lastKnown: false))
+        } else if let plan, signIns?.planRuns(plan) == true,
+                  let cloud = computers.first(where: { $0.kind == .cloud }),
+                  !provider.places.contains(where: { $0.computer.kind == .cloud }) {
+          provider.places.append(Place(computer: cloud, state: .connected, fact: "On all your cloud computers", account: nil, lastKnown: false))
         }
       }
       return provider

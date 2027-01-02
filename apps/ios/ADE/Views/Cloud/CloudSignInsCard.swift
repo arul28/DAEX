@@ -103,7 +103,8 @@ struct CloudSignInsCard: View {
     let tiles = (store.signIns.map(providerCloudTiles) ?? []).filter { !$0.byPlan }
     let ready = tiles.filter { $0.state == .signedIn }
     let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer }
-    let readyCount = ready.count + (githubReady ? 1 : 0)
+    let runningPlans = CloudPlanProvider.allCases.filter { CloudPlan.runs($0) }
+    let readyCount = ready.count + runningPlans.count + (githubReady ? 1 : 0)
     ADEKitCard(title: "Sign-ins on \(Brand.cloudName)", symbol: "key", count: readyCount == 0 ? nil : "\(readyCount)", flush: true) {
       VStack(alignment: .leading, spacing: 0) {
         CloudPlanConnections(syncService: store.syncService)
@@ -111,9 +112,9 @@ struct CloudSignInsCard: View {
         if let status = store.signIns {
           ADESettingsHairline()
           if !status.cloud.enabled {
-            note("Your AI provider sign-ins aren't shared with \(Brand.cloudName). Each cloud computer asks you to sign in on it.")
+            note(CloudPlan.sharingOff("Your AI provider sign-ins aren't shared with \(Brand.cloudName). Each cloud computer asks you to sign in on it."))
           } else {
-            note(ready.isEmpty
+            note(ready.isEmpty && runningPlans.isEmpty
               ? "No AI provider sign-in reaches \(Brand.cloudName) yet. Sign in to a provider on any of your computers and it reaches your cloud computers."
               : "Your cloud computers sign in with these accounts. A sign-in on any of your computers reaches them in about a minute.")
             ForEach(ready) { tile in

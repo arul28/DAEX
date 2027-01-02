@@ -16172,12 +16172,17 @@ export function createAgentChatService(args: {
   };
 
   // A machine-local default is not a substitute for a workspace the source named.
-  const movedAccountInstance = (provider: string, email?: string | null, accountId?: string | null) => {
+  const movedAccountInstance = async (provider: string, email?: string | null, accountId?: string | null) => {
     if (!email && !accountId) return null;
-    const local = localProviderAccountByEmail(provider, email, accountId);
-    // Only a Cloud computer with that provider's plan switch on has the added accounts. Elsewhere its own login goes on.
     const addedTo = planAccountProvider(accountId);
-    if (!local && addedTo && !providerPlanOn(addedTo)) return null;
+    // Personal computers never carry added Cloud accounts; they continue on their own login.
+    if (addedTo && !isAdeCloudComputer()) {
+      return localProviderAccountByEmail(provider, email, accountId);
+    }
+    if (addedTo && isAdeCloudComputer()) {
+      await refreshProviderPlan(addedTo);
+    }
+    const local = localProviderAccountByEmail(provider, email, accountId);
     if (!local && provider === "claude") throw new AdeExpectedError("Sign in to the original Claude account on the destination computer before moving this chat.", "user");
     if (!local && provider === "codex") {
       throw new AdeExpectedError("Could not match the original Codex workspace. Sign in to that account on the destination computer before moving this chat.", "user");
@@ -33436,6 +33441,11 @@ export function createAgentChatService(args: {
       || usageLimitHandoffInFlight.has(sessionId)
     ) return null;
     if (provider === "codex") return removedCodexAccountMessage;
+    // A named Cloud subscription account that was disconnected (or switched off) must not silently charge another subscription.
+    if (isPlanAccountId(requestedId)) {
+      const oldName = removed?.label?.trim() || requestedId;
+      return `The Claude account (${oldName}) this chat was using is no longer available on ${BRAND.CLOUD_NAME}. Choose another account in the model picker to continue.`;
+    }
     const removedEmail = removed?.label?.includes("@") ? removed.label.trim().toLowerCase() : null;
     const sameEmailTarget = removedEmail
       ? instances.find((instance) => (
@@ -75542,6 +75552,12 @@ export function createAgentChatService(args: {
     const forkGithubUserId = targetProvider === "copilot" && !forkPreset && !forkKey
       ? args.githubUserId ?? (handoffMode === "fork" && sourceProvider === "copilot" ? managed.session.githubUserId : undefined)
       : undefined;
+    const sourceAccountId = managed.session.instanceId?.trim() || undefined;
+    if (sameRouteFork && !forkPreset && !forkKey && isPlanAccountId(sourceAccountId)
+      && isProviderInstanceProvider(targetProvider)
+      && getMachineProviderInstanceStore().resolve(targetProvider, sourceAccountId).fellBack) {
+      throw new AdeExpectedError("The selected account is no longer available here. Choose another account.", "user");
+    }
     const forkInstanceId = sameRouteFork && !forkPreset && !forkKey ? resolveSessionInstance(managed)?.id : undefined;
     if (isAdeCloudComputer()) {
       const refusal = await cloudSubscriptionRefusal(targetProvider, forkPreset ?? "", forkKey ?? "", forkInstanceId);
@@ -78535,7 +78551,7 @@ export function createAgentChatService(args: {
     const target = capsule?.target ?? null;
     const handoffId = `cloud-restore:${sessionId}`;
     const reused = Boolean(sessionService.get(sessionId));
-    const cloudAccount = isPlanProvider(provider) ? movedAccountInstance(provider, null, restoreArgs.cloudAccount) : null;
+    const cloudAccount = isPlanProvider(provider) ? await movedAccountInstance(provider, null, restoreArgs.cloudAccount) : null;
     const session = await createSessionInternal({
       sessionId,
       laneId: restoreArgs.laneId,
@@ -78866,7 +78882,7 @@ export function createAgentChatService(args: {
     const lane = await laneService.getSummary(restoreArgs.laneId);
     if (!lane?.worktreePath) throw new Error(`${BRAND.NAME} couldn't find the lane on this computer, so it can't continue the CLI.`);
     const title = restoreArgs.title?.trim() || cliProviderName(provider);
-    const instanceId = routed ? null : movedAccountInstance(provider, cli?.accountEmail, cli?.accountId ?? route.cloudAccount) ?? currentDefaultInstanceId(provider) ?? null;
+    const instanceId = routed ? null : (await movedAccountInstance(provider, cli?.accountEmail, cli?.accountId ?? route.cloudAccount)) ?? currentDefaultInstanceId(provider) ?? null;
     let home = routed ? null : cliMoveConfigHome(provider, instanceId);
     if (routed) {
       const plan = await checkSavedCliRoute(provider, route);
@@ -79155,7 +79171,7 @@ export function createAgentChatService(args: {
     }
     const notices: string[] = [];
     // A named Codex workspace must also exist on this computer.
-    const keptInstanceId = movedAccountInstance(cli.provider, cli.accountEmail, cli.accountId);
+    const keptInstanceId = await movedAccountInstance(cli.provider, cli.accountEmail, cli.accountId);
     if (cli.accountEmail && !keptInstanceId && isProviderInstanceProvider(cli.provider)) {
       notices.push(`${cli.accountEmail} isn't signed in here, so the CLI uses this machine's default ${cliProviderName(cli.provider)} account.`);
     }
@@ -79542,7 +79558,7 @@ export function createAgentChatService(args: {
       // account must match the source workspace when its id is available.
       const route = carriedRoute && !carriedRoute.dropped ? carriedRoute : null;
       const keptInstanceId = route?.account && (route.account.accountId || route.account.email)
-        ? movedAccountInstance(targetProvider, route.account.email, route.account.accountId)
+        ? await movedAccountInstance(targetProvider, route.account.email, route.account.accountId)
         : null;
       const session = await createSessionInternal({
         disableAutomaticApiKey: true,
@@ -116349,7 +116365,7 @@ ${schedule.prompt}`
         ? nativeKeyRefusal(provider)
         : await cloudSubscriptionRefusal(provider, presetId, credentialId);
       if (refusal) throw new AdeExpectedError(refusal, "user");
-      if (isPlanProvider(provider)) movedAccountInstance(provider, null, route.cloudAccount);
+      if (isPlanProvider(provider)) await movedAccountInstance(provider, null, route.cloudAccount);
       return pin;
     },
     restoreSavedCloudChat,

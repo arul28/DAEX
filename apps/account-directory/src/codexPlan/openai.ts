@@ -125,8 +125,8 @@ export async function renewLogin(login: CodexLogin, now: number): Promise<{ ok: 
   return { ok: false, kind: refused ? "refused" : "unavailable", status: answer.status };
 }
 
-/** Best effort: signs this login out at ChatGPT. */
+/** Best effort: signs this login out at ChatGPT (RFC 7009 form-encoded revocation). */
 export async function revokeLogin(login: CodexLogin): Promise<boolean> {
-  const answer = await post("/oauth/revoke", { client_id: CLIENT_ID, token: login.refreshToken, token_type_hint: "refresh_token" });
+  const answer = await post("/oauth/revoke", { client_id: CLIENT_ID, token: login.refreshToken, token_type_hint: "refresh_token" }, true);
   return answer.status >= 200 && answer.status < 300;
 }

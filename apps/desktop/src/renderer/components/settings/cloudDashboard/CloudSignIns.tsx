@@ -144,7 +144,7 @@ export function CloudSignIns() {
       tile: adeCloudTile({ provider: descriptor.id, account, cloud, saved, plan: isPlanProvider(descriptor.id) ? plans[descriptor.id] : undefined, now }),
     }));
   }, [account, cloud, descriptors, plans, saved]);
-  const ready = rows.filter((row) => row.tile.state === "connected");
+  const ready = rows.filter((row) => row.tile.state === "connected" && !(row.tile.row === "C3" && isPlanProvider(row.descriptor.id) && plans[row.descriptor.id].enabled));
   // A plan that can be saved for every Cloud computer has its own line above the list.
   const perComputer = rows.filter((row) => isPerComputerTile(row.tile) && !(isPlanProvider(row.descriptor.id) && plans[row.descriptor.id].enabled));
   const rest = rows.filter((row) => row.tile.state !== "connected" && !isPerComputerTile(row.tile));
@@ -208,7 +208,7 @@ export function CloudSignIns() {
       </button>
     </li>
   );
-  const readyCount = ready.length + (githubSummary.ready ? 1 : 0);
+  const readyCount = ready.length + everywhere.length + (githubSummary.ready ? 1 : 0);
   return (
     <section id="cloud-sign-ins" className="kit-card adecd-card" aria-label={`Sign-ins on ${BRAND.CLOUD_NAME}`}>
       <header className="kit-card-head">

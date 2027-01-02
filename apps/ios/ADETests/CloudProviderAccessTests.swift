@@ -45,6 +45,33 @@ final class CloudProviderAccessTests: XCTestCase {
       XCTAssertEqual(plan.savedId(for: nil), plan.mainId)
       XCTAssertNil(plan.savedId(for: "work"), "an account made on the computer itself")
     }
+
+    // Unknown vault responses never turn plans on, and an enabled plan without a chosen account still blocks while the API key check is unknown.
+    let store = AccountCloudLaunchStore.shared
+    store.reset()
+    defer { store.reset() }
+    let unknownOn = try JSONDecoder().decode(CloudAccountSignIns.self, from: Data(#"""
+    {"signIns":[{"id":"claude-setup","providers":[],"enabled":true,"saved":true}],"unknown":true}
+    """#.utf8))
+    store.noteAccountSignIns(unknownOn, readAt: store.signInsStamp())
+    XCTAssertFalse(CloudPlan.isOn("claude"), "unknown sign-ins response must not claim a plan is on")
+    store.noteAccountSignIns(on, readAt: store.signInsStamp())
+    XCTAssertTrue(CloudPlan.isOn("claude"))
+    XCTAssertEqual(
+      WorkCloudChatRoute.resolve(onCloud: true, provider: "claude", credentialId: nil, keyState: .unknown, cli: false, accountId: nil),
+      .unknown,
+      "must not risk silent automatic Cloud API key billing while key state is unknown"
+    )
+    XCTAssertEqual(
+      WorkCloudChatRoute.resolve(onCloud: true, provider: "claude", credentialId: nil, keyState: .unknown, cli: false, accountId: "claude"),
+      .ready
+    )
+    let brokenCloudAccount = ProviderAccount(
+      id: "codex-cloud-work1234", provider: "codex", label: "Work", configHome: "/tmp/codex",
+      isDefault: false, createdAt: "2026-01-01T00:00:00Z", account: nil,
+      signedIn: false, cloudToken: true, loginBroken: true, sameLoginAs: nil
+    )
+    XCTAssertFalse(brokenCloudAccount.canTakeChats, "a broken Cloud plan login must not appear usable")
   }
 
   /// A billed Cloud choice must identify the same eligible key through first admission.

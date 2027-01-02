@@ -31,7 +31,9 @@ import {
   ACCOUNT_VAULT_NO_REVISION,
   type AccountVaultWriteOptions,
 } from "../../../../desktop/src/shared/types/accountVault";
+import { isClaudeSetupVaultKey } from "../../../../desktop/src/shared/cloudClaude";
 import { copilotCloudKeyScope, isRetiredClaudeSignIn, isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../../desktop/src/shared/cloudSignIns";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { whereAllowsLocalMachine } from "../../../../desktop/src/main/services/account/localMachineIdentity";
 import type { WhereScope } from "../../../../desktop/src/shared/whereScope";
 
@@ -263,6 +265,7 @@ export function createAccountVaultStore(args: {
   now?: () => number;
 }) {
   const excludedKey = (kind: string, key: string, where?: WhereScope | null) => {
+    if (kind === "integration" && isClaudeSetupVaultKey(key) && !isAdeCloudComputer()) return true;
     // Older relay responses and offline caches predate scope metadata.
     const cloudOnly = copilotCloudKeyScope(kind, key, where);
     return (cloudOnly !== null || kind === "provider_api_key") && !whereAllowsLocalMachine(cloudOnly ?? where);

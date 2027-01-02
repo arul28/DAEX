@@ -408,8 +408,10 @@ struct ProviderAccountDefaultNotices: View {
     }
     if connections.offered, choices.loaded {
       let account = choices.provider == .claude ? "Claude" : "ChatGPT"
-      if connections.onCloud, CloudPlan.isOn(choices.provider.rawValue), let destination = URL(string: "daex://settings/integrations.ade-cloud-sign-ins") {
-        Link("Manage \(account) for all \(Brand.cloudName) computers", destination: destination)
+      if connections.onCloud, CloudPlan.isOn(choices.provider.rawValue) {
+        Button("Manage \(account) for all \(Brand.cloudName) computers") {
+          SyncService.shared?.presentSettings(.adeCloud, anchor: "cloud-sign-ins")
+        }
       } else if connections.onCloud {
         ADESettingsNotice(
           message: "On \(Brand.cloudName), \(account) subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.",

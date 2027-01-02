@@ -284,7 +284,7 @@ func workChatAccountNoteModel(
   }
 
   let forProvider = (accounts ?? []).filter { $0.provider == provider }
-  let signedInAccounts = forProvider.filter { ($0.signedIn || $0.cloudToken == true) && $0.sameLoginAs == nil }
+  let signedInAccounts = forProvider.filter(\.canTakeChats)
 
   func keyedToAccountTargets(for harness: ConnectionHarness) -> [WorkChatAccountConnectionTarget] {
     guard allowConnectionSwitches, !isCloud || cloudSignIns?.planOn(provider) == true,

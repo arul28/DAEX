@@ -2115,8 +2115,13 @@ struct HubInlineComposer: View {
   /// Chat while its plan is on, else in the CLI.
   private func useCloudSubscription() {
     let inChat = CloudPlan.isOn(provider)
-    if inChat || draftPayer?.isKey == true { payers.pickAccount(provider, provider: provider, modelId: modelId) }
-    if !inChat { sessionMode = .cli }
+    if inChat {
+      let accountId = CloudPlanProvider(rawValue: provider).map(CloudPlan.chatAccount) ?? provider
+      payers.pickAccount(accountId, provider: provider, modelId: modelId)
+    } else {
+      if draftPayer?.isKey == true { payers.clear() }
+      sessionMode = .cli
+    }
   }
 
   var cloudRoute: WorkCloudChatRoute {

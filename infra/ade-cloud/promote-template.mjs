@@ -303,10 +303,11 @@ async function test(build, minVersion, expectVersion) {
 function setVersion(env, build, channel, releaseVersion, options) {
   const database = DATABASES[env];
   if (!database) fail("--env must be production, development or local.");
-  const { entries, cleared } = settingsOfMove(build, channel, releaseVersion, options);
+  const { entries, once = [], cleared } = settingsOfMove(build, channel, releaseVersion, options);
   const now = Date.now();
   const sql = [
     ...entries.map(([name, value]) => `INSERT INTO cloud_settings (key, value, updated_at) VALUES ('${name}', '${value}', ${now}) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;`),
+    ...once.map(([name, value]) => `INSERT INTO cloud_settings (key, value, updated_at) VALUES ('${name}', '${value}', ${now}) ON CONFLICT(key) DO NOTHING;`),
     ...cleared.map((name) => `DELETE FROM cloud_settings WHERE key = '${name}';`),
   ].join(" ");
   const location = env === "local" ? "--local" : "--remote";

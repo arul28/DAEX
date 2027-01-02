@@ -112,7 +112,10 @@ function setSwitch(launchId: string, atMs: number, pending: PendingSwitch | null
 /** The computer read the switch, or never did: the step counts again. */
 function endSwitch(launchId: string, pending: PendingSwitch): void {
   const last = switches.get(launchId);
-  if (last?.pending === pending) setSwitch(launchId, last.atMs, null);
+  if (last?.pending === pending) {
+    switches.delete(launchId);
+    for (const listener of [...switchListeners]) listener();
+  }
 }
 
 function beginSwitch(launchId: string, pending: PendingSwitch): void {
@@ -699,7 +702,17 @@ function CloudLaunchKeyOption({ provider, launchId, modelId, onSwitched }: {
           : status === "unknown" ? `Check for ${vendor} key again` : status === "absent" ? `Add ${vendor} API key` : `Manage ${vendor} API key`}
       </button>
       {status === "rejected" && <p role="status">{vendor} rejected the key. Test or replace it in Providers.</p>}
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <Banner
+          layout="inline"
+          model={{
+            id: `cloud-launch-key-error-${provider}`,
+            tone: "error",
+            title: error,
+            report: { surface: "cloud_launch_key_option", code: "cloud_launch_key_switch_failed" },
+          }}
+        />
+      )}
       {editing && editing === keys.readKey && (
         <ProviderApiKeySheet provider={provider === "codex" ? "openai" : "anthropic"} defaultWhere={ONLY_CLOUD} open
           onClose={() => { setEditing(null); keys.refresh(); }} />
@@ -773,7 +786,7 @@ export function CloudClaudeSignIn({ launchId, offerCloudSignIn = Boolean(launchI
   const waking = computerState === "asleep" || computerState === "stopped" || computerState === "starting";
   const [open, setOpen] = useState<ReturnType<typeof machineScopePin> | null>(null);
   const [connecting, setConnecting] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const waitingForComputer = connecting;
   const plan = useProviderPlan(provider);
   const showChoice = plan.enabled && offerCloudSignIn && !expectedEmail && planAccountIdFor(provider, accountId) !== null;
@@ -785,15 +798,18 @@ export function CloudClaudeSignIn({ launchId, offerCloudSignIn = Boolean(launchI
       setOpen(machineScopePin({ kind: "remote", targetId: target.machineId, name: target.machineName, hostname: target.hostname }));
     } else if (machineKey || instanceId) {
       setConnecting(true);
-      setError(false);
+      setError(null);
       try {
         if (!machineKey) await refreshCloudMachines();
         const key = machineKey || adeCloudCloudComputersNow().find(c => c.instanceId === instanceId)?.machineKey;
-        if (!key) throw new Error();
+        if (!key) throw new Error(`Couldn’t find ${computerName} to connect.`);
         const address = await connectMachine(key);
-        if (address.kind !== "remote") throw new Error();
+        if (address.kind !== "remote") throw new Error(`Couldn’t reach ${computerName}.`);
         setOpen(machineScopePin(address));
-      } catch { setError(true); }
+      } catch (cause) {
+        captureError(cause, { level: "warning", handled: true, fingerprint: ["cloud-sign-in", "connect", provider] });
+        setError(extractError(cause) || "Couldn’t connect. Try again.");
+      }
       finally { setConnecting(false); }
     }
   };
@@ -813,8 +829,18 @@ export function CloudClaudeSignIn({ launchId, offerCloudSignIn = Boolean(launchI
             Sign in to {label}
           </button>}
           {children}
-          {error ? <span role="alert">Couldn’t connect. Try again.</span>
-            : waitingForComputer ? (
+          {error ? (
+            <Banner
+              layout="inline"
+              model={{
+                id: `cloud-sign-in-connect-error-${provider}`,
+                tone: "error",
+                title: error,
+                actions: [{ label: "Try again", onClick: () => void connect() }],
+                report: { surface: "cloud_sign_in_connect", code: "cloud_sign_in_connect_failed" },
+              }}
+            />
+          ) : waitingForComputer ? (
               <span role="status" className="inline-flex items-center gap-1.5 text-xs text-muted-fg">
                 <SpinnerRing size={13} />
                 {waking ? "Waking" : "Connecting to"} {computerName}…

@@ -49,8 +49,13 @@ enum WorkCloudChatRoute: Equatable {
       guard credentialId == "default" else { return .ready }
       return picked(keyState)
     }
-    // The CLI, and Chat while the plan is on, run on the subscription whatever the saved key's state.
-    if cli || CloudPlan.isOn(provider) { return .ready }
+    // The CLI runs on the subscription whatever the saved key's state.
+    if cli { return .ready }
+    // While a Cloud subscription plan is on, an explicit account choice skips automatic API key billing;
+    // with no account picked yet, block when the API key check is unknown so an automatic Cloud key is never billed silently.
+    if CloudPlan.isOn(provider) {
+      return accountId == nil && keyState == .unknown ? .unknown : .ready
+    }
     switch keyState {
     case .automatic: return accountId == nil ? .ready : .chooseKey
     case .explicit: return .chooseKey
@@ -1264,9 +1269,13 @@ final class WorkPayerModel: ObservableObject {
           }
       } else if place.isCloud, place.fleetKey == nil {
         // A new DAEX Cloud computer has one account for each provider, and the accounts added to all of them.
-        options = [account(harness.rawValue, signIn.label, isDefault: true)]
-        if let plan = CloudPlanProvider(rawValue: harness.rawValue), CloudPlan.isOn(plan.rawValue) {
-          let masked = UserDefaults.standard.bool(forKey: StreamerMode.key)
+        let plan = CloudPlanProvider(rawValue: harness.rawValue)
+        let planRow = plan.flatMap { AccountCloudLaunchStore.shared.planSignIns?.planRow($0) }
+        let planOn = plan.map { CloudPlan.isOn($0.rawValue) } == true
+        let masked = UserDefaults.standard.bool(forKey: StreamerMode.key)
+        let mainName = planOn ? (planRow?.name.flatMap { $0.isEmpty ? nil : (masked ? "Account 1" : $0) }) : nil
+        options = [account(harness.rawValue, mainName ?? signIn.label, isDefault: true, signedOut: planOn && planRow?.needsSignIn == true)]
+        if let plan, planOn {
           options += CloudPlan.accounts(plan).enumerated().map { index, added in
             account(added.id, masked ? "Account \(index + 2)" : added.name, signedOut: added.needsSignIn)
           }

@@ -32,7 +32,7 @@ import {
 import { signedOutOfAccount } from "../components/settings/providers/keys/useAccountProviderKeys";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { PLAN_PROVIDERS } from "../../shared/providerPlans";
-import { useProviderPlans } from "../lib/providerPlanSwitch";
+import { refreshProviderPlans, useProviderPlans } from "../lib/providerPlanSwitch";
 import type { CloudKeyStatus } from "../lib/readCloudKeys";
 import { useStreamerMode } from "../lib/streamerMode";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
@@ -431,7 +431,7 @@ export function useLaunchConnections({
         const plan = plans[provider];
         const name = plan.enabled && plan.name ? (streamerMode ? "Account 1" : plan.name) : null;
         accounts[provider] = [
-          { id: provider, label: name ?? (provider === "claude" ? "Claude" : "ChatGPT"), isDefault: true },
+          { id: provider, label: name ?? (provider === "claude" ? "Claude" : "ChatGPT"), isDefault: true, ...(plan.enabled && plan.needsSignIn ? { signedIn: false } : {}) },
           ...(plan.enabled ? plan.accounts.map((row, index) => ({
             id: row.id, label: streamerMode ? `Account ${index + 2}` : row.name, ...(row.needsSignIn ? { signedIn: false } : {}),
           })) : []),
@@ -484,9 +484,10 @@ export function useLaunchConnections({
   const refresh = useCallback(() => {
     refreshPreferences();
     load(true);
+    if (cloud || !plans.claude.known || !plans.codex.known) void refreshProviderPlans().catch(() => undefined);
     if (needsKeptSeparate) loadAccountMachines(true);
     if (hasConsoleKey && (listingError || !catalog)) retryConsoleCatalog();
-  }, [catalog, hasConsoleKey, listingError, load, loadAccountMachines, needsKeptSeparate, refreshPreferences, retryConsoleCatalog]);
+  }, [catalog, cloud, hasConsoleKey, listingError, load, loadAccountMachines, needsKeptSeparate, plans.claude.known, plans.codex.known, refreshPreferences, retryConsoleCatalog]);
   const grokKey = useMemo<LaunchConnections["grokKey"]>(() => {
     if (!enabled) return { status: "unavailable", version: null, tail: null };
     if (cloud) {

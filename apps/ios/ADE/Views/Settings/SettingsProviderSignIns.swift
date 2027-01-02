@@ -110,15 +110,22 @@ let providerCloudCatalogue: [String] = ["claude", "codex", "droid", "copilot", "
   func tile(_ state: ProviderCloudTile.State, _ account: String?, _ source: String, _ signIn: ProviderLoginsPhoneStatus.SignIn? = nil) -> ProviderCloudTile {
     ProviderCloudTile(provider: provider, label: label, state: state, account: account, source: source, signIn: signIn)
   }
-  if provider == "codex", status.cloud.inUse[provider] == "key" {
-    return tile(.signedIn, nil, "Saved key")
-  }
-  if let plan = CloudPlanProvider(rawValue: provider), CloudPlan.isOn(provider) {
-    var answer = CloudPlan.runs(plan) ? tile(.signedIn, nil, "On all your cloud computers")
-      : CloudPlan.ended(plan) ? tile(.notSignedIn, nil, "Sign in to \(plan.accountName) again")
-      : tile(.notSignedIn, nil, "Sign in once for every cloud computer")
+  if let plan = CloudPlanProvider(rawValue: provider), CloudPlan.showsInSettings(plan) {
+    let source: String = if CloudPlan.runs(plan) {
+      "On all your cloud computers"
+    } else if !CloudPlan.isOn(provider) {
+      "Saved sign-in paused · disconnect available"
+    } else if CloudPlan.ended(plan) {
+      "Sign in to \(plan.accountName) again"
+    } else {
+      "Sign in once for every cloud computer"
+    }
+    var answer = tile(CloudPlan.runs(plan) ? .signedIn : .notSignedIn, nil, source)
     answer.byPlan = true
     return answer
+  }
+  if provider == "codex", status.cloud.inUse[provider] == "key" {
+    return tile(.signedIn, nil, "Saved key")
   }
   if provider == "claude" {
     return tile(.perComputer, nil, "Not shared. Sign in on each cloud computer")

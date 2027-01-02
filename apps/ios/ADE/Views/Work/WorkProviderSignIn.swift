@@ -725,7 +725,7 @@ struct WorkProviderSignInCard: View {
           Text("API key saved. Select it in the model picker or sign in to continue with this subscription.")
             .font(.caption)
         }
-        let cloudPlan = cloudInstanceId == nil ? nil : CloudPlan.offered(provider, instanceId: safeInstanceId)
+        let cloudPlan = (keyPlace.isCloud || cloudInstanceId != nil) ? CloudPlan.offered(provider, instanceId: safeInstanceId) : nil
         if cloudPlan != nil { Text("Where should \(shortLabel) stay signed in?").font(.subheadline.weight(.semibold)) }
         Button(wakingCloud ? "Waking \(Brand.cloudName)…" : cloudPlan != nil ? "Only this computer" : "Sign in to \(shortLabel)") {
           if let sleepingCloudId {
@@ -761,7 +761,13 @@ struct WorkProviderSignInCard: View {
           }
         }
         if let cloudPlan {
-          CloudPlanConnection(plan: cloudPlan, syncService: SyncMenuSafePublisher.shared.service, inChat: true, instanceId: safeInstanceId) { onSignedIn() }
+          CloudPlanConnection(plan: cloudPlan, syncService: SyncMenuSafePublisher.shared.service, inChat: true, instanceId: safeInstanceId) {
+            if let host = signInHost, host.providerAccountsConnected,
+               let accountProvider = ProviderAccountProvider(rawValue: provider) {
+              _ = try? await ProviderAccountsClient(host: host).refresh(accountProvider, instanceId: safeInstanceId)
+            }
+            onSignedIn()
+          }
         }
         if wakeFailed {
           Text("Couldn’t wake \(Brand.cloudName). Try again.")

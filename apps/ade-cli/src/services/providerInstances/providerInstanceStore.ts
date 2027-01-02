@@ -10,7 +10,7 @@ import {
   claudeConfigHome,
   codexConfigHome,
 } from "../../../../desktop/src/main/services/shared/providerConfigHomes";
-import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
+import { pathKey, pathsEqual } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { isAdeProviderHomePath } from "../../../../desktop/src/shared/parentAgentEnv";
 import { isClaudePassAccountId, isClaudePassKey } from "../../../../desktop/src/shared/types/providerLogins";
 import { BRAND } from "../../../../desktop/src/shared/brand";
@@ -1183,7 +1183,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   function syncSavedPlans(provider: PlanProvider, saved: SavedPlans): string[] {
     const file = readFile();
     const base = defaultProviderInstanceId(provider);
-    const next: Record<string, string> = saved.main ? { [base]: saved.main.name || "Claude" } : {};
+    const next: Record<string, string> = saved.main ? { [base]: saved.main.name || (provider === "codex" ? "ChatGPT" : "Claude") } : {};
     for (const account of saved.accounts) if (planAccountProvider(account.id) === provider) next[account.id] = account.name;
     const savedAt = new Map([...(saved.main ? [{ ...saved.main, id: base }] : []), ...saved.accounts].map((account) => [account.id, account.savedAt]));
     // The same account with a new token, or signed in again.
@@ -1218,10 +1218,12 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   /** The same for Codex, whose sign-in is a file in each account's home. */
   async function syncCodexPlans(saved: SavedPlans, plans: CloudCodexPlans): Promise<string[]> {
     const homes = () => codexPlanHomes(saved, get(defaultProviderInstanceId("codex"))?.configHome ?? "", (id) => get(id)?.configHome ?? null);
-    const kept = new Set(homes().map(({ home }) => home));
+    const kept = new Set(homes().map(({ home }) => pathKey(home)));
     // What left goes first. Its account then reads as signed out, so it also leaves the list.
-    const left = allRecords(readFile()).filter((record) => record.provider === "codex" && !kept.has(record.configHome));
-    if (await plans.signOut(left.map((record) => record.configHome))) await refreshAccounts("codex");
+    const left = allRecords(readFile()).filter((record) => record.provider === "codex" && !kept.has(pathKey(record.configHome)));
+    const signedOutAny = await plans.signOut(left.map((record) => record.configHome));
+    const staleLeft = left.some((record) => hasKnownAccount("codex", record.account) && !ownLoginFile("codex", record.configHome));
+    if (signedOutAny || staleLeft) await refreshAccounts("codex");
     const changed = syncSavedPlans("codex", saved);
     if (await plans.signIn(homes())) await refreshAccounts("codex");
     return changed;

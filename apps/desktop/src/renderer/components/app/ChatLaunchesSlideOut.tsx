@@ -16,6 +16,7 @@ import { selectSlideOutLaunches, useChatLaunchSlideOutVisible } from "./chatLaun
 export { selectSlideOutLaunches, useChatLaunchSlideOutVisible };
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { upstreamChatRouteOf } from "../../../shared/upstreamRoutes";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { STANDARD_EASE } from "../../lib/motion";
 import { cn } from "../ui/cn";
 import { chatLaunchRowId } from "../chat/launch/chatLaunchSynthetic";
@@ -180,7 +181,7 @@ const LaunchRow = React.memo(function LaunchRow({ launch, alone }: { launch: Cha
             <span className="shrink-0 text-fg/25" aria-hidden>·</span>
             <span className="flex min-w-0 flex-1 items-center gap-1 text-muted-fg">
               <LaneIcon size={11} className="shrink-0" />
-              <span className="min-w-0 truncate">{launch.laneName}</span>
+              <span className="min-w-0 truncate">{laneDisplayName({ name: launch.laneName })}</span>
             </span>
             {/* A launch on its own has its time in the header, as the setup card does. */}
             {alone ? null : <LaunchElapsed launch={launch} />}

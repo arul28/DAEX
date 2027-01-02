@@ -18,7 +18,6 @@
  * (Kimi 2.8.1, Qwen 0.28.7, Copilot 1.0.117, Pi 1.7.0). Matched lowercase, as
  * substrings of the screen text with ANSI stripped.
  */
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { TerminalResumeProvider } from "../../../shared/types";

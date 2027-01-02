@@ -169,17 +169,12 @@ describe("Claude CLI launch sign-in", () => {
     expect((await start(automation)).status).toBe(201);
   });
 
-  it("offers a plan only after the live image of the account's channel reported it", async () => {
-    // The server goes live at the merge; new computers run the last release until the next one.
+  it("offers a plan only once the channel's promoted image meets its provider_plans floor, and turns back off on rollback", async () => {
+    // The server goes live at the merge; new computers run the last release until promote-template.mjs --move promotes a newer build.
     harness.exec("delete from cloud_settings where key = 'provider_plans_ready_stable'");
     harness.exec("delete from cloud_settings where key = 'template_version'");
     for (const [key, value] of [["template_version_stable", "ade@60"], ["template_version_beta", "ade@70"]]) harness.insert("cloud_settings", { key, value, updated_at: NOW });
     cloudKeyFixture("anthropic", false);
-    const boot = async (image: string, features: string[]) => {
-      harness.exec("delete from cloud_computers where instance_id = ?", INSTANCE);
-      seedComputer(harness, { template_version: image });
-      expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.200", features })).status).toBe(200);
-    };
     const offered = async () => ((await (await harness.send(OWNER, "GET", "/cloud/sign-ins")).json()) as { signIns: { id: string; enabled?: boolean }[] })
       .signIns.filter((row) => row.id === "claude-setup" || row.id === "codex-plan").map((row) => row.enabled);
     const start = () => harness.send(OWNER, "POST", "/cloud/launches", {
@@ -187,15 +182,28 @@ describe("Claude CLI launch sign-in", () => {
       lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "New chat" },
       chat: { provider: "claude", modelId: "claude-opus-5", permissions: "default", prompt: "Hi" },
     });
-    await boot("ade@60", ["chat_queue"]);
-    await boot("ade@59", ["chat_queue", "provider_plans"]);
-    await boot("ade@70", ["chat_queue", "provider_plans"]);
-    expect(await offered(), "Beta's image says nothing about a Stable account").toEqual([false, false]);
+    // A client /booted report (e.g. via ADE_MIN_VERSION) cannot flip the fleet-wide channel floor.
+    seedComputer(harness, { template_version: "ade@60" });
+    expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.200", features: ["chat_queue", "provider_plans"] })).status).toBe(200);
+    expect(await offered(), "boot reports never flip a channel before promotion").toEqual([false, false]);
     expect(await (await start()).json()).toMatchObject({ error: { code: "cli_only" } });
+
+    // Beta promotion writes provider_plans_ready_beta = ade@70.
+    harness.insert("cloud_settings", { key: "provider_plans_ready_beta", value: "ade@70", updated_at: NOW });
+    expect(await offered(), "Beta promotion says nothing about a Stable account").toEqual([false, false]);
     harness.exec("insert or replace into account_update_tracks values (?, 'beta', ?)", OWNER, NOW);
     expect(await offered()).toEqual([true, true]);
+    // Rolling Beta back to ade@69 below the ade@70 floor turns plans back off automatically.
+    harness.exec("update cloud_settings set value = 'ade@69' where key = 'template_version_beta'");
+    expect(await offered()).toEqual([false, false]);
+    harness.exec("update cloud_settings set value = 'ade@71' where key = 'template_version_beta'");
+    expect(await offered()).toEqual([true, true]);
+
+    // Stable promotion turns plans on for Stable accounts; moving Stable back below its floor turns them off.
     harness.exec("update account_update_tracks set track = 'stable' where user_id = ?", OWNER);
-    await boot("ade@60", ["chat_queue", "provider_plans"]);
+    harness.insert("cloud_settings", { key: "provider_plans_ready_stable", value: "ade@61", updated_at: NOW });
+    expect(await offered(), "Stable ade@60 is still below floor ade@61").toEqual([false, false]);
+    harness.exec("update cloud_settings set value = 'ade@61' where key = 'template_version_stable'");
     expect(await offered()).toEqual([true, true]);
     Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
     expect(await offered(), "the switch still wins").toEqual([false, true]);

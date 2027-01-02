@@ -38364,18 +38364,32 @@ async function runServe(
         ? await (await accountCloudApi())?.codexPlanToken(accountId, cloudInstanceId, rejectedSha256) ?? null
         : null),
       onError: (error) => headlessProjectLogger.warn("cloud_codex_plan.token_unread", { error: error instanceof Error ? error.message : String(error) }),
-      onSignedOut: (accountId) => void getMachineProviderInstanceStore().refreshAccounts("codex").then(() => restartOn("codex", [accountId === CODEX_PLAN_ID ? "codex" : accountId])),
+      onSignedOut: (accountId) => {
+        void getMachineProviderInstanceStore().refreshAccounts("codex")
+          .then(() => restartOn("codex", [accountId === CODEX_PLAN_ID ? "codex" : accountId]))
+          .catch((error: unknown) => headlessProjectLogger.warn("cloud_codex_plan.sign_out_refresh_failed", { error: error instanceof Error ? error.message : String(error) }));
+      },
     });
     setCloudCodexPlans(codexPlans);
-    setProviderPlanReader(async () => await (await accountCloudApi())?.accountSignIns(), async (provider, saved) => {
+    setProviderPlanReader(async () => {
+      if (!brainAccountAuthService.getStatus().signedIn) return { signIns: [] };
+      return await (await accountCloudApi())?.accountSignIns();
+    }, async (provider, saved) => {
       const store = getMachineProviderInstanceStore();
       restartOn(provider, provider === "codex" ? await store.syncCodexPlans(saved, codexPlans) : store.syncSavedPlans(provider, saved));
     });
     // A long turn outlives the check before it, so the file is renewed under a running Codex. A computer that
     // nobody uses asks too while it holds a saved sign-in, so one disconnected elsewhere leaves it.
     const keepPlans = async () => {
-      if (getMachineProviderInstanceStore().holdsSavedPlans()) await refreshProviderPlan("codex");
-      await codexPlans.renewDue();
+      try {
+        if (getMachineProviderInstanceStore().holdsSavedPlans()) {
+          await refreshProviderPlan("codex", (error) => headlessProjectLogger.warn("provider_plan.read_failed", { error: error instanceof Error ? error.message : String(error) }));
+          return;
+        }
+        await codexPlans.renewDue();
+      } catch (error) {
+        headlessProjectLogger.warn("cloud_codex_plan.keep_failed", { error: error instanceof Error ? error.message : String(error) });
+      }
     };
     void keepPlans();
     setInterval(() => void keepPlans(), 5 * 60_000).unref();

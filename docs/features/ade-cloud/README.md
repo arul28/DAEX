@@ -807,11 +807,13 @@ kept 30 s; a failed read keeps the last answer). No row, or no answer yet, is of
 **Release order.** A merge puts the account server live at once, while a new
 Cloud computer still runs the last release, which refuses these chats. So the
 server also waits for the image (`cloud/planSwitch.ts`): `enabled` stays false
-until a computer on the channel's live image names `provider_plans` in its boot
-report. That sets `provider_plans_ready_stable` or `provider_plans_ready_beta`
-in `cloud_settings` for good, and nobody has to do anything. An account on Beta
-counts either one; any other account needs Stable. If a channel goes back to an
-older image, set the vars to `0`.
+until `promote-template.mjs --move` promotes a Cloud image that knows the plans,
+writing the floor image name to `provider_plans_ready_stable` or
+`provider_plans_ready_beta` in `cloud_settings` (`ON CONFLICT DO NOTHING`), and
+compares the channel's live template build against that floor. An account on Beta
+counts either one; any other account needs Stable. Rolling a channel back below
+that floor with `--move-back` turns the switch off automatically (or set the vars
+to `0` to override).
 
 **Signing in.** The launch's sign-in step, a chat's sign-in card, the product
 tour, Settings › DAEX Cloud and each provider's DAEX Cloud page

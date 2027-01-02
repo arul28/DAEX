@@ -60,7 +60,8 @@ export function useChatLaunchCliDriver(
     return Object.values(state.entries)
       .filter((entry) => entry.snapshot.kind === "cli"
         && entry.snapshot.phase === "awaiting-client"
-        && entry.snapshot.originClientId === originClientId)
+        && entry.snapshot.originClientId === originClientId
+        && projectCliLaunchIds.has(entry.launchId))
       .map((entry) => entry.launchId)
       .sort()
       .join("\n");

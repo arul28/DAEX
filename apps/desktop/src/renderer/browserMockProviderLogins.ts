@@ -546,7 +546,11 @@ export function applyBrowserMockProviderLogins(ade: any): void {
         }
       }
       changed();
-      return signInStatus();
+      const result = signInStatus();
+      if (planAccountProvider(id) !== null && !result.saved.some((row) => row.id === id)) {
+        result.saved.push({ id, saved: false, savedAt: null });
+      }
+      return result;
     },
   };
   ade.cloudAccess = {

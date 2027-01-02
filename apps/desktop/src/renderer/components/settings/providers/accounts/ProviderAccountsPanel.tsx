@@ -714,7 +714,7 @@ function ProviderAccountsView({
             current={currentId === null ? null : currentId === keyId ? { source: machineKeys!.spec.store, id: currentId, ...storedVersion } : { source: ACCOUNT_SOURCE[provider].id, id: currentId }}
             savedLabel={sources.flatMap((source) => source.options).find((option) => option.id === connections.savedDefault?.id)?.label ?? null} />
         ) : null}
-        {cloudPlan.enabled ? (
+        {inCloudLane && cloudPlan.enabled ? (
           <CloudSettingsLink className="ade-pv-signcard-note" to={cloudRouteFor("integrations.ade-cloud-sign-ins")}>Manage {provider === "claude" ? "Claude" : "ChatGPT"} for all {BRAND.CLOUD_NAME} computers →</CloudSettingsLink>
         ) : inCloudLane ? (
           <span className="ade-pv-signcard-note">

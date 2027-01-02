@@ -13,6 +13,7 @@ import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScope
 import { linkEpoch, linkReadyNow, useLinkEpochs } from "../../state/projectMachines";
 import { uuid } from "../../webclient/sync/ids";
 import { Dialog, openDialog } from "../ui/dialog";
+import { Banner } from "../ui/notice/Banner";
 import { openCodePermissionOptionsFor } from "../shared/permissionModePickerOptions";
 import { getSharedRuntimeCatalog } from "../shared/ModelPicker/runtimeCatalogCache";
 import { fetchSharedRuntimeCatalog } from "../shared/ModelPicker/sharedCatalogFetch";
@@ -245,7 +246,15 @@ function CloudCliHandoffDialog(props: Handoff & { close: () => void }) {
           />
         ) : null}
         {error || unavailable || reason ? (
-          <div role="alert" className="text-fg">{error || unavailable || reason}</div>
+          <Banner
+            layout="inline"
+            model={{
+              id: "cloud-cli-handoff-error",
+              tone: "error",
+              title: error || unavailable || reason || "",
+              report: { surface: "cloud_cli_handoff", code: "cloud_cli_handoff_failed" },
+            }}
+          />
         ) : target && paid ? (
           <div>The provider bills this chat to the selected API key, separately from your subscription.</div>
         ) : !loading && !target && empty ? (

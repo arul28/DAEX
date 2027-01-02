@@ -547,6 +547,7 @@ const SERVICE_SIGN_IN_ACTIONS: ReadonlyMap<string, ReadonlySet<string> | true> =
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
   ])],
   // The connect card, publish card, and MCP server cards change what the account holds.
+  ["cloud", new Set(["cloud_sign_in_start", "cloud_sign_in_code", "cloud_sign_in_keep", "cloud_sign_in_cancel", "cloud_sign_in_save_key", "cloud_sign_in_remove"])],
   ["integration_connect", new Set(["request"])],
   ["project_publish", new Set(["request"])],
   ["mcp_registry", new Set(["request", "remove"])],

@@ -14,7 +14,7 @@ import {
   type CloudSignInStatus,
   cloudSignInKeyFor,
 } from "../../../../../shared/cloudSignIns";
-import { isPlanProvider, PLAN_PROVIDERS, savedPlanRuns, type PlanProvider, type ProviderPlanRow } from "../../../../../shared/providerPlans";
+import { isPlanProvider, PLAN_PROVIDERS, planNeedsSignIn, savedPlanRuns, type PlanProvider, type ProviderPlanRow } from "../../../../../shared/providerPlans";
 import type { AiSettingsStatus } from "../../../../../shared/types";
 import { ADE_CLOUD_NAME } from "../../../../../shared/adeCloudMachine";
 import { isAdeCloudComputer } from "../../../../state/adeCloudLaneIndex";
@@ -371,7 +371,7 @@ export function adeCloudTile(input: AdeCloudTileInput): AdeCloudTile {
       const { plan } = input;
       if (savedPlanRuns(plan)) return { row: "C3", state: "connected", chipLabel: PLAN_CLOUD_SAVED, chipTone: undefined, facts: [], action: null };
       if (provider === "codex" && hasSavedKey("codex", input.saved)) return savedKeyTile("C2");
-      const label = !plan?.enabled ? PER_COMPUTER_SIGN_IN : plan.needsSignIn ? PLAN_CLOUD_ENDED : PLAN_CLOUD_OFFER;
+      const label = !plan?.enabled ? PER_COMPUTER_SIGN_IN : planNeedsSignIn(plan) ? PLAN_CLOUD_ENDED : PLAN_CLOUD_OFFER;
       return { row: "C1", state: "unknown", chipLabel: label, chipTone: undefined, facts: [], action: null };
     }
     if (provider === "antigravity") {
