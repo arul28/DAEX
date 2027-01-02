@@ -1221,6 +1221,7 @@ describe("account API connections", () => {
         "https://127-0-0-1.sslip.io",
         "https://7f000001.sslip.io",
         "https://app-7f000001.nip.io",
+        "https://7f000001-app.nip.io",
         "https://prefix-127-0-0-1.nip.io",
         "https://c0a80101.sslip.io",
         "https://c0a80001.nip.io",
@@ -1241,6 +1242,7 @@ describe("account API connections", () => {
         "https://8.8.8.8.sslip.io",
         "https://8.8.8.8.traefik.me",
         "https://2001-4860--1.sslip.io",
+        "https://2a01-4f8-fd12--1.sslip.io",
         "https://feature-login--mysite.netlify.app",
         "https://7f3a9c21.my-proxy.pages.dev",
         "https://api.example.com/v1",
@@ -1248,7 +1250,7 @@ describe("account API connections", () => {
       ]) {
         expect(await address(baseUrl)).toBe(200);
       }
-      expect(ask).toHaveBeenCalledTimes(7);
+      expect(ask).toHaveBeenCalledTimes(8);
     } finally { vi.unstubAllGlobals(); }
   });
 });

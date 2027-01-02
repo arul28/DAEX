@@ -3977,17 +3977,22 @@ export function registerIpc({
 
   // A link is revealed by its own name inside the folder the person can see,
   // from the resolved parent folder (so a link through another link still
-  // names the file they clicked, without trusting the lexical path).
+  // names the file they clicked, without trusting the lexical path). The
+  // resolved parent is itself checked against the allowed folders when it
+  // exists, falling back to the validated canonical target.
   const appRevealPath = (normalized: string, canonical: string): string => {
     if (pathsEqual(canonical, normalized)) return canonical;
-    const parent = path.dirname(normalized);
-    let resolvedParent = parent;
+    let resolvedParent: string | null = null;
     try {
-      resolvedParent = fs.realpathSync(parent);
+      resolvedParent = resolveAllowedRendererPath(path.dirname(normalized));
     } catch {
-      // Missing parent: the resolver already validated the lexical folder.
+      try {
+        resolvedParent = fs.realpathSync(path.dirname(normalized));
+      } catch {
+        // Missing parent: fall back to the validated canonical target.
+      }
     }
-    return path.join(resolvedParent, path.basename(normalized));
+    return resolvedParent ? path.join(resolvedParent, path.basename(normalized)) : canonical;
   };
 
   // Directories open in the file manager, whatever name they were given: only

@@ -4,6 +4,7 @@ import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
 import zlib from "node:zlib";
 import { BRAND } from "../../../shared/brand";
+import { formatAndroidBytes } from "../../../shared/androidFormat";
 
 /*
  * Extracts the SDK's zip archives (platform-tools, the emulator, a system
@@ -265,10 +266,8 @@ const EXTRACTED_OUTPUT_SLACK_BYTES = 64 * 1024 * 1024;
 /** Space to leave free beside the unpacked files so the drive can still work. */
 const EXTRACTED_DISK_RESERVE_BYTES = 64 * 1024 * 1024;
 
-const formatGb = (bytes: number): string => (bytes / 1e9).toFixed(1);
-
 /** The nearest folder at or above `target` that exists, for a disk-space read of a folder not made yet. */
-function nearestExistingDir(target: string): string | null {
+export function nearestExistingDir(target: string): string | null {
   let current = path.resolve(target);
   for (;;) {
     try {
@@ -284,9 +283,8 @@ function nearestExistingDir(target: string): string | null {
 
 /**
  * Free bytes on the drive holding `target` (the nearest folder that exists
- * when `target` is not made yet). Null when it cannot be read, and when the
- * file system reports 0 free bytes (some virtual mounts do), so a valid
- * archive is never refused for a disk size the system would not tell us.
+ * when `target` is not made yet). 0 means the disk is full; null when it
+ * cannot be read. Callers that treat 0 as unknown (a virtual mount) check it.
  */
 export function freeDiskBytes(target: string | null): number | null {
   if (!target) return null;
@@ -294,8 +292,7 @@ export function freeDiskBytes(target: string | null): number | null {
   if (!dir) return null;
   try {
     const stats = fs.statfsSync(dir);
-    const bytes = Number(stats.bavail) * Number(stats.bsize);
-    return bytes > 0 ? bytes : null;
+    return Number(stats.bavail) * Number(stats.bsize);
   } catch {
     return null;
   }
@@ -323,22 +320,24 @@ export async function extractZip(zipPath: string, destination: string, options: 
   // A small bomb inflates far past the sizes its central directory declares,
   // so cap the output at those declared sizes plus slack. An archive that
   // declares its real size (a system image) is limited by the disk: refuse it
-  // up front with a disk-space message when it cannot fit beside a reserve,
-  // and cap a forged header's inflation at the free space.
+  // up front with a disk-space message when it cannot fit beside a reserve
+  // (the same size as the slack, so a bomb is the only way to exceed the cap).
   const declaredOutput = entries.reduce((sum, entry) => sum + (entry.method === 8 ? Math.max(entry.size, 0) : entry.compressedSize), 0);
-  const freeBytes = freeDiskBytes(root);
-  if (freeBytes !== null && declaredOutput + EXTRACTED_DISK_RESERVE_BYTES > freeBytes) {
+  // Some virtual mounts report 0 free bytes for a drive that can still write;
+  // inside extractZip that reads as unknown, so a valid archive is not refused.
+  const freeRead = freeDiskBytes(root);
+  const freeBytes = freeRead !== null && freeRead > 0 ? freeRead : null;
+  const neededBytes = declaredOutput + EXTRACTED_DISK_RESERVE_BYTES;
+  if (freeBytes !== null && neededBytes > freeBytes) {
     throw new ZipExtractError(
-      `There is not enough disk space to unpack ${path.basename(zipPath)}: it needs about ${formatGb(declaredOutput)} GB, and ${formatGb(freeBytes)} GB is free.`,
+      `There is not enough disk space to unpack ${path.basename(zipPath)}: it needs about ${formatAndroidBytes(neededBytes)}, and ${formatAndroidBytes(freeBytes)} is free.`,
     );
   }
-  const diskBoundCap = freeBytes === null ? Number.POSITIVE_INFINITY : freeBytes;
-  const outputCap = Math.min(declaredOutput + EXTRACTED_OUTPUT_SLACK_BYTES, diskBoundCap);
-  const tooMuchOutput = () => new ZipExtractError(
-    diskBoundCap < declaredOutput + EXTRACTED_OUTPUT_SLACK_BYTES
-      ? "There is not enough disk space to unpack this archive."
-      : "The archive expands to more data than expected.",
-  );
+  // The up-front check leaves room for the declared sizes plus the same slack
+  // as the output cap, so an over-cap output is a forged header (a bomb) and
+  // never a full disk.
+  const outputCap = declaredOutput + EXTRACTED_OUTPUT_SLACK_BYTES;
+  const tooMuchOutput = new ZipExtractError("The archive expands to more data than expected.");
   let bytesDone = 0;
   let outputBytes = 0;
   let entriesDone = 0;
@@ -377,7 +376,7 @@ export async function extractZip(zipPath: string, destination: string, options: 
           if (entry.method === 0) {
             outputBytes += chunk.length;
             if (outputBytes > outputCap) {
-              callback(tooMuchOutput());
+              callback(tooMuchOutput);
               return;
             }
           }
@@ -397,13 +396,13 @@ export async function extractZip(zipPath: string, destination: string, options: 
           ? inflateRawCapped(raw, MAX_SYMLINK_TARGET_BYTES, `The archive's link ${entry.name} has a target of more than ${MAX_SYMLINK_TARGET_BYTES} bytes.`)
           : raw;
         outputBytes += data.byteLength;
-        if (outputBytes > outputCap) throw tooMuchOutput();
+        if (outputBytes > outputCap) throw tooMuchOutput;
         bytesDone += entry.compressedSize;
         symlinks.push({ target: data.toString("utf8"), linkPath: outPath });
         entriesDone += 1;
         continue;
       }
-      if (outputBytes > outputCap) throw tooMuchOutput();
+      if (outputBytes > outputCap) throw tooMuchOutput;
       const source = entry.compressedSize === 0
         ? null
         : fs.createReadStream(zipPath, { start, end: start + entry.compressedSize - 1, signal: options.signal });
@@ -420,7 +419,7 @@ export async function extractZip(zipPath: string, destination: string, options: 
           transform(chunk: Buffer, _encoding, callback) {
             outputBytes += chunk.length;
             if (outputBytes > outputCap) {
-              callback(tooMuchOutput());
+              callback(tooMuchOutput);
               return;
             }
             callback(null, chunk);

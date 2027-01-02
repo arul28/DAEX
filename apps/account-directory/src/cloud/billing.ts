@@ -435,11 +435,15 @@ async function checkoutSessionFor(
       }
       if (error.status >= 500 && !usedFreshKey) {
         // A create that failed on Stripe's side may have landed; Stripe would
-        // replay the stored 500 for this key, so look, then try a key of its own.
+        // replay the stored 500 for this key, so look, then try a key of its
+        // own. The retry key is shared for the minute, so two tabs that both
+        // hit the 500 create one session between them, not one each.
         const landed = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
         if (landed) return { url: landed };
         usedFreshKey = true;
-        key = `${idempotencyKey}-${now}`;
+        key = `${idempotencyKey}-retry-${Math.floor(now / 60_000)}`;
+        // The retry has its own 409 budget (the loop's += 1 makes this 0).
+        attempt = -1;
         continue;
       }
       throw error;

@@ -31,7 +31,7 @@ import {
   type AndroidRepoManifest,
   type AndroidRepoPackage,
 } from "./androidSdkRepository";
-import { extractZip, freeDiskBytes, readZipEntries, zipCommonRoot } from "./androidZipExtract";
+import { extractZip, freeDiskBytes, nearestExistingDir, readZipEntries, zipCommonRoot } from "./androidZipExtract";
 import { BRAND } from "../../../shared/brand";
 
 /*
@@ -130,21 +130,6 @@ function androidDefaultInstallRoot(platform: NodeJS.Platform, env: Readonly<Reco
 /** `system-images;android-36;google_apis_playstore;arm64-v8a` → `<root>/system-images/android-36/…`. */
 function androidPackageDir(sdkRoot: string, packagePath: string): string {
   return path.join(sdkRoot, ...packagePath.split(";"));
-}
-
-/** The nearest folder that exists, for a disk-space read of a folder not made yet. */
-function nearestExistingDir(target: string): string | null {
-  let current = path.resolve(target);
-  for (;;) {
-    try {
-      if (fs.statSync(current).isDirectory()) return current;
-    } catch {
-      // Keep walking up.
-    }
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
 }
 
 /** Can ADE make and write the folder? Checked on the nearest existing parent, with no files left behind. */

@@ -150,16 +150,15 @@ function fillCredentials(draft: ConnectionDraft, old?: StoredApiConnection): boo
 // deployment names such as `feature-login--site.netlify.app` or
 // `7f3a9c21.my-proxy.pages.dev` must not look like a private IP.
 const EMBEDDED_IPV4 = /\d{1,3}[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3}/;
-const PRIVATE_IPV4_DASHED = /^(?:127(?:-\d{1,3}){3}|10(?:-\d{1,3}){3}|192-168(?:-\d{1,3}){2}|172-(?:1[6-9]|2\d|3[01])(?:-\d{1,3}){2}|169-254(?:-\d{1,3}){2}|0(?:-\d{1,3}){3})$/;
-const PRIVATE_IPV4_DOTTED = /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|0\.\d{1,3}\.\d{1,3}\.\d{1,3})$/;
 // A dotted or dash-separated IPv4 can span DNS labels (`127.0.0.1.nip.io`
-// splits at the dots), so match the whole wildcard hostname as well.
+// splits at the dots), so match the whole wildcard hostname, including a
+// prefixed form (`app-127-0-0-1.nip.io`).
 const PRIVATE_IPV4_DASHED_HOST = /(?:^|[.-])(?:127(?:-\d{1,3}){3}|10(?:-\d{1,3}){3}|192-168(?:-\d{1,3}){2}|172-(?:1[6-9]|2\d|3[01])(?:-\d{1,3}){2}|169-254(?:-\d{1,3}){2}|0(?:-\d{1,3}){3})(?=[.-]|$)/;
 const PRIVATE_IPV4_DOTTED_HOST = /(?:^|[.-])(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|0\.\d{1,3}\.\d{1,3}\.\d{1,3})(?=[.-]|$)/;
-// A nip.io / sslip.io label may carry a name prefix before the address
-// (`app-127-0-0-1`, `app-7f000001`). The prefix ends at a dash, so the address
-// is tested at every dash boundary of the label.
-const HEX_IPV4_PRIVATE = /^(?:00[0-9a-f]{6}|0a[0-9a-f]{6}|7f[0-9a-f]{6}|a9fe[0-9a-f]{4}|ac1[0-9a-f]{5}|c0a8[0-9a-f]{4})$/;
+// A nip.io / sslip.io label may carry a name prefix before an address
+// (`app-127-0-0-1`, `app-7f000001`, `7f000001-app`). The address is tested at
+// every dash boundary of the label, in both directions.
+const HEX_IPV4_PRIVATE = /(?:^|-)(?:00[0-9a-f]{6}|0a[0-9a-f]{6}|7f[0-9a-f]{6}|a9fe[0-9a-f]{4}|ac1[0-9a-f]{5}|c0a8[0-9a-f]{4})(?=-|$)/;
 // Wildcard-DNS services: the name embeds the address it resolves to.
 const WILDCARD_DNS = /(?:^|\.)(?:nip\.io|sslip\.io|xip\.io|traefik\.me)$/i;
 // Services that resolve to loopback unless the name embeds an explicit IP.
@@ -174,13 +173,26 @@ const LOCAL_GD_DNS = /\.local\.gd$/i;
  * never look like one.
  */
 function embeddedPrivateAddress(hostname: string): boolean {
-  const labels = hostname.toLowerCase().split(".");
-  for (const label of labels) {
+  for (const label of hostname.toLowerCase().split(".")) {
+    // A whole label that is valid IPv6 is parsed as it is; its dash-stripped
+    // prefixes (the tail `fd12--1` of a public `2a01-4f8-fd12--1.sslip.io`)
+    // are not addresses of their own.
+    if (label.includes("-") && /^[0-9a-f-]+$/i.test(label)) {
+      const groups = ipv6Groups(label);
+      if (groups) {
+        if (isPrivateIpv6(groups)) return true;
+        continue;
+      }
+    }
     for (let candidate = label; candidate;) {
-      if (PRIVATE_IPV4_DASHED.test(candidate) || PRIVATE_IPV4_DOTTED.test(candidate) || HEX_IPV4_PRIVATE.test(candidate)) return true;
+      // Hex is tested on the whole label (prefixed too), at any position.
+      if (HEX_IPV4_PRIVATE.test(candidate)) return true;
       // IPv6 is written with dashes: `--1` is ::1, `0--1` is ::1 too, and
       // `fd00--1` is ULA. Only hex digits and dashes count as an IPv6 label.
-      if (/^[0-9a-f-]+$/i.test(candidate) && candidate.includes("-") && privateIpv6Candidate(candidate)) return true;
+      if (candidate.includes("-") && /^[0-9a-f-]+$/i.test(candidate)) {
+        const groups = ipv6Groups(candidate);
+        if (groups && isPrivateIpv6(groups)) return true;
+      }
       const dash = candidate.indexOf("-");
       if (dash < 0) break;
       candidate = candidate.slice(dash + 1);
@@ -189,9 +201,10 @@ function embeddedPrivateAddress(hostname: string): boolean {
   return false;
 }
 
-function privateIpv6Candidate(label: string): boolean {
+/** A dash-written IPv6 label (`--1`, `2001-4860--1`) as 8 groups, or null when it is not one. */
+function ipv6Groups(label: string): number[] | null {
   const parts = label.split("--");
-  if (parts.length > 2) return false;
+  if (parts.length > 2) return null;
   const parse = (part: string): number[] | null => {
     if (!part) return [];
     const groups = part.split("-");
@@ -200,9 +213,12 @@ function privateIpv6Candidate(label: string): boolean {
   };
   const head = parse(parts[0]!);
   const tail = parts.length === 2 ? parse(parts[1]!) : [];
-  if (!head || !tail || (parts.length === 1 && head.length !== 8)) return false;
-  if (parts.length === 2 && head.length + tail.length >= 8) return false;
-  const groups = parts.length === 2 ? [...head, ...Array<number>(8 - head.length - tail.length).fill(0), ...tail] : head;
+  if (!head || !tail || (parts.length === 1 && head.length !== 8)) return null;
+  if (parts.length === 2 && head.length + tail.length >= 8) return null;
+  return parts.length === 2 ? [...head, ...Array<number>(8 - head.length - tail.length).fill(0), ...tail] : head;
+}
+
+function isPrivateIpv6(groups: number[]): boolean {
   const first = groups[0]!;
   // ::, ::1, fc00::/7 (ULA), fe80::/10 (link-local), and the IPv4-mapped
   // ::ffff:127.0.0.1 / 10.x / 192.168.x / 172.16-31.x forms.

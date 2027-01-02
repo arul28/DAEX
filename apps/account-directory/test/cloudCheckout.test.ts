@@ -75,6 +75,30 @@ describe("ADE Cloud checkout", () => {
     expect(creates[0]?.idempotencyKey).not.toBe(creates[1]?.idempotencyKey);
   });
 
+  it("two tabs that both hit Stripe's 500 at once get the same Checkout session", async () => {
+    Object.assign(harness.env, MONEY_ENV);
+    seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });
+    harness.net.once.push({ match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ error: { message: "internal" } }, 500) });
+    // The second tab clicks while the first tab's failing create is in flight.
+    let otherTab: Promise<Response> | null = null;
+    harness.net.after.push({ match: /POST .*\/checkout\/sessions$/, run: async () => {
+      otherTab = checkout("plus");
+      await otherTab;
+    } });
+    const first = await checkout("plus");
+    expect(first.status).toBe(200);
+    const url = (await first.json() as { url: string }).url;
+    expect(otherTab).not.toBeNull();
+    const second = await otherTab!;
+    expect(second.status).toBe(200);
+    expect((await second.json() as { url: string }).url).toBe(url);
+    // Both tabs used the shared retry key, so Stripe created only one session.
+    const creates = providerCalls(harness, /POST .*\/checkout\/sessions$/);
+    expect(creates.length).toBeLessThanOrEqual(4);
+    expect(new Set(creates.map((call) => call.idempotencyKey)).size).toBe(2);
+    expect(new Set(creates.map((call) => call.body?.customer))).toEqual(new Set(["cus_1"]));
+  });
+
   it("a 409 in flight followed by a 500 still retries once under a fresh key", async () => {
     Object.assign(harness.env, MONEY_ENV);
     seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });
