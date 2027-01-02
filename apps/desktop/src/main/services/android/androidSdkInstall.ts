@@ -31,7 +31,7 @@ import {
   type AndroidRepoManifest,
   type AndroidRepoPackage,
 } from "./androidSdkRepository";
-import { extractZip, readZipEntries, zipCommonRoot } from "./androidZipExtract";
+import { extractZip, freeDiskBytes, readZipEntries, zipCommonRoot } from "./androidZipExtract";
 import { BRAND } from "../../../shared/brand";
 
 /*
@@ -144,18 +144,6 @@ function nearestExistingDir(target: string): string | null {
     const parent = path.dirname(current);
     if (parent === current) return null;
     current = parent;
-  }
-}
-
-function freeBytesAt(target: string | null): number | null {
-  if (!target) return null;
-  const dir = nearestExistingDir(target);
-  if (!dir) return null;
-  try {
-    const stats = fs.statfsSync(dir);
-    return Number(stats.bavail) * Number(stats.bsize);
-  } catch {
-    return null;
   }
 }
 
@@ -399,11 +387,11 @@ export async function buildAndroidSdkSetupPlan(
       licenses,
       downloadBytes,
       diskBytesNeeded,
-      diskBytesFree: freeBytesAt(sdkRoot),
+      diskBytesFree: freeDiskBytes(sdkRoot),
       writable: writable.writable,
       writableDetail: writable.detail,
       avdHome: input.sdk.avdHome,
-      avdHomeFreeBytes: freeBytesAt(input.sdk.avdHome),
+      avdHomeFreeBytes: freeDiskBytes(input.sdk.avdHome),
       acceleration,
       repositoryError,
       install,
@@ -418,7 +406,7 @@ export async function buildAndroidSdkSetupPlan(
 
 /** One part the installer job takes (`androidSdkInstaller().start`). */
 export type AndroidPlannedSdkPart = PlannedPart;
-export const androidFreeBytesAt = freeBytesAt;
+export const androidFreeBytesAt = freeDiskBytes;
 export const androidSdkFolderWritable = checkWritable;
 export const androidSdkLicenseAccepted = licenseAccepted;
 

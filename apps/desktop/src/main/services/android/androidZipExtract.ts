@@ -254,18 +254,48 @@ function resolvePhysically(base: string, target: string): string {
 export type ZipExtractProgress = { entriesDone: number; entryCount: number; bytesDone: number; bytesTotal: number };
 
 /**
- * Caps for extracted output. System images unpack to several GB (up to ~6.4 GB
- * installed), so the total follows what the archive declares plus a little
- * slack, bounded by the disk's free space, while stopping a small zip bomb
- * from filling the disk; symlinks are tiny target paths.
+ * What the archive declares it will unpack to, as a cap for inflated output
+ * plus a little slack. A small zip bomb can inflate far past the sizes its
+ * central directory declares, so the output stops there; free disk is what
+ * bounds an archive that declares its real (large) size. Symlinks are tiny
+ * target paths.
  */
 const MAX_SYMLINK_TARGET_BYTES = 64 * 1024;
 const EXTRACTED_OUTPUT_SLACK_BYTES = 64 * 1024 * 1024;
+/** Space to leave free beside the unpacked files so the drive can still work. */
+const EXTRACTED_DISK_RESERVE_BYTES = 64 * 1024 * 1024;
 
-function freeDiskBytes(folder: string): number | null {
+const formatGb = (bytes: number): string => (bytes / 1e9).toFixed(1);
+
+/** The nearest folder at or above `target` that exists, for a disk-space read of a folder not made yet. */
+function nearestExistingDir(target: string): string | null {
+  let current = path.resolve(target);
+  for (;;) {
+    try {
+      if (fs.statSync(current).isDirectory()) return current;
+    } catch {
+      // Keep walking up.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/**
+ * Free bytes on the drive holding `target` (the nearest folder that exists
+ * when `target` is not made yet). Null when it cannot be read, and when the
+ * file system reports 0 free bytes (some virtual mounts do), so a valid
+ * archive is never refused for a disk size the system would not tell us.
+ */
+export function freeDiskBytes(target: string | null): number | null {
+  if (!target) return null;
+  const dir = nearestExistingDir(target);
+  if (!dir) return null;
   try {
-    const stats = fs.statfsSync(folder);
-    return Number(stats.bavail) * Number(stats.bsize);
+    const stats = fs.statfsSync(dir);
+    const bytes = Number(stats.bavail) * Number(stats.bsize);
+    return bytes > 0 ? bytes : null;
   } catch {
     return null;
   }
@@ -290,14 +320,24 @@ export async function extractZip(zipPath: string, destination: string, options: 
   const root = path.resolve(destination);
   fs.mkdirSync(root, { recursive: true });
   const bytesTotal = entries.reduce((sum, entry) => sum + entry.compressedSize, 0);
-  // A bomb inflates far past the sizes its central directory declares, so cap
-  // the output at those declared sizes plus slack, and never more than the disk
-  // can take (a large real image still fits; a forged header cannot fill the disk).
+  // A small bomb inflates far past the sizes its central directory declares,
+  // so cap the output at those declared sizes plus slack. An archive that
+  // declares its real size (a system image) is limited by the disk: refuse it
+  // up front with a disk-space message when it cannot fit beside a reserve,
+  // and cap a forged header's inflation at the free space.
   const declaredOutput = entries.reduce((sum, entry) => sum + (entry.method === 8 ? Math.max(entry.size, 0) : entry.compressedSize), 0);
   const freeBytes = freeDiskBytes(root);
-  const outputCap = Math.min(
-    declaredOutput + EXTRACTED_OUTPUT_SLACK_BYTES,
-    freeBytes === null ? Number.POSITIVE_INFINITY : freeBytes,
+  if (freeBytes !== null && declaredOutput + EXTRACTED_DISK_RESERVE_BYTES > freeBytes) {
+    throw new ZipExtractError(
+      `There is not enough disk space to unpack ${path.basename(zipPath)}: it needs about ${formatGb(declaredOutput)} GB, and ${formatGb(freeBytes)} GB is free.`,
+    );
+  }
+  const diskBoundCap = freeBytes === null ? Number.POSITIVE_INFINITY : freeBytes;
+  const outputCap = Math.min(declaredOutput + EXTRACTED_OUTPUT_SLACK_BYTES, diskBoundCap);
+  const tooMuchOutput = () => new ZipExtractError(
+    diskBoundCap < declaredOutput + EXTRACTED_OUTPUT_SLACK_BYTES
+      ? "There is not enough disk space to unpack this archive."
+      : "The archive expands to more data than expected.",
   );
   let bytesDone = 0;
   let outputBytes = 0;
@@ -337,7 +377,7 @@ export async function extractZip(zipPath: string, destination: string, options: 
           if (entry.method === 0) {
             outputBytes += chunk.length;
             if (outputBytes > outputCap) {
-              callback(new ZipExtractError("The archive expands to more data than expected."));
+              callback(tooMuchOutput());
               return;
             }
           }
@@ -357,13 +397,13 @@ export async function extractZip(zipPath: string, destination: string, options: 
           ? inflateRawCapped(raw, MAX_SYMLINK_TARGET_BYTES, `The archive's link ${entry.name} has a target of more than ${MAX_SYMLINK_TARGET_BYTES} bytes.`)
           : raw;
         outputBytes += data.byteLength;
-        if (outputBytes > outputCap) throw new ZipExtractError("The archive expands to more data than expected.");
+        if (outputBytes > outputCap) throw tooMuchOutput();
         bytesDone += entry.compressedSize;
         symlinks.push({ target: data.toString("utf8"), linkPath: outPath });
         entriesDone += 1;
         continue;
       }
-      if (outputBytes > outputCap) throw new ZipExtractError("The archive expands to more data than expected.");
+      if (outputBytes > outputCap) throw tooMuchOutput();
       const source = entry.compressedSize === 0
         ? null
         : fs.createReadStream(zipPath, { start, end: start + entry.compressedSize - 1, signal: options.signal });
@@ -380,7 +420,7 @@ export async function extractZip(zipPath: string, destination: string, options: 
           transform(chunk: Buffer, _encoding, callback) {
             outputBytes += chunk.length;
             if (outputBytes > outputCap) {
-              callback(new ZipExtractError("The archive expands to more data than expected."));
+              callback(tooMuchOutput());
               return;
             }
             callback(null, chunk);

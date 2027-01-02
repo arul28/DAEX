@@ -389,9 +389,10 @@ async function checkoutSessionFor(
 ): Promise<StripeObject> {
   // The newest session id in the key makes a later Checkout (after a plan
   // switch and back, or a changed return URL) get its own key, while two
-  // simultaneous requests share one. Stripe keeps a key's answer for a day,
-  // a 500 or 409 included, so a 5xx is retried once under a fresh key, as
-  // `ensureExtraHoursItem` does.
+  // simultaneous requests share one. Stripe keeps a key's answer for a day
+  // (a 5xx too: docs say 409 is not stored), so a 5xx is retried once under a
+  // fresh key, as `ensureExtraHoursItem` does, and a 409 followed by a 5xx
+  // gets that same fresh-key retry.
   const newestId = await newestCheckoutSessionId(env, customer);
   const idempotencyKey = `ade-checkout:${(await sha256Hex(
     [userId, plan, planPrice, customer, successUrl, cancelUrl, Math.floor(now / CHECKOUT_IDEMPOTENCY_WINDOW_MS), newestId].join("\n"),
@@ -416,8 +417,10 @@ async function checkoutSessionFor(
   if (reusable) return { url: reusable };
   // Two tabs opening at once both saw the same newest session and share the
   // key. The loser gets Stripe's 409 (in flight) or the winner's replay; after
-  // waiting it looks for the winner's open session before trying again.
+  // waiting it looks for the winner's open session before trying again. A 5xx
+  // gets one retry under a key of its own, even if a 409 came first.
   let key = idempotencyKey;
+  let usedFreshKey = false;
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await stripeRequest(env, "POST", "/checkout/sessions", params, key);
@@ -430,11 +433,12 @@ async function checkoutSessionFor(
         if (winner) return { url: winner };
         continue;
       }
-      if (error.status >= 500 && attempt === 0) {
+      if (error.status >= 500 && !usedFreshKey) {
         // A create that failed on Stripe's side may have landed; Stripe would
         // replay the stored 500 for this key, so look, then try a key of its own.
         const landed = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
         if (landed) return { url: landed };
+        usedFreshKey = true;
         key = `${idempotencyKey}-${now}`;
         continue;
       }

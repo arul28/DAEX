@@ -34,7 +34,7 @@ export function fakeNetwork() {
   const realFetch = globalThis.fetch;
   const instances = new Map<string, FakeInstance>();
   const subscriptions = new Map<string, Row>();
-  /** Stripe's stored answers to idempotent POSTs: the key replays the first answer, errors too. */
+  /** Stripe's stored answers to idempotent POSTs: the key replays the first answer; 5xx are stored, 409 (in flight) is not. */
   const idempotent = new Map<string, { status: number; body: Row | null }>();
   /** Stripe Checkout sessions, newest last: built the way Stripe answers `POST /checkout/sessions`. */
   const checkoutSessions: Row[] = [];
@@ -70,7 +70,7 @@ export function fakeNetwork() {
       return reply({ data: rows });
     }
     if (method === "POST" && url === `${STRIPE}/checkout/sessions`) {
-      // Stripe stores the answer under the idempotency key, error answers too.
+      // Stripe stores the answer under the idempotency key (a 5xx too; 409 is not stored).
       const created = {
         id: `cs_${String(checkoutSeq += 1)}`,
         object: "checkout.session",
@@ -204,7 +204,7 @@ export function fakeNetwork() {
     } else {
       response = answer(method, url, body);
     }
-    if (replayKey && (url.startsWith(STRIPE))) {
+    if (replayKey && (url.startsWith(STRIPE)) && response.status !== 409) {
       const storedBody = response.body === null ? null : await response.clone().json().catch(() => null) as Row | null;
       idempotent.set(replayKey, { status: response.status, body: storedBody });
     }

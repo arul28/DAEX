@@ -3960,6 +3960,36 @@ export function registerIpc({
 
   const resolveAllowedRendererPath = (rawPath: string): string => resolveRendererPathTarget(rawPath).canonical;
 
+  // macOS app bundles (and the like) are folders the OS opens as a program,
+  // so only their extension chooses what double-clicking them runs.
+  const MAC_BUNDLE_EXTENSIONS = new Set([".app", ".framework", ".bundle", ".plugin", ".kext", ".pkg", ".prefpane", ".xpc", ".appex", ".qlgenerator", ".saver", ".workflow"]);
+  const isMacBundle = (target: string): boolean => {
+    let isDirectory: boolean;
+    try {
+      isDirectory = fs.statSync(target).isDirectory();
+    } catch {
+      isDirectory = true;
+    }
+    return isDirectory && MAC_BUNDLE_EXTENSIONS.has(path.extname(target).toLowerCase());
+  };
+  const extensionChoosesHandler = (target: string): boolean => getTargetIsFile(target)
+    || (process.platform === "darwin" && isMacBundle(target));
+
+  // A link is revealed by its own name inside the folder the person can see,
+  // from the resolved parent folder (so a link through another link still
+  // names the file they clicked, without trusting the lexical path).
+  const appRevealPath = (normalized: string, canonical: string): string => {
+    if (pathsEqual(canonical, normalized)) return canonical;
+    const parent = path.dirname(normalized);
+    let resolvedParent = parent;
+    try {
+      resolvedParent = fs.realpathSync(parent);
+    } catch {
+      // Missing parent: the resolver already validated the lexical folder.
+    }
+    return path.join(resolvedParent, path.basename(normalized));
+  };
+
   // Directories open in the file manager, whatever name they were given: only
   // a file's extension chooses an OS handler.
   const getTargetIsFile = (target: string): boolean => {
@@ -4033,7 +4063,7 @@ export function registerIpc({
     // A link inside an allowed folder is revealed by its own name; the
     // resolver still follows the chain to prove the target is allowed.
     const { normalized, canonical } = resolveRendererPathTarget(raw);
-    shell.showItemInFolder(pathsEqual(canonical, normalized) ? canonical : normalized);
+    shell.showItemInFolder(appRevealPath(normalized, canonical));
   });
 
   handle(IPC.appOpenPath, async (_event, arg: { path: string }): Promise<void> => {
@@ -4066,11 +4096,12 @@ export function registerIpc({
       throw pathOutsideAllowedDirsError();
     }
     // The OS picks the program by extension. A link whose name and target
-    // disagree (`notes.txt` -> `run.cmd`) would launch a different handler
-    // than the name the renderer showed, so refuse it instead of guessing.
-    // Folders open in the file manager regardless of the name they had.
+    // disagree (`notes.txt` -> `run.cmd`, or on macOS a file -> `.app`) would
+    // launch a different handler than the name the renderer showed, so refuse
+    // it instead of guessing. Plain folders open in the file manager whatever
+    // name they had; macOS bundles do not.
     if (!pathsEqual(target, normalized)
-      && getTargetIsFile(target)
+      && extensionChoosesHandler(target)
       && path.extname(normalized).toLowerCase() !== path.extname(target).toLowerCase()) {
       throw new AdeExpectedError(
         "This link's name and target have different file types. Reveal it in its folder or open the target directly.",
