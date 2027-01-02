@@ -265,15 +265,23 @@ export function useSitePromptSend(facts: SitePromptSendFacts): { waiting: boolea
       changeSitePromptBox({ computer: os, model: pickedModelId === null ? now.model : null });
     }
   }, [box, newCloudProject, os, pickedModelId]);
-  // What stood in the way changed: the picks get another try, and the line about it goes.
-  const inTheWay = JSON.stringify([
-    online, facts.cloudBlock, facts.account !== null, facts.accountReadFailed, facts.cloudModelIds.length > 0, facts.modelsFailed, facts.projectsError,
-  ]);
+  // Something that stood in the way is gone: the picks get another try, and the line about it goes. Nothing
+  // changes when more gets in the way, nor when the box opens again with the same thing still there.
+  const offline = !online;
+  const noModels = facts.cloudModelIds.length === 0;
+  const inTheWay = JSON.stringify([offline, facts.cloudBlock !== null, facts.account === null, facts.projectsError !== null, noModels]);
+  const wasInTheWay = useRef<boolean[] | null>(null);
   useEffect(() => {
+    const before = wasInTheWay.current;
+    const still = JSON.parse(inTheWay) as boolean[];
+    wasInTheWay.current = still;
+    const { modelsFailed, projectsError } = factsRef.current;
+    const cleared = before ? before.some((was, index) => was && !still[index]) : !modelsFailed && !still.slice(0, 4).some(Boolean);
     const now = useSitePromptBox.getState().box;
-    if (!now || now.sendsItself) return;
-    const hint = now.hint && !now.hint.until && now.hint.text !== PRESS_SEND ? { ...now.hint, text: PRESS_SEND } : now.hint;
-    if (now.picks === "stopped" || hint !== now.hint) changeSitePromptBox({ picks: now.picks === "stopped" ? "wait" : now.picks, hint });
+    if (!cleared || still[0] || !now || now.sendsItself) return;
+    const old = now.hint && !now.hint.until && now.hint.text !== projectsError && now.hint.text !== PRESS_SEND;
+    const hint = now.hint && old ? { ...now.hint, text: PRESS_SEND } : now.hint;
+    if (now.picks === "stopped" || old) changeSitePromptBox({ picks: now.picks === "stopped" ? "wait" : now.picks, hint });
   }, [inTheWay]);
   const open = box && (box.sendsItself || (box.picks === "wait" && newCloudProject)) ? box : null;
   useEffect(() => {
@@ -308,7 +316,8 @@ export function useSitePromptSend(facts: SitePromptSendFacts): { waiting: boolea
         }
         if (at - since.get(key)! < result.within && at - startedAt < SEND_LIMIT_MS) return;
       } else if (at - startedAt < SEND_LIMIT_MS) return;
-      const picks = open.picks === "set" || checkPicks(open, now) === null ? "set" : "stopped";
+      // On another project the picks stay out of its box.
+      const picks = open.picks === "set" || (now.newCloudProject && checkPicks(open, now) === null) ? "set" : "stopped";
       const say = result.say === undefined ? (open.sendsItself ? PRESS_SEND : open.hint?.text ?? null) : result.say;
       stop(result.wait, say, undefined, { picks });
     };
