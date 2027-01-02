@@ -1,5 +1,6 @@
 import { LANE_SHARE_GRANT_ID_PATTERN, laneShareLinkTokenOf } from "../../../shared/laneShareDirectory";
 import { isBotId } from "../../../shared/types/bots";
+import { isVerifyRoute, verifyTargetOfRoute } from "../../../shared/verify/verifyRoutes";
 // ---------------------------------------------------------------------------
 // Web-shell route mapping.
 //
@@ -145,6 +146,11 @@ export function parseWebPath(pathAndQuery: string): DeeplinkTarget | null {
     return params.get("call") === "1"
       ? { kind: "call", targetKind: "bot", botId }
       : { kind: "bot", botId };
+  }
+
+  if (isVerifyRoute(pathname)) {
+    const verify = verifyTargetOfRoute(pathname);
+    return verify && { kind: "verify", verify };
   }
 
   if (pathname === "/prs") {

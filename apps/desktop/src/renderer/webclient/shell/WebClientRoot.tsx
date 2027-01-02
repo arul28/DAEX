@@ -58,6 +58,7 @@ import { clearWebAppNavigation } from "../adapter/appNavigation";
 import { showCallNotStarted } from "../../components/app/callLinkNotice";
 import { showToast } from "../../components/app/toast/toastStore";
 import { isUpstreamRoute } from "../../../shared/upstreamRoutes";
+import { isVerifyRoute } from "../../../shared/verify/verifyRoutes";
 import { claimWindowStripForAccount } from "../../components/app/windowStripStorage";
 import { BRAND } from "../../../shared/brand";
 import {
@@ -970,17 +971,18 @@ export function WebClientRoot({
         const settingsVisit = !restoredTarget && path === "/settings";
         // So are Scouts: the list and a resting cloud scout read from the account.
         const scoutsVisit = !restoredTarget && (path === "/bots" || path.startsWith("/bots/"));
-        // And DAEX Upstream and Activity: both read from the account.
+        // And DAEX Upstream, DAEX Verify and Activity: all read from the account.
         // After a sign-in, the page the person first asked for waits in storage.
         // It opens only from the plain start address: any other address is where
         // this tab was, and goes first.
         const plainStart = isPlainStart(path, window.location.search);
         const accountPage = restoredTarget
           ? null
-          : isUpstreamRoute(path) || isActivityRoute(path) ? path : plainStart ? readPendingPage() : null;
+          : isUpstreamRoute(path) || isVerifyRoute(path) || isActivityRoute(path) ? path : plainStart ? readPendingPage() : null;
         const machineFreeTarget = restoredTarget?.kind === "lane-share"
           || restoredTarget?.kind === "lane-share-link"
           || restoredTarget?.kind === "bot"
+          || restoredTarget?.kind === "verify"
           || (restoredTarget?.kind === "call" && restoredTarget.targetKind === "bot")
           || restoredTarget?.kind === "settings"
           || (!restoredTarget && path === "/shared") || settingsVisit || scoutsVisit || accountPage != null;

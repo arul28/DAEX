@@ -117,7 +117,8 @@ export type AdeCloudAccountCall =
   | { call: "upstreamGithubSignIn"; id: string }
   | { call: "upstreamGithubDisconnect" }
   /** DAEX Verify: the page, one repository's settings (what is left out stays), a review by hand, and one review. */
-  | { call: "verifyHome" }
+  /** `available` false: without the repositories that could be added, which GitHub is asked for. */
+  | { call: "verifyHome"; available?: boolean }
   | { call: "verifySaveRepo"; repo: string; config: VerifyRepoConfigChange }
   | { call: "verifyStart"; repo: string; prNumber: number }
   | { call: "verifyRun"; runId: string }
@@ -320,7 +321,7 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
     case "upstreamGithubDisconnect":
       return await api.upstreamGithubDisconnect();
     case "verifyHome":
-      return await api.verifyHome();
+      return await api.verifyHome(call.available !== false);
     case "verifySaveRepo":
       // The server reads the settings (`parseVerifyRepoConfig`) and says what is wrong with them.
       return await api.verifySaveRepo(verifyRepo(call.repo), record(call.config) as VerifyRepoConfigChange);

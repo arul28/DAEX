@@ -265,6 +265,10 @@ export type VerifyRun = {
   laneId: string | null;
   rechecks: VerifyRecheck[];
   publish: VerifyPublishOutcome | null;
+  /** The registry id of the model its computer used. Null: not known yet, or an older review. */
+  modelId?: string | null;
+  /** The bugs it found that nobody called intended. Only in `VerifyHome`; an older server leaves it out. */
+  bugs?: { proven: number; read: number };
   creditsMilli: number;
   error: string | null;
   /** The run that replaced this one. */
@@ -310,6 +314,8 @@ export type VerifyHome = {
   cloudRates: VerifyCloudRates;
   /** `not_connected`: GitHub is not connected to the account. `unavailable`: GitHub did not answer. */
   github: "ok" | "not_connected" | "unavailable";
+  /** False: GitHub was not asked (`?available=0`), so `availableRepos` and `github` say nothing. */
+  availableRead?: boolean;
 };
 
 /* ---- What the engine asks and tells the server ---- */
@@ -360,6 +366,7 @@ export type VerifyRunUpdate = {
   steps?: VerifyRunStep[];
   chats?: VerifyRunChat[];
   laneId?: string | null;
+  modelId?: string;
   /** The newest commit of the target branch that the review really saw: it may have moved since the event. */
   baseSha?: string;
   findings?: VerifyFinding[];

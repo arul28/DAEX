@@ -387,7 +387,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
         name: `Verify #${run.prNumber}`, branchName: `daex-verify/${run.id}`, startPoint: sandbox.runsCode ? commits.head : commits.base,
         createdBy: { kind: "verify", label: `#${run.prNumber}`, verifyRunId: run.id },
       }, { origin: "verify", signal: abort.signal });
-      report({ laneId: lane.id });
+      report({ laneId: lane.id, modelId: modelOf(assignment.config.modelConfig).modelId });
       const review = await runVerifyReview(assignment, {
         projectRoot, workDir: dir, commits, report, signal: abort.signal,
         agents: agentsOf(assignment, lane.id, report),

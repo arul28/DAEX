@@ -143,6 +143,7 @@ import {
 } from "../music/musicTab";
 import { musicActions, setMusicTab } from "../music/musicStore";
 import { UPSTREAM_ROUTE, isUpstreamRoute as isUpstreamPath } from "../../../shared/upstreamRoutes";
+import { VERIFY_ROUTE, isVerifyRoute as isVerifyPath } from "../../../shared/verify/verifyRoutes";
 import { isImeComposing } from "../../lib/imeComposition";
 import { POST_BOOT_IDLE_OPTIONS, useAfterIdleAndTyping } from "../../hooks/useAfterIdleAndTyping";
 
@@ -215,6 +216,7 @@ const PRODUCT_ANALYTICS_ROUTE_ROOTS = [
   "/browser",
   "/music",
   UPSTREAM_ROUTE,
+  VERIFY_ROUTE,
 ] as const;
 
 /**
@@ -272,7 +274,7 @@ function routeServedWithoutProject(pathname: string, search: string): boolean {
   if (isBotsTabRoute(pathname)) return true;
   if (pathname === "/account" || pathname.startsWith("/account/")) return true;
   if (pathname === "/shared" || pathname === "/settings") return true;
-  if (isBrowserTabRoute(pathname) || isMusicTabRoute(pathname) || isUpstreamPath(pathname)) return true;
+  if (isBrowserTabRoute(pathname) || isMusicTabRoute(pathname) || isUpstreamPath(pathname) || isVerifyPath(pathname)) return true;
   return pathname === "/files" && new URLSearchParams(search).has("externalPath");
 }
 
@@ -625,6 +627,8 @@ ${githubReaderPin.key}`;
   const isMusicRoute = isMusicTabRoute(location.pathname) && musicTabAvailable();
   // DAEX Upstream is machine-level too, on the desktop and the web.
   const isUpstreamRoute = isUpstreamPath(location.pathname);
+  // So is DAEX Verify.
+  const isVerifyRoute = isVerifyPath(location.pathname);
   // A lane shared with me (`/shared?grant=…`): its own tab in the strip.
   const sharedLaneGrantId = React.useMemo(() => {
     if (location.pathname !== LANE_SHARE_GUEST_ROUTE) return null;
@@ -758,6 +762,16 @@ ${githubReaderPin.key}`;
     if (isUpstreamRoute) setUpstreamTabOpen(true);
   }, [isUpstreamRoute, setUpstreamTabOpen]);
 
+  // The Verify tab too: a review, a repository's settings.
+  const verifyPageRef = useRef(VERIFY_ROUTE);
+  if (isVerifyRoute) verifyPageRef.current = location.pathname;
+  const setVerifyTabOpen = useAppStore((s) => s.setVerifyTabOpen);
+  useEffect(() => {
+    if (isVerifyRoute) setVerifyTabOpen(true);
+    // A closed tab opens again on its start page.
+    else if (!useAppStore.getState().verifyTabOpen) verifyPageRef.current = VERIFY_ROUTE;
+  }, [isVerifyRoute, setVerifyTabOpen]);
+
   // Same rule for a shared lane: being on its page puts its tab in the strip.
   useEffect(() => {
     if (sharedLaneGrantId) openLaneShareTab(sharedLaneGrantId);
@@ -766,7 +780,7 @@ ${githubReaderPin.key}`;
   // Opening Chats, Browser or Music from a pending New Tab fills it, the way
   // opening a project does. Without this the blank "New Tab" pill stayed
   // beside the tab it had just become.
-  const isMachineTabRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isUpstreamRoute || sharedLaneGrantId != null;
+  const isMachineTabRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isUpstreamRoute || isVerifyRoute || sharedLaneGrantId != null;
   useEffect(() => {
     if (isMachineTabRoute && useAppStore.getState().isNewTabOpen) cancelNewTab();
   }, [cancelNewTab, isMachineTabRoute]);
@@ -1511,7 +1525,7 @@ ${githubReaderPin.key}`;
   // Mod+1..5 and Mod+B act on the project surface, so they are off while the
   // welcome page, Chats, Browser, or the account page is in front.
   useProjectSidebarShortcuts({
-    enabled: Boolean(project?.rootPath) && !showWelcome && !isPersonalChatsRoute && !isBrowserRoute && !isMusicRoute && !isUpstreamRoute && !isAccountRoute,
+    enabled: Boolean(project?.rootPath) && !showWelcome && !isPersonalChatsRoute && !isBrowserRoute && !isMusicRoute && !isUpstreamRoute && !isVerifyRoute && !isAccountRoute,
     projectRoot: currentProjectRoot,
     keybindings,
     navigate,
@@ -1591,6 +1605,7 @@ ${githubReaderPin.key}`;
       "/browser": "tab-tint-work",
       "/music": "tab-tint-work",
       [UPSTREAM_ROUTE]: "tab-tint-work",
+      [VERIFY_ROUTE]: "tab-tint-work",
     };
     return tintMap[primaryTabPath(location.pathname)] ?? "";
   }, [location.pathname]);
@@ -1613,11 +1628,12 @@ ${githubReaderPin.key}`;
           browserRouteActive={isBrowserRoute}
           musicRouteActive={isMusicRoute}
           upstreamRouteActive={isUpstreamRoute}
+          verifyRouteActive={isVerifyRoute}
           sharedLaneGrantId={sharedLaneGrantId}
           accountRouteActive={isAccountRoute}
           settingsRouteActive={location.pathname === "/settings"}
           projectSidebarLocked={isSettingsRoute(location.pathname)}
-          onNavigate={(path, opts) => navigate(path === UPSTREAM_ROUTE ? upstreamPageRef.current : path, opts)}
+          onNavigate={(path, opts) => navigate(path === UPSTREAM_ROUTE ? upstreamPageRef.current : path === VERIFY_ROUTE ? verifyPageRef.current : path, opts)}
           onOpenActivityPane={() => setActivityPaneOpen(true)}
         />
       </div>

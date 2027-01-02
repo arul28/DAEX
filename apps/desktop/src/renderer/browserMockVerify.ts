@@ -5,9 +5,11 @@
  *  - `new`: GitHub is connected and no repository is set up.
  *  - `working`: a review is running, and finished ones have bugs of every kind.
  *  - `clean`: everything was reviewed and nothing was found.
+ *  - `stale`: `working`, and the app was last started before newer commits on main.
  *  - `offline`: the computer of a repository went silent, a test start failed, and GitHub lets no check be written.
  *  - `no-github`: GitHub is not connected.
  *  - `failed`: every read fails. `old-server`: the server has no Verify.
+ * Every state but `failed` and `old-server` comes with what is around Verify (`browserMockVerifyAround.ts`).
  * What is changed in the page stays until it is loaded again.
  */
 import type { AdeCloudAccountCallFn } from "../shared/adeCloud/accountCalls";
@@ -18,9 +20,11 @@ import {
   type VerifyStepId, type VerifyStepStatus,
 } from "../shared/verify/verifyTypes";
 import { mockDelay, mockParam } from "./browserMockAndroidUtil";
+import { applyBrowserMockAroundVerify } from "./browserMockVerifyAround";
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
+const REPOS = ["pocket-sql/pocket-sql", "kite-ui/kite", "openroute/openroute"];
 const MACHINE: VerifyMachineTarget = { kind: "own_machine", machineKey: "mock-machine" };
 const sha = (seed: string) => seed.repeat(40).slice(0, 40);
 
@@ -40,7 +44,7 @@ function steps(startedAt: number, at: VerifyStepId | null, ends: VerifyStepStatu
   });
 }
 
-function run(now: number, id: string, fields: Partial<VerifyRun> & Pick<VerifyRun, "repo" | "prNumber" | "prTitle">, minutesAgo: number): VerifyRun {
+function run(now: number, id: string, fields: Partial<VerifyRun> & Pick<VerifyRun, "repo" | "prNumber" | "prTitle">, minutesAgo: number, chatsNow = 5): VerifyRun {
   const createdAt = now - minutesAgo * MINUTE;
   const startedAt = createdAt + 20_000;
   return {
@@ -49,15 +53,15 @@ function run(now: number, id: string, fields: Partial<VerifyRun> & Pick<VerifyRu
     chats: [
       { sessionId: `${id}-forward`, role: "detective", label: "Logic and data" }, { sessionId: `${id}-reversed`, role: "detective", label: "Timing and lifecycle" },
       { sessionId: `${id}-callers`, role: "detective", label: "Callers" }, { sessionId: `${id}-scientist`, role: "scientist", label: "restore.ts:88" }, { sessionId: `${id}-judge`, role: "judge", label: "Judge" },
-    ],
+    ].slice(0, chatsNow) as VerifyRun["chats"],
     target: MACHINE, machineKey: "mock-machine", laneId: null, rechecks: [],
     publish: { publishedAt: startedAt + 5 * MINUTE, checkRunId: 1, summaryCommentId: null, inlineCount: 0, resolvedThreadCount: 0, checksPermissionMissing: false },
-    creditsMilli: 0, error: null, supersededBy: null, createdAt, startedAt, endedAt: startedAt + 5 * MINUTE, updatedAt: startedAt + 5 * MINUTE,
+    modelId: "anthropic/claude-sonnet-5-6", creditsMilli: 0, error: null, supersededBy: null, createdAt, startedAt, endedAt: startedAt + 5 * MINUTE, updatedAt: startedAt + 5 * MINUTE,
     ...fields,
   };
 }
 
-const PICTURE = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"><path fill="#f4f5f7" d="M0 0h320v180H0z"/><path fill="#fff" stroke="#d5d8de" d="M40 30h240v120H40z"/><path fill="#d64545" d="M56 48h120v8H56z"/><path fill="#c9ced6" d="M56 70h200v6H56zM56 86h170v6H56z"/></svg>')}`;
+const PICTURE = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 320 180"><path fill="#f4f5f7" d="M0 0h320v180H0z"/><path fill="#fff" stroke="#d5d8de" d="M40 30h240v120H40z"/><path fill="#d64545" d="M56 48h120v8H56z"/><path fill="#c9ced6" d="M56 70h200v6H56zM56 86h170v6H56z"/></svg>')}`;
 
 const FINDINGS: VerifyFinding[] = [
   {
@@ -99,15 +103,17 @@ function pageOf(state: string, now: number): { home: VerifyHome; findings: Map<s
     : [
       offline
         ? run(now, "mock-run-live", { ...sql, prNumber: 81, prTitle: "Stream large imports", status: "failed", error: "The computer stopped answering.", publish: null, steps: steps(now - 12 * MINUTE, "scientist", "failed") }, 13)
-        : run(now, "mock-run-live", { ...sql, prNumber: 81, prTitle: "Stream large imports", status: "running", endedAt: null, publish: null, steps: steps(now - 2 * MINUTE, "scientist", "running", "Testing 4 suspicions") }, 2),
-      run(now, "mock-run-waiting", { ...sql, prNumber: 82, prTitle: "Faster indexes", status: "queued", startedAt: null, endedAt: null, machineKey: null, chats: [], publish: null, steps: pendingVerifySteps(), trigger: "opened" }, 1),
+        : run(now, "mock-run-live", { ...sql, prNumber: 81, prTitle: "Stream large imports", status: "running", endedAt: null, publish: null, steps: steps(now - 2 * MINUTE, "scientist", "running", "Testing 4 suspicions") }, 2, 4),
+      run(now, "mock-run-waiting", { ...sql, prNumber: 82, prTitle: "Faster indexes", status: "queued", startedAt: null, endedAt: null, machineKey: null, modelId: null, chats: [], publish: null, steps: pendingVerifySteps(), trigger: "opened" }, 1),
       run(now, "mock-run-bugs", { ...sql, prNumber: 79, prTitle: "Restore from a backup file", trigger: "ready_for_review" }, 55),
       run(now, "mock-run-old", { ...sql, prNumber: 79, prTitle: "Restore from a backup file", status: "cancelled", error: "A newer commit was pushed.", supersededBy: "mock-run-bugs", publish: null, steps: steps(now - 70 * MINUTE, "detectives", "failed") }, 71),
       run(now, "mock-run-fork", { ...kite, prNumber: 212, prTitle: "Fix tooltips near the edge", author: "someone-new", isFork: true, trigger: "comment", steps: steps(now - 300 * MINUTE, null).map((step) => step.id === "snapshot_boot" ? { ...step, status: "skipped", detail: "A fork: its code is only read" } : step) }, 300),
     ];
+  for (const entry of runs) entry.bugs = { proven: 0, read: 0 };
   if (state !== "clean") {
     findings.set("mock-run-bugs", FINDINGS);
     const bugs = runs.find((entry) => entry.id === "mock-run-bugs")!;
+    bugs.bugs = { proven: 2, read: 1 };
     bugs.publish = { ...bugs.publish!, summaryCommentId: 1, inlineCount: 2, ...(offline ? { checkRunId: null, checksPermissionMissing: true } : {}) };
   }
   const repo = (name: string, open: number, snapshot: VerifyRepoSummary["snapshot"], change: object = {}): VerifyRepoSummary => {
@@ -121,7 +127,7 @@ function pageOf(state: string, now: number): { home: VerifyHome; findings: Map<s
       ...empty,
       repos: [
         repo(sql.repo, state === "clean" ? 0 : FINDINGS.length, offline
-          ? { health: "boot_failed", checkedAt: now - 30 * MINUTE, sha: sha("0f1e2d3c"), detail: "`npm ci` failed.\nnpm error code ERESOLVE" } : { health: "fresh", checkedAt: now - DAY, sha: sha("0f1e2d3c"), detail: null }, {
+          ? { health: "boot_failed", checkedAt: now - 30 * MINUTE, sha: sha("0f1e2d3c"), detail: "`npm ci` failed.\nnpm error code ERESOLVE" } : { health: state === "stale" ? "stale" : "fresh", checkedAt: now - (state === "stale" ? 9 * DAY : 120 * MINUTE), sha: sha("0f1e2d3c"), detail: null }, {
           environmentConfig: { mode: "code_and_ui", bootRecipe: { install: ["npm ci"], start: "npm run dev", port: 5173, smoke: [] }, readyCheckUrl: "http://localhost:5173/", verifySecretNames: ["DEMO_API_KEY"] },
           memoryRules: [{ id: "intended-old", text: "Intended in src/cli.ts: an unknown flag exits with 0", createdAt: now - 9 * DAY, sourceRunId: "mock-run-gone", sourceFindingId: "old" }],
         }),
@@ -151,7 +157,7 @@ export function applyBrowserMockVerify(ade: any): void {
     await mockDelay(null, 250);
     if (state === "failed") return fail("network", 0, "DAEX couldn't reach your account. Check your connection.");
     const { home, findings } = page;
-    if (call.call === "verifyHome") return { ok: true, result: state === "old-server" ? null : structuredClone(home) };
+    if (call.call === "verifyHome") return { ok: true, result: state === "old-server" ? null : structuredClone(call.available === false ? { ...home, availableRepos: [], availableRead: false } : home) };
     const found = home.recentRuns.find((entry) => entry.id === call.runId);
     const saved = home.repos.find((entry) => entry.repo.toLowerCase() === String(call.repo ?? found?.repo).toLowerCase());
     if (call.call === "verifySaveRepo") {
@@ -191,7 +197,11 @@ export function applyBrowserMockVerify(ade: any): void {
     };
     return { ok: true, result: { finding, memoryRules: saved.config.memoryRules } };
   };
-  if (page) ade.adeCloud = { ...ade.adeCloud, accountCall: answer };
+  if (page) {
+    ade.adeCloud = { ...ade.adeCloud, accountCall: answer };
+    const reviewed = page.home.recentRuns.find((entry) => entry.status === "completed");
+    applyBrowserMockAroundVerify(ade, REPOS, reviewed ? { run: reviewed, findings: page.findings.get(reviewed.id) ?? [] } : null);
+  }
 
   const status = (): VerifyEngineStatus => {
     const live = page?.home.recentRuns.find((entry) => entry.status === "running");

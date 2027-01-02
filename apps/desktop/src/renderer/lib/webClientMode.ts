@@ -55,6 +55,7 @@ export const WEB_CLIENT_TAB_PATHS = new Set([
   "/chats",
   "/bots",
   "/upstream",
+  "/verify",
   "/cto",
   "/history",
   "/settings",

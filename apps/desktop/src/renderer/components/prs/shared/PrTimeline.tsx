@@ -590,6 +590,7 @@ function TimelineRowBody({
         return near ? (
           <PrBotReviewCard
             review={buildPrReviewFromEvent(event)}
+            verify={event.verify}
             repoOwner={repoOwner}
             repoName={repoName}
           />

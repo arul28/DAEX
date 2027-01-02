@@ -203,9 +203,11 @@ import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { BRAND } from "../../../shared/brand";
 import { isRuntimeUpdateInProgressError } from "../../../shared/runtimeErrors";
 import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
+import { VERIFY_ROUTE } from "../../../shared/verify/verifyRoutes";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { BotsCluster } from "../bots/BotsCluster";
 import { UpstreamMark } from "../upstream/UpstreamMark";
+import { VerifyMark } from "../verify/VerifyMark";
 
 /** What the window shows in front: the binding, and whether Home covers it. */
 /** Main refused the open because the ADE Cloud computer is asleep (`CloudComputerAsleepError`; Electron keeps the name in the text). */
@@ -730,6 +732,7 @@ export function TopBar({
   browserRouteActive = false,
   musicRouteActive = false,
   upstreamRouteActive = false,
+  verifyRouteActive = false,
   accountRouteActive = false,
   hubRouteActive = false,
   sharedLaneGrantId = null,
@@ -745,6 +748,8 @@ export function TopBar({
   musicRouteActive?: boolean;
   /** DAEX Upstream (`/upstream`) is in front. */
   upstreamRouteActive?: boolean;
+  /** DAEX Verify (`/verify`) is in front. */
+  verifyRouteActive?: boolean;
   accountRouteActive?: boolean;
   hubRouteActive?: boolean;
   /**
@@ -762,7 +767,7 @@ export function TopBar({
 } = {}) {
   const project = useAppStore((s) => s.project);
   // A machine-level tab (Chats, Browser) is in front, not a project surface.
-  const machineRouteActive = personalChatsRouteActive || browserRouteActive || musicRouteActive || upstreamRouteActive || sharedLaneGrantId != null;
+  const machineRouteActive = personalChatsRouteActive || browserRouteActive || musicRouteActive || upstreamRouteActive || verifyRouteActive || sharedLaneGrantId != null;
   const laneShareTabCount = useLaneShareGuestStore((s) => s.openTabs.length);
   const theme = useAppStore((s) => s.theme);
   const usageHeaderPreferences = useUsageHeaderPreferences();
@@ -799,6 +804,9 @@ export function TopBar({
   const upstreamReaches = useUpstreamReaches(upstreamTabKept);
   const upstreamTabOpen = upstreamTabKept && (upstreamReaches || upstreamRouteActive);
   const setUpstreamTabOpen = useAppStore((s) => s.setUpstreamTabOpen);
+  // An account change closes the tab; the page that is in front keeps its own.
+  const verifyTabOpen = useAppStore((s) => s.verifyTabOpen) || verifyRouteActive;
+  const setVerifyTabOpen = useAppStore((s) => s.setVerifyTabOpen);
   const projectTransition = useAppStore((s) => s.projectTransition);
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
   // Which open tabs have a loaded project: only those switch at once.
@@ -1820,7 +1828,7 @@ export function TopBar({
 
   // With no tab open, Home is already the new-tab screen, so + adds a project instead.
   const nothingOpen = tabGroups.length === 0 && !isNewTabOpen && !personalChatsTabOpen && !browserTabOpen
-    && !musicTabOpen && !upstreamTabOpen && laneShareTabCount === 0;
+    && !musicTabOpen && !upstreamTabOpen && !verifyTabOpen && laneShareTabCount === 0;
   const onEmptyHome = nothingOpen && !isSettingsTabOpen && !machineRouteActive && !accountRouteActive && !hubRouteActive;
   const handleOpenNew = useCallback(() => {
     if (isPressBlocked) return;
@@ -2021,11 +2029,13 @@ export function TopBar({
     browserRouteActive,
     musicRouteActive,
     upstreamRouteActive,
+    verifyRouteActive,
     hubRouteActive,
     personalChatsTabOpen,
     browserTabOpen,
     musicTabOpen,
     upstreamTabOpen,
+    verifyTabOpen,
     isSettingsTabOpen,
     isNewTabOpen,
   ].join("|");
@@ -3118,6 +3128,7 @@ export function TopBar({
           browserTabOpen ||
           musicTabOpen ||
           upstreamTabOpen ||
+          verifyTabOpen ||
           laneShareTabCount > 0 ? (
             <>
               {tabGroups.map((group) => {
@@ -3480,6 +3491,24 @@ export function TopBar({
                   <span className="min-w-0 flex-1 truncate text-center text-[12px]">{BRAND.UPSTREAM_TAB_LABEL}</span>
                 </ShellNavTab>
               ) : null}
+              {verifyTabOpen ? (
+                <ShellNavTab
+                  active={verifyRouteActive}
+                  label={BRAND.VERIFY_TAB_LABEL}
+                  onActivate={() => {
+                    if (remoteOpenPending) cancelRemoteOpen();
+                    if (!verifyRouteActive) onNavigate?.(VERIFY_ROUTE);
+                  }}
+                  onClose={() => {
+                    setVerifyTabOpen(false);
+                    if (verifyRouteActive) onNavigate?.("/work", { replace: true });
+                  }}
+                  closeTitle={`Close ${BRAND.VERIFY_TAB_LABEL}`}
+                >
+                  <VerifyMark size={16} />
+                  <span className="min-w-0 flex-1 truncate text-center text-[12px]">{BRAND.VERIFY_TAB_LABEL}</span>
+                </ShellNavTab>
+              ) : null}
               <LaneShareTabs
                 activeGrantId={sharedLaneGrantId || null}
                 onBeforeActivate={() => { if (remoteOpenPending) cancelRemoteOpen(); }}
@@ -3519,6 +3548,7 @@ export function TopBar({
                         [browserTabOpen, "/browser"],
                         [musicTabOpen, "/music"],
                         [upstreamTabOpen, UPSTREAM_ROUTE],
+                        [verifyTabOpen, VERIFY_ROUTE],
                       ] as const).find(([open]) => open)?.[1];
                     if (machineTabRoute) onNavigate?.(machineTabRoute);
                   }}

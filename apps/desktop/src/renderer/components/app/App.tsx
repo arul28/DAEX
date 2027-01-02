@@ -380,6 +380,9 @@ const MusicPage = React.lazy(() =>
 const UpstreamPage = React.lazy(() =>
   import("../upstream/UpstreamPage").then((m) => ({ default: m.UpstreamPage }))
 );
+const VerifyPage = React.lazy(() =>
+  import("../verify/VerifyPage").then((m) => ({ default: m.VerifyPage }))
+);
 const AccountPage = React.lazy(() =>
   import("../account/AccountPage").then((m) => ({ default: m.AccountPage }))
 );
@@ -441,6 +444,7 @@ import {
 import { isBrowserTabRoute } from "../browser/browserTab";
 import { isMusicTabRoute } from "../music/musicTab";
 import { isUpstreamRoute, upstreamChatOfRoute, upstreamChatRouteOf } from "../../../shared/upstreamRoutes";
+import { isVerifyRoute, verifyChatRouteOf } from "../../../shared/verify/verifyRoutes";
 import { openTargetBesideUpstreamChat } from "../upstream/upstreamChatLinks";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import {
@@ -1385,7 +1389,9 @@ function ProjectTabHost() {
   const isSharedLanesRoute = location.pathname === "/shared";
   // DAEX Upstream: other people's open source projects, not the open one.
   const isUpstream = isUpstreamRoute(location.pathname);
-  const isMachineRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isUpstream || isSharedLanesRoute;
+  // DAEX Verify: every repository of the account it reviews, not the open project.
+  const isVerify = isVerifyRoute(location.pathname);
+  const isMachineRoute = isPersonalChatsRoute || isBrowserRoute || isMusicRoute || isUpstream || isVerify || isSharedLanesRoute;
   const isAccountRoute = location.pathname === "/account" || location.pathname.startsWith("/account/");
   // Settings with no project open: the welcome screen's own Settings entry
   // sends you here, and the machine-scoped sections of the page are the only
@@ -1809,6 +1815,13 @@ function ProjectTabHost() {
         <PageErrorBoundary>
           <React.Suspense fallback={LazyFallback}>
             <UpstreamPage />
+          </React.Suspense>
+        </PageErrorBoundary>
+      ) : null}
+      {isVerify ? (
+        <PageErrorBoundary>
+          <React.Suspense fallback={LazyFallback}>
+            <VerifyPage />
           </React.Suspense>
         </PageErrorBoundary>
       ) : null}
@@ -2398,6 +2411,8 @@ function AppNavigationBridge() {
         // explicit owner machine whenever ownership is declared on the link.
         const allowLocalMatch = await bindingMatchesOwnerNow();
         let found = readOtherMachinesNow().hasSession(sessionId, allowedOwnerMachines);
+        // A reviewer's chat of DAEX Verify opens in the Verify tab, never in Work.
+        let verifyRoute: string | null = null;
         if (!found && ((allowLocalMatch && requestPin) || mayWaitForOtherMachines)) {
           let cancelled = false;
           found = await new Promise<boolean>((resolve) => {
@@ -2422,7 +2437,10 @@ function AppNavigationBridge() {
             const deadline = window.setTimeout(() => finish(false), LOCAL_SESSION_LOOKUP_MS);
             if (willCheckLocal && requestPin) {
               void waitForLocalSession(sessionId, requestPin, () => cancelled || abandoned())
-                .then((session) => (session ? finish(true) : miss()));
+                .then((session) => {
+                  verifyRoute = session ? verifyChatRouteOf({ sessionId, verifyRunId: session.verifyRunId }) : null;
+                  return session ? finish(true) : miss();
+                });
             }
             if (mayWaitForOtherMachines) {
               void onOtherMachines(
@@ -2437,6 +2455,10 @@ function AppNavigationBridge() {
         // window no longer owns the request, so nothing opens and nothing says
         // the chat is missing.
         if (abandoned()) return true;
+        if (verifyRoute) {
+          navigate(verifyRoute);
+          return true;
+        }
         // When `hasSession` matched ONLY a `cloud-saved:` entry for an explicit
         // owner machine (no live connection yet), navigate immediately for 0 ms
         // paint AND trigger a non-blocking zero-wake background connect so an

@@ -13,6 +13,8 @@ import { COLORS, SANS_FONT, inlineBadge, fgTint } from "../../lanes/laneDesignTo
 import { formatTimeAgo } from "./prFormatters";
 import { PrMarkdown } from "./PrMarkdown";
 import { PrUserAvatar } from "./PrUserAvatar";
+import { PrVerifyCard } from "./PrVerifyCardLazy";
+import type { VerifyMarker } from "../../../../shared/verify/verifyGithubFormat";
 
 export type BotProvider =
   "greptile" | "seer" | "coderabbit" | "claude" | "codex" | "copilot" | "sourcery" | "vercel" | "linear" | "codecov" | "devin";
@@ -81,6 +83,8 @@ type PrBotReviewCardProps = {
   repoOwner: string;
   repoName: string;
   defaultOpen?: boolean;
+  /** Set when this is DAEX Verify's own review (`verifyTrust.ts`). */
+  verify?: VerifyMarker | null;
 };
 
 export const PrBotReviewCard = memo(function PrBotReviewCard({
@@ -88,6 +92,7 @@ export const PrBotReviewCard = memo(function PrBotReviewCard({
   repoOwner,
   repoName,
   defaultOpen = false,
+  verify = null,
 }: PrBotReviewCardProps) {
   const [open, setOpen] = useState(defaultOpen);
 
@@ -182,9 +187,11 @@ export const PrBotReviewCard = memo(function PrBotReviewCard({
           className="border-t px-4 py-3"
           style={{ borderColor: COLORS.border, background: fgTint(1) }}
         >
-          <PrMarkdown repoOwner={repoOwner} repoName={repoName} dense>
-            {body}
-          </PrMarkdown>
+          {verify ? <PrVerifyCard marker={verify} body={body} repo={`${repoOwner}/${repoName}`} /> : (
+            <PrMarkdown repoOwner={repoOwner} repoName={repoName} dense>
+              {body}
+            </PrMarkdown>
+          )}
         </div>
       ) : null}
       {open && !body ? (

@@ -37,6 +37,7 @@ import {
   WarningCircle,
 } from "@phosphor-icons/react";
 import type { Icon } from "@phosphor-icons/react";
+import { useNavigate } from "react-router-dom";
 
 import type {
   OpenProjectBinding,
@@ -100,6 +101,10 @@ import {
 } from "./prChecksVisuals";
 import { plainErrorText } from "../../../lib/plainError";
 import { BRAND } from "../../../../shared/brand";
+import { parseDeeplink } from "../../../../shared/deeplinks";
+import { verifyRouteOf } from "../../../../shared/verify/verifyRoutes";
+import { isVerifyCheck } from "../../../../shared/verify/verifyTrust";
+import { VerifyMark } from "../../verify/VerifyMark";
 import { useProjectPageShown } from "../../../lib/projectPageShown";
 import { usePageKeydown } from "../../app/usePageKeydown";
 import { isReadStillOwned, useAccountOwnedReadEpoch, useOnAccountOwnedDrop } from "../../../state/accountOwnedCaches";
@@ -276,8 +281,30 @@ function RunHistorySparkline({ runs }: { runs: PrActionRun[] }) {
 // Flat row — one check, one line
 // ---------------------------------------------------------------------------
 
+/** Where the review behind Verify's own check opens. Its link names the run; any other check has none. */
+function verifyRouteOfCheck(check: { name: string; appSlug?: string | null; detailsUrl: string | null }): string | null {
+  if (!check.detailsUrl || !isVerifyCheck(check)) return null;
+  const link = parseDeeplink(check.detailsUrl);
+  return link.ok && link.target.kind === "verify" ? verifyRouteOf(link.target.verify) : null;
+}
+
+function OpenVerifyRun({ route }: { route: string }) {
+  const navigate = useNavigate();
+  return (
+    <button
+      type="button"
+      onClick={(event) => { event.stopPropagation(); navigate(route); }}
+      onKeyDown={(event) => event.stopPropagation()}
+      className="shrink-0 text-[11px] underline decoration-dotted underline-offset-2 hover:decoration-solid"
+      style={{ color: COLORS.textSecondary, background: "none", border: "none", cursor: "pointer", fontFamily: SANS_FONT }}
+    >
+      Open Verify run
+    </button>
+  );
+}
+
 const CheckRow = React.memo(function CheckRow({
-  name, label, state, startedAt, completedAt, pageShown, detailsUrl, selected, node, onSelectNode, badge, divided,
+  name, label, state, startedAt, completedAt, pageShown, detailsUrl, selected, node, onSelectNode, badge, divided, verifyRoute = null,
 }: {
   /** Full, unabbreviated name — the stable identity for tests and tooling. */
   name: string;
@@ -293,6 +320,8 @@ const CheckRow = React.memo(function CheckRow({
   onSelectNode?: (node: PrWorkflowGraphNode) => void;
   badge?: string | null;
   divided?: boolean;
+  /** DAEX Verify's own check: where its review opens in the app. */
+  verifyRoute?: string | null;
 }) {
   const interactive = Boolean(node && onSelectNode);
   const handleSelect = interactive ? () => onSelectNode!(node!) : undefined;
@@ -319,6 +348,7 @@ const CheckRow = React.memo(function CheckRow({
       }}
     >
       <StateIcon state={state} />
+      {verifyRoute ? <VerifyMark size={14} /> : null}
       <span
         className="min-w-0 flex-1 truncate"
         style={{ color: COLORS.textSecondary, fontFamily: SANS_FONT }}
@@ -334,7 +364,7 @@ const CheckRow = React.memo(function CheckRow({
           {badge}
         </span>
       ) : null}
-      {detailsUrl ? <OpenOnGitHubButton url={detailsUrl} name={name} /> : null}
+      {verifyRoute ? <OpenVerifyRun route={verifyRoute} /> : detailsUrl ? <OpenOnGitHubButton url={detailsUrl} name={name} /> : null}
       <span
         className="w-[58px] shrink-0 text-right text-[10px] tabular-nums"
         style={{
@@ -989,7 +1019,8 @@ export function PrChecksTab({
                   completedAt={item.completedAt}
                   pageShown={pageShown}
                   detailsUrl={item.detailsUrl}
-                  badge={item.source === "check" ? "External" : null}
+                  badge={item.source === "check" && !verifyRouteOfCheck(item) ? "External" : null}
+                  verifyRoute={verifyRouteOfCheck(item)}
                   divided={itemIndex > 0}
                   selected={node != null && node.jobId === selectedJobId}
                   node={node}
@@ -1237,6 +1268,7 @@ export function PrChecksTab({
                   completedAt={check.completedAt}
                   pageShown={pageShown}
                   detailsUrl={check.detailsUrl}
+                  verifyRoute={verifyRouteOfCheck(check)}
                   divided={index > 0}
                 />
               ))}

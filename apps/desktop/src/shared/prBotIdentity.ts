@@ -164,6 +164,17 @@ export function classifyPrAuthor(
   };
 }
 
+/**
+ * Whether DAEX's own GitHub App wrote it. Stricter than `kind === "ade"`, which
+ * only picks a name and an icon: a person can register a login like
+ * `daex-for-github`, so this needs GitHub's word that the account is an app.
+ * Pass GitHub's flag, never one worked out from the login.
+ */
+export function isDaexAppAuthor(login: string | null | undefined, accountIsBot?: boolean | null): boolean {
+  const raw = (login ?? "").trim().toLowerCase();
+  return (accountIsBot === true || raw.endsWith("[bot]")) && GITHUB_APP_SLUGS.includes(normalizeGithubLogin(raw));
+}
+
 export function isPrBotAuthor(login: string | null | undefined, accountIsBot?: boolean | null): boolean {
   return classifyPrAuthor(login, accountIsBot).isBot;
 }

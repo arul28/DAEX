@@ -579,7 +579,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     upstreamGithubDisconnect: () => request<CloudUpstreamGithubDisconnected>("DELETE", CLOUD_PATHS.upstreamGithub),
     /* ---- DAEX Verify (`account-directory/src/cloud/verify.ts`) ---- */
     /** The Verify page. Null: an older server without it. */
-    verifyHome: () => orNullOn404(() => request<VerifyHome>("GET", CLOUD_PATHS.verifyHome, { conditional: true })),
+    verifyHome: (available = true) => orNullOn404(() => request<VerifyHome>("GET", `${CLOUD_PATHS.verifyHome}${available ? "" : "?available=0"}`, { conditional: true })),
     /** Saves the settings sent and keeps the others. A wrong or unavailable one is refused with a sentence. */
     verifySaveRepo: (repo: string, config: VerifyRepoConfigChange) => request<VerifySavedRepo>("PUT", verifyRepoPathOf(repo), { body: config }),
     verifyStart: (repo: string, run: VerifyRunRequest) => request<{ run: VerifyRun }>("POST", `${verifyRepoPathOf(repo)}/runs`, { body: run }),

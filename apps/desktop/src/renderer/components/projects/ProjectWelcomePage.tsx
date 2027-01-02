@@ -126,8 +126,10 @@ import { requestCopiesMenu } from "./removeProjectRequest";
 import { plainErrorText } from "../../lib/plainError";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { BRAND } from "../../../shared/brand";
+import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { useUpstreamReaches } from "../../state/cloudAccountStore";
 import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
+import { VERIFY_ROUTE } from "../../../shared/verify/verifyRoutes";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import {
@@ -140,6 +142,7 @@ import {
 } from "../home/homeAnalytics";
 import { HOME_CLOUD_OPTION_ID } from "../home/homeCloudTarget";
 import { UpstreamMark } from "../upstream/UpstreamMark";
+import { VerifyMark } from "../verify/VerifyMark";
 
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
 // someone customizes the page, never on the boot path.
@@ -183,6 +186,7 @@ export function ProjectWelcomePage() {
   const navigate = useNavigate();
   const openSettingsRoute = useOpenSettingsRoute();
   const upstreamReaches = useUpstreamReaches();
+  const verifyReaches = useAdeCloudEnabled();
   const workspace = useOptionalWebWorkspace();
   const webMode = isWebClientMode() && workspace != null;
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
@@ -1385,11 +1389,17 @@ export function ProjectWelcomePage() {
             </Suspense>
           ) : (
             <>
-              {/* Focus view has no row of actions, so DAEX Upstream's button is here. */}
+              {/* Focus view has no row of actions, so the buttons of DAEX Upstream and DAEX Verify are here. */}
               {upstreamReaches && homeMode === "chat" ? (
                 <button type="button" className="ade-home-action ade-home-customize ade-home-corner-link" onClick={() => navigate(UPSTREAM_ROUTE)}>
                   <UpstreamMark size={16} />
                   {BRAND.UPSTREAM_TAB_LABEL}
+                </button>
+              ) : null}
+              {verifyReaches && homeMode === "chat" ? (
+                <button type="button" className="ade-home-action ade-home-customize ade-home-corner-link" onClick={() => navigate(VERIFY_ROUTE)}>
+                  <VerifyMark size={16} />
+                  {BRAND.VERIFY_TAB_LABEL}
                 </button>
               ) : null}
               <button
@@ -1647,6 +1657,17 @@ export function ProjectWelcomePage() {
                         onClick={() => navigate(UPSTREAM_ROUTE)}
                       >
                         <UpstreamMark size={18} />
+                      </button>
+                    ) : null}
+                    {verifyReaches ? (
+                      <button
+                        type="button"
+                        className="ade-home-action ade-home-icon-action"
+                        aria-label={BRAND.VERIFY_TAB_LABEL}
+                        title={BRAND.VERIFY_TAB_LABEL}
+                        onClick={() => navigate(VERIFY_ROUTE)}
+                      >
+                        <VerifyMark size={18} />
                       </button>
                     ) : null}
                     {/* The desktop's own browser and Apple Music, each a tab of its

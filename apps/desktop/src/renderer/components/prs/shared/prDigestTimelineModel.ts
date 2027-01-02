@@ -13,7 +13,7 @@ import {
 
 /**
  * The Overview thread as triage: what needs the reader first (failing checks
- * and open review threads), the description, then one section per push. Inside a section each bot is one folded
+ * and open review threads), DAEX Verify's newest answer, the description, then one section per push. Inside a section each bot is one folded
  * row; people and lifecycle events stay as full rows in time order.
  *
  * Built from the same `PrTimelineEvent[]` the old replay thread used, so every
@@ -146,6 +146,14 @@ function isStoryEvent(event: PrTimelineEvent): boolean {
   }
 }
 
+/** A bot's row without the comment that is shown on its own, or null when that was all it had. */
+function withoutComment(group: PrDigestBotGroup, id: string | null): PrDigestBotGroup | null {
+  if (id === null || !group.entries.some((entry) => entry.id === id)) return group;
+  const entries = group.entries.filter((entry) => entry.id !== id);
+  const newest = entries.reduce<string | null>((latest, entry) => (latest === null || ts(entry.at) > ts(latest) ? entry.at : latest), null);
+  return newest === null ? null : { ...group, entries, commentCount: group.commentCount - 1, latestAt: newest };
+}
+
 export function buildDigestTimelineModel(
   events: PrTimelineEvent[],
   options: { /** Names of the checks that fail now. */ failingChecks?: readonly string[] } = {},
@@ -162,6 +170,9 @@ export function buildDigestTimelineModel(
   if (digest.needsAttention.length > 0 || failingChecks.length > 0) {
     items.push({ kind: "attention", id: "digest:attention", items: digest.needsAttention, failingChecks });
   }
+  // Verify's summary is one comment that it keeps up to date. In its bot's folded row nobody would see it.
+  const verdict = sorted.filter((event) => event.type === "issue_comment" && event.verify?.kind === "summary").pop() ?? null;
+  if (verdict) items.push({ kind: "event", id: verdict.id, event: verdict });
   const description = sorted.find((event) => event.type === "description");
   if (description) items.push({ kind: "event", id: description.id, event: description });
 
@@ -194,7 +205,9 @@ export function buildDigestTimelineModel(
           + section.humans.filter(isOpenThread).length,
       });
     }
-    for (const group of section.bots) {
+    for (const bot of section.bots) {
+      const group = withoutComment(bot, verdict?.id ?? null);
+      if (!group) continue;
       const groupEvents = group.entries
         .map((entry) => eventsById.get(entry.id))
         .filter((event): event is PrTimelineEvent => Boolean(event));
