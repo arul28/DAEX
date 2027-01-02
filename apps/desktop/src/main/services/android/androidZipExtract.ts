@@ -4,6 +4,7 @@ import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
 import zlib from "node:zlib";
 import { BRAND } from "../../../shared/brand";
+import { formatAndroidBytes } from "../../../shared/androidFormat";
 
 /*
  * Extracts the SDK's zip archives (platform-tools, the emulator, a system
@@ -191,18 +192,44 @@ function entryDataOffset(fd: number, entry: ZipEntry): number {
 /**
  * The entries whose names pass `wanted`, as UTF-8 text, read whole. For small
  * archives (an SDK jar of a few MB); an entry with a method ADE cannot read
- * is skipped.
+ * is skipped. Output is capped per entry and in total so a zip bomb cannot
+ * exhaust the main process.
  */
+const MAX_TEXT_ENTRY_BYTES = 16 * 1024 * 1024;
+const MAX_TEXT_TOTAL_BYTES = 64 * 1024 * 1024;
+
+/** Inflates raw deflate data up to `capBytes`; an output over the cap reads as `message`. */
+function inflateRawCapped(raw: Buffer, capBytes: number, message: string): Buffer {
+  try {
+    return zlib.inflateRawSync(raw, { maxOutputLength: capBytes });
+  } catch (error) {
+    if (error instanceof RangeError || (error as NodeJS.ErrnoException | null)?.code === "ERR_BUFFER_TOO_LARGE") {
+      throw new ZipExtractError(message);
+    }
+    throw error;
+  }
+}
+
 export function readZipTextEntries(zipPath: string, wanted: (name: string) => boolean): Map<string, string> {
   const texts = new Map<string, string>();
   const entries = readZipEntries(zipPath).filter((entry) => !entry.directory && !entry.encrypted && wanted(entry.name));
   if (entries.length === 0) return texts;
   const fd = fs.openSync(zipPath, "r");
   try {
+    let total = 0;
     for (const entry of entries) {
       if (entry.method !== 0 && entry.method !== 8) continue;
+      // Compressed data bigger than the cap can only inflate to more, so refuse it before reading.
+      if (entry.compressedSize > MAX_TEXT_ENTRY_BYTES) {
+        throw new ZipExtractError(`The archive's text entry ${entry.name} exceeds ${MAX_TEXT_ENTRY_BYTES} bytes.`);
+      }
       const raw = entry.compressedSize === 0 ? Buffer.alloc(0) : readExactly(fd, entry.compressedSize, entryDataOffset(fd, entry));
-      texts.set(entry.name, (entry.method === 8 ? zlib.inflateRawSync(raw) : raw).toString("utf8"));
+      const inflated = entry.method === 8
+        ? inflateRawCapped(raw, MAX_TEXT_ENTRY_BYTES, `The archive's text entry ${entry.name} exceeds ${MAX_TEXT_ENTRY_BYTES} bytes.`)
+        : raw;
+      total += inflated.byteLength;
+      if (total > MAX_TEXT_TOTAL_BYTES) throw new ZipExtractError(`The archive's text entries exceed ${MAX_TEXT_TOTAL_BYTES} bytes.`);
+      texts.set(entry.name, inflated.toString("utf8"));
     }
   } finally {
     fs.closeSync(fd);
@@ -227,6 +254,50 @@ function resolvePhysically(base: string, target: string): string {
 
 export type ZipExtractProgress = { entriesDone: number; entryCount: number; bytesDone: number; bytesTotal: number };
 
+/**
+ * What the archive declares it will unpack to, as a cap for inflated output
+ * plus a little slack. A small zip bomb can inflate far past the sizes its
+ * central directory declares, so the output stops there; free disk is what
+ * bounds an archive that declares its real (large) size. Symlinks are tiny
+ * target paths.
+ */
+const MAX_SYMLINK_TARGET_BYTES = 64 * 1024;
+const EXTRACTED_OUTPUT_SLACK_BYTES = 64 * 1024 * 1024;
+/** Space to leave free beside the unpacked files so the drive can still work. */
+const EXTRACTED_DISK_RESERVE_BYTES = 64 * 1024 * 1024;
+
+/** The nearest folder at or above `target` that exists, for a disk-space read of a folder not made yet. */
+export function nearestExistingDir(target: string): string | null {
+  let current = path.resolve(target);
+  for (;;) {
+    try {
+      if (fs.statSync(current).isDirectory()) return current;
+    } catch {
+      // Keep walking up.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/**
+ * Free bytes on the drive holding `target` (the nearest folder that exists
+ * when `target` is not made yet). 0 means the disk is full; null when it
+ * cannot be read. Callers that treat 0 as unknown (a virtual mount) check it.
+ */
+export function freeDiskBytes(target: string | null): number | null {
+  if (!target) return null;
+  const dir = nearestExistingDir(target);
+  if (!dir) return null;
+  try {
+    const stats = fs.statfsSync(dir);
+    return Number(stats.bavail) * Number(stats.bsize);
+  } catch {
+    return null;
+  }
+}
+
 export type ZipExtractOptions = {
   signal?: AbortSignal;
   onProgress?: (progress: ZipExtractProgress) => void;
@@ -235,9 +306,10 @@ export type ZipExtractOptions = {
 
 /**
  * Extracts every entry of `zipPath` under `destination` (made if missing).
- * Throws on a damaged archive, an unsafe name, an encrypted entry or an
- * unknown compression method; the caller removes the half-written folder.
- * Progress counts compressed bytes, the part a download already measured.
+ * Throws on a damaged archive, an unsafe name, an encrypted entry,
+ * unknown compression method or output over the cap; the caller removes the
+ * half-written folder. Progress counts compressed bytes, the part a download
+ * already measured.
  */
 export async function extractZip(zipPath: string, destination: string, options: ZipExtractOptions = {}): Promise<{ entries: number; bytes: number }> {
   const platform = options.platform ?? process.platform;
@@ -245,7 +317,29 @@ export async function extractZip(zipPath: string, destination: string, options: 
   const root = path.resolve(destination);
   fs.mkdirSync(root, { recursive: true });
   const bytesTotal = entries.reduce((sum, entry) => sum + entry.compressedSize, 0);
+  // A small bomb inflates far past the sizes its central directory declares,
+  // so cap the output at those declared sizes plus slack. An archive that
+  // declares its real size (a system image) is limited by the disk: refuse it
+  // up front with a disk-space message when it cannot fit beside a reserve
+  // (the same size as the slack, so a bomb is the only way to exceed the cap).
+  const declaredOutput = entries.reduce((sum, entry) => sum + (entry.method === 8 ? Math.max(entry.size, 0) : entry.compressedSize), 0);
+  // Some virtual mounts report 0 free bytes for a drive that can still write;
+  // inside extractZip that reads as unknown, so a valid archive is not refused.
+  const freeRead = freeDiskBytes(root);
+  const freeBytes = freeRead !== null && freeRead > 0 ? freeRead : null;
+  const neededBytes = declaredOutput + EXTRACTED_DISK_RESERVE_BYTES;
+  if (freeBytes !== null && neededBytes > freeBytes) {
+    throw new ZipExtractError(
+      `There is not enough disk space to unpack ${path.basename(zipPath)}: it needs about ${formatAndroidBytes(neededBytes)}, and ${formatAndroidBytes(freeBytes)} is free.`,
+    );
+  }
+  // The up-front check leaves room for the declared sizes plus the same slack
+  // as the output cap, so an over-cap output is a forged header (a bomb) and
+  // never a full disk.
+  const outputCap = declaredOutput + EXTRACTED_OUTPUT_SLACK_BYTES;
+  const tooMuchOutput = new ZipExtractError("The archive expands to more data than expected.");
   let bytesDone = 0;
+  let outputBytes = 0;
   let entriesDone = 0;
   let lastReport = 0;
   const report = (force = false) => {
@@ -278,21 +372,37 @@ export async function extractZip(zipPath: string, destination: string, options: 
       const counter = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
           bytesDone += chunk.length;
+          // Compressed entries are counted after inflate instead (outputCounter).
+          if (entry.method === 0) {
+            outputBytes += chunk.length;
+            if (outputBytes > outputCap) {
+              callback(tooMuchOutput);
+              return;
+            }
+          }
           report();
           callback(null, chunk);
         },
       });
       if (entry.symlink) {
         // A symlink's data is its target path; collect it and make the links last.
+        if (entry.compressedSize > MAX_SYMLINK_TARGET_BYTES) {
+          throw new ZipExtractError(`The archive's link ${entry.name} has a target of more than ${MAX_SYMLINK_TARGET_BYTES} bytes.`);
+        }
         const raw = entry.compressedSize === 0
           ? Buffer.alloc(0)
           : readExactly(fd, entry.compressedSize, start);
-        const data = entry.method === 8 ? zlib.inflateRawSync(raw) : raw;
+        const data = entry.method === 8
+          ? inflateRawCapped(raw, MAX_SYMLINK_TARGET_BYTES, `The archive's link ${entry.name} has a target of more than ${MAX_SYMLINK_TARGET_BYTES} bytes.`)
+          : raw;
+        outputBytes += data.byteLength;
+        if (outputBytes > outputCap) throw tooMuchOutput;
         bytesDone += entry.compressedSize;
         symlinks.push({ target: data.toString("utf8"), linkPath: outPath });
         entriesDone += 1;
         continue;
       }
+      if (outputBytes > outputCap) throw tooMuchOutput;
       const source = entry.compressedSize === 0
         ? null
         : fs.createReadStream(zipPath, { start, end: start + entry.compressedSize - 1, signal: options.signal });
@@ -304,7 +414,18 @@ export async function extractZip(zipPath: string, destination: string, options: 
           sink.once("error", reject);
         });
       } else if (entry.method === 8) {
-        await pipeline(source, counter, zlib.createInflateRaw(), sink, { signal: options.signal });
+        const inflate = zlib.createInflateRaw();
+        const outputCounter = new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            outputBytes += chunk.length;
+            if (outputBytes > outputCap) {
+              callback(tooMuchOutput);
+              return;
+            }
+            callback(null, chunk);
+          },
+        });
+        await pipeline(source, counter, inflate, outputCounter, sink, { signal: options.signal });
       } else {
         await pipeline(source, counter, sink, { signal: options.signal });
       }
@@ -334,7 +455,13 @@ export async function extractZip(zipPath: string, destination: string, options: 
       // Windows needs a privilege for symlinks; Google's Windows archives have none. Copy the target instead.
       const source = resolvePhysically(realParent, link.target);
       if (!isInside(realRoot, source)) throw outside(link.linkPath);
-      if (fs.existsSync(source) && fs.statSync(source).isFile()) fs.copyFileSync(source, link.linkPath);
+      const sourceStats = fs.existsSync(source) ? fs.statSync(source) : null;
+      if (sourceStats?.isFile()) {
+        // The copy is real bytes on disk, so charge it to the output budget too.
+        outputBytes += sourceStats.size;
+        if (outputBytes > outputCap) throw tooMuchOutput;
+        fs.copyFileSync(source, link.linkPath);
+      }
       continue;
     }
     fs.symlinkSync(link.target, link.linkPath);

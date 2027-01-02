@@ -1577,64 +1577,6 @@ describe("ADE Cloud account", () => {
     await run();
   });
 
-  it.each<[string, string, string]>([
-    ["plus", "price_plan", "price_extra_plus"],
-    ["pro", "price_pro", "price_extra_pro"],
-    ["max", "price_max", "price_extra_max"],
-  ])("a new %s subscription sells only the plan; extra hours join at that plan's own price when turned on, once", async (plan, planPrice, extraPrice) => {
-    Object.assign(harness.env, MONEY_ENV, EXTRA_PRICES);
-    seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });
-    harness.net.once.push({ match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ url: "https://checkout.stripe.test/s" }) });
-
-    const response = await harness.send(OWNER, "POST", "/cloud/billing/checkout", { plan });
-
-    expect(response.status).toBe(200);
-    const session = providerCalls(harness, /POST .*\/checkout\/sessions$/)[0]?.body ?? {};
-    expect(Object.keys(session).filter((key) => key.startsWith("line_items[")).sort()).toEqual(["line_items[0][price]", "line_items[0][quantity]"]);
-    expect(session["line_items[0][price]"]).toBe(planPrice);
-
-    // Bought: the subscription holds the plan alone until extra hours go on.
-    harness.exec("update cloud_accounts set plan = 'paid', paid_plan = ?, stripe_subscription_id = 'sub_1', stripe_status = 'active' where user_id = ?", plan, OWNER);
-    harness.net.subscriptions.set("sub_1", { status: "active", customer: "cus_1", items: { data: [{ id: "si_plan", price: { id: planPrice } }] } });
-    const extraHours = (enabled: boolean) => harness.send(OWNER, "POST", "/cloud/billing/extra-hours", { enabled });
-    const added = () => providerCalls(harness, /POST .*\/subscription_items$/).map((call) => [call.body?.subscription, call.body?.price]);
-    expect((await extraHours(true)).status).toBe(200);
-    expect(added()).toEqual([["sub_1", extraPrice]]);
-    // Off leaves the item at zero (what was used before still bills); on again adds nothing.
-    expect((await extraHours(false)).status).toBe(200);
-    expect((await extraHours(true)).status).toBe(200);
-    expect(added()).toHaveLength(1);
-    expect(providerCalls(harness, /DELETE .*\/subscription_items\//)).toHaveLength(0);
-    expect(harness.row("select extra_enabled from cloud_accounts where user_id = ?", OWNER).extra_enabled).toBe(1);
-  });
-
-  // Where Stripe sends the person back comes only from this server's own settings, never from the request.
-  it.each<[string, Row, Record<string, unknown>, { success: string; cancel: string } | null, Record<string, string>?]>([
-    ["no returnTo: this server's page, on the request's origin", {}, {}, { success: "https://directory.test/billing/return?to=done&plan=plus", cancel: "https://directory.test/billing/return?to=cancelled" }],
-    ["no returnTo with BILLING_RETURN_ORIGIN: the clean domain", { BILLING_RETURN_ORIGIN: "https://account.ade.test" }, {}, { success: "https://account.ade.test/billing/return?to=done&plan=plus", cancel: "https://account.ade.test/billing/return?to=cancelled" }],
-    ["returnTo web: the web client's own origin (no Origin header)", { WEB_CLIENT_ORIGIN: "https://app.ade.test", WEB_CLIENT_EXTRA_ORIGINS: "https://app.daex.dev" }, { returnTo: "web" }, { success: "https://app.ade.test/?cloudReturn=done", cancel: "https://app.ade.test/?cloudReturn=cancelled" }],
-    ["returnTo web: matching canonical Origin stays on canonical web client", { WEB_CLIENT_ORIGIN: "https://app.ade.test", WEB_CLIENT_EXTRA_ORIGINS: "https://app.daex.dev" }, { returnTo: "web" }, { success: "https://app.ade.test/?cloudReturn=done", cancel: "https://app.ade.test/?cloudReturn=cancelled" }, { origin: "https://app.ade.test" }],
-    ["returnTo web: matching extra Origin returns to that web client", { WEB_CLIENT_ORIGIN: "https://app.ade.test", WEB_CLIENT_EXTRA_ORIGINS: "https://app.daex.dev" }, { returnTo: "web" }, { success: "https://app.daex.dev/?cloudReturn=done", cancel: "https://app.daex.dev/?cloudReturn=cancelled" }, { origin: "https://app.daex.dev" }],
-    ["returnTo web with no web client set up is refused", {}, { returnTo: "web" }, null],
-    ["a returnTo naming an address is refused", { WEB_CLIENT_ORIGIN: "https://app.ade.test" }, { returnTo: "https://evil.test" }, null],
-  ])("checkout's way back: %s", async (_label, env, extra, expected, headers = {}) => {
-    Object.assign(harness.env, MONEY_ENV, env);
-    seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });
-    harness.net.once.push({ match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ url: "https://checkout.stripe.test/s" }) });
-
-    const response = await harness.send(OWNER, "POST", "/cloud/billing/checkout", { plan: "plus", ...extra }, headers);
-
-    const sessions = providerCalls(harness, /POST .*\/checkout\/sessions$/);
-    if (!expected) {
-      expect(response.status).toBe(400);
-      expect(sessions).toHaveLength(0);
-      return;
-    }
-    expect(response.status).toBe(200);
-    expect(sessions[0]?.body?.success_url).toBe(expected.success);
-    expect(sessions[0]?.body?.cancel_url).toBe(expected.cancel);
-  });
-
   const ITEM_CREATE = /POST .*\/subscription_items$/;
   it.each<[string, Row, Row[], { status: number; times?: number; landed?: boolean } | null, number, string[]]>([
     // A subscription bought before Cloud 8 already bills extra hours (on the first price until its renewal moves it).

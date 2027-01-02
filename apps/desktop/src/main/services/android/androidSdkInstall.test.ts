@@ -11,7 +11,7 @@ import { extractZip } from "./androidZipExtract";
  * ("zip slip"), while the emulator's own links and executable bits survive.
  */
 
-type FixtureEntry = { name: string; data?: string; mode: number };
+type FixtureEntry = { name: string; data?: string | Buffer; mode: number };
 
 const FILE = 0o100644;
 const EXEC = 0o100755;
@@ -25,7 +25,7 @@ function writeZip(zipPath: string, entries: readonly FixtureEntry[]): void {
   let offset = 0;
   for (const entry of entries) {
     const name = Buffer.from(entry.name, "utf8");
-    const data = Buffer.from(entry.data ?? "", "utf8");
+    const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data ?? "", "utf8");
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
@@ -111,5 +111,19 @@ describe("extractZip", () => {
     }
     // Nothing was written beside the archive or the chosen folder.
     expect(tree(scratch).filter((entry) => !entry.startsWith(path.join("sdk", "emulator-part")))).toEqual(["part.zip", "sdk"]);
+  });
+
+  it("counts a Windows link copy against the extracted-output budget", async () => {
+    const zipPath = path.join(scratch, "part.zip");
+    const destination = path.join(scratch, "sdk", "emulator-part");
+    // A 65 MiB file plus one link to it would copy 130 MiB, past the declared
+    // sizes plus the 64 MiB slack.
+    const big = Buffer.alloc(65 * 1024 * 1024, 0x61);
+    writeZip(zipPath, [
+      { name: "emulator/big.bin", data: big, mode: FILE },
+      { name: "emulator/big-link", data: "big.bin", mode: LINK },
+    ]);
+
+    await expect(extractZip(zipPath, destination, { platform: "win32" })).rejects.toThrow(/expands to more data than expected/);
   });
 });

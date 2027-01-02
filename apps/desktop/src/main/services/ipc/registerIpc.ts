@@ -114,7 +114,7 @@ import {
 } from "../editors/openPathInEditor";
 import { resolveKnownProjectRoot } from "./knownProjectRoots";
 import type { AttemptedProjectRoots } from "./knownProjectRoots";
-import { pathOutsideAllowedDirsError, resolveWithinAllowedDirs } from "./allowedRendererPath";
+import { PATH_OUTSIDE_ALLOWED_DIRS_MESSAGE, pathOutsideAllowedDirsError, resolveWithinAllowedDirs } from "./allowedRendererPath";
 import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { resolveWithinAllowedProjectRoots } from "./allowedProjectRoot";
 import { redactIpcArgsForChannel, redactIpcResultForChannel, shouldRedactIpcKey } from "./ipcChannelRedaction";
@@ -3938,7 +3938,7 @@ export function registerIpc({
     return path.resolve(projectRoot, inputPath.replace(/\\/g, "/"));
   };
 
-  const resolveAllowedRendererPath = (rawPath: string): string => {
+  const resolveRendererPathTarget = (rawPath: string): { normalized: string; canonical: string } => {
     const raw = typeof rawPath === "string" ? rawPath.trim() : "";
     if (!raw) throw new Error("Missing path.");
     const ctx = getCtx();
@@ -3952,7 +3952,57 @@ export function registerIpc({
     // `resolveWithinAllowedDirs` owns the allowlist loop and, crucially, which
     // failure earns which message: only a containment failure is "outside
     // allowed directories"; a missing file keeps the resolver's own reason.
-    return resolveWithinAllowedDirs(getAllowedDirs(getCtx), normalized);
+    // The lexical `normalized` is returned too: a link is revealed by its own
+    // name inside the folder the person can see (`appRevealPath`).
+    const canonical = resolveWithinAllowedDirs(getAllowedDirs(() => ctx), normalized);
+    return { normalized, canonical };
+  };
+
+  const resolveAllowedRendererPath = (rawPath: string): string => resolveRendererPathTarget(rawPath).canonical;
+
+  // macOS app bundles (and the like) are folders the OS opens as a program,
+  // so only their extension chooses what double-clicking them runs.
+  const MAC_BUNDLE_EXTENSIONS = new Set([".app", ".framework", ".bundle", ".plugin", ".kext", ".pkg", ".prefpane", ".xpc", ".appex", ".qlgenerator", ".saver", ".workflow"]);
+  const isMacBundle = (target: string): boolean => {
+    let isDirectory: boolean;
+    try {
+      isDirectory = fs.statSync(target).isDirectory();
+    } catch (error) {
+      getCtx().logger.warn("app.open_path_bundle_stat_failed", { error: getErrorMessage(error) });
+      isDirectory = true;
+    }
+    return isDirectory && MAC_BUNDLE_EXTENSIONS.has(path.extname(target).toLowerCase());
+  };
+  const extensionChoosesHandler = (target: string): boolean => getTargetIsFile(target)
+    || (process.platform === "darwin" && isMacBundle(target));
+
+  // A link is revealed by its own name inside the folder the person can see,
+  // from the resolved parent folder (so a link through another link still
+  // names the file they clicked, without trusting the lexical path). The
+  // resolved parent is itself checked against the allowed folders when it
+  // exists, falling back to the validated canonical target.
+  const appRevealPath = (normalized: string, canonical: string): string => {
+    if (pathsEqual(canonical, normalized)) return canonical;
+    // The parent folder itself is validated against the allowed folders; a
+    // parent that is missing or outside them falls back to the checked target.
+    try {
+      const resolvedParent = resolveAllowedRendererPath(path.dirname(normalized));
+      return path.join(resolvedParent, path.basename(normalized));
+    } catch (error) {
+      getCtx().logger.warn("app.reveal_path_parent_resolve_failed", { error: getErrorMessage(error) });
+      return canonical;
+    }
+  };
+
+  // Directories open in the file manager, whatever name they were given: only
+  // a file's extension chooses an OS handler.
+  const getTargetIsFile = (target: string): boolean => {
+    try {
+      return fs.statSync(target).isFile();
+    } catch (error) {
+      getCtx().logger.warn("app.open_path_target_stat_failed", { error: getErrorMessage(error) });
+      return true;
+    }
   };
 
   // Both of these are the base64/in-memory ceiling, single-sourced from
@@ -4015,23 +4065,10 @@ export function registerIpc({
   handle(IPC.appRevealPath, async (_event, arg: { path: string }): Promise<void> => {
     const raw = typeof arg?.path === "string" ? arg.path.trim() : "";
     if (!raw) return;
-    const ctx = getCtx();
-    const normalized = resolveRendererSuppliedPath(raw, ctx.project.rootPath);
-    // Validate the path is within known safe directories only.
-    // Reject requests to reveal arbitrary paths (e.g. ~/.ssh, /etc, /System).
-    const allowedDirs = getAllowedDirs(getCtx);
-    const allowed = allowedDirs.some((dir) => {
-      try {
-        resolvePathWithinRoot(dir, normalized);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    if (!allowed) {
-      throw pathOutsideAllowedDirsError();
-    }
-    shell.showItemInFolder(normalized);
+    // A link inside an allowed folder is revealed by its own name; the
+    // resolver still follows the chain to prove the target is allowed.
+    const { normalized, canonical } = resolveRendererPathTarget(raw);
+    shell.showItemInFolder(appRevealPath(normalized, canonical));
   });
 
   handle(IPC.appOpenPath, async (_event, arg: { path: string }): Promise<void> => {
@@ -4039,27 +4076,45 @@ export function registerIpc({
     if (!raw) return;
     const ctx = getCtx();
     const normalized = resolveRendererSuppliedPath(raw, ctx.project.rootPath);
-    const allowedDirs = getAllowedDirs(getCtx);
-    let allowed = allowedDirs.some((dir) => {
-      try {
-        resolvePathWithinRoot(dir, normalized);
-        return true;
-      } catch {
-        return false;
-      }
-    });
+    let target: string | null = null;
+    try {
+      target = resolveAllowedRendererPath(raw);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== PATH_OUTSIDE_ALLOWED_DIRS_MESSAGE) throw error;
+    }
     // Pi keeps its user-owned profile outside the project roots. Permit only
     // the three known JSON config files, never arbitrary files under ~/.pi.
-    if (!allowed) {
+    if (!target) {
       const pi = resolvePiInstallation();
       const piConfigPaths = [pi.settingsPath, pi.authPath, pi.modelsPath].map((value) => path.resolve(value));
-      allowed = piConfigPaths.some((candidate) => pathsEqual(candidate, normalized));
+      const matched = piConfigPaths.find((candidate) => pathsEqual(candidate, normalized));
+      if (matched) {
+        try {
+          target = fs.realpathSync(matched);
+        } catch (error) {
+          getCtx().logger.warn("app.open_path_realpath_failed", { error: getErrorMessage(error) });
+          target = matched;
+        }
+      }
     }
     // Home artifacts require the chat-scoped, read-only preview endpoint.
-    if (!allowed) {
+    if (!target) {
       throw pathOutsideAllowedDirsError();
     }
-    const errorMessage = await shell.openPath(normalized);
+    // The OS picks the program by extension. A link whose name and target
+    // disagree (`notes.txt` -> `run.cmd`, or on macOS a file -> `.app`) would
+    // launch a different handler than the name the renderer showed, so refuse
+    // it instead of guessing. Plain folders open in the file manager whatever
+    // name they had; macOS bundles do not.
+    if (!pathsEqual(target, normalized)
+      && extensionChoosesHandler(target)
+      && path.extname(normalized).toLowerCase() !== path.extname(target).toLowerCase()) {
+      throw new AdeExpectedError(
+        "This link's name and target have different file types. Reveal it in its folder or open the target directly.",
+        "user",
+      );
+    }
+    const errorMessage = await shell.openPath(target);
     if (errorMessage) {
       throw new Error(`Failed to open path: ${errorMessage}`);
     }

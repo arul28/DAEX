@@ -96,6 +96,7 @@ import { readRuntimePrWatchSnapshots } from "../runtime/runtimeWorkSummary";
 import {
   CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED,
   CROSS_MACHINE_FORK_SIDEFILES_MAX_UNCOMPRESSED,
+  CROSS_MACHINE_FORK_TRANSCRIPT_MAX_UNCOMPRESSED,
   gunzipFromBase64Async,
   gzipToBase64,
 } from "../../../../desktop/src/main/services/chat/crossMachineForkTransport";
@@ -344,7 +345,11 @@ export function splitCapsule(bytes: Uint8Array, partBytes: number = CLOUD_CAPSUL
 export function capsuleTranscriptEnd(transcript: { contentBase64Gzip: string } | undefined): CapsuleTranscriptEnd {
   if (!transcript) return { at: null, sequence: null };
   try {
-    return transcriptEndOf(parseSavedTranscript([gunzipSync(Buffer.from(transcript.contentBase64Gzip, "base64")).toString("utf8")]));
+    // A capsule's transcript copy is capped at 3 MiB uncompressed when packed.
+    return transcriptEndOf(parseSavedTranscript([gunzipSync(
+      Buffer.from(transcript.contentBase64Gzip, "base64"),
+      { maxOutputLength: CROSS_MACHINE_FORK_TRANSCRIPT_MAX_UNCOMPRESSED },
+    ).toString("utf8")]));
   } catch {
     return { at: null, sequence: null };
   }

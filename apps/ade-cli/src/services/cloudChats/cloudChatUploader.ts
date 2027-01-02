@@ -11,6 +11,7 @@
  */
 
 import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
+import { isEnoentError } from "../../../../desktop/src/main/services/shared/utils";
 import fs from "node:fs";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -25,6 +26,7 @@ import {
   type CloudSavedChatList,
   type CloudSavedChatRowInput,
 } from "../../../../desktop/src/shared/cloudSavedChats";
+import { MAX_TRANSPARENT_HISTORY_BYTES } from "../../../../desktop/src/main/services/storage/historyCompression";
 import { CLOUD_INSTANCE_HEADER, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
 import { redactedSessionLead, type SessionLeadConfig } from "../../../../desktop/src/shared/lead";
@@ -533,7 +535,11 @@ export async function redactProviderHistoryFile(text: string, redact: (text: str
 
 type Reader = { size: number; read: (position: number, length: number) => Buffer };
 
-function openTranscript(dir: string, sessionId: string): Reader | null {
+function openTranscript(
+  dir: string,
+  sessionId: string,
+  logger?: { warn(event: string, data?: unknown): void },
+): Reader | null {
   const plain = path.join(dir, `${sessionId}.jsonl`);
   try {
     const stat = fs.statSync(plain);
@@ -552,9 +558,19 @@ function openTranscript(dir: string, sessionId: string): Reader | null {
     };
   } catch {
     try {
-      const raw = gunzipSync(fs.readFileSync(`${plain}.gz`));
+      // Same decompressed cap as the desktop history reader: a compressed
+      // transcript cannot expand past what a plain one may hold.
+      const raw = gunzipSync(fs.readFileSync(`${plain}.gz`), { maxOutputLength: MAX_TRANSPARENT_HISTORY_BYTES });
       return { size: raw.length, read: (position, length) => raw.subarray(position, position + length) };
-    } catch {
+    } catch (error) {
+      // Missing `.gz` is the ordinary no-transcript case; an expansion past
+      // the cap (or a corrupt archive) is worth a warning, without any text.
+      if (!isEnoentError(error)) {
+        logger?.warn("cloud.chat_transcript_decompress_failed", {
+          sessionId,
+          error: error instanceof Error ? error.name : "unknown",
+        });
+      }
       return null;
     }
   }
@@ -774,7 +790,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       });
       // Before the file: it is saved before the rewritten file takes the old one's place.
       const history = deps.historyGeneration?.(sessionId) ?? null;
-      const reader = openTranscript(deps.chatTranscriptsDir, sessionId);
+      const reader = openTranscript(deps.chatTranscriptsDir, sessionId, log);
       if (!reader) return sent;
       const entry = state.chats[sessionId] ?? { offset: 0, seq: 0, dirty: true, laneId: null };
       state.chats[sessionId] = entry;
@@ -1327,7 +1343,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     async adoptRestored(sessionId, seq, laneId, copy) {
       if (disposed || !sessionId || !Number.isSafeInteger(seq) || seq < 0) return false;
       await deps.flushTranscript(sessionId).catch(() => {});
-      const reader = openTranscript(deps.chatTranscriptsDir, sessionId);
+      const reader = openTranscript(deps.chatTranscriptsDir, sessionId, log);
       if (!reader) return false;
       currentMachineKey();
       // A copy it did not save here: proof marks of an earlier copy don't hold for it.
@@ -1340,7 +1356,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
     },
     async uploadSubagentCopy(parentSessionId, copy) {
       if (disposed || !parentSessionId) return null;
-      if (!openTranscript(deps.chatTranscriptsDir, parentSessionId)) return null;
+      if (!openTranscript(deps.chatTranscriptsDir, parentSessionId, log)) return null;
       const base = deps.directoryBaseUrl();
       const machineKey = currentMachineKey();
       const headers = await authHeaders();

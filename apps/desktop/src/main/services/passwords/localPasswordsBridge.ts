@@ -51,6 +51,7 @@ export function registerBrowserTabPasswordsIpc(deps: {
   onLoginSubmitted: (contents: WebContents, mainFrame: boolean, submission: BuiltInBrowserLoginSubmission) => void;
 }): void {
   ipcMain.on(BUILT_IN_BROWSER_LOGIN_SUBMITTED_CHANNEL, (event, payload: unknown) => {
+    if (!deps.isBrowserTab(event.sender)) return;
     const record = payload && typeof payload === "object" ? payload as Record<string, unknown> : null;
     if (!record) return;
     const text = (value: unknown) => (typeof value === "string" && value.length <= 1024 ? value : null);
@@ -67,6 +68,7 @@ export function registerBrowserTabPasswordsIpc(deps: {
   const cancelled = new Set<string>();
   const requestKey = (contents: WebContents, requestId: unknown) => (typeof requestId === "string" && requestId.length <= 128 ? `${contents.id}:${requestId}` : null);
   ipcMain.on(BUILT_IN_BROWSER_WEBAUTHN_CANCEL_CHANNEL, (event, requestId: unknown) => {
+    if (!deps.isBrowserTab(event.sender)) return;
     const key = requestKey(event.sender, requestId);
     if (key && inFlight.has(key)) cancelled.add(key);
   });
