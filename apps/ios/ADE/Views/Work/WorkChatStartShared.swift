@@ -666,6 +666,9 @@ struct WorkDraftPayer: Equatable {
   /// The composer's model before an API connection brought its own.
   var baseProvider: String
   var baseModelId: String
+  /// Normalized email of the chosen provider account, used to rematch cleanly
+  /// if the draft switches to another computer with the same login.
+  var accountEmail: String? = nil
 
   var isApi: Bool { selection.id.hasPrefix("api:") }
   var isKey: Bool { selection.id.hasPrefix("key:") }
@@ -792,6 +795,68 @@ struct WorkPayerProblem: Equatable {
   let fix: Fix
 }
 
+/// Reconciles a person-chosen draft payer after switching destination computers.
+/// - Never alters API keys (`key:` / `api:`): moving a local key to DAEX Cloud
+///   or another computer always keeps its explicit billing consent check intact.
+/// - Never alters generic cross-machine sign-ins (`account:claude`, `account:google`, etc.).
+/// - For a machine-local account (`account:<instanceId>` or OpenCode account)
+///   chosen on another computer:
+///   1. Rematches by email to a signed-in, unblocked account on `targetPlace`
+///      when one exists.
+///   2. Otherwise clears to `nil` ONLY on a non-Cloud computer whose harness
+///      default is absent or an `account:` — NEVER silently clearing into an
+///      automatic DAEX Cloud API key or a paid Settings API-key default.
+func workReconcileMovedDraftAccountPayer(
+  _ current: WorkDraftPayer,
+  to targetPlace: WorkPayerPlace,
+  targetAccounts: [ProviderAccount]?,
+  targetHarnessView: WorkPayerHarness?,
+  targetSettled: Bool = true
+) -> WorkDraftPayer? {
+  guard current.byPerson, current.isAccount, current.machineKey != targetPlace.machineKey else {
+    return current
+  }
+  guard targetSettled else { return current }
+  let harness = current.harness
+  let everywhere = current.selection.id == "account:\(harness.accountSource)"
+    || current.selection.id == "account:\(harness.rawValue)"
+  if harness != .opencode, everywhere { return current }
+
+  if let email = nonEmptyTrimmed(current.accountEmail)?.lowercased(),
+     (harness == .claude || harness == .codex),
+     let targetAccounts,
+     let targetHarnessView {
+    if let match = targetAccounts.first(where: { account in
+      guard account.signedIn, account.sameLoginAs == nil, account.loginBroken != true,
+            nonEmptyTrimmed(account.email)?.lowercased() == email else { return false }
+      guard let option = targetHarnessView.option(.account(harness, instanceId: account.id)),
+            option.stop == nil else { return false }
+      return true
+    }) {
+      return WorkDraftPayer(
+        harness: harness,
+        selection: .account(harness, instanceId: match.id),
+        machineKey: targetPlace.machineKey,
+        presetId: nil,
+        byPerson: true,
+        baseProvider: current.baseProvider,
+        baseModelId: current.baseModelId,
+        accountEmail: email
+      )
+    }
+  }
+  // Never silently clear a subscription account into an automatic Cloud API key.
+  if targetPlace.isCloud { return current }
+  // Fail closed when signed in but the destination harness view couldn't be inspected.
+  if targetPlace.signedIn, targetHarnessView == nil { return current }
+  // Never silently clear an account into a paid Settings API-key default.
+  if let defaultSelection = targetHarnessView?.defaultSelection,
+     !defaultSelection.id.hasPrefix("account:") {
+    return current
+  }
+  return nil
+}
+
 /// The accounts and keys of the computer one composer starts on, and the one
 /// its draft uses. A choice that can't run stops Send and says why. It never
 /// turns into another account, key or model.
@@ -871,8 +936,12 @@ final class WorkPayerModel: ObservableObject {
   }
 
   /// Reads what `next` can use. A read for an earlier computer never answers for this one.
-  func refresh(_ next: WorkPayerPlace, host: ProviderAccountsHost?, using sync: SyncService, force: Bool = false) async {
+  func refresh(_ next: WorkPayerPlace, host: ProviderAccountsHost?, using sync: SyncService, cli: Bool = false, force: Bool = false) async {
     if place?.fleetKey != next.fleetKey || place?.machineKey != next.machineKey {
+      if var current = payer, current.accountEmail == nil, current.machineKey == place?.machineKey {
+        current.accountEmail = normalizedAccountEmail(for: current.harness, selection: current.selection)
+        payer = current
+      }
       accounts = [:]
       accountsRead = false
     }
@@ -883,7 +952,14 @@ final class WorkPayerModel: ObservableObject {
     generation &+= 1
     let read = generation
     reading = true
-    defer { if read == generation { reading = false } }
+    defer {
+      if read == generation {
+        reading = false
+        if !Task.isCancelled {
+          reconcileMovedAccountPayer(cli: cli)
+        }
+      }
+    }
     if next.signedIn {
       await refreshMachineMetadata(using: sync, force: force)
       guard read == generation, !Task.isCancelled, owner == AccountService.shared.identity?.userId else { return }
@@ -1063,7 +1139,7 @@ final class WorkPayerModel: ObservableObject {
     let preferences = saved.preferences
     let active: ConnectionSelection? = openChat != nil
       ? (openChat?.provider == harness.rawValue ? openChat?.selection : nil)
-      : (payer?.harness == harness ? payer?.selection : nil)
+      : (payer?.harness == harness && (payer?.machineKey == place.machineKey || payer?.isAccount != true) ? payer?.selection : nil)
     let defaultChoice = openChat == nil ? preferences.preferred(target) : nil
     let waiting = place.waiting || savedLoading
       ? WorkPayerBlock(kind: .checking, reason: "Checking which accounts and keys this chat can use…")
@@ -1467,8 +1543,43 @@ final class WorkPayerModel: ObservableObject {
       harness: option.harness, selection: option.selection, machineKey: place?.machineKey,
       presetId: route?.presetId, byPerson: true,
       baseProvider: option.kind == .api ? base.0 : option.harness.rawValue,
-      baseModelId: option.kind == .api ? base.1 : modelId
+      baseModelId: option.kind == .api ? base.1 : modelId,
+      accountEmail: normalizedAccountEmail(for: option.harness, selection: option.selection)
     )
+  }
+
+  private func normalizedAccountEmail(for harness: ConnectionHarness, selection: ConnectionSelection) -> String? {
+    guard selection.id.hasPrefix("account:"), harness == .claude || harness == .codex else { return nil }
+    let id = String(selection.id.dropFirst("account:".count))
+    return nonEmptyTrimmed(accounts[harness]?.first(where: { $0.id == id })?.email)?.lowercased()
+  }
+
+  private func reconcileMovedAccountPayer(cli: Bool) {
+    guard openChat == nil, let current = payer, let currentPlace = place,
+          current.byPerson, current.isAccount, current.machineKey != currentPlace.machineKey else { return }
+    let savedSettled = !currentPlace.signedIn
+      || (!currentPlace.waiting && saved.loaded && !savedLoading && savedFailure == nil)
+    let harnessSettled: Bool = switch current.harness {
+    case .claude, .codex:
+      accountsRead || (currentPlace.isCloud && currentPlace.fleetKey == nil)
+    case .opencode:
+      !openCodeReadFailed
+    case .antigravity, .copilot:
+      true
+    }
+    let reconciled = workReconcileMovedDraftAccountPayer(
+      current,
+      to: currentPlace,
+      targetAccounts: accountsRead ? accounts[current.harness] : nil,
+      targetHarnessView: self.harness(current.harness, cli: cli),
+      targetSettled: savedSettled && harnessSettled
+    )
+    if reconciled == nil {
+      leftDefault = false
+    }
+    if reconciled != payer {
+      payer = reconciled
+    }
   }
 
   /// A separate CLI draft can only offer the chat's subscription on its
@@ -1487,11 +1598,15 @@ final class WorkPayerModel: ObservableObject {
   }
 
   /// The harness's own sign-in, picked by name (a menu row or "Use Google sign-in").
-  func pickAccount(_ id: String, provider: String, modelId: String) {
+  func pickAccount(_ id: String, provider: String, modelId: String, email: String? = nil) {
     guard let harness = ConnectionHarness(rawValue: provider), harness != .opencode else { return }
+    let selection = ConnectionSelection.account(harness, instanceId: id)
+    let resolvedEmail = nonEmptyTrimmed(email)?.lowercased()
+      ?? normalizedAccountEmail(for: harness, selection: selection)
     payer = WorkDraftPayer(
-      harness: harness, selection: .account(harness, instanceId: id), machineKey: place?.machineKey,
-      byPerson: true, baseProvider: provider, baseModelId: modelId
+      harness: harness, selection: selection, machineKey: place?.machineKey,
+      byPerson: true, baseProvider: provider, baseModelId: modelId,
+      accountEmail: resolvedEmail
     )
   }
 
@@ -1662,6 +1777,7 @@ final class WorkPayerModel: ObservableObject {
       if payer.isAccount {
         let everywhere = payer.selection.id == "account:\(harness.accountSource)" || payer.selection.id == "account:\(harness.rawValue)"
         if harness == .opencode || !everywhere {
+          if reading { return WorkPayerProblem(message: "Checking accounts and keys…", fix: .wait) }
           return WorkPayerProblem(message: "You chose this account on another computer. Choose an account for this one in the model picker.", fix: .pick)
         }
       } else if place.isCloud {
@@ -1929,7 +2045,7 @@ struct WorkPayerSync: ViewModifier {
   func body(content: Content) -> some View {
     let current = livePlace
     content
-      .task(id: readKey(for: current)) { await payers.refresh(current, host: host, using: sync) }
+      .task(id: readKey(for: current)) { await payers.refresh(current, host: host, using: sync, cli: cli) }
       .onChange(of: current) { _, next in payers.updatePlace(next) }
       .onChange(of: "\(holds)|\(payers.seedKey(provider: provider, modelId: modelId))", initial: true) { _, _ in
         guard !holds, let next = payers.seed(provider: provider, modelId: modelId, cli: cli) else { return }

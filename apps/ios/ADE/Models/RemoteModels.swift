@@ -1615,6 +1615,14 @@ struct AgentChatResumeUsageLimitNowResult: Decodable, Equatable {
   }
 }
 
+/// A mid-turn account / API key switch queued by the host to take effect when
+/// the active turn finishes (`apps/desktop/src/shared/types/chat.ts`).
+struct AgentChatPendingAccountSwitch: Codable, Equatable, Hashable {
+  var targetId: String
+  var label: String
+  var maskedTail: String? = nil
+}
+
 /// Result of `chat.switchAccount` / `personalChats.switchAccount`. Mirrors the
 /// desktop `AgentChatSwitchAccountResult` union in
 /// `apps/desktop/src/shared/types/chat.ts`: a refusal (`busy`, `signed_out`,
@@ -1622,9 +1630,11 @@ struct AgentChatResumeUsageLimitNowResult: Decodable, Equatable {
 struct AgentChatSwitchAccountResult: Decodable, Equatable {
   var ok: Bool
   var message: String?
+  var queued: Bool?
+  var pendingAccountSwitch: AgentChatPendingAccountSwitch?
 
   private enum CodingKeys: String, CodingKey {
-    case ok, message
+    case ok, message, queued, pendingAccountSwitch
   }
 
   init(from decoder: Decoder) throws {
@@ -1632,6 +1642,8 @@ struct AgentChatSwitchAccountResult: Decodable, Equatable {
     // A malformed answer is a refusal, never an apparent success.
     ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
     message = (try? c.decodeIfPresent(String.self, forKey: .message)) ?? nil
+    queued = (try? c.decodeIfPresent(Bool.self, forKey: .queued)) ?? nil
+    pendingAccountSwitch = (try? c.decodeIfPresent(AgentChatPendingAccountSwitch.self, forKey: .pendingAccountSwitch)) ?? nil
   }
 
   /// The sentence to show, or nil when the chat moved.
@@ -2218,6 +2230,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var remoteWork: [AgentChatRemoteWorkUse]? = nil
   /// Batch move awaiting the person's decision in this caller chat. Older brains omit it.
   var crossMachineBatchApproval: AgentChatCrossMachineBatchMoveApproval? = nil
+  /// Mid-turn account / API key switch queued to apply when the active turn finishes.
+  var pendingAccountSwitch: AgentChatPendingAccountSwitch? = nil
 
   static func == (lhs: AgentChatSessionSummary, rhs: AgentChatSessionSummary) -> Bool {
     // One guard, not a chain of `&&`: each `&&` takes its right side as an
@@ -2327,7 +2341,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval,
       lhs.openCodeRecovery == rhs.openCodeRecovery,
       lhs.antigravityGoogle == rhs.antigravityGoogle,
-      lhs.inheritedUnattended == rhs.inheritedUnattended
+      lhs.inheritedUnattended == rhs.inheritedUnattended,
+      lhs.pendingAccountSwitch == rhs.pendingAccountSwitch
     else { return false }
     return true
   }
@@ -2453,6 +2468,22 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
   /// True when the event carried `openCodeRecovery: null`: the chat has another
   /// model or payer now.
   var openCodeRecoveryWasCleared: Bool = false
+  /// Queued mid-turn account/key switch, or explicit null when applied/cancelled.
+  var pendingAccountSwitch: AgentChatPendingAccountSwitch?
+  var pendingAccountSwitchWasCleared: Bool = false
+  /// Active payer/account updates emitted when a switch takes effect.
+  var presetId: String?
+  var presetIdWasCleared: Bool = false
+  var instanceId: String?
+  var instanceIdWasCleared: Bool = false
+  var credentialId: String?
+  var credentialIdWasCleared: Bool = false
+  var antigravityGoogle: Bool?
+  var antigravityGoogleWasCleared: Bool = false
+  var connectionKeyVersion: String?
+  var connectionKeyVersionWasCleared: Bool = false
+  var openCodeSelection: ConnectionSelection?
+  var openCodeSelectionWasCleared: Bool = false
 
   private enum CodingKeys: String, CodingKey {
     case permissionMode
@@ -2480,6 +2511,13 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
     case reasoningEffort
     case fellBackToModelId
     case openCodeRecovery
+    case pendingAccountSwitch
+    case presetId
+    case instanceId
+    case credentialId
+    case antigravityGoogle
+    case connectionKeyVersion
+    case openCodeSelection
   }
 
   init(from decoder: Decoder) throws {
@@ -2547,6 +2585,30 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
     openCodeRecovery = try? c.decodeIfPresent(AgentChatOpenCodeRecovery.self, forKey: .openCodeRecovery)
     // Only a real null. A value this build can't read is no clear.
     openCodeRecoveryWasCleared = c.contains(.openCodeRecovery) && (try? c.decodeNil(forKey: .openCodeRecovery)) == true
+    pendingAccountSwitch = try? c.decodeIfPresent(AgentChatPendingAccountSwitch.self, forKey: .pendingAccountSwitch)
+    pendingAccountSwitchWasCleared = c.contains(.pendingAccountSwitch) && (try? c.decodeNil(forKey: .pendingAccountSwitch)) == true
+    if c.contains(.presetId) {
+      presetId = Self.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .presetId))
+      presetIdWasCleared = presetId == nil
+    }
+    if c.contains(.instanceId) {
+      instanceId = Self.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .instanceId))
+      instanceIdWasCleared = instanceId == nil
+    }
+    if c.contains(.credentialId) {
+      credentialId = Self.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .credentialId))
+      credentialIdWasCleared = credentialId == nil
+    }
+    if c.contains(.antigravityGoogle) {
+      antigravityGoogle = try? c.decodeIfPresent(Bool.self, forKey: .antigravityGoogle)
+      antigravityGoogleWasCleared = antigravityGoogle == nil
+    }
+    if c.contains(.connectionKeyVersion) {
+      connectionKeyVersion = Self.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .connectionKeyVersion))
+      connectionKeyVersionWasCleared = connectionKeyVersion == nil
+    }
+    openCodeSelection = try? c.decodeIfPresent(ConnectionSelection.self, forKey: .openCodeSelection)
+    openCodeSelectionWasCleared = c.contains(.openCodeSelection) && (try? c.decodeNil(forKey: .openCodeSelection)) == true
   }
 
   private static func nonEmpty(_ value: String?) -> String? {
@@ -2599,6 +2661,20 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       || modelChange != nil
       || openCodeRecovery != nil
       || openCodeRecoveryWasCleared
+      || pendingAccountSwitch != nil
+      || pendingAccountSwitchWasCleared
+      || presetId != nil
+      || presetIdWasCleared
+      || instanceId != nil
+      || instanceIdWasCleared
+      || credentialId != nil
+      || credentialIdWasCleared
+      || antigravityGoogle != nil
+      || antigravityGoogleWasCleared
+      || connectionKeyVersion != nil
+      || connectionKeyVersionWasCleared
+      || openCodeSelection != nil
+      || openCodeSelectionWasCleared
   }
 }
 
@@ -2730,6 +2806,15 @@ extension AgentChatSessionSummary {
     }
     if let change = update.modelChange { applyModelChange(change) }
     if update.openCodeRecovery != nil || update.openCodeRecoveryWasCleared { openCodeRecovery = update.openCodeRecovery }
+    if update.pendingAccountSwitch != nil || update.pendingAccountSwitchWasCleared {
+      pendingAccountSwitch = update.pendingAccountSwitch
+    }
+    if update.presetId != nil || update.presetIdWasCleared { presetId = update.presetId }
+    if update.instanceId != nil || update.instanceIdWasCleared { instanceId = update.instanceId }
+    if update.credentialId != nil || update.credentialIdWasCleared { credentialId = update.credentialId }
+    if update.antigravityGoogle != nil || update.antigravityGoogleWasCleared { antigravityGoogle = update.antigravityGoogle }
+    if update.connectionKeyVersion != nil || update.connectionKeyVersionWasCleared { connectionKeyVersion = update.connectionKeyVersion }
+    if update.openCodeSelection != nil || update.openCodeSelectionWasCleared { openCodeSelection = update.openCodeSelection }
   }
 
   /// The chat's model and effort as a live `session_meta_updated` named them.
@@ -2781,6 +2866,13 @@ extension AgentChatSessionSummary {
     if let v = other.subagentTakeoverPromptShownAt { subagentTakeoverPromptShownAt = v }
     // Nil included: another model or payer ends the need for a key.
     openCodeRecovery = other.openCodeRecovery
+    pendingAccountSwitch = other.pendingAccountSwitch
+    presetId = other.presetId
+    instanceId = other.instanceId
+    credentialId = other.credentialId
+    antigravityGoogle = other.antigravityGoogle
+    connectionKeyVersion = other.connectionKeyVersion
+    openCodeSelection = other.openCodeSelection
     // Mirrored unconditionally, nil included: the cache is authoritative for the
     // resume lifecycle, and a lifted limit must clear the live view's pill.
     usageLimitResume = other.usageLimitResume
@@ -4066,6 +4158,9 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
   var threadId: String?
   var requestedCwd: String?
   var createdAt: String
+  /// Returned when `chat.updateSession` queued a mid-turn payer/account switch.
+  var queued: Bool? = nil
+  var pendingAccountSwitch: AgentChatPendingAccountSwitch? = nil
   var lastActivityAt: String
   // Spawn lineage
   var orchestrationParentSessionId: String? = nil
@@ -4118,6 +4213,8 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     case threadId
     case requestedCwd
     case createdAt
+    case queued
+    case pendingAccountSwitch
     case lastActivityAt
     case orchestrationParentSessionId
     case spawnKind
@@ -4174,6 +4271,8 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     threadId = try container.decodeIfPresent(String.self, forKey: .threadId)
     requestedCwd = try container.decodeIfPresent(String.self, forKey: .requestedCwd)
     createdAt = try container.decode(String.self, forKey: .createdAt)
+    queued = try container.decodeIfPresent(Bool.self, forKey: .queued)
+    pendingAccountSwitch = try container.decodeIfPresent(AgentChatPendingAccountSwitch.self, forKey: .pendingAccountSwitch)
     lastActivityAt = try container.decodeIfPresent(String.self, forKey: .lastActivityAt) ?? createdAt
     orchestrationParentSessionId = try container.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)
     spawnKind = try container.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
@@ -4227,6 +4326,8 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     try container.encodeIfPresent(threadId, forKey: .threadId)
     try container.encodeIfPresent(requestedCwd, forKey: .requestedCwd)
     try container.encode(createdAt, forKey: .createdAt)
+    try container.encodeIfPresent(queued, forKey: .queued)
+    try container.encodeIfPresent(pendingAccountSwitch, forKey: .pendingAccountSwitch)
     try container.encode(lastActivityAt, forKey: .lastActivityAt)
     try container.encodeIfPresent(orchestrationParentSessionId, forKey: .orchestrationParentSessionId)
     try container.encodeIfPresent(spawnKind, forKey: .spawnKind)
@@ -8097,6 +8198,8 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
   var spawnKind: String?
   var subagentTakeoverPromptShown: Bool?
   var autoContinueAtUsageLimit: Bool?
+  /// When true, the host queues a payer/connection switch if a turn is active.
+  var queueIfBusy: Bool? = nil
 
   var changesConnection: Bool {
     presetId != nil || connection != nil || cloudApiKey != nil || cloudKeyVersion != nil
@@ -8174,6 +8277,49 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
           let version = CloudKeyVersion(cloudKeyVersion), version == currentCloudVersion else { throw invalid }
   }
 
+  /// Expected `pendingAccountSwitch.targetId` when this update is queued mid-turn.
+  var expectedQueuedTargetId: String? {
+    if let connection { return connection.id }
+    if let openCodeSelection { return openCodeSelection.id }
+    if case .some(.some(let pid)) = presetId, let route = ConnectionRoute(presetId: pid) {
+      return "api:\(route.id)"
+    }
+    if let cloudApiKey {
+      if let native = ConnectionHarness(rawValue: cloudApiKey)?.nativeKeyProvider?.rawValue {
+        return "key:\(native):default"
+      }
+      return "key:\(cloudApiKey):default"
+    }
+    return nil
+  }
+
+  /// Validates a queued mid-turn receipt (`queueIfBusy == true && session.queued == true`).
+  /// Returns `true` when the receipt confirms our requested target was queued;
+  /// returns `false` when the reply is an immediate update; throws `mismatch`
+  /// if a queued receipt disagrees on session ID, provider, or target ID.
+  func confirmQueuedConnection(
+    in session: AgentChatSession,
+    target: ConnectionHarness? = nil,
+    mismatch: NSError
+  ) throws -> Bool {
+    guard queueIfBusy == true && session.queued == true else { return false }
+    guard session.sessionId == sessionId else { throw mismatch }
+    if let connection {
+      let expectedProvider = target?.rawValue
+        ?? (connection.id == "key:xai:default" || connection.id == "account:grok" ? "grok" : nil)
+      if let expectedProvider, expectedProvider != session.provider { throw mismatch }
+    } else if openCodeSelection != nil {
+      guard session.provider == "opencode" else { throw mismatch }
+    } else if let cloudApiKey {
+      guard session.provider == cloudApiKey else { throw mismatch }
+    } else if case .some(.some(let pid)) = presetId, let route = ConnectionRoute(presetId: pid) {
+      guard session.provider == route.harness.rawValue else { throw mismatch }
+    }
+    guard let expected = expectedQueuedTargetId,
+          session.pendingAccountSwitch?.targetId == expected else { throw mismatch }
+    return true
+  }
+
   /// Older hosts can ignore unknown arguments and return the unchanged chat.
   /// Its session id and applied payer must agree before the caller may send.
   func confirmConnection(in session: AgentChatSession) throws {
@@ -8181,6 +8327,7 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
       NSLocalizedDescriptionKey: "This computer couldn’t confirm the selected account or key. Your message wasn’t sent."
     ])
     guard session.sessionId == sessionId else { throw mismatch }
+    if try confirmQueuedConnection(in: session, mismatch: mismatch) { return }
     if let openCodeSelection {
       guard session.provider == "opencode", session.presetId == nil, session.instanceId == nil,
             session.credentialId == nil, session.antigravityGoogle != true,

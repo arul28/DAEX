@@ -735,14 +735,13 @@ The brain-side record is [Machine launch defaults](agent-routing.md#machine-laun
 
 | Module | Role |
 |---|---|
-| `ModelPicker.tsx` | Trigger and popover; Fast chips and `<Model> Fast` label. |
-| `ModelPickerContent.tsx` | Search, rail, virtualized list (fixed 50 px rows). |
+| `ModelPicker.tsx` | Trigger and popover; Fast chips, `<Model> Fast` label, and hover `@` / `Browse all models…` tag mode. |
+| `ModelPickerContent.tsx` | Search (with inline refresh icon), rail, flush underline source tabs (hover-only scrollbar), virtualized list (fixed 50 px rows), and immediate-commit `ConnectionSelector`. |
 | `ModelPickerRail.tsx` | Provider tabs in a fixed order shared with web and iOS; Free models tab. |
-| `ModelListRow.tsx` | Row: logo, name, Sign in, capabilities, Fast slot, star. |
+| `ModelListRow.tsx` | Row: logo, name, Sign in, capabilities, Fast slot, star, hover `@` tag button. |
 | `modelCatalog.ts` | Merge catalog and registry per machine scope (no cross-machine fallback). |
 | `runtimeCatalogCache.ts`, `sharedCatalogFetch.ts` | Per-machine cache; one deduplicated fetch that reserves its bucket before awaiting. |
 | `useProviderAuthStatus.ts` | Auth per family from `aiDiscoveryCache`, probing the composer's machine (keyed on `pin.key`). |
-| `useAuthOnlyFilter.ts` | "Only models I can use" (off by default). |
 | `useModelFavorites.ts` | Favorites per account on the account server (`/account/model-favorites`); `localStorage` holds a copy and unconfirmed `{add, remove}` changes; a change queued under another account is refused (`account_changed`). |
 | `useModelRecents.ts`, `useReasoningByFamily.ts` | Recents per client; last effort per family. |
 | `ReasoningEffortPicker.tsx`, `MessageActionChips.tsx` | Effort levels, Copilot Fusion profiles, and the message action chips in the same box. |
@@ -962,12 +961,29 @@ layer, so a utility on a chip still wins. iOS mirrors it in `workChipInk`
 
 ### Model chips
 
-Token `@model:<registry-id>?effort=<level>&perm=<mode>`
-(`shared/modelMentions.ts`). Inserted from the `@` menu's Models section; Tab
-edits thinking then permission (`composerModelChip.ts`). At send,
-`chatMentionService` expands it into an `<ade-mention kind="model">` block with
-exact `daex chat create` / `daex chat handoff` flags (unknown model →
-`resolved="false"`). The transcript chip offers **New chat with this model**.
+Token `@model:<registry-id|pick.v1.*|pick.ref.v1.*>?effort=<level>&perm=<mode>`
+(`shared/modelMentions.ts`, `shared/mentionConnection.ts`). Inserted from bare
+`@` (leading with models, chats/lanes, machines, and scouts; files/terminals/MCP
+live behind `@file` / `@term` / `@mcp`), the models-only `@@` shortcut, or
+**Browse all models…** in the Model Picker. One row per `(model, harness)` with
+inline source/account pickers and cross-machine / sign-in availability hints
+(`useCrossMachineModelAvailability.ts`, never waking offline machines). Tab or
+click opens `ModelChipPayerMenu.tsx` to edit account/key, thinking, and
+permission (`composerModelChip.ts`). At send, `chatMentionService` expands it
+into an `<ade-mention kind="model">` block with exact launch flags or
+cross-machine / sign-in guidance (unknown model → `resolved="false"`). The
+transcript chip offers **New chat with this model**.
+
+### Active account & source in Chat Actions pane
+
+`ChatAccountNote.tsx` pins the active account, starred API key (`••••••••<last4>`,
+masked to `••••••••` in Streamer Mode), or provider source at the bottom of the
+Chat Actions drawer for every chat. Compatible providers (Claude/Codex accounts
+and keys, Antigravity Google ↔ Gemini API on Gemini models, OpenCode
+connections) open a **Run this chat on** switcher; mid-turn switches pass
+`queueIfBusy: true` (`chat.switchAccount` / `chat.updateSession`), validate the
+target immediately, display `Next turn → …` (`pendingAccountSwitch`), and apply
+when the active turn settles.
 
 ### Local files an agent embeds
 

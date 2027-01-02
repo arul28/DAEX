@@ -234,6 +234,11 @@ extension AgentChatUpdateSessionRequest {
     let mismatch = NSError(domain: "ADE", code: 46, userInfo: [
       NSLocalizedDescriptionKey: "This computer couldn’t confirm the selected model and key. Your message wasn’t sent."
     ])
+    // A mid-turn switch queued with `queueIfBusy: true` keeps the active turn's
+    // current payer until the turn settles, so validate the queued receipt here
+    // (session ID, provider, and `pendingAccountSwitch.targetId`) before running
+    // immediate-payer and revision guards.
+    if try confirmQueuedConnection(in: session, target: target, mismatch: mismatch) { return }
     // An Antigravity reply without a key can also mean Agent Platform.
     // Only an explicit Google receipt confirms a switch to that sign-in.
     if connection?.id == "account:google" {

@@ -829,6 +829,9 @@ struct WorkNewChatScreen: View {
   @State private var fallbackPageId = UUID()
   @State var errorMessage: String?
   @State private var modelPickerPresented = false
+  @State private var modelPickerInitialMode: WorkModelPickerMode = .use
+  @State private var pendingTagReplaceRange: NSRange? = nil
+  @StateObject private var cloudSuggestions = WorkComposerSuggestionController()
   @State private var grokCloudDraftPayer: WorkGrokCloudDraftPayer? = nil
   /// The DAEX Free Models sheet a first message opened.
   @State private var cloudFreeModelsAsk: WorkCloudFreeModelsAsk?
@@ -1905,7 +1908,11 @@ struct WorkNewChatScreen: View {
     .sheet(isPresented: $githubIssuePickerPresented) {
       WorkGitHubIssuePickerSheet(syncService: syncService, onPick: addGitHubLaunchIssue)
     }
-    .sheet(isPresented: $modelPickerPresented) {
+    .sheet(isPresented: $modelPickerPresented, onDismiss: {
+      modelPickerInitialMode = .use
+      pendingTagReplaceRange = nil
+      cloudSuggestions.clearPendingBrowseMatch()
+    }) {
       WorkModelPickerSheet(
         currentModelId: modelId,
         currentProvider: provider,
@@ -1956,6 +1963,16 @@ struct WorkNewChatScreen: View {
         // So is the main list: another computer's models, never the open one's.
         catalogMachine: pickerCatalogMachine,
         payers: payers,
+        initialMode: modelPickerInitialMode,
+        onTagModel: { option, pickedReasoning, runtimeProvider in
+          cloudSuggestions.insertTaggedModel(
+            option: option,
+            effort: pickedReasoning,
+            runtimeProvider: runtimeProvider,
+            replacing: pendingTagReplaceRange
+          )
+          pendingTagReplaceRange = nil
+        },
         onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
           modelPickedByPerson = true
           // An older version picked by hand turns its newer-version pair down.
@@ -2931,7 +2948,7 @@ struct WorkNewChatScreen: View {
             } else {
               ForEach(accounts) { account in
                 Button {
-                  payers.pickAccount(account.id, provider: provider, modelId: modelId)
+                  payers.pickAccount(account.id, provider: provider, modelId: modelId, email: account.email)
                 } label: {
                   launchAccountMenuRow(account, checked: draftPayer?.byPerson == true && draftPayer?.accountId == account.id)
                 }
@@ -3676,7 +3693,17 @@ struct WorkNewChatScreen: View {
       codexFastMode: $codexFastMode,
       fastModeAllowed: isCloudSelected ? cloudModelRunsFast : fastModeAllowed,
       composerFocused: $composerFocused,
-      onOpenModelPicker: cloudCliDraft == nil ? { modelPickerPresented = true } : nil,
+      cloudSuggestions: cloudSuggestions,
+      onOpenModelPicker: cloudCliDraft == nil ? {
+        modelPickerInitialMode = .use
+        pendingTagReplaceRange = nil
+        modelPickerPresented = true
+      } : nil,
+      onBrowseModelsForTagging: { range in
+        pendingTagReplaceRange = range
+        modelPickerInitialMode = .tag
+        modelPickerPresented = true
+      },
       launchMenu: cloudCliDraft == nil ? AnyView(launchOptionsMenu) : nil,
       resumeSend: resumeSend,
       onResumeBlocked: noteCopiedWithoutSend,
@@ -3856,7 +3883,9 @@ private struct WorkNewChatComposerBar: View {
   let fastModeAllowed: Bool
   /// Owned by the screen so a pill's sheet can park and restore keyboard focus.
   @Binding var composerFocused: Bool
+  @ObservedObject var cloudSuggestions: WorkComposerSuggestionController
   let onOpenModelPicker: (() -> Void)?
+  let onBrowseModelsForTagging: ((NSRange?) -> Void)?
   /// Launch options the ⋯ menu draws (account, issue context), owned by the
   /// screen so the picks survive the composer's own state.
   var launchMenu: AnyView? = nil
@@ -3922,19 +3951,20 @@ private struct WorkNewChatComposerBar: View {
     attachments = restored.attachments
   }
 
-  @StateObject private var cloudSuggestions = WorkComposerSuggestionController()
-
   var body: some View {
-    VStack(spacing: 6) {
-      if cloudSuggestions.isVisible || cloudSuggestions.editingSegment != nil {
-        WorkComposerSuggestionStrip(controller: cloudSuggestions)
-          .frame(maxHeight: 204)
-          .padding(.horizontal, 10)
-      }
+    let showsStrip = cloudSuggestions.isVisible || cloudSuggestions.editingSegment != nil
+    VStack(spacing: showsStrip ? 6 : 0) {
+      WorkComposerSuggestionStrip(controller: cloudSuggestions)
+        .frame(maxHeight: showsStrip ? 204 : 0)
+        .padding(.horizontal, showsStrip ? 10 : 0)
       messageField
+    }
+    .onAppear {
+      cloudSuggestions.onBrowseModels = onBrowseModelsForTagging
     }
     .onChange(of: mentionDestination, initial: true) { _, next in
       cloudSuggestions.bindModels(to: next, using: syncService, payers: mentionPayers, offersCloudTargets: true)
+      cloudSuggestions.onBrowseModels = onBrowseModelsForTagging
     }
   }
 

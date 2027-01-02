@@ -1805,6 +1805,8 @@ struct WorkChatSessionView: View, Equatable {
     let id = UUID()
     var provider: String?
     var preferNonFreeDefault = false
+    var initialMode: WorkModelPickerMode = .use
+    var tagReplaceRange: NSRange? = nil
   }
   @State var modelPickerRequest: ModelPickerRequest?
   @State var accountSignInSheetPresented = false
@@ -4505,6 +4507,9 @@ struct WorkChatSessionView: View, Equatable {
       }
     }
     actions.openModelPicker = openModelPicker
+    actions.openModelPickerForTagging = { range in
+      modelPickerRequest = ModelPickerRequest(initialMode: .tag, tagReplaceRange: range)
+    }
     actions.selectRuntimeMode = { mode in
       runComposerSettingMutation {
         await onSelectRuntimeMode(mode)
@@ -5895,7 +5900,9 @@ struct WorkChatSessionView: View, Equatable {
         .onReceive(AccountService.shared.$phase.map { $0 == .signedIn }.removeDuplicates()) { signedIn in
           isAccountSignedIn = signedIn
         }
-        .sheet(item: $modelPickerRequest) { request in
+        .sheet(item: $modelPickerRequest, onDismiss: {
+          composerDraftRef.actions.clearPendingBrowseMatch?()
+        }) { request in
           let currentModelId = chatSummaryContext.currentModelId
           let pickerMachine = modelPickerMachine
           WorkOpenChatPayers(
@@ -5964,6 +5971,10 @@ struct WorkChatSessionView: View, Equatable {
                 { applyPick(pick, payers: payers) }
               } ?? retryGrokBillingPick.map { pick in
                 { applyGrokBillingPick(pick, payers: payers) }
+              },
+              initialMode: request.initialMode,
+              onTagModel: { option, effort, provider in
+                composerDraftRef.actions.insertTaggedModel?(option, effort, provider, request.tagReplaceRange)
               },
               onSelectGrokBilling: (!chatSummaryContext.isSideChat && !isRetiredCursorChat && openChatPayersSync != nil)
                 ? { connection, modelId, effort in
@@ -6393,6 +6404,9 @@ final class WorkChatComposerActions {
   var compactContext: () -> Void = {}
   var interrupt: @MainActor (AgentChatStopMode) async -> Void = { _ in }
   var openModelPicker: (() -> Void)?
+  var openModelPickerForTagging: ((NSRange?) -> Void)?
+  var insertTaggedModel: ((WorkModelOption, String?, String, NSRange?) -> Void)?
+  var clearPendingBrowseMatch: (() -> Void)?
   var selectRuntimeMode: ((String) -> Void)?
   /// Gets a provider's agent ready on the chat's machine. Nil when the phone
   /// has no connection to it, or it rests.
@@ -6422,6 +6436,9 @@ final class WorkChatComposerActions {
     compactContext = {}
     interrupt = { _ in }
     openModelPicker = nil
+    openModelPickerForTagging = nil
+    insertTaggedModel = nil
+    clearPendingBrowseMatch = nil
     selectRuntimeMode = nil
     prefetchAgent = nil
     send = { _, _, _ in false }
@@ -7675,6 +7692,20 @@ private struct WorkChatComposerDraftInput: View {
     suggestionController.syncService = syncService
     suggestionController.prefetchAgent = { [actions] provider in actions.prefetchAgent?(provider) }
     suggestionController.sessionId = sessionId.isEmpty ? nil : sessionId
+    suggestionController.onBrowseModels = { [actions] range in
+      actions.openModelPickerForTagging?(range)
+    }
+    actions.insertTaggedModel = { [weak suggestionController] option, effort, provider, range in
+      suggestionController?.insertTaggedModel(
+        option: option,
+        effort: effort,
+        runtimeProvider: provider,
+        replacing: range
+      )
+    }
+    actions.clearPendingBrowseMatch = { [weak suggestionController] in
+      suggestionController?.clearPendingBrowseMatch()
+    }
   }
 
   /// Red stop circle, the desktop's colour
