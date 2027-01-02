@@ -81,6 +81,7 @@ export type VerifyServiceDeps = {
   /** Whether this runtime may take reviews by itself: the computer's own one, not an embedded one. */
   takesReviews: boolean;
   subscribeToSignIn?(listener: () => void): () => void;
+  onRunEnded?(outcome: "completed" | "cancelled" | "failed"): void;
 };
 
 type Live = { runId: string; prNumber: number; startedAt: number; step: VerifyStepId | null; abort: AbortController };
@@ -330,12 +331,15 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       const { run: posted } = await client.verifyPublish(run.id);
       board.set("publish", posted.publish?.stale ? "skipped" : "done", posted.publish?.stale ? "The pull request moved on" : null);
       await reporter.settle({ status: "completed" });
+      deps.onRunEnded?.("completed");
       logger.info("verify.run_finished", { runId: run.id, findings: review.findings.length, ms: Date.now() - entry.startedAt });
     } catch (error) {
       if (abort.signal.aborted && !disposed) {
+        deps.onRunEnded?.("cancelled");
         logger.info("verify.run_stopped", { runId: run.id, reason: messageOf(abort.signal.reason) });
         return;
       }
+      deps.onRunEnded?.("failed");
       warn("verify.run_failed", error, { runId: run.id });
       const why = publicText(disposed ? "DAEX closed during the review." : messageOf(error), [workDir, projectRoot]).slice(0, 480);
       for (const step of board.steps) if (step.status === "running") board.set(step.id, "failed");
@@ -377,7 +381,10 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       const saved = client ? (await client.verifyHome().catch(() => null))?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase()) ?? null : null;
       const parsed = parseVerifyRepoConfig({ environmentConfig: { bootRecipe, readyCheckUrl, verifySecretNames } }, saved?.config);
       if (!parsed.ok) throw new AdeExpectedError(parsed.message, "user");
-      const environment = parsed.value.environmentConfig;
+      const given = parsed.value.environmentConfig;
+      // Nothing saved yet: what the project's files say is what would be proposed, so that is tested.
+      const proposed = given.bootRecipe ? null : detectVerifyEnvironment(projectRoot, deps.laneTemplate());
+      const environment = proposed?.bootRecipe ? { ...given, bootRecipe: proposed.bootRecipe, readyCheckUrl: given.readyCheckUrl ?? proposed.readyCheckUrl } : given;
       if (!environment.bootRecipe) throw new AdeExpectedError("Say how the app starts first.", "user");
       const branch = deps.defaultBranch().replace(/^origin\//, "");
       await runGitWithGithubAuthFallbackOrThrow(["fetch", "--no-tags", "--no-write-fetch-head", "origin", `+refs/heads/${branch}:${ref}`], { cwd: projectRoot, timeoutMs: 120_000, signal: mine.abort.signal });

@@ -62,9 +62,16 @@ export function candidatesIn(text: string): VerifyCandidate[] {
   });
 }
 
-/** The files a reviewer said it read, as `CHECKED path`. */
-export const checkedFilesIn = (text: string): Set<string> =>
-  new Set([...text.matchAll(/^\W*CHECKED:?\s+`?([^\s`]+)/gim)].map((match) => match[1]!.replace(/\\/g, "/").replace(/^\.\//, "")));
+/** Which of `files` a reviewer said it read, as `CHECKED path`. A path may have spaces, and the line more words. */
+export function checkedFilesIn(text: string, files: readonly string[]): Set<string> {
+  const lines = [...text.matchAll(/^\W*CHECKED\b(.*)$/gim)].map((match) => match[1]!.replace(/\\/g, "/").replace(/(^|[\s`"'(])\.\//g, "$1"));
+  return new Set(files.filter((file) => lines.some((line) => {
+    for (let at = line.indexOf(file); at >= 0; at = line.indexOf(file, at + 1)) {
+      if (!/[\w/.@-]/.test(line[at - 1] ?? " ") && !/[\w/-]/.test(line[at + file.length] ?? " ")) return true;
+    }
+    return false;
+  })));
+}
 
 const COMMON = new Set("the and for that this with when from into not are was has have can will its but then than which where while does instead never always code function file line value returns return called call".split(" "));
 const wordsOf = (text: string): Set<string> =>

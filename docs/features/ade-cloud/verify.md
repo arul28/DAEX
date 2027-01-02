@@ -44,6 +44,10 @@ in the apps and the iPhone screens are not built yet.
   and not once in two runs without it. Anything less is `VERIFIED_STATIC`, and
   that needs the judge's yes. The judge drops a proven bug only as
   `INTENDED_BEHAVIOR`, `UNREALISTIC_CALLER` or `BROKEN_HARNESS`.
+- **An unfinished review is never a clean one.** When a reviewer or the judge
+  did not get through its work and no bug was found, the check is neutral (or
+  stops the merge in blocking mode) and says so, and the next push is reviewed
+  whole (`verifyIsIncomplete`).
 - **Nothing of a fork is run.** Its review reads the diff in a lane of the base
   commit, with no secret. GitHub says whether it is a fork, never a client.
 - **No sign-in reaches the code under review.** Commands run without the names
@@ -87,4 +91,6 @@ pull request. Nothing calls it until reviews run on DAEX Cloud.
 Apply migration `0180_cloud_verify.sql`, then deploy the account directory, then
 the relay. Both already share `CLOUD_EVENT_WAKE_SECRET`. The GitHub App needs
 "Checks: write" and "Pull requests: write". Without the first, a review is
-posted without its check and the run says `checksPermissionMissing`.
+posted without its check and the run says `checksPermissionMissing`. Resolving a
+fixed bug's thread may also need "Contents: write"; without it the thread stays
+open and the relay logs `verify_threads_not_resolved`.

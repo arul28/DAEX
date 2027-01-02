@@ -35,7 +35,7 @@ const read = async <T>(answer: Response | Promise<Response>) => await (await ans
 const turnOn = (extra: object = {}, user = "user_a") => call("PUT", "/cloud/verify/repos/Kite/App", { enabled: true, computeConfig: { target: MACHINE }, ...extra }, { user });
 const event = (extra: Partial<VerifyIngressEvent> = {}): VerifyIngressEvent => ({
   kind: "push", deliveryId: "d", repo: "kite/app", prNumber: 7, title: "Change", author: "ada", authorIsBot: false, draft: false, isFork: false,
-  headSha: sha("a"), baseSha: sha("0"), headRef: "feature", baseRef: "main", labels: [], ...extra,
+  headSha: sha("a"), baseSha: sha("0"), headRef: "feature", baseRef: "main", labels: [], pullUpdatedAt: 0, ...extra,
 });
 const deliver = async (extra: Partial<VerifyIngressEvent> = {}, secret = "s", at = NOW) =>
   await handleVerifyEvent(new Request("https://account.test/cloud/internal/verify-event", { method: "POST", headers: { "x-ade-event-wake-secret": secret }, body: JSON.stringify(event(extra)) }), env, at);
@@ -95,12 +95,15 @@ it("takes events only with the shared secret, and one review per commit", async 
 
 it("ends the older review when a newer commit comes, and ignores what its computer still says", async () => {
   await turnOn();
-  await deliver();
+  await deliver({ pullUpdatedAt: NOW });
   const { assignment } = await claim();
   const old = assignment!.run;
-  const next = await read<{ runId: string }>(deliver({ headSha: sha("b") }));
+  const next = await read<{ runId: string }>(deliver({ headSha: sha("b"), pullUpdatedAt: NOW }));
   const told = await read<{ run: VerifyRun }>(call("POST", `/cloud/verify/runs/${old.id}/update`, { status: "completed", findings: [finding()] }));
   expect(told.run).toMatchObject({ status: "cancelled", supersededBy: next.runId });
+  // GitHub may bring the older commit's event last. It must not end the newer review.
+  expect(await read(deliver({ headSha: sha("c"), pullUpdatedAt: NOW - 1 }))).toMatchObject({ runId: null });
+  expect((await runs()).find((run) => run.id === next.runId)?.status).toBe("queued");
   expect((await read<VerifyRunDetail>(call("GET", `/cloud/verify/runs/${old.id}`))).findings).toEqual([]);
   expect((await call("POST", `/cloud/verify/runs/${old.id}/publish`)).status).toBe(409);
   expect(published).toEqual([]);

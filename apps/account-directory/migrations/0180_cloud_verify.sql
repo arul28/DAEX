@@ -52,6 +52,8 @@ create table if not exists cloud_verify_runs (
   credits_milli integer not null default 0,
   error text,
   superseded_by text,
+  -- When GitHub had last changed the pull request: an event older than this came late.
+  pull_updated_at integer not null default 0,
   created_at integer not null,
   started_at integer,
   ended_at integer,

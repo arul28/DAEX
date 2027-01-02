@@ -99,7 +99,8 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
   await fs.promises.mkdir(path.dirname(dir), { recursive: true });
   const at = { cwd: dir, timeoutMs: GIT_MS };
   // No hook of the person's template or of the code under review runs in it.
-  const quiet = ["-c", `core.hooksPath=${path.join(dir, ".git", "no-hooks")}`];
+  // Git LFS would ask the address the code names for its files, and fails without a remote: pointers are enough.
+  const quiet = ["-c", `core.hooksPath=${path.join(dir, ".git", "no-hooks")}`, "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
   await runGitOrThrow(["clone", "--shared", "--no-checkout", "--no-tags", "--quiet", "--template=", projectRoot, dir], { cwd: path.dirname(dir), timeoutMs: GIT_MS });
   await runGitOrThrow(["remote", "remove", "origin"], at);
   await runGitOrThrow([...quiet, "checkout", "--quiet", "--detach", "--force", sha], at);
@@ -148,6 +149,12 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
 
 /* ---- The app under test ---- */
 
+/** `text` without the values of `secrets`, as written or as JSON or an address writes them. */
+export function withoutSecrets(text: string, secrets: Readonly<Record<string, string>>): string {
+  const spellings = new Set(Object.values(secrets).filter((value) => value.length > 3).flatMap((value) => [value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value)]));
+  return [...spellings].sort((a, b) => b.length - a.length).reduce((shown, value) => shown.split(value).join("[secret]"), text);
+}
+
 export type VerifyApp = { url: string; output(): string; stop(): Promise<void> };
 
 const answers = async (url: string, signal?: AbortSignal): Promise<Response | null> => {
@@ -187,7 +194,7 @@ export async function startVerifyApp(options: {
   child.once("error", (error) => { ended = error.message; });
   child.once("exit", (code) => { ended ??= `The app ended with code ${code ?? "none"}.`; });
   // A secret the app prints must not reach a finding.
-  const shown = () => Object.values(options.secrets).filter((value) => value.length > 3).reduce((text, value) => text.split(value).join("[secret]"), output);
+  const shown = () => withoutSecrets(output, options.secrets);
   const stop = async () => { await terminateProcessTreeAsync(child, "SIGKILL").catch(() => undefined); };
   const until = Date.now() + options.timeoutMs;
   while (Date.now() < until && ended === null && !options.signal?.aborted) {

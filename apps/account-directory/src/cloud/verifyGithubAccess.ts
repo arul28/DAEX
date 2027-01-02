@@ -76,7 +76,7 @@ export async function verifyAvailableRepos(env: GithubAppEnv, userId: string): P
 
 type PullSide = { sha?: unknown; ref?: unknown; repo?: { full_name?: unknown } | null } | null;
 type PullBody = {
-  title?: unknown; state?: unknown; draft?: unknown; head?: PullSide; base?: PullSide;
+  title?: unknown; updated_at?: unknown; state?: unknown; draft?: unknown; head?: PullSide; base?: PullSide;
   user?: { login?: unknown; type?: unknown } | null; labels?: Array<{ name?: unknown }>;
 };
 export type VerifyPullFacts = Omit<VerifyIngressEvent, "kind" | "deliveryId" | "changedPaths"> & { open: boolean };
@@ -104,7 +104,7 @@ export async function verifyPull(env: GithubAppEnv, userId: string, repo: string
         repo, prNumber, title: text(body.title), author: text(body.user?.login) || null, authorIsBot: body.user?.type === "Bot", draft: body.draft === true,
         isFork: !baseRepo || text(body.head?.repo?.full_name).toLowerCase() !== baseRepo,
         headSha: text(body.head?.sha), baseSha: text(body.base?.sha), headRef: text(body.head?.ref), baseRef: text(body.base?.ref),
-        labels: (body.labels ?? []).map(({ name }) => text(name)).filter(Boolean), open: body.state === "open",
+        labels: (body.labels ?? []).map(({ name }) => text(name)).filter(Boolean), pullUpdatedAt: Date.parse(text(body.updated_at)) || 0, open: body.state === "open",
       },
       changedPaths: withPaths ? changedPaths : undefined,
     },

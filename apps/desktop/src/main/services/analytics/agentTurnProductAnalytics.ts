@@ -583,8 +583,10 @@ export function captureAgentTurnSettledAnalytics(args: {
   event: AgentChatTurnSettledEvent;
 }): void {
   const { analytics, projectId, event } = args;
-  const feature = event.sessionSurface === "automation" ? "automations" : "chat";
-  const trigger: TurnTrigger | null = event.sessionSurface === "automation" ? "automation" : event.trigger ?? null;
+  // A DAEX Verify reviewer runs by itself too: nobody's message started it.
+  const unattended = event.sessionSurface === "automation" || event.sessionSurface === "verify";
+  const feature = unattended ? "automations" : "chat";
+  const trigger: TurnTrigger | null = unattended ? "automation" : event.trigger ?? null;
   const outcome = event.status === "completed"
     ? "completed"
     : event.status === "interrupted"

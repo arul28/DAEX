@@ -305,6 +305,7 @@ import { createFirstAgentRunReporter } from "../../desktop/src/main/services/acc
 import { addFeatureFoundSink, createFeatureFoundRecorder } from "../../desktop/src/main/services/onboarding/featureFound";
 import {
   captureAutomationRunOnChangedAnalytics,
+  captureVerifyRunEndedAnalytics,
   captureChatAccountSwitchedAnalytics,
   captureFallbackChainAnalytics,
   captureLeadModeAnalytics,
@@ -5545,6 +5546,7 @@ export async function createAdeRuntime(args: {
       defaultBranch: () => baseRef,
       takesReviews: resolvedArgs.chatRuntime === "agent" && !isAdeCloudComputer(),
       subscribeToSignIn: (listener) => accountAuthService.onSignedIn(listener),
+      onRunEnded: (outcome) => captureVerifyRunEndedAnalytics({ analytics: productAnalyticsService, outcome }),
     });
     teardown.push(() => verifyService?.dispose());
     const automationIngressService = createAutomationIngressService({

@@ -49,7 +49,8 @@ const clip = (text: string, max: number): string => (text.length > max ? `${text
 
 /** A model's text as Markdown that keeps code spans and nothing that acts: no HTML, mention, image or `#123` that links. */
 function safeProse(text: string): string {
-  return text.split(/(`[^`\n]+`)/).map((part, at) => (at % 2 ? part
+  // Only what GitHub reads as a code span too: a backtick that is escaped, or one of a longer run, opens none.
+  return text.split(/((?<![`\\])`[^`\n]+`(?!`))/).map((part, at) => (at % 2 ? part
     : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/!\[/g, "!\\[").replace(/([@#])(?=[A-Za-z0-9])/g, "$1\u200b"))).join("");
 }
 const oneLine = (text: string): string => safeProse(text.replace(/\s+/g, " ").trim());
@@ -105,6 +106,10 @@ export function verifyFileLink(repo: string, sha: string, finding: Pick<VerifyFi
 const where = (run: VerifyRun, finding: VerifyFinding): string =>
   `[${cell(`${finding.file}:${finding.line}`).replace(/[[\]]/g, "\\$&")}](${verifyFileLink(run.repo, run.headSha, finding)})`;
 
+/** Whether a reviewer or the judge did not do all of its work. Without a bug, that is no clean bill. */
+export const verifyIsIncomplete = ({ steps }: Pick<VerifyRun, "steps">): boolean =>
+  steps.some((step) => step.status === "failed" && (step.id === "detectives" || step.id === "judge"));
+
 const SUMMARY_ROWS = 25;
 const SUMMARY_DETAILS = 10;
 const bugs = (count: number): string => `${count} ${count === 1 ? "bug" : "bugs"}`;
@@ -121,6 +126,7 @@ export function buildVerifySummaryComment(
   const proven = findings.filter((finding) => finding.tier === "PROVEN").length;
   const fixed = fixedCount ? ` ${bugs(fixedCount)} found earlier ${fixedCount === 1 ? "is" : "are"} fixed.` : "";
   const verdict = run.status === "failed" ? "The review did not finish, so this is not a clean result."
+    : !findings.length && verifyIsIncomplete(run) ? "Found no bugs, but not everything was checked, so this is not a clean result."
     : findings.length ? `Found ${bugs(findings.length)}${proven ? `, ${proven} proven by running the code` : ""}.` : "Found no bugs.";
   const rows = findings.slice(0, SUMMARY_ROWS).map((finding) =>
     `| ${SEVERITY_NAMES[finding.severity]} | ${cell(finding.title)} | ${where(run, finding)} | ${finding.tier === "PROVEN" ? "Proven" : "Confirmed by reading"} |`);
@@ -184,6 +190,7 @@ export function planVerifyGithubPublish(
 ): VerifyPublishPlan {
   const open = visibleVerifyFindings(findings, config);
   const failed = run.status === "failed";
+  const unsure = failed || (!open.length && verifyIsIncomplete(run));
   const openIds = new Set(open.map((finding) => finding.id));
   const fixed = new Set(run.rechecks.filter((entry) => entry.status === "fixed" && !openIds.has(entry.findingId)).map((entry) => entry.findingId));
   // A thread that is open, or that a person resolved, already says it.
@@ -194,12 +201,12 @@ export function planVerifyGithubPublish(
   const fixedCount = priorThreads.filter((thread) => !thread.isResolved && fixed.has(thread.findingId)).length;
   const body = buildVerifySummaryComment(run, open, unshown, runLink, { fixedCount });
   // An older summary that lists bugs is brought up to date even when a clean pull request gets no comment.
-  const wantsSummary = open.length > 0 || (!failed && config.commentOnCleanPr) || priorSummaryCommentId !== null;
+  const wantsSummary = open.length > 0 || (!unsure && config.commentOnCleanPr) || priorSummaryCommentId !== null;
   const blocking = config.checkRunMode === "blocking";
   return {
     checkRun: hasChecksWrite ? {
-      conclusion: failed ? (blocking ? "action_required" : "neutral") : open.length ? (blocking ? "failure" : "neutral") : "success",
-      title: failed ? "The review did not finish" : open.length ? `Found ${bugs(open.length)}` : "No bugs found",
+      conclusion: unsure ? (blocking ? "action_required" : "neutral") : open.length ? (blocking ? "failure" : "neutral") : "success",
+      title: failed ? "The review did not finish" : unsure ? "No bugs found, but not everything was checked" : open.length ? `Found ${bugs(open.length)}` : "No bugs found",
       summary: body,
     } : null,
     checksPermissionMissing: !hasChecksWrite,

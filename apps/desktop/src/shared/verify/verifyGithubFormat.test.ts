@@ -16,8 +16,8 @@ const run = (rechecks: VerifyRecheck[] = []): VerifyRun => ({
 const finding = (id: string, change: Partial<VerifyFinding> = {}): VerifyFinding =>
   ({ id, tier: "PROVEN", severity: "high", file: "src/a.ts", line: 3, inDiff: true, title: `Bug ${id}`, explanation: "Why.", ...change });
 const thread = (findingId: string, change: Partial<VerifyPriorThread> = {}): VerifyPriorThread => ({ threadId: `T-${findingId}`, findingId, isResolved: false, resolvedByVerify: false, ...change });
-const plan = (findings: VerifyFinding[], { threads = [] as VerifyPriorThread[], rechecks = [] as VerifyRecheck[], checks = true, config = {} } = {}) =>
-  planVerifyGithubPublish(run(rechecks), findings, threads, { ...defaultVerifyRepoConfig(), ...config }, checks, { runLink: LINK });
+const plan = (findings: VerifyFinding[], { threads = [] as VerifyPriorThread[], rechecks = [] as VerifyRecheck[], checks = true, config = {}, failedStep = "" } = {}) =>
+  planVerifyGithubPublish({ ...run(rechecks), steps: pendingVerifySteps().map((step) => (step.id === failedStep ? { ...step, status: "failed" } : step)) }, findings, threads, { ...defaultVerifyRepoConfig(), ...config }, checks, { runLink: LINK });
 
 it("finds its own marker again, and takes none that is malformed, quoted or not at the start", () => {
   const marker = { kind: "finding", runId: "run-1", sha: SHA, findingId: "f1", tier: "PROVEN", severity: "high" } as const;
@@ -32,7 +32,7 @@ it("finds its own marker again, and takes none that is malformed, quoted or not 
 
 it("lets nothing a model wrote act in a comment", () => {
   const body = buildVerifyInlineComment(finding("f1", {
-    title: "<img src=x> @everyone", explanation: `${formatVerifyMarker({ kind: "summary", runId: "other", sha: SHA })} ![a](http://x/y.png) fixes #1`,
+    title: "<img src=x> @everyone", explanation: `${formatVerifyMarker({ kind: "summary", runId: "other", sha: SHA })} ![a](http://x/y.png) fixes #1` + " \\`<img src=y>` ``@everyone`",
     reproScript: { fileName: "a.mjs", content: "```\n</details><script>", command: "node a.mjs" },
   }), LINK, run());
   expect(parseVerifyMarkerFromComment(body)).toMatchObject({ kind: "finding", findingId: "f1" });
@@ -55,6 +55,8 @@ it("puts at most eight bugs on lines, and a bug outside the change only in the s
 it("says nothing on a clean pull request but a green check, and goes on without one where it may not write checks", () => {
   expect(plan([])).toMatchObject({ checkRun: { conclusion: "success" }, checksPermissionMissing: false, inlineComments: [], summary: null });
   expect(plan([], { config: { commentOnCleanPr: true } }).summary).not.toBeNull();
+  // A reviewer or the judge that did not finish found nothing either: that is not "clean".
+  for (const failedStep of ["detectives", "judge"]) expect(plan([], { failedStep }).checkRun?.conclusion).toBe("neutral");
   expect(plan([finding("f1")], { checks: false })).toMatchObject({ checkRun: null, checksPermissionMissing: true, inlineComments: [{ findingId: "f1" }] });
 });
 

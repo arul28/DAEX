@@ -31,7 +31,7 @@ import {
   type ScriptRun, type VerifyCandidate,
 } from "./verifyFindings";
 import { VERIFY_LENSES, WRAP_UP_PROMPT, detectivePrompt, judgePrompt, keepLookingPrompt, scientistPrompt, scriptFeedbackPrompt, type VerifyLens } from "./verifyPrompts";
-import { createVerifyCheckout, startVerifyApp, verifyDiffText, type VerifyApp, type VerifyCheckout, type VerifyCommits } from "./verifyWorkspace";
+import { createVerifyCheckout, startVerifyApp, verifyDiffText, withoutSecrets, type VerifyApp, type VerifyCheckout, type VerifyCommits } from "./verifyWorkspace";
 
 export type VerifyAgents = {
   /** A new read-only chat in the run's lane. */
@@ -113,11 +113,12 @@ async function openSide(assignment: VerifyRunAssignment, io: VerifyPipelineIo, n
   if (recipe?.install.length) problem = await checkout.install(recipe.install, { timeoutMs: until - Date.now(), signal: io.signal });
   const installed = Boolean(recipe?.install.length) && !problem;
   let app: VerifyApp | null = null;
+  const secrets = mode === "code_and_ui" ? io.readSecrets(assignment.sandbox.secretNames) : {};
   const openApp = async (): Promise<void> => {
     if (mode !== "code_and_ui" || !recipe?.start || !recipe.port || problem) return;
     try {
       app = await startVerifyApp({
-        cwd: checkout.dir, command: recipe.start, port: recipe.port, readyUrl: readyCheckUrl, secrets: io.readSecrets(assignment.sandbox.secretNames),
+        cwd: checkout.dir, command: recipe.start, port: recipe.port, readyUrl: readyCheckUrl, secrets,
         timeoutMs: Math.min(120_000, until - Date.now()), signal: io.signal,
       });
     } catch (error) {
@@ -136,7 +137,9 @@ async function openSide(assignment: VerifyRunAssignment, io: VerifyPipelineIo, n
         io.signal.throwIfAborted();
         const timeoutMs = Math.min(SCRIPT_MS, until - Date.now());
         if (timeoutMs < 2_000) return [];
-        return checkout.runTwice(script, { timeoutMs, signal: io.signal, env: { ...(app ? { DAEX_VERIFY_URL: app.url } : {}), ...(app && chrome ? { DAEX_VERIFY_CHROME: chrome } : {}) } });
+        const runs = await checkout.runTwice(script, { timeoutMs, signal: io.signal, env: { ...(app ? { DAEX_VERIFY_URL: app.url } : {}), ...(app && chrome ? { DAEX_VERIFY_CHROME: chrome } : {}) } });
+        // The app holds the project's secrets and may answer the script with one. What a script prints can end up on GitHub.
+        return runs && runs.map((run) => ({ ...run, output: withoutSecrets(run.output, secrets) }));
       });
       last = next.catch(() => undefined);
       return next;
@@ -167,12 +170,13 @@ async function detect(assignment: VerifyRunAssignment, io: VerifyPipelineIo, len
   const sessionId = await io.agents.open("detective", label);
   const first = await askInTime(io, sessionId, detectivePrompt(assignment, lens, shard, assignment.priorFindings), until);
   let text = first.text;
-  const unread = () => { const checked = checkedFilesIn(text); return shard.files.map((file) => file.path).filter((file) => !checked.has(file)); };
+  const paths = shard.files.map((file) => file.path);
+  const unread = () => { const checked = checkedFilesIn(text, paths); return paths.filter((file) => !checked.has(file)); };
   // A reviewer that found one good bug likes to stop there. It is sent back once for what it did not read.
   if (first.finished && unread().length && until - Date.now() > WRAP_UP_MS) {
     text += `\n${(await askInTime(io, sessionId, keepLookingPrompt(unread()), until)).text}`;
   }
-  return { candidates: candidatesIn(text), read: shard.files.map((file) => file.path).filter((file) => !unread().includes(file)) };
+  return { candidates: candidatesIn(text), read: [...checkedFilesIn(text, paths)] };
 }
 
 type Tested = { candidate: VerifyCandidate; explanation: string; outcome: "static" | "on_head" | "dropped"; script: VerifyReproScript | null; head: ScriptRun[] | null };
@@ -288,7 +292,8 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       });
       if (!answered) throw failed instanceof Error ? failed : new Error("No reviewer could start.");
       const unread = [...read.values()].filter((count) => count === 0).length;
-      board.set("detectives", "done", [
+      // Not "done": a review that left something unread must not end as a clean one (`verifyIsIncomplete`).
+      board.set("detectives", answered < jobs.length || unread ? "failed" : "done", [
         plural(found.length, "suspicion"),
         ...(answered < jobs.length ? [`${jobs.length - answered} of ${plural(jobs.length, "reviewer")} failed`] : []),
         ...(unread ? [`no reviewer finished ${plural(unread, "file")}`] : []),

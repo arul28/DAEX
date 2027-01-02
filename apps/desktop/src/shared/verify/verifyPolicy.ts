@@ -46,7 +46,7 @@ export const VERIFY_CLOUD_COMPUTERS = false;
 /** Why this repository can't be turned on with its computers, or null. */
 export function verifyComputeRefusal({ computeConfig }: VerifyRepoConfig): string | null {
   const targets = [computeConfig.target, ...computeConfig.pathBasedMachines.map((entry) => entry.target)];
-  return !VERIFY_CLOUD_COMPUTERS && targets.some((target) => target.kind === "cloud") ? "Verify can't run on DAEX Cloud yet. Pick one of your own computers." : null;
+  return !VERIFY_CLOUD_COMPUTERS && targets.some((target) => target.kind === "cloud" || target.cloudFallback) ? "Verify can't run on DAEX Cloud yet. Pick one of your own computers." : null;
 }
 
 /** Where a run goes: the first computer named for a changed file, else the repository's. */

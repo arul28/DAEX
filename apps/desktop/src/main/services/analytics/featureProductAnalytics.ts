@@ -77,6 +77,7 @@ export type FeatureAnalyticsAction =
   | "run_on_changed"
   | "safe_test_started"
   | "live_test_started"
+  | "verify_run_ended"
   | "secret_requested"
   | "connect_requested"
   | "mcp_server_requested"
@@ -460,6 +461,17 @@ export function captureAutomationTestAnalytics(args: {
     action: args.mode === "live" ? "live_test_started" : "safe_test_started",
     outcome: args.outcome,
   });
+}
+
+/**
+ * A DAEX Verify review on this computer ended. Never the repository, the pull
+ * request, a finding, the model or why it failed.
+ */
+export function captureVerifyRunEndedAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "cancelled" | "failed">;
+}): void {
+  captureFeatureUsedAnalytics({ ...args, surface: "api", feature: "automations", action: "verify_run_ended", extraProperties: { mode: "automatic" } });
 }
 
 /**

@@ -705,6 +705,14 @@ SDK. One event per outcome per installation per UTC day, under the existing
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
 
+**DAEX Verify.** When a review on this computer ends, the brain records
+`ade_feature_used` with `feature: "automations"`, `action: "verify_run_ended"`,
+`mode: "automatic"` and outcome `completed`, `cancelled` or `failed`
+(`captureVerifyRunEndedAnalytics`). One per outcome per hour: at most 72 a day
+per installation, under the existing `ade_feature_used` budget. Its reviewers'
+turns count as `automations`, never as a person's chat. Never the repository,
+the pull request, a finding, the model or the reason of a failure.
+
 **Direct MCP settings.** After a successful desktop settings write,
 `ade_feature_used` records `mcp_servers` with `account_created` for a new
 connection or `run_on_changed` for an access change and outcome `completed`.

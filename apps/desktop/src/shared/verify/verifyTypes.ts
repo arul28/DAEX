@@ -447,6 +447,8 @@ export type VerifyIngressEvent = {
   headRef: string;
   baseRef: string;
   labels: string[];
+  /** When GitHub last changed the pull request, so a delivery that comes late is known. 0: not said. */
+  pullUpdatedAt: number;
   /** Sent only when the server asked for it (`needsPaths`). */
   changedPaths?: string[];
 };

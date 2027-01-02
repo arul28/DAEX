@@ -179,6 +179,8 @@ async function publish(env: RelayEnv, { run, findings, config, runLink }: Verify
     const done = await api<{ data?: { resolveReviewThread?: unknown }; errors?: unknown }>("POST", "/graphql", { query: "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}", variables: { id: threadId } });
     if (done.status === 200 && done.body?.data?.resolveReviewThread && !done.body.errors) resolved += 1;
   }
+  // GitHub lets an App resolve a thread only with "Contents: write". The review is posted all the same.
+  if (resolved < planned.resolveThreadIds.length) console.warn(JSON.stringify({ kind: "verify_threads_not_resolved", count: planned.resolveThreadIds.length - resolved }));
   const checkRunId = planned.checkRun ? await writeCheck(api, run.repo, run.headSha, run.id, runLink, planned.checkRun) : null;
   const open = planned.inlineComments.length ? await verifyThreads(api, run.repo, run.prNumber).catch(() => threads) : threads;
   return {
@@ -230,7 +232,7 @@ const KIND_BY_ACTION: Record<string, VerifyIngressEvent["kind"]> = { opened: "op
 const ASKS_FOR_REVIEW = /^[ \t]*@daex[ \t]+verify\b/im;
 const MAY_ASK = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
-type PullFacts = Pick<VerifyIngressEvent, "title" | "author" | "authorIsBot" | "draft" | "isFork" | "headSha" | "baseSha" | "headRef" | "baseRef" | "labels">;
+type PullFacts = Pick<VerifyIngressEvent, "title" | "author" | "authorIsBot" | "draft" | "isFork" | "headSha" | "baseSha" | "headRef" | "baseRef" | "labels" | "pullUpdatedAt">;
 function pullFacts(pull: Record<string, unknown>): PullFacts {
   const [head, base, user] = [readNested(pull, "head"), readNested(pull, "base"), readNested(pull, "user")];
   const repoOf = (side: Record<string, unknown> | null) => readString(readNested(side, "repo"), "full_name").toLowerCase();
@@ -240,6 +242,7 @@ function pullFacts(pull: Record<string, unknown>): PullFacts {
     isFork: !repoOf(base) || repoOf(head) !== repoOf(base),
     headSha: readString(head, "sha"), baseSha: readString(base, "sha"), headRef: readString(head, "ref"), baseRef: readString(base, "ref"),
     labels: Array.isArray(pull.labels) ? pull.labels.flatMap((entry) => (isRecord(entry) && typeof entry.name === "string" ? [entry.name] : [])) : [],
+    pullUpdatedAt: Date.parse(readString(pull, "updated_at")) || 0,
   };
 }
 
@@ -259,7 +262,7 @@ export function verifyEventOf(githubEvent: string, deliveryId: string, payload: 
   if (!issue || !readNested(issue, "pull_request") || issue.state !== "open" || typeof issue.number !== "number" || !asker) return null;
   if (readString(readNested(comment, "user"), "type") === "Bot" || !MAY_ASK.has(readString(comment, "author_association")) || !ASKS_FOR_REVIEW.test(typeof comment?.body === "string" ? comment.body : "")) return null;
   // Until the server asks for the pull request, every fact is the careful one.
-  const nothing: PullFacts = { title: "", author: null, authorIsBot: false, draft: false, isFork: true, headSha: "", baseSha: "", headRef: "", baseRef: "", labels: [] };
+  const nothing: PullFacts = { title: "", author: null, authorIsBot: false, draft: false, isFork: true, headSha: "", baseSha: "", headRef: "", baseRef: "", labels: [], pullUpdatedAt: 0 };
   return { event: { kind: "comment", deliveryId, repo, prNumber: issue.number, ...nothing }, asker };
 }
 

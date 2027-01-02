@@ -12,6 +12,7 @@
  */
 import type { GithubAppEnv } from "../githubApp/grants";
 import { verifyDeeplink, verifyRepoRefOf } from "../../../desktop/src/shared/verify/verifyRoutes";
+import { verifyIsIncomplete } from "../../../desktop/src/shared/verify/verifyGithubFormat";
 import { verifyComputeRefusal, verifyNeedsPaths, verifyRunDecision, verifySandboxPolicy, verifyTargetFor } from "../../../desktop/src/shared/verify/verifyPolicy";
 import {
   VERIFY_FEEDBACK, VERIFY_ID, VERIFY_LIMITS, VERIFY_SHA, VERIFY_SNAPSHOT_HEALTH,
@@ -274,7 +275,7 @@ const saveRule = (env: Db, userId: string, key: string, rule: VerifyMemoryRule, 
 
 /* ---- Runs ---- */
 
-type StartFacts = Pick<VerifyIngressEvent, "prNumber" | "title" | "author" | "isFork" | "headSha" | "baseSha" | "headRef" | "baseRef" | "changedPaths">;
+type StartFacts = Pick<VerifyIngressEvent, "prNumber" | "title" | "author" | "isFork" | "headSha" | "baseSha" | "headRef" | "baseRef" | "changedPaths" | "pullUpdatedAt">;
 type Started = { run: VerifyRun } | { refused: { code: string; message: string; status: number } };
 const refused = (code: string, message: string, status: number): Started => ({ refused: { code, message, status } });
 
@@ -297,10 +298,10 @@ async function startRun(env: VerifyEnv, { row: repo, config }: SavedRepo, facts:
   if ((use?.waiting ?? 0) >= MAX_WAITING) return refused("verify_busy", "Too many reviews are waiting already.", 429);
   const runId = crypto.randomUUID();
   await env.DB.batch([
-    env.DB.prepare(`insert into cloud_verify_runs (run_id, user_id, repo_key, repo, pr_number, pr_title, author, is_fork, head_sha, base_sha, head_ref, base_ref, trigger_kind, status, target_json, steps_json, created_at, updated_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?) on conflict do nothing`)
+    env.DB.prepare(`insert into cloud_verify_runs (run_id, user_id, repo_key, repo, pr_number, pr_title, author, is_fork, head_sha, base_sha, head_ref, base_ref, trigger_kind, status, target_json, steps_json, pull_updated_at, created_at, updated_at)
+      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?) on conflict do nothing`)
       .bind(runId, userId, key, repo.repo, facts.prNumber, facts.title.slice(0, 300), facts.author, facts.isFork ? 1 : 0, facts.headSha, facts.baseSha, facts.headRef.slice(0, 250), facts.baseRef.slice(0, 250),
-        trigger, JSON.stringify(target), JSON.stringify(pendingVerifySteps()), now, now),
+        trigger, JSON.stringify(target), JSON.stringify(pendingVerifySteps()), facts.pullUpdatedAt, now, now),
     ...(config.cancelStaleOnPush ? [cancelOlder(env, userId, key, facts.prNumber, facts.headSha, now, runId)] : []),
     env.DB.prepare("delete from cloud_verify_findings where user_id = ? and created_at < ?").bind(userId, now - KEPT_MS),
     env.DB.prepare("delete from cloud_verify_runs where user_id = ? and created_at < ?").bind(userId, now - KEPT_MS),
@@ -363,8 +364,8 @@ async function claimRun(env: VerifyEnv, userId: string, body: Record<string, unk
     assignment: {
       run, config, sandbox: verifySandboxPolicy(config, run),
       priorFindings: prior.filter((finding) => !finding.resolvedAt && finding.feedback !== "intended_behavior"),
-      // Only a push is reviewed in part. Someone who asks wants all of it read again.
-      lastReviewedSha: config.incrementalDeltaOnPush && run.trigger === "push" && last && last.head_sha !== run.headSha ? last.head_sha : null,
+      // Only a push is reviewed in part. Someone who asks wants all of it read again, and so does a review that left something unread.
+      lastReviewedSha: config.incrementalDeltaOnPush && run.trigger === "push" && last && last.head_sha !== run.headSha && !verifyIsIncomplete(runOf(last)) ? last.head_sha : null,
     },
     watch: true,
   } satisfies VerifyClaim);
@@ -519,6 +520,7 @@ function eventOf(body: Record<string, unknown> | null): VerifyIngressEvent | nul
     // What is not said clearly counts as the careful answer.
     authorIsBot: body.authorIsBot === true, draft: body.draft === true, isFork: body.isFork !== false,
     headSha: text("headSha", 40), baseSha: text("baseSha", 40), headRef: text("headRef", 250), baseRef: text("baseRef", 250), labels: texts(body.labels, 100),
+    pullUpdatedAt: typeof body.pullUpdatedAt === "number" && Number.isSafeInteger(body.pullUpdatedAt) && body.pullUpdatedAt > 0 ? body.pullUpdatedAt : 0,
     ...(Array.isArray(body.changedPaths) ? { changedPaths: texts(body.changedPaths, 3_000) } : {}),
   };
 }
@@ -556,6 +558,9 @@ async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number)
     }
     if (access.state === "ok") await env.DB.prepare("update cloud_verify_repos set access_checked_at = ? where user_id = ? and repo_key = ?").bind(now, userId, key).run();
   }
+  // GitHub does not send deliveries in order. A late one of an older commit must not end the review of the newer.
+  if (event.pullUpdatedAt && await env.DB.prepare("select 1 as found from cloud_verify_runs where user_id = ? and repo_key = ? and pr_number = ? and head_sha <> ? and pull_updated_at > ? limit 1")
+    .bind(userId, key, event.prNumber, event.headSha, event.pullUpdatedAt).first()) return { enabled: true, runId: null, reason: "A newer commit was pushed." };
   const saved = await savedRepo(env, userId, event.repo);
   if (!saved?.config.enabled) return { enabled: false };
   const early = verifyRunDecision(saved.config, { ...event, changedPaths: undefined });
