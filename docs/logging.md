@@ -237,7 +237,14 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   can include Resend's error name and message with addresses replaced by
   `<address>` (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`).
   Quota exhaustion triggers one `cloud.email_quota_spent` warning per UTC
-  day across all senders (`cloud/resendBudget.ts`).
+  day across all senders (`cloud/resendBudget.ts`). On paid Resend plans,
+  crossing 80% or 95% of `RESEND_MONTHLY_QUOTA` triggers one
+  `cloud.email_monthly_quota_near` warning per UTC month (and a failed owner
+  alert logs `cloud.email_monthly_alert_failed`). Resend webhook async delivery
+  failures (`resend.email_delivery_failed`), spam complaints
+  (`resend.email_complained`), and unreadable webhook signing secrets
+  (`resend_webhook.secret_unreadable`) report to Sentry with email addresses
+  scrubbed (`src/resendWebhook.ts`).
   `directory.grant_revoke_misconfigured`, at most once a day, means
   `CLERK_SECRET_KEY` or `CLERK_OAUTH_APPLICATION_ID` is unset, or the
   app is unknown to Clerk or not the one whose client id is
@@ -276,6 +283,13 @@ projectless vault restriction (`vault_scope_refused`), a policy denial
 (`policy_denied`) and a redacted internal error (`runtime_fault`). Other
 unclassified replies remain `brain_reply`. The isolated report omits the
 request arguments, error text, reference and wire details.
+
+For `auto_save` failures at `failure_kind: stage`, `stage_op` names the
+staging sub-operation (`remove`, `add`, `exclude` or `restore`) and
+`stage_cause` classifies the failed Git command (`timeout`, `worktree_missing`,
+`index_lock`, `disk_full`, `permission`, `missing_path`, `filter_failed`,
+`line_ending`, `invalid_path`, `unindexable_file` or `other`). Raw Git stderr,
+file paths and command arguments stay local.
 
 For fatal Brain `serve` module failures, `startup_step` names the active block
 (preflight, runtime imports, services, RPC, binding, sync or finalization).

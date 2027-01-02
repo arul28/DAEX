@@ -78,7 +78,7 @@ function timedWakeLimitsOf(row: Pick<TimedWakeGuardRow, "provider" | "plan" | "s
     : { cooldownMs: TIMED_WAKE_COOLDOWN_PAID_LINUX_MS, cap: TIMED_WAKE_CAP_PAID_LINUX };
 }
 
-function effectiveTimedWakeStreak(
+export function effectiveTimedWakeStreak(
   row: Pick<TimedWakeGuardRow, "guard_active_at" | "timed_wake_streak" | "timed_wake_streak_active_at" | "timed_wake_window_start"> | null | undefined,
   now: number,
 ): number {
@@ -289,11 +289,20 @@ export async function runCloudWakes(
     return false;
   });
   // Only the row this tick read: a newer time the machine sent meanwhile stays.
-  const settle = async (row: (typeof rows)[number], outcome: TimedWakeOutcome) => {
+  const settle = async (row: (typeof rows)[number], outcome: TimedWakeOutcome, guard?: TimedWakeGuardRow) => {
     await env.DB.prepare("delete from cloud_wakes where user_id = ? and instance_id = ? and wake_at = ?")
       .bind(row.user_id, row.instance_id, row.wake_at).run();
     if (outcome.startsWith("gave_up")) await clearTimerWakeMark(env, row.instance_id);
-    if (outcome === "woke") {
+    const freeAwake = outcome === "awake" && guard != null && accountRules({
+      plan: guard.plan === "paid" ? "paid" : "free",
+      stripe_status: guard.stripe_status,
+      comp_plan: guard.comp_plan,
+    }) !== "paid";
+    if (outcome === "woke" || freeAwake) {
+      // On Free computers, already-awake `*/5` cron fires also count toward the 24h cap so keeping
+      // a VM permanently busy cannot bypass `TIMED_WAKE_CAP_FREE`. Set `timed_wake_last_at` on the
+      // 2nd+ consecutive awake fire (always on `woke`) so a single one-off awake fire never triggers cooldown.
+      const setLastAt = outcome === "woke" || effectiveTimedWakeStreak(guard, now) >= 1;
       const resetCond = `(g.guard_active_at is not null and (g.timed_wake_streak_active_at is null or g.guard_active_at > g.timed_wake_streak_active_at))
             or g.timed_wake_window_start is null or (? - g.timed_wake_window_start) >= ${TIMED_WAKE_WINDOW_MS}`;
       await env.DB.prepare(`
@@ -302,7 +311,7 @@ export async function runCloudWakes(
           case when ${resetCond} then 1 else coalesce(g.timed_wake_streak, 0) + 1 end,
           case when ${resetCond} then g.guard_active_at else coalesce(g.timed_wake_streak_active_at, g.guard_active_at) end,
           case when ${resetCond} then ? else g.timed_wake_window_start end,
-          ?, ?
+          case when ? = 1 then ? else g.timed_wake_last_at end, ?
         from cloud_computers c
         left join cloud_wake_guards g on g.instance_id = c.instance_id
         where c.instance_id = ? and c.user_id = ? and c.deleted_at is null
@@ -312,7 +321,7 @@ export async function runCloudWakes(
           timed_wake_window_start = excluded.timed_wake_window_start,
           timed_wake_last_at = excluded.timed_wake_last_at,
           updated_at = excluded.updated_at
-      `).bind(now, now, now, now, now, now, row.instance_id, row.user_id).run().catch((error: unknown) => {
+      `).bind(now, now, now, now, setLastAt ? 1 : 0, now, now, row.instance_id, row.user_id).run().catch((error: unknown) => {
         reportCloudFailure("cloud.timed_wake_guard_update_failed", { instanceId: row.instance_id, message: error instanceof Error ? error.message : "unknown" });
       });
     }
@@ -362,7 +371,7 @@ export async function runCloudWakes(
       if (settlement === "gave_up_refused" || (settlement === "gave_up_unreachable" && outcome === "gone")) {
         logCloud("cloud.timed_wake_refused", { userId: row.user_id, instanceId: row.instance_id, outcome });
       }
-      if (settlement) await settle(row, settlement);
+      if (settlement) await settle(row, settlement, guard);
       return;
     }
     // When no live provider checker is configured, fall back to the D1 awake snapshot.
@@ -370,7 +379,7 @@ export async function runCloudWakes(
     // (e.g. a Linux box auto-slept by Agent 37 before the status sweep ran) is checked
     // against the live provider instead of silently deleting the scheduled wake.
     if (!options.checkLinuxWake && awakeIds.has(awakeKey(row.user_id, row.instance_id))) {
-      await settle(row, "awake");
+      await settle(row, "awake", guard);
       return;
     }
     if (options.checkLinuxWake) {
@@ -383,7 +392,7 @@ export async function runCloudWakes(
       });
       if (verdict === "awake" || verdict === "woken") {
         if (verdict === "woken") woken += 1;
-        await settle(row, verdict === "woken" ? "woke" : "awake");
+        await settle(row, verdict === "woken" ? "woke" : "awake", guard);
         return;
       }
       // A refusal reached no computer. One that failed may still have (a late boot): its mark stays until it is given up on.
@@ -446,7 +455,7 @@ export async function runCloudWakes(
     } else failed += 1;
     const givingUp = !reached && (!WAKE_URL.test(row.wake_url) || now - row.wake_at > GIVE_UP_AFTER_MS);
     if (givingUp) outcome = "gave_up_unreachable";
-    if (outcome) await settle(row, outcome);
+    if (outcome) await settle(row, outcome, guard);
   }));
   return { woken, failed };
 }

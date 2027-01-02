@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { MacDesktopStatus, MacDesktopStopResult } from "../../../shared/types/macDesktop";
@@ -99,11 +99,12 @@ const NO_SUBSCRIPTION = () => () => {};
 
 /** The newest entry for one lane, or null before anything read it. */
 export function useMacDesktopStatusEntry(key: string | null): MacDesktopStatusEntry | null {
-  return useSyncExternalStore(
-    key ? (listener) => subscribe(key, listener) : NO_SUBSCRIPTION,
-    () => readMacDesktopStatusEntry(key),
-    () => readMacDesktopStatusEntry(key),
+  const subscribeKey = useCallback(
+    (listener: () => void) => (key ? subscribe(key, listener) : NO_SUBSCRIPTION()),
+    [key],
   );
+  const snapshot = useCallback(() => readMacDesktopStatusEntry(key), [key]);
+  return useSyncExternalStore(subscribeKey, snapshot, snapshot);
 }
 
 /**

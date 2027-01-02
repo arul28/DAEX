@@ -1,4 +1,4 @@
-import { AD_COPIES_SQL, adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
+import { AD_COPIES_SQL, DEFERRED_ASK_PREFIX, adTimesOf, notMarkerSql, phoneAdTimesOf, type ProofTargets } from "./adPrice";
 import { PHONES_AND_BUILDS_SQL } from "./credits";
 import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX, type CloudSponsoredCardRules, type CloudSponsoredSidebarContext } from "./contract";
 import type { GravityEnv } from "./gravity";
@@ -207,8 +207,8 @@ export async function timedTurnOf(env: GravityEnv, userId: string, chatId: strin
         or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?6) as ended,
       exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?3 and created_at >= ?5) as asked,
       (select json_group_array(json_object('instanceId', instance_id, 'phoneId', phone_id)) from cloud_ad_proofs
-        where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and kind = 'reply' and at >= ?5) as marks
-  `).bind(userId, chatId, turnId, `ask:${turnId}`, since, endKey(turnId)).first<{ ended: number; asked: number; marks: string | null }>();
+        where user_id = ?1 and chat_id = ?2 and turn_id in (?4, ?7) and kind = 'reply' and at >= ?5) as marks
+  `).bind(userId, chatId, turnId, `ask:${turnId}`, since, endKey(turnId), `${DEFERRED_ASK_PREFIX}${turnId}`).first<{ ended: number; asked: number; marks: string | null }>();
   if (!row || row.ended) return null;
   let named: ProofTargets[] = [];
   try {
@@ -262,19 +262,20 @@ const turnSql = (slot: CardSlot, now: number): { sql: string; binds: unknown[] }
   const { userId, chatId } = slot;
   const { turnId } = slot.turn;
   const mark = `ask:${turnId}`;
+  const deferredMark = `${DEFERRED_ASK_PREFIX}${turnId}`;
   return {
     sql: `
       and not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply')
       and not exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?)
       and (exists (select 1 from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ? and created_at >= ?)
-        or exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply' and at >= ?))
-      and not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and at > ?)`,
+        or exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id in (?, ?) and kind = 'reply' and at >= ?))
+      and not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id in (?, ?) and at > ?)`,
     binds: [
       userId, chatId, turnId,
       userId, chatId, endKey(turnId),
       userId, chatId, turnId, now - TIMED_TURN_MS,
-      userId, chatId, mark, now - TIMED_TURN_MS,
-      userId, chatId, mark, now - slot.chatEveryMs,
+      userId, chatId, mark, deferredMark, now - TIMED_TURN_MS,
+      userId, chatId, mark, deferredMark, now - slot.chatEveryMs,
     ],
   };
 };
@@ -347,14 +348,15 @@ export async function slotWaitMs(env: GravityEnv, slot: CardSlot, now: number): 
   const end = accountSlotEndSql(slot);
   const target = chatEveryMs != null && targets && (targets.instanceId || targets.phoneId) ? targetCardSql(targets) : null;
   const mark = chatEveryMs != null && slot.turn ? `ask:${slot.turn.turnId}` : null;
+  const deferredMark = chatEveryMs != null && slot.turn ? `${DEFERRED_ASK_PREFIX}${slot.turn.turnId}` : null;
   const row = await env.DB.prepare(`
     select
       (select max(${end.sql}) from cloud_sponsored_turns where user_id = ? and ${SERVER_KEYS}) as account_end,
       (select max(created_at) from cloud_sponsored_turns where user_id = ? and chat_id = ?) as chat_card,
       (select max(at) from cloud_ad_proofs where user_id = ? and chat_id = ? and ${notMarkerSql()}) as chat_proof,
       ${target ? `(select max(at) from cloud_ad_proofs where ${target.sql})` : "null"} as target_card,
-      ${mark ? "(select max(at) from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ?)" : "null"} as send_mark
-  `).bind(...end.binds, userId, userId, chatId, userId, chatId, ...(target ? [userId, ...target.binds] : []), ...(mark ? [userId, chatId, mark] : []))
+      ${mark ? "(select max(at) from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id in (?, ?))" : "null"} as send_mark
+  `).bind(...end.binds, userId, userId, chatId, userId, chatId, ...(target ? [userId, ...target.binds] : []), ...(mark && deferredMark ? [userId, chatId, mark, deferredMark] : []))
     .first<{ account_end: number | null; chat_card: number | null; chat_proof: number | null; target_card: number | null; send_mark: number | null }>();
   const account = row?.account_end ?? -Infinity;
   const own = chatEveryMs == null ? -Infinity

@@ -164,7 +164,7 @@ export class BlockLookupUnavailable extends Error {
 const emailHashes = new Map<string, { hash: string; hashes: string[]; domains: string[]; until: number }>();
 
 /** Canonicalizes Gmail/Googlemail addresses (strips `+tag` and local-part dots) so banned Gmail accounts cannot evade blocks via alias tricks. */
-function canonicalGmailOf(email: string): string | null {
+export function canonicalGmailOf(email: string): string | null {
   const lower = email.trim().toLowerCase();
   const at = lower.lastIndexOf("@");
   if (at <= 0) return null;

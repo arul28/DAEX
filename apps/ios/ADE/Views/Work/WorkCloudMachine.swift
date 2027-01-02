@@ -95,14 +95,28 @@ func cloudLaneState(fleetKey: String?, sync: SyncService, store: AccountCloudSto
     return .signedOut(signingIn: CloudComputerActions.shared.isSigningIn(box.id))
   }
   if let failure = sync.cloudWakeFailure(fleetKey: fleetKey) { return .wakeFailed(failure) }
-  if sync.wakingCloudMachineKeys.contains(fleetKey) || sync.scoutTextWakeMatches(fleetKey: fleetKey) { return .waking }
-  if fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix) {
+  if sync.wakingCloudMachineKeys.contains(fleetKey) { return .waking }
+  let instance = sync.cloudServerInstance(fleetKey: fleetKey)
+  if fleetKey.hasPrefix(ADECloudMachine.savedFleetKeyPrefix), instance == nil || instance?.isGone == true {
     // A message already made the lane's new computer: it is coming up (it
     // joins the account, then the chat moves to it), not deleted.
     return sync.cloudLaneReplacementInstance(fleetKey: fleetKey) == nil ? .deleted : .waking
   }
-  let instance = sync.cloudServerInstance(fleetKey: fleetKey)
   if instance?.isComingUp == true { return .waking }
+  // Explicit account access blocks (read-only/disabled) always take precedence,
+  // while event-wake eligibility runs before the generic size-based credit refusal
+  // so a zero-rate Small keeps waking when Pricing v3 (`account.pricing`) is off.
+  let accessBlocked = store.access.map { $0.readOnly || !$0.enabled } ?? false
+  if !accessBlocked,
+     sync.scoutTextWakeMatches(fleetKey: fleetKey),
+     instance?.isGone != true,
+     instance?.status != "deleting",
+     instance?.status != "failed",
+     instance?.unavailable == nil,
+     instance?.macDriveLost != true,
+     store.account.map({ !cloudEventWakeOutOfCredits($0, instance: instance) }) ?? true {
+    return .waking
+  }
   // A wake of a Small still runs at 0 credits under Pricing v3; a bigger size or a Mac does not.
   if let refusal = store.startRefusal(cloudStartSize(of: instance, account: store.account)) { return .refused(refusal) }
   // Up with no link from this phone (a send through the account woke it): not asleep.

@@ -1,7 +1,7 @@
 import { unverifiedSummary } from "./unverifiedBackstop";
 import { captureCloudAction, type CloudWaitUntil } from "./analytics";
 import { isCloudBlocked } from "./blocks";
-import { sendCloudEmail } from "./email";
+import { OPEN_CLOUD_SETTINGS_URL, sendCloudEmail } from "./email";
 import { macMode } from "./macSwitch";
 import { isSponsoredFormat, type GravityEnv } from "./gravity";
 import { sponsoredAbReport } from "./sponsoredReport";
@@ -606,8 +606,17 @@ async function applyOwnerComp(
       const creditsLabel = creditsOf(planMeta.includedMilli, scale).toLocaleString("en-US");
       await sendCloudEmail(env, {
         userId,
+        badge: { label: "PLAN ACTIVE", tone: "green" },
         subject: `Your DAEX Cloud ${planMeta.label} plan is active`,
-        text: `You're now on DAEX Cloud ${planMeta.label} — with ${creditsLabel} monthly credits, up to ${planMeta.computerLimit} cloud computers, unlimited Small Linux computers, and full Cloud iPhone access. Your credits renew automatically every month.`,
+        preheader: `${creditsLabel} monthly credits and up to ${planMeta.computerLimit} cloud computers are ready.`,
+        rows: [
+          { title: "Plan", detail: `DAEX Cloud ${planMeta.label}` },
+          { title: "Monthly credits", detail: creditsLabel },
+          { title: "Cloud computers", detail: `Up to ${planMeta.computerLimit} at once` },
+          { title: "Included", detail: "Unlimited Small Linux & Cloud iPhone" },
+        ],
+        text: `Your DAEX Cloud ${planMeta.label} plan is active now. Monthly credits renew automatically every month.`,
+        action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
         kind: "comp_granted",
       });
     }
@@ -651,8 +660,15 @@ async function applyOwnerBonus(
     const label = bonusCredits.toLocaleString("en-US");
     await sendCloudEmail(env, {
       userId,
+      badge: { label: "BONUS CREDITS", tone: "green" },
       subject: `You received ${label} bonus DAEX Cloud credits`,
+      preheader: `${label} bonus credits were added to your account — they never expire.`,
+      rows: [
+        { title: "Bonus added", detail: `${label} credits` },
+        { title: "Expiration", detail: "Never expires" },
+      ],
       text: `${label} bonus DAEX Cloud credits have been added to your account. Bonus credits never expire and are used automatically after your monthly plan credits run out.`,
+      action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
       kind: "owner_bonus",
     });
   }

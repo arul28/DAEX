@@ -25,8 +25,8 @@ const reportsUseSql = (alias: string): string => `instr(',' || coalesce(${alias}
 
 /** An observed wake this long after a timer's is taken as that timer's own: a Mac's longest wait for its turn, then the minutes it takes to boot. */
 const TIMER_WAKE_SEEN_WITHIN_MS = CLOUD_MAC_QUEUE_JOIN_GRACE_MS + 30 * 60_000;
-/** Wakes that leave the kept clock as it is: a timer's (`noteTimerWake` kept it), and the server's or the computer's own power changes. */
-const SERVER_WAKES: ReadonlySet<string> = new Set(["timed_wake", "auto_resize", "update", "free", "free_undone", "blocked"]);
+/** Wakes that leave the kept clock as it is: a timer's (`noteTimerWake` kept it), automated bot/remote messages, and the server's or the computer's own power changes. */
+const SERVER_WAKES: ReadonlySet<string> = new Set(["timed_wake", "automated_message", "auto_resize", "update", "free", "free_undone", "blocked"]);
 /** Wakes only observed, by the minute's tick (`seen_…`), a webhook, or the watch on a Mac's start (`start_watch…`): nobody asked for them there. */
 const OBSERVED_WAKE = /^(seen|webhook|start_watch)/;
 

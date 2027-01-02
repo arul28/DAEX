@@ -41,7 +41,7 @@ export function deriveRewindDiffSummaries(
       continue;
     }
 
-    if (event.type !== "turn_diff_summary") continue;
+    if (event.type !== "turn_diff_summary" || event.lateForRewind) continue;
 
     const afterTargetMessage = sawTargetMessage
       || (Number.isFinite(fallbackTimestamp) && Date.parse(envelope.timestamp) >= fallbackTimestamp);

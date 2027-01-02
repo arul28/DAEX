@@ -55,8 +55,6 @@ export type CloudMacScreenState = {
   live: boolean | null;
   /** The quick reopens are spent: Reconnect shows, over the slow tries too. */
   gaveUp: boolean;
-  /** The place the frame is in now. */
-  place: HTMLElement | null;
   /** The picture is in its own picture-in-picture window. */
   pip: boolean;
 };
@@ -70,7 +68,6 @@ const IDLE: CloudMacScreenState = {
   takeOverError: null,
   live: null,
   gaveUp: false,
-  place: null,
   pip: false,
 };
 
@@ -167,7 +164,7 @@ export class CloudMacScreen {
     this.dropFrames();
     this.host.remove();
     this.reopens = 0;
-    this.set({ ...IDLE, place: this.state.place });
+    this.set({ ...IDLE });
     // Another account now: whoever still shows this Mac asks again.
     if (this.holders > 0) this.start();
   }
@@ -473,7 +470,6 @@ export class CloudMacScreen {
         if (reloads && Date.now() - this.frameMadeAt > LINK_LOADS_MS) this.reopen();
       }
     }
-    if (this.state.place !== (best?.element ?? null)) this.set({ place: best?.element ?? null });
   }
 }
 

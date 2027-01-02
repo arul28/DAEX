@@ -77,6 +77,13 @@ type BrainCpuProfile = {
   timeDeltas?: number[];
 };
 
+export type LongestRunGcShare = "none" | "up_to_half" | "over_half" | "mixed_tie";
+
+function classifyLongestRunGcShare(gcUs: number, nonPauseTotalUs: number): Exclude<LongestRunGcShare, "mixed_tie"> {
+  if (gcUs <= 0 || nonPauseTotalUs <= 0) return "none";
+  return gcUs * 2 > nonPauseTotalUs ? "over_half" : "up_to_half";
+}
+
 type BrainStallProfileSummary = {
   /** Time covered by active (non-OS-pause) busy runs: the freezes the profile caught. */
   frozenMs: number;
@@ -88,6 +95,8 @@ type BrainStallProfileSummary = {
   maxSampleDeltaMs: number;
   /** True when a non-OS-pause stall contained a single sample gap >1 s (e.g. blocking native call or native preemption). */
   singleGap: boolean;
+  /** Sampled wall-time GC share inside the longest blamed stall run (GC reports only; not GC CPU time or causation). */
+  longestRunGcShare: LongestRunGcShare | null;
   /** The deepest ADE frame of the heaviest stack: the code to fix. */
   culprit: string | null;
   /** The frame the culprit was inside: `all` (SQLite), `readFileSync`, `spawnSync`, or ADE code itself. */
@@ -381,10 +390,13 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
   let maxNonPauseSampleDeltaUs = 0;
   let osPauseUs = 0;
   let longestNonPauseBlamedRunUs = 0;
+  let longestRunGcShare: LongestRunGcShare = "none";
+  let hasLongestNonPauseRun = false;
   let blamedActiveUs = 0;
   let blamedNonPauseUs = 0;
   for (const run of blamed) {
     let runNonPauseTotalUs = 0;
+    let runGcUs = 0;
     for (let index = run.start; index < run.end - 1; index += 1) {
       const id = samples[index]!;
       const us = Math.max(0, deltas[index + 1] ?? 0);
@@ -398,13 +410,25 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
       runNonPauseTotalUs += us;
       blamedNonPauseUs += us;
       leafUs.set(id, (leafUs.get(id) ?? 0) + us);
+      if (node?.callFrame.functionName === GARBAGE_COLLECTOR) {
+        runGcUs += us;
+      }
       if (node && !NOT_A_CAUSE.has(node.callFrame.functionName)) {
         blamedActiveUs += us;
         const label = frameLabel(node.callFrame);
         selfUs.set(label, (selfUs.get(label) ?? 0) + us);
       }
     }
-    if (runNonPauseTotalUs > longestNonPauseBlamedRunUs) longestNonPauseBlamedRunUs = runNonPauseTotalUs;
+    if (runNonPauseTotalUs > 0) {
+      const runShare = classifyLongestRunGcShare(runGcUs, runNonPauseTotalUs);
+      if (!hasLongestNonPauseRun || runNonPauseTotalUs > longestNonPauseBlamedRunUs) {
+        longestNonPauseBlamedRunUs = runNonPauseTotalUs;
+        longestRunGcShare = runShare;
+        hasLongestNonPauseRun = true;
+      } else if (runNonPauseTotalUs === longestNonPauseBlamedRunUs && longestRunGcShare !== runShare) {
+        longestRunGcShare = "mixed_tie";
+      }
+    }
   }
   // The heaviest stack: the leaf node with the most non-pause time, then its callers.
   let heaviest: number | null = null;
@@ -465,6 +489,7 @@ export function summarizeBrainStallProfile(profile: BrainCpuProfile): BrainStall
     longestRunMs: useNonPauseDurations ? nonPauseLongestRunMs : rawLongestRunMs,
     maxSampleDeltaMs,
     singleGap: cause !== "os-pause" && maxNonPauseSampleDeltaMs > OS_PAUSE_SINGLE_DELTA_MS,
+    longestRunGcShare: cause === "garbage-collection" ? longestRunGcShare : null,
     culprit: culpritFrame ? frameLabel(culpritFrame) : null,
     leaf: leafFrame ? frameLabel(leafFrame) : null,
     leafName: leafFrame ? leafFrame.functionName || "(anonymous)" : null,
@@ -649,6 +674,11 @@ export function createBrainStallProfiler(deps: {
         // cause, fingerprint or capture budget, or sending module paths.
         stall_loader_on_stack: summary.cause === "file-system"
           ? summary.frames.slice(0, TRACE_FRAMES_KEPT).some((frame) => MODULE_LOADER_NODE_MODULES.has(nodeModuleOf(frame.url) ?? ""))
+          : undefined,
+        // Sampled wall-time share of GC inside the longest blamed stall run
+        // (not GC CPU time or causation); attached only to existing GC reports.
+        stall_longest_run_gc_share: summary.cause === "garbage-collection"
+          ? summary.longestRunGcShare ?? undefined
           : undefined,
         stall_single_gap: summary.singleGap ? "true" : "false",
       },

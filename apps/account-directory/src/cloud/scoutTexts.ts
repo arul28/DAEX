@@ -19,7 +19,7 @@ import {
   type CloudScoutTextsConnected,
   type CloudScoutTextsProblem,
 } from "./contract";
-import { sendCloudEmail } from "./email";
+import { OPEN_CLOUD_SETTINGS_URL, sendCloudEmail } from "./email";
 import { fail, json } from "./http";
 import {
   assignPhone,
@@ -956,12 +956,19 @@ async function warnQuiet(env: CloudEnv, row: Row, last: boolean, quietDays: numb
   const sent = await sendCloudEmail(env, {
     userId: row.user_id,
     kind: last ? "scout_texts_last" : "scout_texts_quiet",
+    badge: { label: "SCOUT TEXTING", tone: last ? "red" : "amber" },
     subject: last ? `Texting ${name} turns off tomorrow` : `You haven't texted ${name} in a while`,
+    rows: [
+      { title: "Scout", detail: name },
+      { title: "Quiet for", detail: `${last ? lastWarning : firstWarning} days` },
+      { title: "Number releases on", detail: dayWords(freedAt) },
+    ],
     text: [
       `You haven't texted ${name} in ${last ? lastWarning : firstWarning} days. Its number goes away on ${dayWords(freedAt)}.`,
       "To keep it, send any text.",
       `You can set texting up again later in ${BRAND.NAME}.`,
     ].join("\n"),
+    action: { label: `Open ${BRAND.NAME}`, url: OPEN_CLOUD_SETTINGS_URL },
     idempotencyKey: `scout-texts-${warning}`,
   });
   // An address that never takes mail can't hold a seat forever.

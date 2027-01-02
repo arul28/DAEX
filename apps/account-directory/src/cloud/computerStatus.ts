@@ -16,7 +16,7 @@ import { isMacRow, macLiveDrive, recordMacLiveDrive } from "./macProvider";
 import { fail, json } from "./http";
 import { hoursMilliFor, utcDay } from "./plans";
 import type { CloudProvider, CloudInstanceHealth, CloudInstanceMetrics } from "./provider";
-import { cloudEnvironmentOf, liveMilli, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { PAID_RULES_SQL, cloudEnvironmentOf, liveMilli, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 import type { CloudWaitUntil } from "./analytics";
 import { readBoundedBody } from "../sinkUtils";
 import { verifyWebhookSignature, type WebhookSignatureCheck } from "../webhookSignature";
@@ -284,21 +284,40 @@ export async function recordActivity(
     hasActiveWork ? null : report.reportedAt).run();
   const kept = (saved.meta?.changes ?? 0) > 0;
   if (kept && (report.runningAgents > 0 || report.activeWork === true)) {
-    // Active agents or genuine non-agent work (e.g. a running shell build) count as real work for
-    // hung-VM, wake-thrash, and timed-wake guards (never reset by `POST /disk-usage`).
+    // Active agents or genuine non-agent work (e.g. a running shell build) always refresh `active_work_at`
+    // so uncapped shell builds stay protected in `extendMac` / `handleComputerUse` / `sleepHungComputers`.
+    // However, on an unattended timer-driven Free computer (no human `last_active_at` within 90m
+    // AND currently timer-driven via `cloud_timer_idle` or an active `timed_wake_streak > 0`),
+    // automated cron heartbeats must NOT advance `guard_active_at` or reset `timed_wake_streak` / wake guards
+    // (capped Free cron loops still sleep once `timed_wake_streak >= TIMED_WAKE_CAP_FREE`).
+    // A merely scheduled future cron in `cloud_wakes` does not mark an interactive session as timer-driven.
+    const UNATTENDED_FREE_TIMER_STALE_MS = 90 * 60_000;
+    const allowGuardResetSql = `(
+      exists (select 1 from cloud_accounts a where a.user_id = c.user_id and (${PAID_RULES_SQL}))
+      or (c.last_active_at is not null and ? - c.last_active_at < ${UNATTENDED_FREE_TIMER_STALE_MS})
+      or (
+        not exists (select 1 from cloud_timer_idle ti where ti.instance_id = c.instance_id)
+        and coalesce(g.timed_wake_streak, 0) = 0
+      )
+    )`;
     await env.DB.prepare(`
       insert into cloud_wake_guards (instance_id, guard_active_at, active_work_at, zero_work_wake_streak, wake_guard_until, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start, updated_at)
-      values (?, ?, ?, 0, null, 0, null, null, ?)
+      select c.instance_id, case when ${allowGuardResetSql} then ? else null end, ?, 0, null, 0, null, null, ?
+      from cloud_computers c
+      left join cloud_wake_guards g on g.instance_id = c.instance_id
+      where c.instance_id = ? and c.deleted_at is null
       on conflict (instance_id) do update set
-        guard_active_at = max(coalesce(cloud_wake_guards.guard_active_at, 0), excluded.guard_active_at),
+        guard_active_at = case
+          when excluded.guard_active_at is not null then max(coalesce(cloud_wake_guards.guard_active_at, 0), excluded.guard_active_at)
+          else cloud_wake_guards.guard_active_at end,
         active_work_at = max(coalesce(cloud_wake_guards.active_work_at, 0), excluded.active_work_at),
-        zero_work_wake_streak = 0,
-        wake_guard_until = null,
-        timed_wake_streak = 0,
-        timed_wake_streak_active_at = null,
-        timed_wake_window_start = null,
+        zero_work_wake_streak = case when excluded.guard_active_at is not null then 0 else cloud_wake_guards.zero_work_wake_streak end,
+        wake_guard_until = case when excluded.guard_active_at is not null then null else cloud_wake_guards.wake_guard_until end,
+        timed_wake_streak = case when excluded.guard_active_at is not null then 0 else cloud_wake_guards.timed_wake_streak end,
+        timed_wake_streak_active_at = case when excluded.guard_active_at is not null then null else cloud_wake_guards.timed_wake_streak_active_at end,
+        timed_wake_window_start = case when excluded.guard_active_at is not null then null else cloud_wake_guards.timed_wake_window_start end,
         updated_at = excluded.updated_at
-    `).bind(instanceId, now, report.reportedAt, now).run().catch((error: unknown) => {
+    `).bind(now, now, report.reportedAt, now, instanceId).run().catch((error: unknown) => {
       reportCloudFailure("cloud.activity_wake_guard_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" });
     });
   } else if (kept && report.runningAgents === 0 && report.activeWork === false) {

@@ -427,4 +427,83 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
       ["lane-other", null, "lane-b", 2, "stopped"],
     ]);
   }, 60_000);
+
+  it("tracks scout botId in cloud inventory and matches server event-wake credit eligibility", async () => {
+    const page = await openWindow();
+    const index = await import("./adeCloudLaneIndex");
+    const { cloudCatalogOf } = await import("../../shared/adeCloud");
+    const { cloudEventWakeOutOfCredits } = await import("../../shared/cloudLaneLaunch");
+    page.note([{
+      instanceId: "scout-box-1",
+      machineKey: "mk-scout-1",
+      botId: "bot-1",
+      state: "stopped",
+      status: "stopped",
+      type: "box",
+      resources: { cpu: 2, memoryGb: 4, diskGb: 20 },
+    } as unknown as CloudMachine]);
+    expect(index.adeCloudCloudComputersNow().find((c) => c.instanceId === "scout-box-1")?.botId).toBe("bot-1");
+    expect(index.cloudLaneIndexFresh()).toBe(true);
+
+    const nowMs = 1_700_000_000_000;
+    const baseCatalog = cloudCatalogOf(null);
+    const freeCatalog = {
+      ...baseCatalog,
+      sizes: [{ id: "c-2x4", offered: true, type: "default" as const, tier: "small" as const, label: "Small", cpu: 2, memoryGb: 4, multiplierMilli: 500, adMultiplierMilli: 0 }],
+    };
+    const freeBase = {
+      plan: "free",
+      rules: "free",
+      hours: { state: "zero", leftMilli: 0, includedMilli: 5000, usedMilli: 5000 },
+      catalog: freeCatalog,
+      pricing: {
+        creditScale: 10,
+        ads: { available: true, on: true, startsOn: false, noticeSeen: true, discountPct: 20, windowMinutes: 60 },
+        computers: [{ instanceId: "scout-box-1", now: "full", reason: "not_in_use", adUntil: null, rateMilli: 500, otherRateMilli: 0 }],
+        phone: null,
+      },
+    } as never;
+    // Free Small with ads ON and 0 credits: blocked without a live ad proof (both via per-computer price and catalog fallback),
+    // allowed with a live proof, blocked after expiry.
+    expect(cloudEventWakeOutOfCredits(freeBase, { instanceId: "scout-box-1", sizeId: "small", nowMs })).toBe(true);
+    expect(cloudEventWakeOutOfCredits(freeBase, { instanceId: "unlisted-box", sizeId: "small", nowMs })).toBe(true);
+    const liveProofAccount = {
+      ...(freeBase as object),
+      pricing: {
+        ...(freeBase as { pricing: object }).pricing,
+        computers: [{ instanceId: "scout-box-1", now: "ad", reason: null, adUntil: nowMs + 60_000, rateMilli: 0, otherRateMilli: 500 }],
+      },
+    } as never;
+    expect(cloudEventWakeOutOfCredits(liveProofAccount, { instanceId: "scout-box-1", sizeId: "small", nowMs })).toBe(false);
+    const expiredProofAccount = {
+      ...(freeBase as object),
+      pricing: {
+        ...(freeBase as { pricing: object }).pricing,
+        computers: [{ instanceId: "scout-box-1", now: "ad", reason: null, adUntil: nowMs - 1, rateMilli: 0, otherRateMilli: 500 }],
+      },
+    } as never;
+    expect(cloudEventWakeOutOfCredits(expiredProofAccount, { instanceId: "scout-box-1", sizeId: "small", nowMs })).toBe(true);
+    // Paid Small with 0 full rate keeps waking at 0 credits without an ad proof (via catalog fallback).
+    const paidSmallAccount = {
+      plan: "paid",
+      rules: "paid",
+      hours: { state: "zero", leftMilli: 0, includedMilli: 50000, usedMilli: 50000 },
+      catalog: {
+        ...baseCatalog,
+        sizes: [{ id: "c-2x4", offered: true, type: "default" as const, tier: "small" as const, label: "Small", cpu: 2, memoryGb: 4, multiplierMilli: 0, adMultiplierMilli: 0 }],
+      },
+    } as never;
+    expect(cloudEventWakeOutOfCredits(paidSmallAccount, { instanceId: "scout-box-2", sizeId: "small", nowMs })).toBe(false);
+
+    // Forgetting an unloaded scout notifies subscribers and matches machineKey case-insensitively.
+    let notified = 0;
+    const unsub = index.subscribeAdeCloudLaneComputers(() => { notified += 1; });
+    try {
+      index.forgetCloudLaneComputer("unloaded-scout", "MK-Case-Key");
+      expect(notified).toBe(1);
+      expect(index.isForgottenAdeCloudComputer({ machineKey: "mk-case-key" })).toBe(true);
+    } finally {
+      unsub();
+    }
+  });
 });

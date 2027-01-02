@@ -920,12 +920,17 @@ final class TerminalSessionController: NSObject, ObservableObject {
   /// Keep a bottom-pinned viewport glued to the live tail across geometry
   /// changes the user didn't scroll (keyboard resize, pinch-zoom font
   /// change). Deferred one runloop so it lands after SwiftTerm's own
-  /// (also deferred) scroller sync for the same change.
+  /// (also deferred) scroller sync for the same change. Never fires while the
+  /// user is actively dragging or decelerating into scrollback.
   private func reassertLiveTailIfPinned() {
-    guard isPinnedToBottom else { return }
+    guard isPinnedToBottom, let view = terminalView, !view.isDragging, !view.isDecelerating else { return }
     DispatchQueue.main.async { [weak self] in
-      guard let self, self.isPinnedToBottom else { return }
-      self.terminalView?.resumeAutoScroll()
+      guard let self,
+            self.isPinnedToBottom,
+            let view = self.terminalView,
+            !view.isDragging,
+            !view.isDecelerating else { return }
+      view.resumeAutoScroll()
     }
   }
 

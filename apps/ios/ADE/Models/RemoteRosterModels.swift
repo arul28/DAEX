@@ -254,16 +254,20 @@ extension RemoteRosterChat {
   /// Merge a local roster snapshot without allowing activity detail freshness
   /// to overwrite lifecycle fields. A clear carries `activityStatusChangedAt`
   /// even though `activityStatus` is nil, so it wins over an older report.
-  func merging(local: RemoteRosterChat) -> RemoteRosterChat {
+  /// Pass `preserveRemoteTurnLiveness: false` when `self` came from a cached or
+  /// locally-built roster (no live host roster on this connection yet), so a
+  /// fresher local refresh can update `.running` / `.idle` instead of freezing
+  /// turn liveness across pull-to-refresh.
+  func merging(local: RemoteRosterChat, preserveRemoteTurnLiveness: Bool = true) -> RemoteRosterChat {
     var merged = self
     let localLifecycle = local.lifecycleFreshness
     let remoteLifecycle = lifecycleFreshness
     if let localLifecycle,
        remoteLifecycle.map({ localLifecycle.date >= $0.date }) ?? true {
       // Lifecycle transitions (settle, attention, failure) follow freshness,
-      // but running vs idle on both sides is liveness, which only the host
-      // knows: the local side read it off a stale `runtime_state`.
-      if !(local.status.isTurnLiveness && status.isTurnLiveness) {
+      // but running vs idle on both sides is liveness, which only a live host
+      // roster knows authoritatively: the local side read it off `runtime_state`.
+      if !(preserveRemoteTurnLiveness && local.status.isTurnLiveness && status.isTurnLiveness) {
         merged.status = local.status
       }
       merged.awaitingInput = local.awaitingInput ?? awaitingInput

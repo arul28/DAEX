@@ -8,11 +8,12 @@ import { routeSavedChats } from "../src/cloud/chats";
 import { sendCloudEmail, sendLaneShareInviteEmail } from "../src/cloud/email";
 import { routeForkCapsules } from "../src/cloud/forkCapsules";
 import { routeSessionCopies } from "../src/cloud/sessionCopies";
-import type { CloudEnv } from "../src/cloud/store";
+import { deleteThroughGate, passOwedDelete } from "../src/cloud/deleteGate";
+import { CloudProviderError, createCloudProvider } from "../src/cloud/provider";
+import type { CloudEnv, ComputerRow } from "../src/cloud/store";
 import { memoryBucket } from "./memoryBucket";
 import { runJob } from "../src/cloud/jobs";
 import { routeLaneBackups } from "../src/cloud/laneBackups";
-import { createCloudProvider } from "../src/cloud/provider";
 import { REVYL_PHONE } from "../src/cloud/phoneRevyl";
 import { reportRevylFailure, routeRevylBuild } from "../src/cloud/phoneRevylBuild";
 import { enqueueRepoSnapshotBuild } from "../src/cloud/repoSnapshots";
@@ -635,10 +636,12 @@ it("isolates operational and provider warnings across hourly repeats without mut
 
 it("reports only the blocked wake class and shares the hourly limit across classes", async () => {
   const token = await mintToken({ sub: OWNER });
-  const start = Date.now() + 2 * HOUR;
+  // Stay ahead of the previous test's +25h clock so each case opens a fresh admitEvent hour window.
+  const start = Date.now() + 30 * HOUR;
   const cases: [Record<string, string>, string][] = [
     [{ cause: "machine_call", wakeReason: "user_message" }, "machine_call"],
     [{}, "unattributed_start"],
+    [{ origin: "mcp" }, "agent_work"],
     [{ wakeReason: "agent_work!" }, "other"],
     [{ wakeReason: " agent_work " }, "agent_work"],
     [{ wakeReason: "user_command" }, "user_command"],
@@ -676,4 +679,71 @@ it("reports only the blocked wake class and shares the hourly limit across class
     expect(events[0].extra).toEqual({ wakeRequestClass });
     expect(JSON.stringify(events)).not.toMatch(/private-|user_owner|abcde12345|agent_work!/);
   }
+});
+
+it("suppresses 404 event-read warnings only on owed deletes while preserving live-instance and 5xx alerts", async () => {
+  const start = Date.now() + 40 * HOUR;
+  const markAt = start - 60_000;
+  const loadRow = async (h: Harness) =>
+    (await h.env.DB.prepare("select * from cloud_computers where instance_id = ?").bind(INSTANCE).first<ComputerRow>())!;
+
+  // 1. Owed delete whose instance is already gone at the provider (404): pass succeeds with null events, no Sentry warning.
+  const goneOwed = await request(async h => {
+    seedAccount(h, OWNER);
+    seedComputer(h, { status: "sleeping", mac_delete_after_save_at: markAt });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      const pass = await passOwedDelete(h.env, {
+        instanceEvents: async () => { throw new CloudProviderError("missing", "not_found", 404); },
+      }, await loadRow(h));
+      expect(pass?.proof).toBe("owed");
+      expect(pass?.events).toBeNull();
+    } finally { clock.mockRestore(); }
+  }, () => Response.json({}));
+  expect(goneOwed.items.filter(item => item.type === "event")).toEqual([]);
+
+  // 2. Owed delete hitting a non-404 provider failure (500): still reports cloud.delete_events_read_failed.
+  const errOwed = await request(async h => {
+    seedAccount(h, OWNER);
+    seedComputer(h, { status: "sleeping", mac_delete_after_save_at: markAt });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start + HOUR);
+    try {
+      const pass = await passOwedDelete(h.env, {
+        instanceEvents: async () => { throw new CloudProviderError("boom", "provider_error", 500); },
+      }, await loadRow(h));
+      expect(pass?.proof).toBe("owed");
+      expect(pass?.events).toBeNull();
+    } finally { clock.mockRestore(); }
+  }, () => Response.json({}));
+  const errEvents = errOwed.items.filter(item => item.type === "event").map(item => item.body);
+  expect(errEvents).toMatchObject([{
+    level: "warning", fingerprint: ["cloud.delete_events_read_failed"],
+    tags: { area: "cloud", failure_code: "provider_error" },
+  }]);
+
+  // 3. Normal gate delete where getInstance confirmed the instance exists, then /events returned 404: still reports.
+  const live404 = await request(async h => {
+    seedAccount(h, OWNER);
+    seedComputer(h, { status: "sleeping" });
+    provide(h, INSTANCE, "sleeping");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start + 2 * HOUR);
+    try {
+      const provider = createCloudProvider("test", h.net.fetchStub);
+      h.net.once.push({
+        match: /GET .*\/events/,
+        reply: Response.json({ error: { code: "not_found", message: "missing" } }, { status: 404 }),
+      });
+      const result = await deleteThroughGate(
+        h.env, provider, await loadRow(h),
+        { who: "system", reason: "idle" },
+        { ask: { at: start + 2 * HOUR, save: "none" } },
+      );
+      expect(result.ok).toBe(false);
+    } finally { clock.mockRestore(); }
+  }, () => Response.json({}));
+  const liveEvents = live404.items.filter(item => item.type === "event").map(item => item.body);
+  expect(liveEvents).toMatchObject([{
+    level: "warning", fingerprint: ["cloud.delete_events_read_failed"],
+    tags: { area: "cloud", failure_code: "not_found" },
+  }]);
 });

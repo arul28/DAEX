@@ -2,10 +2,12 @@ import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pruneSignupIps } from "../src/cloud/abuseSignals";
 import { CLOUD_FREE_MODELS_TERMS_VERSION, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "../src/cloud/contract";
-import { GRAVITY_NO_FILL_PAUSE_STREAK, GRAVITY_ZERO_FILL_DAILY_CALLS } from "../src/cloud/freeModelsMeter";
+import { DATACENTER_UNVERIFIED_ZERO_FILL_STREAK, GRAVITY_NO_FILL_PAUSE_STREAK, GRAVITY_ZERO_FILL_DAILY_CALLS, GRAVITY_ZERO_FILL_UNVERIFIED_DAILY_CALLS } from "../src/cloud/freeModelsMeter";
+import { DATACENTER_AD_PRICE_ZERO_FILL } from "../src/cloud/freeNetworks";
+import { rewardReferralIfDue } from "../src/cloud/referrals";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
-import { buildCloudHarness, DAY, INSTANCE, MINUTE, NOW, OWNER, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { buildCloudHarness, DAY, INSTANCE, MINUTE, NOW, OWNER, provide, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
 /**
@@ -388,10 +390,24 @@ describe("Free Models & Gravity Ads hardening", () => {
     };
     await sendAliasWebhook("user_alias_gmail", "a.b.c.d@googlemail.com", "198.51.100.11");
     await sendAliasWebhook("user_alias_plus", "bot+1234567890@outlook.com", "198.51.100.12");
-    await sendAliasWebhook("user_alias_oauth", "a.b.c.d+work@gmail.com", "198.51.100.13", [{ provider: "oauth_google" }]);
+    await sendAliasWebhook("user_alias_oauth", "real.oauth.user+work@gmail.com", "198.51.100.13", [{ provider: "oauth_google" }]);
     expect(harness.row("select user_id from cloud_signup_burst_holds where user_id = 'user_alias_gmail'")).toEqual({ user_id: "user_alias_gmail" });
     expect(harness.row("select user_id from cloud_signup_burst_holds where user_id = 'user_alias_plus'")).toEqual({ user_id: "user_alias_plus" });
     expect(harness.row("select user_id from cloud_signup_burst_holds where user_id = 'user_alias_oauth'")).toBeUndefined();
+
+    // 1c. Canonical Gmail deduplication automatically holds any 2nd account sharing the same Gmail
+    // inbox (1-dot/2-dot Emailnator aliases, googlemail, or delete-and-recreate), while leaving
+    // the 1st clean 1-dot Gmail user completely untouched.
+    seedAccount(harness, "user_gmail_first", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+    await sendAliasWebhook("user_gmail_first", "jane.smith@gmail.com", "198.51.100.14");
+    expect(harness.row("select user_id from cloud_signup_burst_holds where user_id = 'user_gmail_first'")).toBeUndefined();
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_gmail_first'")).toEqual({ free_github_hold: null, included_milli: 500_000 });
+    seedAccount(harness, "user_gmail_second", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
+    await sendAliasWebhook("user_gmail_second", "ja.nesmith@gmail.com", "198.51.100.15");
+    expect(harness.row("select user_id from cloud_signup_burst_holds where user_id = 'user_gmail_first'")).toEqual({ user_id: "user_gmail_first" });
+    expect(harness.row("select user_id from cloud_signup_burst_holds where user_id = 'user_gmail_second'")).toEqual({ user_id: "user_gmail_second" });
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_gmail_first'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_gmail_second'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
 
     // 2. Owner can dynamically block and unblock email domains via `/cloud/owner/block` and `/cloud/owner/unblock`, and `user.updated` catches post-signup domain changes.
     const ownerPost = (path: string, body: Row) => handleCloudRequest(new Request(`https://directory.test${path}`, {
@@ -506,24 +522,37 @@ describe("Free Models & Gravity Ads hardening", () => {
     expect(await identityBlocked(harness.env, "user_gmail_evader", new Request("https://directory.test/cloud/account"))).toBe(true);
     vi.stubGlobal("fetch", prevFetch);
 
-    // 3. Datacenter ASN tightens unverified Free IP cap from 20/day down to 4/day (never affecting verified users).
-    for (let i = 0; i < 4; i += 1) {
+    // 3. Datacenter ASN tightens unverified Free IP cap from 20/day down to 2/day (allowing 1 solo
+    // dev on a cloud workstation, requiring GitHub/card at account #2; never affecting verified users),
+    // collapses adjacent datacenter IPv4 hosts into one `/24` bucket, and matches numeric pure-hosting
+    // ASNs (e.g. Linode AS63949) while keeping consumer VPN backbones (e.g. Datacamp AS212238) excluded
+    // and keeping `effectiveClientPrefixHash` on exact IPv4 `/32` so owner `blockIp` matches `isRequestIpBlocked`.
+    const { clientPrefixHash, effectiveClientPrefixHash, isUnverifiedNetworkFull, unverifiedBucketPrefixHash } = await import("../src/cloud/unverifiedBackstop");
+    const dcSeedReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
+    Object.defineProperty(dcSeedReq, "cf", { value: { asOrganization: "DigitalOcean, LLC" } });
+    const dcPrefix24Hash = (await unverifiedBucketPrefixHash(harness.env, dcSeedReq, true))!;
+    expect(await effectiveClientPrefixHash(harness.env, dcSeedReq, true)).toBe(await clientPrefixHash(harness.env, dcSeedReq));
+    for (let i = 0; i < 2; i += 1) {
       harness.insert("cloud_unverified_ip_accounts", {
-        ip_prefix_hash: await (async () => {
-          const { clientPrefixHash } = await import("../src/cloud/unverifiedBackstop");
-          return (await clientPrefixHash(harness.env, new Request("https://directory.test", { headers: { "cf-connecting-ip": "198.51.100.222" } })))!;
-        })(),
+        ip_prefix_hash: dcPrefix24Hash,
         user_id: `user_dc_${i}`,
         created_at: clock,
       });
     }
     const dcReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
     Object.defineProperty(dcReq, "cf", { value: { asOrganization: "DigitalOcean, LLC" } });
+    // Different IP in the exact same datacenter `/24` (.225 vs .222) shares the `/24` bucket.
+    const linodeAsnReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.225" } });
+    Object.defineProperty(linodeAsnReq, "cf", { value: { asn: 63949, asOrganization: "Akamai Technologies, Inc." } });
+    // Consumer VPN backbones (e.g. Datacamp AS212238 used by NordVPN/Surfshark) remain excluded.
+    const vpnExitReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.229" } });
+    Object.defineProperty(vpnExitReq, "cf", { value: { asn: 212238, asOrganization: "Datacamp Limited" } });
     const homeReq = new Request("https://directory.test/cloud/instances", { headers: { "cf-connecting-ip": "198.51.100.222" } });
     Object.defineProperty(homeReq, "cf", { value: { asOrganization: "Comcast Cable Communications, LLC" } });
-    const { isUnverifiedNetworkFull } = await import("../src/cloud/unverifiedBackstop");
     const ownerAcct = harness.row("select * from cloud_accounts where user_id = ?", OWNER) as never;
     expect(await isUnverifiedNetworkFull(harness.env, dcReq, ownerAcct, clock)).toBe(true);
+    expect(await isUnverifiedNetworkFull(harness.env, linodeAsnReq, ownerAcct, clock)).toBe(true);
+    expect(await isUnverifiedNetworkFull(harness.env, vpnExitReq, ownerAcct, clock)).toBe(false);
     expect(await isUnverifiedNetworkFull(harness.env, homeReq, ownerAcct, clock)).toBe(false);
 
     // 4. Slow-drip 6 sign-ups in 24h (spaced 2 hours apart, evading 3/15m and 5/60m) still durably auto-hold unverified accounts.
@@ -569,7 +598,7 @@ describe("Free Models & Gravity Ads hardening", () => {
     expect(paidRes.status).toBe(200);
     expect((await paidRes.json() as { freeGithubGate: string }).freeGithubGate).toBe("open");
 
-    // 6. VPS/datacenter ASN IPv6 rotation across `/64` subnets inside one `/48` shares a single 4/day unverified bucket
+    // 6. VPS/datacenter ASN IPv6 rotation across `/64` subnets inside one `/48` shares a single 2/day unverified bucket
     // and `/48` `blockIp` block, while residential IPv6 keeps per-`/64` granularity.
     const { normalizeIpPrefix48String, unverifiedLimit } = await import("../src/cloud/unverifiedBackstop");
     const { noteFreeNetwork, lastFreeNetwork } = await import("../src/cloud/freeNetworks");
@@ -581,12 +610,12 @@ describe("Free Models & Gravity Ads hardening", () => {
       Object.defineProperty(req, "cf", { value: { asOrganization } });
       return req;
     };
-    for (let i = 0; i < 4; i += 1) {
+    for (let i = 0; i < 2; i += 1) {
       const uid = `user_buyvm_${i}`;
       seedAccount(harness, uid, { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
       const acct = harness.row("select * from cloud_accounts where user_id = ?", uid) as never;
       const res = await unverifiedLimit(harness.env, makeV6Req(`2001:49f0:d0b3:ff0${i}::${i + 1}`, "FranTech Solutions"), acct, "cloud_create", clock);
-      if (i < 3) expect(res.refusal).toBeNull();
+      if (i < 1) expect(res.refusal).toBeNull();
       else expect(res.refusal?.status).toBe(429);
     }
     const fifthBuyvm = makeV6Req("2001:49f0:d0b3:ff99::42", "FranTech Solutions");
@@ -631,5 +660,192 @@ describe("Free Models & Gravity Ads hardening", () => {
     seedAccount(harness, "user_repeat_after_ban", { plan: "free", unverified_admitted_at: clock, included_milli: 500_000 });
     await sendSignup("user_repeat_after_ban", clock);
     expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = 'user_repeat_after_ban'")).toEqual({ free_github_hold: "no_github", included_milli: 0 });
+  });
+
+  it("rejects UA/OS contradictions while allowing iPadOS Safari, enforces solo datacenter zero-fill and tighter unverified zero-fill caps, and isolates Free Models fill recovery", async () => {
+    const { isScriptedAdClient } = await import("../src/cloud/gravity");
+    const makeReq = (ua: string) => new Request("https://directory.test/cloud/free-models/seen", { headers: { "user-agent": ua } });
+
+    // Contradictory wire UA vs declared device.os, bare Mozilla/5.0 (wire or device), and spoofed desktop DAEX-iOS are refused.
+    expect(isScriptedAdClient(makeReq("Mozilla/5.0"), { type: "desktop", os: "windows", ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/158.0.0.0" })).toBe("script_wire_ua");
+    expect(isScriptedAdClient(makeReq("node"), { type: "desktop", os: "windows", ua: "Mozilla/5.0" })).toBe("script_device_ua");
+    expect(isScriptedAdClient(makeReq("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/158.0.0.0"), { type: "mobile", os: "ios", ua: "DAEX-iOS/1.2" })).toBe("ua_os_mismatch");
+    expect(isScriptedAdClient(makeReq("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/158.0.0.0"), { type: "desktop", os: "windows", ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/158.0.0.0" })).toBe("ua_os_mismatch");
+    expect(isScriptedAdClient(makeReq("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/158.0.0.0"), { type: "mobile", os: "ios", ua: "DAEX-iOS/1.2" })).toBe("spoofed_ios_app_ua");
+    // Legitimate iPadOS Safari (`Macintosh` wire UA with `os: "ios"`) and real desktop browser pass cleanly.
+    expect(isScriptedAdClient(makeReq("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/604.1"), { type: "mobile", os: "ios", ua: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" })).toBeNull();
+    expect(isScriptedAdClient(makeReq("Mozilla/5.0 (Windows NT 10.0; Win64; x64) ade-desktop/1.2.162 Chrome/152.0.0.0"), { type: "desktop", os: "windows", ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ade-desktop/1.2.162" })).toBeNull();
+
+    // Unverified Free account on a pure datacenter viewer is required to connect GitHub after 5 straight zero-fill ad requests.
+    setting("free_github_gate", "open");
+    harness.exec("update cloud_accounts set plan = 'free', unverified_admitted_at = ? where user_id = ?", clock, OWNER);
+    harness.exec("update cloud_free_model_viewers set datacenter = 1 where user_id = ? and chat_id = 'chat-1'", OWNER);
+    harness.insert("cloud_free_model_meters", {
+      user_id: OWNER, calls: 0, input_tokens: 0, own_key_micros: 0, no_fill_streak: DATACENTER_UNVERIFIED_ZERO_FILL_STREAK, card_at: clock, since_at: clock, updated_at: clock,
+    });
+    const dcZeroFill = await chat();
+    expect([dcZeroFill.status, ((await dcZeroFill.json()) as { error: Row }).error.code]).toEqual([403, "free_models_connect_github"]);
+
+    // On a residential viewer (`datacenter = 0`), sustained zero-fill (`no_fill_streak >= 25`) caps unverified Free accounts at 40 Gravity calls/day.
+    harness.exec("update cloud_free_model_viewers set datacenter = 0 where user_id = ? and chat_id = 'chat-1'", OWNER);
+    harness.exec("update cloud_free_model_meters set no_fill_streak = ? where user_id = ?", GRAVITY_NO_FILL_PAUSE_STREAK, OWNER);
+    harness.exec("insert or replace into cloud_sponsored_days (day, user_id, kind, count) values (?, ?, 'fm_gravity', ?)", day, OWNER, GRAVITY_ZERO_FILL_UNVERIFIED_DAILY_CALLS);
+    const unvZeroFill = await chat();
+    expect([unvZeroFill.status, ((await unvZeroFill.json()) as { error: Row }).error.code]).toEqual([403, "free_models_no_ads"]);
+
+    // Server-side `askFreeModelCoverage` `no_fill` increments `no_fill_streak` when the client never asked for a card (`card_at == null`).
+    harness.exec("update cloud_free_model_meters set no_fill_streak = 0, card_at = null, calls = 0 where user_id = ?", OWNER);
+    harness.exec("delete from cloud_sponsored_days where kind = 'fm_gravity'");
+    adsMode = "none";
+    inferenceReply = () => Response.json({ error: { code: "gravity_turn_uncovered", message: "uncovered" } }, { status: 403 });
+    await chat();
+    expect(harness.row("select no_fill_streak from cloud_free_model_meters where user_id = ?", OWNER)).toEqual({ no_fill_streak: 1 });
+
+    // A real ad on a non-Free-Models cloud chat does NOT clear the Free Models `no_fill_streak`,
+    // whereas a real ad on a Free Models chat resets `no_fill_streak` to 0 immediately.
+    Object.assign(harness.env, { GRAVITY_ADS: "all", PRICING_V3: "all" });
+    setting("gravity_ads", "all");
+    setting("pricing_v3", "all");
+    seedComputer(harness, { status: "running", awake_since: clock });
+    harness.insert("cloud_sponsored_consent", {
+      user_id: OWNER, consent: "granted", email_hash: "e".repeat(64), decided_at: clock, source: "answer", country: "US", gpc: 0, notice_seen_at: clock,
+    });
+    harness.insert("cloud_chat_copies", {
+      user_id: OWNER, machine_key: "mk-1", chat_id: "chat-non-fm", instance_id: INSTANCE, r2_key: "chats/non-fm", updated_at: clock,
+    });
+    harness.exec("update cloud_free_model_meters set no_fill_streak = 6, card_at = ? where user_id = ?", clock, OWNER);
+    adsMode = "fill";
+    const nonFmFill = await (await askAd("turn-non-fm-fill", { chatId: "chat-non-fm", instanceId: INSTANCE })).json() as { ad: Row | null };
+    expect(nonFmFill.ad).toMatchObject({ brand: "Neon" });
+    expect(harness.row("select no_fill_streak from cloud_free_model_meters where user_id = ?", OWNER)).toEqual({ no_fill_streak: 6 });
+    const fmFill = await (await askAd("turn-fm-fill", { chatId: "chat-1", instanceId: null })).json() as { ad: Row | null };
+    expect(fmFill.ad).toMatchObject({ brand: "Neon" });
+    expect(harness.row("select no_fill_streak from cloud_free_model_meters where user_id = ?", OWNER)).toEqual({ no_fill_streak: 0 });
+  });
+
+  it("enforces free_github_hold under open gate, cuts off datacenter zero-fill Small ad windows with fill recovery, and holds 3+ account Free referral rings while paying roommates", async () => {
+    Object.assign(harness.env, { GRAVITY_ADS: "all", PRICING_V3: "all", CLOUD_CHAT_MASTER_KEY: "test-master-key" });
+    setting("gravity_ads", "all");
+    setting("pricing_v3", "all");
+    setting("free_github_gate", "open");
+    setting("template_version", "ade@3");
+
+    // 1. Active `free_github_hold` (`github_used` / `github_too_new`) is enforced under `free_github_gate = 'open'`
+    // even with referral `earned_milli = 200_000`, and a refused manual wake must NOT advance `last_active_at`.
+    harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_used', included_milli = 0, earned_granted_milli = 200000 where user_id = ?", OWNER);
+    seedComputer(harness, { instance_id: INSTANCE, status: "sleeping", awake_since: null, last_active_at: clock - DAY, multiplier_milli: 500 });
+    provide(harness, INSTANCE, "sleeping");
+    harness.insert("cloud_sponsored_consent", {
+      user_id: OWNER, consent: "granted", email_hash: "e".repeat(64), decided_at: clock, source: "answer", country: "US", gpc: 0, notice_seen_at: clock,
+    });
+    harness.insert("cloud_chat_copies", {
+      user_id: OWNER, machine_key: "mk-1", chat_id: "chat-vm", instance_id: INSTANCE, r2_key: "chats/vm", updated_at: clock,
+    });
+    const heldCreate = await harness.send(OWNER, "POST", "/cloud/instances", { type: "default", resources: { cpu: 2, memory: 4 } });
+    expect([heldCreate.status, ((await heldCreate.json()) as { error: Row }).error.code]).toEqual([403, "free_github_hold"]);
+    const heldWake = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, { wakeReason: "manual_wake" });
+    expect([heldWake.status, ((await heldWake.json()) as { error: Row }).error.code]).toEqual([403, "free_github_hold"]);
+    expect(harness.row("select last_active_at from cloud_computers where instance_id = ?", INSTANCE).last_active_at).toBe(clock - DAY);
+    const heldSent = await harness.send(OWNER, "POST", "/cloud/sponsored/sent", { instanceId: INSTANCE, chatId: "chat-vm", messageId: "m-held-1" }, {
+      "cf-connecting-ip": PERSON_IP, [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION,
+    });
+    expect(await heldSent.json()).toEqual({ counted: false, reason: "ads_off" });
+
+    // 2. GitHub-verified Free account on a pure VPS/datacenter ASN (`Akamai Connected Cloud` / Linode) loses `0 credits/hr`
+    // ad-price proofs after 5 consecutive 24h `no_fill` turns (and does NOT clear `cloud_timer_idle`), then recovers immediately
+    // once a real live Gravity ad fills.
+    harness.exec("update cloud_accounts set free_github_hold = null, included_milli = 50000 where user_id = ?", OWNER);
+    harness.insert("cloud_free_github_claims", { github_user_id: 999111, user_id: OWNER, claimed_at: clock - 40 * DAY });
+    harness.exec("update cloud_computers set status = 'running', awake_since = ? where instance_id = ?", clock, INSTANCE);
+    harness.insert("cloud_timer_idle", { instance_id: INSTANCE, user_id: OWNER, idle_since: clock - 2 * DAY, woke_at: clock - MINUTE });
+    for (let i = 0; i < DATACENTER_AD_PRICE_ZERO_FILL; i += 1) {
+      harness.insert("cloud_sponsored_turns", {
+        user_id: OWNER, chat_id: "chat-vm", turn_id: `dc-nf-${i}`, ad_json: null, reason: "no_fill", created_at: clock - (50 - i) * MINUTE,
+      });
+    }
+    // Neutral `#end:` markers, `limit` rows, partner failures, and `test: true` cards after those 5 misses
+    // must NOT displace the 5 qualifying `no_fill` rows out of `adPriceZeroFillReason`.
+    for (let i = 0; i < 35; i += 1) {
+      harness.insert("cloud_sponsored_turns", {
+        user_id: OWNER,
+        chat_id: "chat-vm",
+        turn_id: i % 4 === 0 ? `#end:t-${i}` : `neutral-${i}`,
+        ad_json: i % 4 === 3 ? JSON.stringify({ brand: "Test", test: true }) : null,
+        reason: i % 4 === 0 ? null : i % 4 === 1 ? "limit" : i % 4 === 2 ? "partner_unavailable" : null,
+        created_at: clock - (40 - i) * MINUTE,
+      });
+    }
+    const dcReq = (path: string, body: Row, method = "POST", extraHeaders: Record<string, string> = {}) => {
+      const req = new Request(`https://directory.test${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "192.155.98.82",
+          [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION,
+          ...extraHeaders,
+        },
+        body: JSON.stringify(body),
+      });
+      Object.defineProperty(req, "cf", { value: { country: "US", regionCode: "TX", asn: 63949, asOrganization: "Akamai Connected Cloud" } });
+      return handleCloudRequest(req, harness.env);
+    };
+    const dcSentRefused = await dcReq("/cloud/sponsored/sent", { instanceId: INSTANCE, chatId: "chat-vm", messageId: "m-dc-1" });
+    expect(await dcSentRefused.json()).toEqual({ counted: false, reason: "no_ads_here" });
+    // Legacy (`!knowsPricingV3`) consent PUT under zero-fill must NOT advance `looked_at`.
+    harness.exec("update cloud_sponsored_consent set looked_at = null where user_id = ?", OWNER);
+    const legacyConsentReq = new Request("https://directory.test/cloud/sponsored/consent", {
+      method: "PUT",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "cf-connecting-ip": "192.155.98.82" },
+      body: JSON.stringify({ consent: "granted", confirmed: true }),
+    });
+    Object.defineProperty(legacyConsentReq, "cf", { value: { country: "US", regionCode: "TX", asn: 63949, asOrganization: "Akamai Connected Cloud" } });
+    expect((await handleCloudRequest(legacyConsentReq, harness.env)).status).toBe(200);
+    expect(harness.row("select looked_at from cloud_sponsored_consent where user_id = ?", OWNER).looked_at).toBeNull();
+    // `timerIdle` stays intact (automated VPS zero-fill proof never resets idle cleanup) and IP was recorded in `cloud_free_ip_accounts`.
+    expect(harness.rows("select instance_id from cloud_timer_idle where instance_id = ?", INSTANCE)).toHaveLength(1);
+    expect(harness.rows("select user_id from cloud_free_ip_accounts where user_id = ?", OWNER)).toHaveLength(1);
+    // Real live Gravity fill recovers ad-price proofs immediately on the next message.
+    harness.insert("cloud_sponsored_turns", {
+      user_id: OWNER, chat_id: "chat-vm", turn_id: "dc-real-fill", ad_json: JSON.stringify({ brand: "Neon", test: false }), reason: null, created_at: clock,
+    });
+    const dcSentRecovered = await dcReq("/cloud/sponsored/sent", { instanceId: INSTANCE, chatId: "chat-vm", messageId: "m-dc-2" });
+    expect(await dcSentRecovered.json()).toEqual({ counted: true });
+    expect(harness.rows("select instance_id from cloud_timer_idle where instance_id = ?", INSTANCE)).toEqual([]);
+
+    // 3. GitHub-verified Free referral ring (>= 3 Free accounts on one IP in `cloud_free_ip_accounts` / `cloud_signup_ips.signed_up_at`,
+    // or routed-`/48` VPS viewer `datacenter = 2`) is held pending (`same_network = 1`), while 2 roommates sharing home Wi-Fi
+    // (even with a 3rd Paid account on that IP) still get paid.
+    const setupVerifiedFree = (uid: string, ghId: number) => {
+      seedAccount(harness, uid, { plan: "free", included_milli: 50_000, earned_granted_milli: 0 });
+      harness.insert("cloud_free_github_claims", { github_user_id: ghId, user_id: uid, claimed_at: clock - 40 * DAY });
+    };
+    setupVerifiedFree("user_roommate_a", 8001);
+    setupVerifiedFree("user_roommate_b", 8002);
+    seedAccount(harness, "user_roommate_paid", { plan: "paid", stripe_status: "active", included_milli: 100_000, earned_granted_milli: 0 });
+    harness.insert("cloud_signup_ips", { user_id: "user_roommate_a", ip_hash: "home_wifi_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_signup_ips", { user_id: "user_roommate_b", ip_hash: "home_wifi_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_signup_ips", { user_id: "user_roommate_paid", ip_hash: "home_wifi_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_referrals", { friend_user_id: "user_roommate_b", referrer_user_id: "user_roommate_a", entered_at: clock - MINUTE, state: "pending", same_network: 0 });
+    expect(await rewardReferralIfDue(harness.env, "user_roommate_b", { now: clock, waitUntil: undefined })).toBe("rewarded");
+
+    setupVerifiedFree("user_vps48_a", 8101);
+    setupVerifiedFree("user_vps48_b", 8102);
+    harness.insert("cloud_signup_ips", { user_id: "user_vps48_a", ip_hash: "vps48_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_signup_ips", { user_id: "user_vps48_b", ip_hash: "vps48_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_free_model_viewers", { user_id: "user_vps48_b", chat_id: "c-vps", ip: "2a01:4f8::1", datacenter: 2, seen_at: clock - MINUTE });
+    harness.insert("cloud_referrals", { friend_user_id: "user_vps48_b", referrer_user_id: "user_vps48_a", entered_at: clock - MINUTE, state: "pending", same_network: 0 });
+    expect(await rewardReferralIfDue(harness.env, "user_vps48_b", { now: clock, waitUntil: undefined })).toBe("none");
+    expect(harness.row("select state, same_network from cloud_referrals where friend_user_id = 'user_vps48_b'")).toEqual({ state: "pending", same_network: 1 });
+
+    setupVerifiedFree("user_farm_1", 9001);
+    setupVerifiedFree("user_farm_2", 9002);
+    setupVerifiedFree("user_farm_3", 9003);
+    for (const uid of ["user_farm_1", "user_farm_2", "user_farm_3"]) {
+      harness.insert("cloud_signup_ips", { user_id: uid, ip_hash: "farm_ip_hash", signed_up_at: clock - DAY });
+    }
+    harness.insert("cloud_referrals", { friend_user_id: "user_farm_2", referrer_user_id: "user_farm_1", entered_at: clock - MINUTE, state: "pending", same_network: 0 });
+    expect(await rewardReferralIfDue(harness.env, "user_farm_2", { now: clock, waitUntil: undefined })).toBe("none");
+    expect(harness.row("select state, same_network from cloud_referrals where friend_user_id = 'user_farm_2'")).toEqual({ state: "pending", same_network: 1 });
   });
 });

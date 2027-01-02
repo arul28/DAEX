@@ -37,6 +37,7 @@
  */
 
 import type { AfterDeleteOptions } from "./computerDeleteAfter";
+import { TIMED_WAKE_CAP_FREE, effectiveTimedWakeStreak } from "../cloudWake";
 import { forgetAskStatement } from "./deleteAskRows";
 import type { DeletePass } from "./deleteGate";
 import { runWithConcurrency } from "./concurrency";
@@ -101,7 +102,7 @@ import {
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput } from "./provider";
 import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
-import { SAVED_DELETE_CLAIM_STALE_MS, earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, statusGuard, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
+import { PAID_RULES_SQL, SAVED_DELETE_CLAIM_STALE_MS, earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, statusGuard, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
 import { channelOfComputer, followAccountTrack } from "./updates";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 
@@ -1299,22 +1300,34 @@ async function extendMac(env: CloudEnv, row: ComputerRow, sessionId: string, dea
     // Verify the Mac brain is alive and actively working before extending its 4-hour hard deadline.
     // Do NOT swallow D1 read errors into `null` — let transient read failures propagate to the tick
     // error handler and retry next tick rather than stopping an active Mac.
-    const [activity, guard, machine] = await Promise.all([
+    const [activity, guard, machine, paidRow] = await Promise.all([
       env.DB.prepare("select running_agents, reported_at from cloud_computer_activity where instance_id = ?")
         .bind(row.instance_id).first<{ running_agents: number; reported_at: number }>(),
-      env.DB.prepare("select guard_active_at, active_work_at from cloud_wake_guards where instance_id = ?")
-        .bind(row.instance_id).first<{ guard_active_at: number | null; active_work_at: number | null }>(),
+      env.DB.prepare("select guard_active_at, active_work_at, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start from cloud_wake_guards where instance_id = ?")
+        .bind(row.instance_id).first<{
+          guard_active_at: number | null;
+          active_work_at: number | null;
+          timed_wake_streak: number | null;
+          timed_wake_streak_active_at: number | null;
+          timed_wake_window_start: number | null;
+        }>(),
       row.machine_key
         ? env.DB.prepare("select last_seen_at from machines where user_id = ? and machine_key = ?")
           .bind(row.user_id, row.machine_key).first<{ last_seen_at: number | null }>()
         : Promise.resolve(null),
+      env.DB.prepare(`select 1 as paid from cloud_accounts where user_id = ? and (${PAID_RULES_SQL})`)
+        .bind(row.user_id).first<{ paid: number }>(),
     ]);
     const effectiveLastActiveAt = Math.max(row.last_active_at ?? 0, guard?.guard_active_at ?? 0) || null;
+    const staleHumanWork = effectiveLastActiveAt == null || now - effectiveLastActiveAt >= 90 * 60_000;
+    const cappedFreeCron = paidRow == null && staleHumanWork && effectiveTimedWakeStreak(guard, now) >= TIMED_WAKE_CAP_FREE;
     const brainAlive = (activity?.reported_at != null && now - activity.reported_at < 15 * 60_000)
       || (machine?.last_seen_at != null && now - machine.last_seen_at < 15 * 60_000);
-    const activeWork = (activity?.running_agents ?? 0) > 0
+    const activeWork = !cappedFreeCron && (
+      (activity?.running_agents ?? 0) > 0
       || (guard?.active_work_at != null && now - guard.active_work_at < 30 * 60_000)
-      || (effectiveLastActiveAt != null && now - effectiveLastActiveAt < 90 * 60_000);
+      || !staleHumanWork
+    );
     if (!brainAlive || !activeWork) {
       // Apply the same joining-launch, server-job, and sign-in exclusions as `sleepHungComputers`.
       const [joining, inJobs, signingIn] = await Promise.all([

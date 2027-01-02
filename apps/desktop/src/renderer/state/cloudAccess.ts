@@ -194,8 +194,8 @@ export function useAdeCloudEnabled(active = true): boolean {
 const idle = () => () => undefined;
 
 /** ADE Cloud's state and, while it can't do things, the sentence why. One object per change. */
-export function useAdeCloudAccess(): AdeCloudAccess {
-  return useSyncExternalStore(subscribe, accessSnapshot, accessSnapshot);
+export function useAdeCloudAccess(active = true): AdeCloudAccess {
+  return useSyncExternalStore(active ? subscribe : idle, accessSnapshot, accessSnapshot);
 }
 
 /**

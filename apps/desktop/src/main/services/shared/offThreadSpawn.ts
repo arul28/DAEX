@@ -18,7 +18,7 @@ import { windowsTaskkillCommand } from "./processExecution";
  * Moving the `spawn` call to a worker takes `CreateProcess` off the event loop.
  * Measured on that PC, 60 `git status` calls at concurrency 6: the main loop's
  * longest block fell from 428-509 ms to 18-20 ms, and wall time did not grow.
- * Linux callers opt in explicitly (the Git runner only) because `uv_spawn`
+ * Linux callers opt in explicitly because `uv_spawn`
  * forks on the calling thread there; macOS and non-opt-in callers stay direct.
  *
  * {@link spawnOffThread} returns a ChildProcess-shaped proxy so callers keep
