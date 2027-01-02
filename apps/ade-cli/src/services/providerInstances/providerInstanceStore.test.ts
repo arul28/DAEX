@@ -64,6 +64,42 @@ describe("providerInstanceStore", () => {
     });
   });
 
+  it("follows the Claude accounts saved for Cloud, and keeps one someone signed in to here", async () => {
+    let signedInHome = "";
+    const { store, changes } = makeStore({
+      readAccount: async (_provider, configHome) => configHome === signedInHome ? { email: "me@example.com" } : {},
+    });
+    const work = { id: "claude-cloud-work1234", name: "Work", savedAt: 1 };
+    const home = { id: "claude-cloud-home1234", name: "Home", savedAt: 2 };
+    store.syncSavedPlans("claude", { main: null, accounts: [work, home, { id: "../../escape", name: "Bad", savedAt: 3 }] });
+    const claude = () => store.list("claude");
+    expect(claude().map(({ id, label, cloudToken, signedIn }) => ({ id, label, cloudToken, signedIn }))).toEqual([
+      expect.objectContaining({ id: "claude", signedIn: false, cloudToken: undefined }),
+      { id: work.id, label: "Work", cloudToken: true, signedIn: false },
+      { id: home.id, label: "Home", cloudToken: true, signedIn: false },
+    ]);
+    expect(new Set(claude().map((row) => row.configHome)).size, "each account has its own folder").toBe(3);
+    const usual = () => claude().find((row) => row.isDefault)?.id;
+    expect(usual(), "nothing signs the main account in, so an added one runs a job that names none").toBe(work.id);
+    expect(() => store.remove(work.id)).toThrow("comes from your");
+    const folder = store.get(work.id)!.configHome;
+    changes.length = 0;
+    expect(store.syncSavedPlans("claude", { main: null, accounts: [{ ...work, savedAt: 9 }, home] }), "a new token under the same name").toEqual([work.id]);
+    expect(changes, "the same accounts change nothing").toEqual([]);
+
+    // The switch is off, or both were disconnected.
+    signedInHome = store.get(home.id)!.configHome;
+    await store.refreshAccounts();
+    store.syncSavedPlans("claude", { main: null, accounts: [] });
+    expect(claude().map((row) => row.id)).toEqual(["claude", home.id]);
+    expect(store.get(home.id)).toMatchObject({ signedIn: true });
+    expect(store.removedAccount("claude", work.id)).toMatchObject({ label: "Work" });
+    store.syncSavedPlans("claude", { main: { id: "claude-setup", name: "", savedAt: 1 }, accounts: [work] });
+    expect(store.get(work.id)).toMatchObject({ configHome: folder, cloudToken: true });
+    expect(store.get("claude")).toMatchObject({ cloudToken: true });
+    expect(usual()).toBe("claude");
+  });
+
   it("synthesizes one default account per provider with no file on disk", () => {
     const { store, homeDir } = makeStore();
 

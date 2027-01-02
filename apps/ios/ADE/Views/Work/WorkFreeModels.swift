@@ -471,7 +471,8 @@ let workFreeModelFallbackDefaultId = "opencode/opencode/big-pickle"
 
 /// What the account has to run a chat with on DAEX Cloud (`CloudSignInFacts`
 /// in `shared/freeModels.ts`): DAEX Cloud's sign-ins not all switched off, a
-/// saved DAEX Cloud key, a carried sign-in that reaches DAEX Cloud.
+/// saved DAEX Cloud key or a saved subscription that runs, a carried sign-in
+/// that reaches DAEX Cloud.
 struct WorkCloudSignInFacts: Equatable {
   let signInsEnabled: Bool
   let savedKey: Bool
@@ -484,7 +485,10 @@ struct WorkCloudSignInFacts: Equatable {
   init?(_ signIns: CloudAccountSignIns?) {
     guard let signIns, !signIns.unknown, !signIns.carried.isEmpty else { return nil }
     signInsEnabled = signIns.carriedOn?.enabled ?? true
-    savedKey = signIns.signIns.contains(where: { $0.saved })
+    savedKey = signIns.signIns.contains { row in
+      // A subscription's row counts only while its switch is on and a sign-in works.
+      CloudPlanProvider.allCases.first { $0.mainId == row.id }.map(signIns.planRuns) ?? row.saved
+    }
     signInOn = (signIns.carriedOn?.providers ?? signIns.carried).values.contains(true)
   }
 }

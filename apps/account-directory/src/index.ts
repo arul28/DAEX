@@ -79,6 +79,7 @@ import { cleanupAgentLedger, handleAccountLedgerRequest, isAccountLedgerRequest 
 import { handleGithubAppRequest, isGithubAppRequest, type GithubAppEnv } from "./githubApp/routes";
 import { handleCopilotGithubRequest, isCopilotGithubRequest, type CopilotGithubEnv } from "./copilotGithub/routes";
 import { runCopilotGithubCron } from "./copilotGithub/grants";
+import { runCodexPlanCron } from "./codexPlan/plan";
 import { matchTrustedWebClientOrigin } from "./trustedOrigin";
 import { handleComposioRequest, isComposioRequest, type ComposioEnv } from "./composio/routes";
 import { runComposioCronCleanup } from "./composio/store";
@@ -411,6 +412,7 @@ export default Sentry.withSentry(sentryOptions, {
         () => settle("account_erasures", () => runAccountErasureRepeats(env, Date.now())),
         () => settle("github_app", () => runGithubAppCron(env, event.scheduledTime)),
         () => settle("copilot_github", () => runCopilotGithubCron(env, event.scheduledTime)),
+        () => settle("codex_plans", () => runCodexPlanCron(env, event.scheduledTime)),
         () => settle("update_rollouts", () => runUpdateRolloutCron(
           env.DB,
           event.scheduledTime,

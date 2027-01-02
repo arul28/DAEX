@@ -650,7 +650,9 @@ struct SettingsProviderCloudComputers: View {
       "Cloud computers",
       hint: isCopilot ? nil : openCodeRoute != nil
         ? "Accounts stay on each computer."
-        : "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
+        : CloudPlan.isOn(provider?.rawValue)
+          ? "Each can also keep its own \(provider?.title ?? "") sign-in."
+          : "Each has its own \(provider?.title ?? "Antigravity") sign-in.",
       symbol: "cloud",
       tint: .violet,
       trailing: {
@@ -1069,8 +1071,8 @@ private struct SettingsCloudProviderRow: View {
     _editing = State(initialValue: startEditing)
   }
 
-  // Older catalogs still describe Claude as a pasted pass. Subscription
-  // sign-in belongs to the computer even if the account reports a saved item.
+  // Older catalogs still describe Claude as a pasted pass. Its sign-in is on
+  // the computer, or the subscription saved for every one (`CloudPlan`).
   private var perComputer: Bool {
     provider.provider == "claude" || provider.provider == "antigravity" || provider.remoteSignIn == "terminal"
   }
@@ -1094,7 +1096,10 @@ private struct SettingsCloudProviderRow: View {
       if saved { return (isCopilot ? "Token saved" : "Key saved", .ok) }
       return (vaultUnknown ? "Not checked" : "Not added", .neutral)
     }
-    if perComputer { return ("Per computer", .neutral) }
+    if perComputer {
+      guard let plan = CloudPlanProvider(rawValue: provider.provider), CloudPlan.isOn(provider.provider) else { return ("Per computer", .neutral) }
+      return CloudPlan.runs(plan) ? ("Connected", .ok) : ("Not connected", .neutral)
+    }
     if isOpenRouter { return ("Key saved", .ok) }
     switch provider.remoteSignIn {
     case "desktop": return carried == true ? ("Signed in from \(Brand.name) desktop", .ok) : ("Sign in from \(Brand.name) desktop", .neutral)
@@ -1121,7 +1126,9 @@ private struct SettingsCloudProviderRow: View {
         ? "Used when no GitHub account is on. Uses your Copilot plan."
         : "Optional. Used when no GitHub account is on."
     }
-    if perComputer { return "Not shared. Sign in on each cloud computer" }
+    if perComputer {
+      return CloudPlan.isOn(provider.provider) ? "Sign in once for every cloud computer, or on one of them" : "Not shared. Sign in on each cloud computer"
+    }
     if isOpenRouter { return "Shared with Pi" }
     switch provider.remoteSignIn {
     case "desktop":

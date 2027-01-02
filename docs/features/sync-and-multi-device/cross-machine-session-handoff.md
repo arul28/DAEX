@@ -301,7 +301,7 @@ the newest turn (`capsuleOlderThanTranscript`). Claude Code and Codex CLIs
 require a current capsule (`assertCliHistoryCurrent`). Restoring a CLI with a
 direct API connection also requires the saved route and capsule to agree.
 See the subscription rules in
-[Claude and Codex subscriptions on DAEX Cloud](../ade-cloud/README.md#claude-and-codex-subscriptions-on-daex-cloud-cli-only).
+[Claude and ChatGPT subscriptions on DAEX Cloud](../ade-cloud/README.md#claude-and-chatgpt-subscriptions-on-daex-cloud).
 
 A replayed transcript is written once (`restoreSavedCloudChat`); a fresh CLI gets
 an info line and the message as its first prompt (`restoreSavedCloudCli`). The

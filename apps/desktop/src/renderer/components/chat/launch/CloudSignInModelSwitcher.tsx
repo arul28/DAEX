@@ -1,3 +1,5 @@
+import { isPlanProvider, savedPlanRuns } from "../../../../shared/providerPlans";
+import { useProviderPlans } from "../../../lib/providerPlanSwitch";
 import { useMemo, useState } from "react";
 import { ArrowsLeftRight } from "@phosphor-icons/react";
 import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
@@ -39,9 +41,10 @@ export function CloudSignInModelSwitcher({
   /** The server took the switch: the caller shows it in this step's place. */
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
+  const plans = useProviderPlans();
   const keys = useCloudKeyStatus(cli ? null : launchId);
-  const codexAllowedInChat = keys.codex === "saved" || keys.codex === "manual";
-  const claudeAllowedInChat = keys.claude === "saved" || keys.claude === "manual";
+  const codexAllowedInChat = plans.codex.enabled || keys.codex === "saved" || keys.codex === "manual";
+  const claudeAllowedInChat = plans.claude.enabled || keys.claude === "saved" || keys.claude === "manual";
   const { catalog, error: catalogError, retry } = useCloudModelCatalog(true);
   const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog && {
     ...catalog,
@@ -84,7 +87,9 @@ export function CloudSignInModelSwitcher({
       const switchCall = window.ade?.cloud?.launchSwitchModel;
       const freeCall = window.ade?.cloud?.launchFreeModel;
       const provider = providerForModel(trimmed);
-      const useKey = !cli && (provider === "claude" || provider === "codex");
+      // With no plan connected, the saved key runs it now instead of asking for another sign-in.
+      const useKey = !cli && isPlanProvider(provider) && (!plans[provider].enabled
+        || (!savedPlanRuns(plans[provider]) && (keys[provider] === "saved" || keys[provider] === "manual")));
       const expectedCloudKeyVersion = useKey ? keys.versions?.[provider] : undefined;
       if (useKey) {
         if (!expectedCloudKeyVersion) {
@@ -150,9 +155,18 @@ export function CloudSignInModelSwitcher({
 
   const catalogReady = catalog != null && availableModelIds.length > 0;
   if (catalogError && !catalogReady) {
-    return <span role="alert" className="text-xs text-muted-fg">
-      Couldn’t load models. <button type="button" className="underline" onClick={() => void retry()}>Retry</button>
-    </span>;
+    return (
+      <Banner
+        layout="inline"
+        model={{
+          id: "cloud-sign-in-model-catalog-error",
+          tone: "error",
+          title: "Couldn’t load models.",
+          actions: [{ label: "Retry", onClick: () => void retry() }],
+          report: { surface: "cloud_sign_in_model_switcher", code: "cloud_model_catalog_load_failed" },
+        }}
+      />
+    );
   }
   const triggerDisabled = Boolean(disabled) || busy || !catalogReady;
 

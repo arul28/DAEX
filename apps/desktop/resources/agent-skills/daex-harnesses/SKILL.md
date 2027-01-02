@@ -127,11 +127,10 @@ Without one, subagents run on the chat's model.
 ## What cannot be routed
 
 
-**A Claude or Codex subscription on DAEX Cloud** runs only as a CLI session
-(`daex new cli --machine cloud --provider <p> --model <id> --prompt "…"` or, when
-already running inside a DAEX Cloud lane, `daex new cli --provider <p> --model <id> --prompt "…"`),
-and uses the plan's allowance. A chat there needs a separately authorized API key or
-a configured non-subscription route. Check `cloudWorker` for helpers. The
+**A Claude or ChatGPT subscription on DAEX Cloud** runs in Chat and the CLI and uses
+the plan's allowance. Check `cloudWorker` for helpers. Only with `cli_only` does it
+need a CLI session (`daex new cli --machine cloud --provider <p> --model <id> --prompt "…"`,
+without `--machine` inside a DAEX Cloud lane). The
 `cloudChat` default affects only a person's new interactive chats. A refused key (`invalid_api_key`)
 is not fixed by signing in again. Details: **daex-cloud**, section 2b.
 

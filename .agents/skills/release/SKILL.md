@@ -308,7 +308,8 @@ publish; the run log's `+ @daex-dev/runtime@<V>` lines are the proof. Done when
 
 A web or server feature that needs a newer cloud computer stays off until this
 release's template is live for Stable: a merge puts the web app and the server
-live at once, a new cloud computer still runs the last release.
+live at once, a new cloud computer still runs the last release. Claude and
+ChatGPT plans on Cloud wait by themselves (`apps/account-directory/src/cloud/planSwitch.ts`).
 
 DAEX Cloud Macs update themselves from their channel's feed (stable for a stable
 release, the Beta feed for a beta) at their first idle moment. Rebuilding the channel's Mac

@@ -1,10 +1,10 @@
 import { AUTOMATION_AGENT_LAUNCHES } from "../adeActions/actionPolicy";
 import { isRecord } from "../shared/utils";
-import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isHarnessPresetBody } from "../../../shared/harnessPresets";
 import { decodeRoutePresetId, launchModelIdFor } from "../../../shared/harnessRoutes";
 import { getDefaultModelDescriptor, getModelById, resolveModelAlias, resolveProviderGroupForModel, type ModelDescriptor } from "../../../shared/modelRegistry";
+import { isPlanProvider, type PlanProvider } from "../../../shared/providerPlans";
 import type { ModelConfig } from "../../../shared/types";
 import { createCredentialModelDescriptorBase } from "../chat/harnessPresetCredentialCatalog";
 import { resolveLaunchBrain } from "../chat/harnessPresetLaunch";
@@ -44,7 +44,7 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined, cli
 /** The scheduler cannot resolve a Cloud key from its own machine's store.
  * Carry only explicit, portable references. A Cloud home has a narrower
  * registration format than a computer launching a Cloud lane. */
-export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined, destination: "home" | "lane", launchProvider?: string, cli = false) {
+export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined, destination: "home" | "lane", launchProvider?: string) {
   if (!config) return null;
   const modelId = config.modelId.trim();
   const presetId = config.presetId?.trim();
@@ -68,16 +68,22 @@ export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined
   const base = getModelById(id) ?? resolveModelAlias(id);
   const provider: string | undefined = launchProvider || (base ? resolveProviderGroupForModel(base) : config.provider);
   if (row && row[1] !== provider) throw unsupported();
-  if (!credentialId) {
-    // A CLI launch runs on the plan there. A chat needs a key.
-    if (!cli && (provider === "claude" || provider === "codex")) throw new AdeExpectedError(`${provider === "claude" ? "Claude" : "ChatGPT"} plans only work in CLI sessions on ${BRAND.CLOUD_NAME}. Choose Use key for this automation or pick another model.`, "user");
-    return null;
-  }
+  // No key: the computer's own sign-in, or the subscription saved for every
+  // Cloud computer. The account server refuses one whose switch is off (`providerPlans.ts`).
+  if (!credentialId) return null;
   if (credentialId !== "default" || (provider !== "claude" && provider !== "codex" && provider !== "antigravity" && provider !== "grok")) throw unsupported();
   // A nested launch can specify the harness alone and let it choose its model.
   const descriptor = base ?? (launchProvider ? getDefaultModelDescriptor(provider) : undefined);
   if (!descriptor) throw unsupported();
   return { selection: { credentialId }, descriptor, keyProvider: provider };
+}
+
+/** The Claude or ChatGPT subscription a Cloud automation with this route runs on, or null. */
+export function cloudAutomationPlan(config: ModelConfig | undefined, launchProvider?: string): PlanProvider | null {
+  if (!config || config.credentialId?.trim() || config.presetId?.trim()) return null;
+  const base = getModelById(config.modelId.trim()) ?? resolveModelAlias(config.modelId.trim());
+  const provider = launchProvider || (base ? resolveProviderGroupForModel(base) : config.provider);
+  return isPlanProvider(provider) ? provider : null;
 }
 
 /** A Cloud key reference must never become the scheduler's own default

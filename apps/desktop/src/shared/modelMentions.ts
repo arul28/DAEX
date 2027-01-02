@@ -196,7 +196,7 @@ export type ModelMentionExpandContext = {
    */
   sourceMachine?: MentionModelRefMachine | null;
   /**
-   * True when the host's Cloud subscription gate currently refuses Chat mode
+   * True when the host's plan switch (`providerPlans.ts`) is off and refuses Chat mode
    * for this bound DAEX Cloud subscription (`claude`/`codex` `account:*`), so
    * expansion emits `daex new cli` instead of `ade new chat --mode chat`.
    */
@@ -447,7 +447,7 @@ export function buildModelMentionDetail(
         ? `- Before starting, verify the requested effort with \`daex chat models --provider ${shellQuote(info.provider)} --json\`. The catalog has not loaded here. If the effort is unavailable, report that instead of dropping it.`
         : null,
       cloudCliOnly
-        ? `- To have this model do work (the default): \`daex new cli ${cliFlags} --prompt "<task>"\`. On ${BRAND.CLOUD_NAME}, ${info.provider === "codex" ? "ChatGPT/Codex" : "Claude"} subscriptions run in a tracked CLI session rather than Cloud Chat.`
+        ? `- To have this model do work (the default): \`daex new cli ${cliFlags} --prompt "<task>"\`. On ${BRAND.CLOUD_NAME}, ${info.provider === "codex" ? "ChatGPT/Codex" : "Claude"} subscriptions run only in a tracked CLI session right now.`
         : `- To have this model do work (the default): \`ade new chat --mode chat ${flags} --prompt "<task>"\`. It runs as your subagent in this lane and reports back to you when it finishes.`,
       !fields && info.provider === "claude"
         ? "- If you are a Claude chat, use your native Agent tool with this model instead; it is a subagent in the same chat."

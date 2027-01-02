@@ -91,11 +91,24 @@ For Claude Code, Codex and Antigravity, you can choose whether to use the agentâ
 
 ## Claude Code
 
-Anthropic's coding agent. Sign in with a Claude Pro or Max plan, or add an Anthropic API key. DAEX never copies your Claude login to your account or to DAEX Cloud â€” sign in separately on each computer. On DAEX Cloud, use a CLI session (run `claude auth login` in its private terminal) for a Claude subscription, [choose a key](#choose-who-pays-for-a-cloud-chat) for a Cloud chat, or choose **Run locally + Cloud** to keep the chat on your computer and offload work.
+Anthropic's coding agent. Sign in with a Claude Pro or Max plan, or add an Anthropic API key. Each of your own computers has its own sign-in, and DAEX never copies it to another one. For DAEX Cloud, [connect your subscription once](#use-your-subscription-on-daex-cloud).
 
 ## Codex
 
-OpenAI's coding agent. Sign in with ChatGPT on each computer, including each DAEX Cloud computer, or add an OpenAI API key. DAEX never copies your Codex login across computers or to DAEX Cloud. On DAEX Cloud, a ChatGPT sign-in runs only in a Codex CLI session.
+OpenAI's coding agent. Sign in with ChatGPT, or add an OpenAI API key. Each of your own computers has its own sign-in, and DAEX never copies it to another one. For DAEX Cloud, [connect your subscription once](#use-your-subscription-on-daex-cloud).
+
+## Use your subscription on DAEX Cloud
+
+Connect Claude or ChatGPT once, and every DAEX Cloud computer can use it, in chats and CLI sessions. Automations and scouts on DAEX Cloud can use it too.
+
+Open **Settings > DAEX Cloud > Sign-ins on DAEX Cloud**, or wait until a Cloud chat asks you to sign in.
+
+- **Claude:** run `claude setup-token` on your own computer, then paste the token. It lasts one year.
+- **ChatGPT:** open the link and type the code DAEX shows. If ChatGPT refuses the code, turn on device code sign-in in your ChatGPT security settings.
+
+To add another Claude or ChatGPT account, choose **Add account** in the same place. To stop, choose **Disconnect**. Your own computers keep their sign-ins.
+
+You can also sign in on one Cloud computer only. That sign-in stays there, and DAEX uses it before the one for all Cloud computers. A [key you choose](#choose-who-pays-for-a-cloud-chat) also comes first.
 
 ## Droid
 

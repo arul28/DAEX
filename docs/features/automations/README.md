@@ -6,8 +6,8 @@ palette and output contract, and guardrails. They sit between the CTO
 (stateful, chat-driven) and raw cron (deterministic, no AI).
 
 An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
-plan included. DAEX Cloud is the exception, because plans run only in CLI
-sessions there: see [Models and sign-ins](./guardrails.md#models-and-sign-ins).
+plan included. On DAEX Cloud, the person connects the plan for every Cloud
+computer first: see [Models and sign-ins](./guardrails.md#models-and-sign-ins).
 
 There is no autonomous Linear intake: rules can react to Linear events or write
 to Linear as an action, but nothing auto-routes issues to agents.

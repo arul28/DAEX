@@ -91,7 +91,7 @@ struct NewBotSheet: View {
     brain.map { BotBrain(modelId: $0.modelId, reasoningEffort: $0.reasoningEffort, useApiKey: $0.useApiKey ? true : nil) }
   }
 
-  /// Whether the picked model can run on DAEX Cloud; always open on a person's computer.
+  /// What the picked model runs on, on DAEX Cloud; always open on a person's computer.
   private var cloudRoute: BotCloudRoute {
     selectedHome?.isCloud == true ? BotCloudKeys.route(brainRecord) : .open
   }
@@ -142,7 +142,9 @@ struct NewBotSheet: View {
             CtoSectionTitle(title: "Model")
             brainButton
             if cloudRoute != .open {
-              BotCloudKeyNotice(route: cloudRoute, disabled: busy, isFixture: fixtureHomes != nil) { brainPick?.useApiKey = true }
+              BotCloudKeyNotice(route: cloudRoute, disabled: busy, isFixture: fixtureHomes != nil, onUseSubscription: { brainPick?.useApiKey = false }) {
+                brainPick?.useApiKey = true
+              }
                 .padding(.top, 8)
             }
             Text("Optional. Its home picks one if you don't.")

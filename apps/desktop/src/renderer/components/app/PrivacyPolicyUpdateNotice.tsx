@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { ShieldCheck } from "@phosphor-icons/react";
 
+import { BRAND } from "../../../shared/brand";
 import { PRIVACY_CHANGES_URL } from "../../../shared/legalLinks";
 import { openExternalUrl } from "../../lib/openExternal";
 import { markPrivacyPolicyNoticeSeen, privacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
@@ -22,7 +23,7 @@ export function PrivacyPolicyUpdateNotice(): null {
       tone: "info",
       icon: <ShieldCheck size={14} weight="bold" />,
       title: "We updated our Privacy Policy",
-      message: "Our website, daex.dev, now counts which parts of a page people see and click. See all changes.",
+      message: `You can now connect Claude or ChatGPT once for all your ${BRAND.CLOUD_NAME} computers. ${BRAND.NAME} stores that sign-in only if you do. See all changes.`,
       durationMs: 0,
       actions: [
         {

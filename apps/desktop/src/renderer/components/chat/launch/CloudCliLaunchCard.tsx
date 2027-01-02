@@ -3,6 +3,7 @@ import { BRAND } from "../../../../shared/brand";
 import { CLI_SIGN_IN_NOT_SUBMITTED, cloudCliRecoveryProject } from "../../../../shared/cloudCliSignInRecovery";
 import { parseCodedErrorMessage } from "../../../../shared/codedError";
 import { cloudLaunchComputerGone, isCloudCliSignInLaunch } from "../../../../shared/cloudLaunchCard";
+import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import { projectPinOn, sameMachineKey } from "../../../../shared/machineAddress";
 import type { ChatLaunchSnapshot, RemoteOpenProjectBinding } from "../../../../shared/types";
 import { modelLabel } from "../../../lib/connectionModelLabel";
@@ -13,6 +14,7 @@ import { applyChatLaunchSnapshot, getChatLaunchEntry, refreshChatLaunch } from "
 import { useCloudComputerName } from "../../remoteTargets/useCloudComputerName";
 import { ProviderTerminalSignInSheet } from "../../settings/providers/ClaudeTerminalSignInSheet";
 import { confirmDialog } from "../../ui/dialog/confirm";
+import { Banner } from "../../ui/notice/Banner";
 import { ProviderCardFrame } from "../providerCardFrame";
 import { LaneSetupCard } from "./LaneSetupCard";
 
@@ -146,13 +148,13 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
 
   return (
     <section className="flex min-w-0 flex-col gap-3">
-      {!compact && <h2 className="mx-2 break-words text-base font-medium">{snapshot.laneName}</h2>}
+      {!compact && <h2 className="mx-2 break-words text-base font-medium">{laneDisplayName({ name: snapshot.laneName })}</h2>}
       <ProviderCardFrame brandId={provider} provider={provider} signInCard tools={null} testId="cloud-cli-recovery" heading={
         step === "ready" ? `Signed in to ${label}` : step === "unconfirmed" ? "Check the CLI" : `Sign in to ${label}`
       }>
         <p className="ade-icc-reason">
           {step === "unconfirmed" ? "Couldn’t confirm whether the CLI started. Check Work on this computer before starting another session."
-            : step === "ready" || step === "starting" ? `Continue your original request in ${snapshot.laneName} on ${name}.`
+            : step === "ready" || step === "starting" ? `Continue your original request in ${laneDisplayName({ name: snapshot.laneName })} on ${name}.`
               : retained ? `Sign-in didn’t finish, so the CLI hasn’t started. Your request is saved on ${name}.`
                 : snapshot.error || "The CLI stopped before sign-in finished."}
         </p>
@@ -170,7 +172,17 @@ function ExpiredSignIn({ snapshot, onDismiss, compact }: Props) {
           }}>Sign in again</button>}
           {(step === "idle" || step === "unconfirmed") && <button type="button" className="kit-btn" data-size="sm" onClick={onDismiss}>Hide</button>}
         </div>
-        {problem && <p className="ade-icc-reason" role="alert">{problem}</p>}
+        {problem && (
+          <Banner
+            layout="inline"
+            model={{
+              id: `cloud-cli-recovery-error-${launchId}`,
+              tone: "error",
+              title: problem,
+              report: { surface: "cloud_cli_launch_card", code: "cloud_cli_recovery_failed" },
+            }}
+          />
+        )}
         {step === "login" && pin && <ProviderTerminalSignInSheet provider={provider} pin={pin} machineName={name}
           instanceId={retained?.providerInstanceId} allowApiKey={false} fallbackToDefaultAccount={false}
           onClose={(verified) => setStep(verified && current() ? "ready" : "idle")} />}

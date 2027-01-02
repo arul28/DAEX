@@ -18,7 +18,7 @@ import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata } from "../../../shared/accountProject";
 import type { CloudApiClientOptions } from "../../../shared/cloudApiClient";
 import { cloudClientHeaders } from "../../../shared/cloudClientHeaders";
-import { ConditionalEtagCache, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
+import { ConditionalEtagCache, jwtSubjectScope, type ConditionalEtagLookup } from "../../../shared/conditionalEtagCache";
 import { BootstrapCloudSeedStore, parseBootstrapPayload, type WebBootstrapCloudSeedData } from "./bootstrapSeed";
 import { canUseClerkFrontendApiFromOrigin } from "./clerkFrontendApi";
 import {
@@ -1662,10 +1662,10 @@ export class BrowserAccountClient {
     const fetchImpl = this.options.fetchImpl ?? fetch;
     return {
       baseUrl: config.directoryBaseUrl,
-      accessToken: async () => {
+      accessToken: async (options) => {
         const startedFor = this.sessionUserId();
         try {
-          const token = await this.getAccessToken();
+          const token = await this.getAccessToken(options);
           // Another account signed in while the token refreshed: this request belongs to the first one.
           return this.sessionUserId() === startedFor ? token : null;
         } catch (error) {
@@ -1689,14 +1689,17 @@ export class BrowserAccountClient {
           redirect: "error",
         });
         const headers = init?.headers as Record<string, string> | undefined;
-        const sentFor = this.sessionUserId();
+        const authHeader = headers?.authorization;
+        const bearerToken = typeof authHeader === "string" && authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+        // Bind the retry owner to the JWT subject that was actually sent, never the post-await session.
+        const sentFor = bearerToken ? jwtSubjectScope(bearerToken) : null;
         try {
           const response = await send(headers);
-          if (response.status !== 401 || !headers?.authorization) return response;
+          if (response.status !== 401 || !headers?.authorization || !sentFor || this.sessionUserId() !== sentFor) return response;
           // The directory refused a token that has not expired here: refresh it once, as the directory reads do.
           const fresh = await this.getAccessToken({ forceRefresh: true }).catch(() => null);
           // Another account signed in meanwhile: its token never carries this account's request.
-          if (!fresh || this.sessionUserId() !== sentFor) return response;
+          if (!fresh || this.sessionUserId() !== sentFor || jwtSubjectScope(fresh) !== sentFor) return response;
           return await send({ ...headers, authorization: `Bearer ${fresh}` });
         } finally {
           // Advance the write epoch again on settlement (success or failure) so

@@ -148,6 +148,7 @@ import {
 } from "../../../shared/types";
 import { isProviderSlashCommandInput } from "../../../shared/chatSlashCommands";
 import type { JevAnswer } from "../../../shared/types/jev";
+import { isPlanAccountId, planAccountProvider } from "../../../shared/providerPlans";
 import {
   claudeAccountPromptCacheEnv,
   getMachineProviderInstanceStore,
@@ -354,7 +355,8 @@ import {
 } from "./cliLaunchArgs";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { stripUnboundCloudKeys } from "../adeCloud/cloudSignInBoot";
-import { readCliLaunchSignIn, signedOutScreenIn, SIGN_IN_REFUSALS, SIGNED_OUT_SCREENS } from "./cliSignInGate";
+import { readCliLaunchSignIn, signedOutScreenIn, SAVED_CODEX_REFUSAL, SIGN_IN_REFUSALS, SIGNED_OUT_SCREENS } from "./cliSignInGate";
+import { codexHomeSignedInByDaex, readyCodexPlan, replaceRejectedCodexPlan } from "../adeCloud/cloudCodexPlan";
 import { reportProviderRuntimeAuthFailure } from "../ai/providerRuntimeHealth";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import { holdToolInstalls } from "../../../../../ade-cli/src/services/tools/inUse";
@@ -3594,6 +3596,7 @@ export function createPtyService({
   onSessionAttentionResolved,
   diskPressureMonitor,
   launchRefusal,
+  cloudClaudeToken,
   launchSpendNotice,
   releaseChatBrowser,
   appVersion,
@@ -3653,6 +3656,8 @@ export function createPtyService({
    * Absent: no such refusal.
    */
   launchRefusal?: (() => string | null) | null;
+  /** The account's Claude setup token on a Cloud computer. Null where the CLI uses the computer's own sign-in. */
+  cloudClaudeToken?: ((env: NodeJS.ProcessEnv, root: string | null, instanceId: string | null) => Promise<string | null>) | null;
   /**
    * The spend cap's sentence for a tracked agent CLI that just started, or
    * null. DAEX can't stop a CLI's turn, so a reached cap is said in the
@@ -9111,6 +9116,20 @@ export function createPtyService({
     });
   };
 
+  /** The Codex home a CLI session runs on, when the DAEX account signed it in (`cloudCodexPlan.ts`). */
+  const savedCodexHome = (sessionId: string): string | null => {
+    const launch = sessionService.get(sessionId)?.resumeMetadata;
+    if (!isAdeCloudComputer() || launch?.launch?.presetId || launch?.launch?.credentialId) return null;
+    const requested = trackedCliResumeInstanceId(launch) ?? undefined;
+    let home: string | null = null;
+    try {
+      home = getMachineProviderInstanceStore().resolve("codex", requested).instance.configHome;
+    } catch {
+      home = codexConfigHome({ env: process.env, homeDir: os.homedir() });
+    }
+    return home && codexHomeSignedInByDaex(home) ? home : null;
+  };
+
   // The message went in, and the CLI may still refuse it (FIRST_MESSAGE_REFUSALS).
   const watchFirstMessageRefusal = (
     entry: PtyEntry, ptyId: string, cli: TerminalResumeProvider, submitted: string,
@@ -9121,7 +9140,8 @@ export function createPtyService({
     const pattern = FIRST_MESSAGE_REFUSALS[cli];
     // A refusal on the CLI's sign-in (`SIGN_IN_REFUSALS`): the sign-in
     // card takes the terminal and the message goes again after it.
-    const signInPattern = SIGN_IN_REFUSALS[cli];
+    const planHome = cli === "codex" ? savedCodexHome(sessionId) : null;
+    const signInPattern = planHome ? SAVED_CODEX_REFUSAL : SIGN_IN_REFUSALS[cli];
     if (!pattern && !signInPattern) return;
     const prompt = stripAnsi(submitted).replace(/\s+/g, " ").toLowerCase();
     let settle!: PtySignInHold["settle"];
@@ -9175,6 +9195,12 @@ export function createPtyService({
           : "Sign in below, then retry the automation.";
         entry.processOutputData?.(`\r\n${BRAND.NAME} sent your message, but ${label} did not take it: ${refusal}\r\n${label} is not signed in on this machine. ${next}\r\n`);
         holdRunningCliForSignIn(entry, cli, "refused", refusal);
+        if (planHome) {
+          // A new token from the DAEX account ends the wait by itself.
+          void replaceRejectedCodexPlan(planHome)
+            .then((replaced) => (replaced ? service.releaseSignInHold({ sessionId, action: "signed-in" }) : undefined))
+            .catch((error: unknown) => logger.warn("pty.codex_plan_retry_failed", { sessionId, error: error instanceof Error ? error.message : String(error) }));
+        }
         return stop();
       }
       stop();
@@ -9815,10 +9841,14 @@ export function createPtyService({
     if (!requested) return session;
     let target: { id: string; configHome: string };
     let homes: ReturnType<ReturnType<typeof getMachineProviderInstanceStore>["conversationHomes"]>;
+    let removedPlanAccount = false;
     try {
       const store = getMachineProviderInstanceStore();
       const resolved = store.resolve(provider, requested);
       if (!resolved.fellBack) return session;
+      if (isPlanAccountId(requested)) {
+        removedPlanAccount = true;
+      }
       target = resolved.instance;
       homes = store.conversationHomes(provider);
     } catch (error) {
@@ -9828,6 +9858,12 @@ export function createPtyService({
         error: error instanceof Error ? error.message : String(error),
       });
       return session;
+    }
+    if (removedPlanAccount) {
+      const providerName = provider === "claude" ? "Claude" : "Codex";
+      throw markExpected(ptySendPreDeliveryError(
+        `The ${providerName} account this terminal was using is no longer available on ${BRAND.CLOUD_NAME}. Start a new session on another account.`,
+      ), "user");
     }
     const threadId = metadata.targetId?.trim();
     if (threadId) {
@@ -10529,6 +10565,11 @@ export function createPtyService({
         }
       }
       const selection = runtimeCliLaunch ? trackedCliSelection(runtimeCliLaunch) : null;
+      // An account added for every Cloud computer and disconnected since: a launch never spends another one in its place.
+      const planAccount = selection && planAccountProvider(selection.instanceId);
+      if (planAccount && getMachineProviderInstanceStore().resolve(planAccount, selection.instanceId).fellBack) {
+        throw new AdeExpectedError("The selected account is no longer available here. Choose another account.", "user");
+      }
       const requestedGithubUserId = savedCopilotAccount(runtimeCliLaunch);
       if (requestedGithubUserId !== undefined && runtimeCliLaunch?.provider !== "copilot") {
         throw new AdeExpectedError("Choose a GitHub account only for Copilot.", "user");
@@ -11502,6 +11543,8 @@ export function createPtyService({
       // Set when the launch names a provider CLI: its pinned copy runs, and a
       // caller's per-shell Windows lines (bare words) no longer apply.
       let pinnedCliApplied = false;
+      let cloudLogin = false;
+      let injectedCloudClaudeToken = false;
       // The secret of this Copilot launch's HTTP turn hooks, when it got them.
       let copilotHookToken: string | null = null;
       let pendingPinnedLaunch: {
@@ -12085,11 +12128,24 @@ export function createPtyService({
           || initialResumeMetadata?.launch?.credentialId?.trim()
           || initialResumeMetadata?.launch?.routeHomeId?.trim(),
         );
-        const cloudLogin = !launchBringsOwnSignIn && (isAdeCloudComputer() || isAdeCloudComputer(launchEnv));
+        cloudLogin = !launchBringsOwnSignIn && (isAdeCloudComputer() || isAdeCloudComputer(launchEnv));
         if (cloudLogin && (pinnedCliProvider === "claude" || pinnedCliProvider === "codex" || pinnedCliProvider === "grok")) {
           stripUnboundCloudKeys(pinnedCliProvider, launchEnv, cwd || projectRoot);
         }
+        const claudeAccount = initialResumeMetadata?.launch?.instanceId?.trim() || initialResumeMetadata?.instanceId?.trim() || "";
+        injectedCloudClaudeToken = false;
+        if (cloudLogin && pinnedCliProvider === "claude" && cloudClaudeToken) {
+          const token = await cloudClaudeToken(launchEnv, cwd || projectRoot, claudeAccount || null).catch((error: unknown) => {
+            logger.warn("pty.cloud_claude_token_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
+            return null;
+          });
+          if (token) {
+            launchEnv.CLAUDE_CODE_OAUTH_TOKEN = token;
+            injectedCloudClaudeToken = true;
+          }
+        }
         if (cloudLogin && pinnedCliProvider === "codex") {
+          await readyCodexPlan(codexConfigHome({ env: launchEnv, homeDir: os.homedir() }), { starting: true });
           const { cloudCodexKeyFileRefusal } = await import("../ai/providerConnectionStatus");
           const reason = await cloudCodexKeyFileRefusal(launchEnv);
           if (reason) throw new AdeExpectedError(reason, "user");
@@ -12261,11 +12317,15 @@ export function createPtyService({
               }
             }
           }
+          // Never leave a DAEX-injected Cloud Claude OAuth setup token in an interactive shell environment.
+          const interactiveShellEnv = injectedCloudClaudeToken && opts.env
+            ? Object.fromEntries(Object.entries(opts.env).filter(([key]) => key !== "CLAUDE_CODE_OAUTH_TOKEN"))
+            : opts.env;
           for (const shell of shellCandidates) {
             try {
               created = await spawnPtyWhenReady(() => ptyLib.spawn(shell.file, shell.args, {
                 ...opts,
-                env: shell.env ? { ...opts.env, ...shell.env } : opts.env,
+                env: shell.env ? { ...interactiveShellEnv, ...shell.env } : interactiveShellEnv,
               }));
               selectedShell = shell;
               launchedDirectCommand = false;
@@ -13087,9 +13147,8 @@ export function createPtyService({
                   entry,
                   { provider: holdProvider, reason: "no-login", holdsFirstMessage: entry.signInFirstMessage === true },
                   async (_hold, chosen) => {
-                    if (holdProvider === "copilot") {
-                      // A running shell cannot inherit a newly connected
-                      // account. Only the replacement owns the first prompt.
+                    if (holdProvider === "copilot" || (chosen === "signed-in" && cloudLogin && (holdProvider === "claude" || holdProvider === "codex"))) {
+                      // A running shell cannot inherit a newly connected account or fresh Cloud plan token.
                       resolve(null);
                       await relaunchCliAfterSignIn(entry);
                       return;
@@ -13116,6 +13175,11 @@ export function createPtyService({
             try {
               await pending.done;
               if (entry.disposed) return false;
+              if (pending.download && injectedCloudClaudeToken) {
+                // Relaunch directly so the Cloud Claude setup token is passed only to the CLI process, never the interactive shell.
+                await relaunchCliAfterSignIn(entry);
+                return false;
+              }
               const cli = await requirePinnedProviderCli(pending.provider);
               if (connectionAdmission) await connectionAdmission.beforeSpawn();
               line = pinnedLaunchShellLine(pending.parts, cli);

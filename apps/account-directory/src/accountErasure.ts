@@ -4,6 +4,7 @@ import { closeLaneSharesForAccount } from "./laneShares/routes";
 import { deleteAccountProjects } from "./accountProjects/store";
 import { deleteAgentLedgerAccount } from "./agentLedger/routes";
 import { deleteGithubAppAccount, type GithubAppEnv } from "./githubApp/grants";
+import { deleteCodexPlans, type CodexPlanEnv } from "./codexPlan/plan";
 import { deleteCopilotGithubAccount, type CopilotGithubEnv } from "./copilotGithub/grants";
 import { deleteComposioAccount } from "./composio/store";
 import { deleteCloudAccount } from "./cloud/accountDeletion";
@@ -90,6 +91,8 @@ const ERASURE_STEPS: readonly ErasureStep[] = [
   // The GitHub App grant: its token is deleted at GitHub where the secrets allow (best effort), then the rows go.
   { error: "github_app_delete_failed", event: "github_app.account_delete_failed", area: "github_app", namesUser: true, run: (env, userId) => deleteGithubAppAccount(env as GithubAppEnv, userId) },
   { error: "copilot_github_delete_failed", event: "copilot_github.account_delete_failed", area: "copilot_github", namesUser: true, run: (env, userId) => deleteCopilotGithubAccount(env as CopilotGithubEnv, userId) },
+  // ChatGPT sign-ins for Codex on ADE Cloud: signed out at OpenAI (best effort), before the ADE Cloud step deletes the key that opens them.
+  { error: "codex_plan_delete_failed", event: "codex_plan.account_delete_failed", area: "codex_plan", namesUser: true, run: (env, userId) => deleteCodexPlans(env as CodexPlanEnv, userId) },
   // Composio connected accounts: revoke upstream at Composio (best effort) and purge D1 rows.
   { error: "composio_delete_failed", event: "composio.account_delete_failed", area: "composio", namesUser: true, run: (env, userId) => deleteComposioAccount(env, userId) },
   { error: "cloud_delete_failed", event: "cloud.account_delete_failed", namesUser: true, run: (env, userId) => deleteCloudAccount(env, userId) },

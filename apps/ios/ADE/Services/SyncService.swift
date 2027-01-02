@@ -25831,7 +25831,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         try request.validateConnection(
           isCloud: isCloudFleetKey(fleetKey) || isADECloudMachineKey(key) || key == ADECloudMachine.id,
           target: connectionTarget,
-          currentCloudVersion: cloudVersionProvider.flatMap { AccountCloudLaunchStore.shared.launchKeyVersion($0) }
+          currentCloudVersion: cloudVersionProvider.flatMap { AccountCloudLaunchStore.shared.launchKeyVersion($0) },
+          cloudPlanOn: CloudPlan.isOn(connectionTarget?.rawValue)
         )
       }
       let session = try await sendDecodableCommand(

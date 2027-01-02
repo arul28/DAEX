@@ -34,7 +34,7 @@ enum WorkCloudChatRoute: Equatable {
     return modelCredential == "default" ? nil : modelCredential
   }
 
-  static func resolve(
+  @MainActor static func resolve(
     onCloud: Bool, provider: String, credentialId: String?, presetId: String? = nil,
     keyState: CloudSignInKeyState, cli: Bool = false, accountId: String? = nil
   ) -> Self {
@@ -49,8 +49,13 @@ enum WorkCloudChatRoute: Equatable {
       guard credentialId == "default" else { return .ready }
       return picked(keyState)
     }
-    // Subscription CLI runs on the subscription, whatever the saved key's state.
+    // The CLI runs on the subscription whatever the saved key's state.
     if cli { return .ready }
+    // While a Cloud subscription plan is on, an explicit account choice skips automatic API key billing;
+    // with no account picked yet, block when the API key check is unknown so an automatic Cloud key is never billed silently.
+    if CloudPlan.isOn(provider) {
+      return accountId == nil && keyState == .unknown ? .unknown : .ready
+    }
     switch keyState {
     case .automatic: return accountId == nil ? .ready : .chooseKey
     case .explicit: return .chooseKey
@@ -91,7 +96,8 @@ enum WorkCloudChatRoute: Equatable {
 }
 
 /// Shared single-line Cloud CLI notice strip + info popover used by both
-/// `WorkNewChatScreen` and `HubComposerDrawer` for Claude and Codex on DAEX Cloud.
+/// `WorkNewChatScreen` and `HubComposerDrawer` for Claude and Codex on DAEX Cloud,
+/// while the account server's switch for that subscription is off.
 struct WorkCloudCliNoteView: View {
   let provider: String
   let paused: Bool
@@ -359,7 +365,8 @@ struct WorkCloudChatBillingNote: View {
       Spacer(minLength: 4)
       if keyPicked, let onUsePlan {
         actionButton(
-          provider == "antigravity" ? "Use Google sign-in" : provider == "grok" ? "Use Grok Build sign-in" : "Switch to CLI",
+          provider == "antigravity" ? "Use Google sign-in" : provider == "grok" ? "Use Grok Build sign-in"
+            : CloudPlan.isOn(provider) ? "Use subscription" : "Switch to CLI",
           action: onUsePlan
         )
       } else if !keyPicked, let onUseKey {
@@ -387,7 +394,9 @@ struct WorkCloudChatBillingNote: View {
 struct WorkCloudKeyIssue: View {
   let message: String
   let onSwitchModel: () -> Void
-  var onSwitchToCli: (() -> Void)? = nil
+  /// Back to the subscription: in Chat while its plan is on, else in the CLI.
+  var onUseSubscription: (() -> Void)? = nil
+  var subscriptionInChat = false
   let onRetry: () -> Void
 
   var body: some View {
@@ -402,7 +411,7 @@ struct WorkCloudKeyIssue: View {
       Spacer(minLength: 4)
       VStack(alignment: .trailing, spacing: 8) {
         Button("Check again", action: onRetry)
-        if let onSwitchToCli { Button("Switch to CLI", action: onSwitchToCli) }
+        if let onUseSubscription { Button(subscriptionInChat ? "Use subscription" : "Switch to CLI", action: onUseSubscription) }
         Button("Switch model", action: onSwitchModel)
       }
       .font(.caption.weight(.semibold))
@@ -1232,7 +1241,7 @@ final class WorkPayerModel: ObservableObject {
     case .opencode: nil
     }
     if let signIn {
-      let planBlock = place.isCloud && !cli && (harness == .claude || harness == .codex)
+      let planBlock = place.isCloud && !cli && (harness == .claude || harness == .codex) && !CloudPlan.isOn(harness.rawValue)
         ? WorkPayerBlock(kind: openChat == nil ? .mode : .cliOnly,
                          reason: "On \(Brand.cloudName), \(signIn.plan) work in the CLI. Chat needs an API key, billed separately.")
         : nil
@@ -1259,8 +1268,18 @@ final class WorkPayerModel: ObservableObject {
                     signedOut: $0.loginBroken == true)
           }
       } else if place.isCloud, place.fleetKey == nil {
-        // A new DAEX Cloud computer has one account for each provider.
-        options = [account(harness.rawValue, signIn.label, isDefault: true)]
+        // A new DAEX Cloud computer has one account for each provider, and the accounts added to all of them.
+        let plan = CloudPlanProvider(rawValue: harness.rawValue)
+        let planRow = plan.flatMap { AccountCloudLaunchStore.shared.planSignIns?.planRow($0) }
+        let planOn = plan.map { CloudPlan.isOn($0.rawValue) } == true
+        let masked = UserDefaults.standard.bool(forKey: StreamerMode.key)
+        let mainName = planOn ? (planRow?.name.flatMap { $0.isEmpty ? nil : (masked ? "Account 1" : $0) }) : nil
+        options = [account(harness.rawValue, mainName ?? signIn.label, isDefault: true, signedOut: planOn && planRow?.needsSignIn == true)]
+        if let plan, planOn {
+          options += CloudPlan.accounts(plan).enumerated().map { index, added in
+            account(added.id, masked ? "Account \(index + 2)" : added.name, signedOut: added.needsSignIn)
+          }
+        }
       }
       // Without its accounts, a pick names none and the computer uses its default
       // one. With a saved, disabled or active account choice, that pick would not be the person's.
@@ -1652,15 +1671,16 @@ final class WorkPayerModel: ObservableObject {
     let matches = accounts[harness]?.filter { account in
       instanceId.map { account.id == $0 } ?? account.isDefault
     } ?? []
-    guard matches.count == 1, let account = matches.first, account.signedIn,
+    guard matches.count == 1, let account = matches.first, account.signedIn || account.cloudToken == true,
           account.provider == provider, nonEmptyTrimmed(account.id) == account.id,
-          !account.isApiKeyOrEnvLogin, account.sameLoginAs == nil, account.loginBroken != true else { return nil }
+          account.cloudToken == true || !account.isApiKeyOrEnvLogin, account.sameLoginAs == nil, account.loginBroken != true else { return nil }
     return self.harness(harness, cli: true)?.option(.account(harness, instanceId: account.id))
   }
 
   /// The harness's own sign-in, picked by name (a menu row or "Use Google sign-in").
   func pickAccount(_ id: String, provider: String, modelId: String, email: String? = nil) {
     guard let harness = ConnectionHarness(rawValue: provider), harness != .opencode else { return }
+    leftDefault = false
     let selection = ConnectionSelection.account(harness, instanceId: id)
     let resolvedEmail = nonEmptyTrimmed(email)?.lowercased()
       ?? normalizedAccountEmail(for: harness, selection: selection)
@@ -1714,6 +1734,18 @@ final class WorkPayerModel: ObservableObject {
   func clear() -> (provider: String, modelId: String)? {
     defer { payer = nil }
     leftDefault = false
+    guard let payer, payer.isApi else { return nil }
+    return (payer.baseProvider, payer.baseModelId)
+  }
+
+  /// Leaves the saved default for this one draft so `seed()` does not put it
+  /// back (for example, switching to Cloud CLI while the Cloud default is an
+  /// API key). Answers the model the composer goes back to when clearing an API
+  /// connection.
+  @discardableResult
+  func leaveDefault() -> (provider: String, modelId: String)? {
+    defer { payer = nil }
+    leftDefault = true
     guard let payer, payer.isApi else { return nil }
     return (payer.baseProvider, payer.baseModelId)
   }

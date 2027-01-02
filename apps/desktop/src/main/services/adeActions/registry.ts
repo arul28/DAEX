@@ -6764,6 +6764,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   });
   const cloudSignIns = buildCloudSignInActions({
     vaults: () => cloudSignInVaults(runtime),
+    accountSignIns: async () => (runtime.accountAuthService?.getStatus().signedIn === true ? await accountApi()?.accountSignIns() : null),
     passVault: () => (runtime.accountVaultStore && runtime.accountAuthService?.getStatus().signedIn === true ? claudePassVaultFromStore(runtime.accountVaultStore) : null),
     // Which providers people sign in for cloud machines. A six-hour dedupe per
     // provider: at most 36 accepted events a day.

@@ -763,7 +763,8 @@ final class WorkThreadEntityCacheTests: XCTestCase {
         livePhoneId: nil,
         heldMessages: [],
         laneState: nil,
-        sendBlockedReason: nil
+        sendBlockedReason: nil,
+        cloudPlans: []
       ),
       capabilitiesMask: 0xFF
     )

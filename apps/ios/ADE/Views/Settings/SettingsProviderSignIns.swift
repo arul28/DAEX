@@ -75,6 +75,8 @@ struct ProviderCloudTile: Identifiable, Equatable {
   let source: String
   /// The sign-in in use, for its switch; nil when there is none to switch.
   let signIn: ProviderLoginsPhoneStatus.SignIn?
+  /// The account's subscription for every Cloud computer says this (`CloudPlanProvider`), not a computer's sign-in.
+  var byPlan = false
 
   var id: String { provider }
 
@@ -99,22 +101,47 @@ struct ProviderCloudTile: Identifiable, Equatable {
 /// The providers ADE Cloud can use, in the desktop's order.
 let providerCloudCatalogue: [String] = ["claude", "codex", "droid", "copilot", "opencode", "pi", "qwen", "kimi", "grok", "devin", "antigravity", "muse"]
 
-func providerCloudTiles(_ status: ProviderLoginsPhoneStatus) -> [ProviderCloudTile] {
+@MainActor func providerCloudTiles(_ status: ProviderLoginsPhoneStatus) -> [ProviderCloudTile] {
   providerCloudCatalogue.map { provider in providerCloudTile(provider, status: status) }
 }
 
-func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) -> ProviderCloudTile {
+@MainActor func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) -> ProviderCloudTile {
   let label = workProviderSignInLabel(provider)
   func tile(_ state: ProviderCloudTile.State, _ account: String?, _ source: String, _ signIn: ProviderLoginsPhoneStatus.SignIn? = nil) -> ProviderCloudTile {
     ProviderCloudTile(provider: provider, label: label, state: state, account: account, source: source, signIn: signIn)
+  }
+  if let plan = CloudPlanProvider(rawValue: provider), CloudPlan.showsInSettings(plan) {
+    if CloudPlan.runs(plan) {
+      var answer = tile(.signedIn, nil, "On all your cloud computers")
+      answer.byPlan = true
+      return answer
+    }
+    // A saved OpenAI API key still signs Codex in on DAEX Cloud when no ChatGPT plan is running
+    // (mirrors Desktop's `adeCloudSignInModel.ts` C2 before C1).
+    if provider == "codex", status.cloud.inUse[provider] == "key" {
+      var answer = tile(.signedIn, nil, "Saved key")
+      answer.byPlan = true
+      return answer
+    }
+    let source: String = if !CloudPlan.isOn(provider) {
+      "Saved sign-in paused · disconnect available"
+    } else if CloudPlan.ended(plan) {
+      "Sign in to \(plan.accountName) again"
+    } else {
+      "Sign in once for every cloud computer"
+    }
+    var answer = tile(.notSignedIn, nil, source)
+    answer.byPlan = true
+    return answer
+  }
+  if provider == "codex", status.cloud.inUse[provider] == "key" {
+    return tile(.signedIn, nil, "Saved key")
   }
   if provider == "claude" {
     return tile(.perComputer, nil, "Not shared. Sign in on each cloud computer")
   }
   if provider == "codex" {
-    return status.cloud.inUse[provider] == "key"
-      ? tile(.signedIn, nil, "Saved key")
-      : tile(.perComputer, nil, "Sign in on each cloud computer · optional OpenAI API key")
+    return tile(.perComputer, nil, "Sign in on each cloud computer · optional OpenAI API key")
   }
   if provider == "antigravity" {
     return status.cloud.inUse[provider] == "key"
@@ -160,7 +187,7 @@ struct ProviderCloudPlace: View {
           ADESettingsRows {
             ADESettingsRow(
               title: "Share my sign-ins with \(Brand.cloudName)",
-              hint: status.cloud.enabled ? "Cloud computers use the accounts you're signed in to." : "Off: you sign in on each cloud computer yourself."
+              hint: status.cloud.enabled ? "Cloud computers use the accounts you're signed in to." : CloudPlan.sharingOff("Off: you sign in on each cloud computer yourself.")
             ) {
               Toggle("", isOn: Binding(
                 get: { model.pendingAll ?? status.cloud.enabled },
@@ -176,7 +203,15 @@ struct ProviderCloudPlace: View {
           }
         }
         let ready = tiles.filter { $0.state == .signedIn }
-        let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer }
+        let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer && !$0.byPlan }
+        let unsaved = tiles.filter { $0.state != .signedIn && $0.byPlan }
+        if !unsaved.isEmpty {
+          ADESettingsSection("Sign in once", hint: "One sign-in for every cloud computer.", symbol: "cloud", tint: .blue) {
+            ADESettingsRows {
+              ForEach(unsaved) { tile in row(tile) }
+            }
+          }
+        }
         if !rest.isEmpty {
           ADESettingsSection(
             status.cloud.enabled ? "Needs you" : "Not shared",
@@ -303,7 +338,9 @@ struct ProviderCloudProviderPage: View {
           }
         }
         let cards = status.cards(for: provider)
-        if provider == "claude" {
+        if let plan = CloudPlanProvider(rawValue: provider), CloudPlan.showsInSettings(plan) {
+          CloudPlanConnection(plan: plan, syncService: SyncMenuSafePublisher.shared.service).adeKitCard()
+        } else if provider == "claude" {
           ADESettingsNotice(message: "Sign in to Claude on each cloud computer when you start a session. The login stays on that computer.", tone: .neutral)
         } else if provider == "codex" {
           ADESettingsNotice(message: "Sign in to Codex on each cloud computer or save an OpenAI API key. Your ChatGPT login stays on the computer where you signed in.", tone: .neutral)

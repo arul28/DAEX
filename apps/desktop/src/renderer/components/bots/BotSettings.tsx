@@ -10,6 +10,7 @@ import type { BotSummary } from "../../../shared/types/bots";
 import { writeBotPart } from "../../state/botsStore";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { ipcErrorMessage } from "../../lib/format";
+import { useProviderPlans } from "../../lib/providerPlanSwitch";
 import { ModernSection } from "../settings/primitives";
 import { CTO_SETTINGS_GROUP } from "../cto/ctoSettingsUi";
 import { CtoSettingsPage, type CtoIdentityPatch, type CtoSettingsSection } from "../cto/CtoSettingsPage";
@@ -61,6 +62,7 @@ export function BotSettings({
   onBack: () => void;
 }) {
   const navigate = useNavigate();
+  const plans = useProviderPlans();
   const [identity, setIdentity] = useState<CtoIdentity | null>(null);
   const [fallbackView, setFallbackView] = useState<AgentChatFallbackChainView | null>(null);
   const [switchingModel, setSwitchingModel] = useState(false);
@@ -161,10 +163,10 @@ export function BotSettings({
     const keepRoute = sameModel && useKey === undefined;
     setSwitchingModel(true);
     try {
-      // A Cloud model can't become the current model until its key is chosen.
-      // Ask before saving, including on a sleeping home.
+      // While its subscription is off for Cloud, a model can't become the current
+      // one until its key is chosen. Ask before saving, including on a sleeping home.
       const native = home.kind === "cloud" ? botBrainNativeProvider(mainModelId) : null;
-      if (native && !useApiKey && mainModelId !== (previous?.modelId ?? bot.brain?.modelId)) {
+      if (native && !plans[native].enabled && !useApiKey && mainModelId !== (previous?.modelId ?? bot.brain?.modelId)) {
         const vendor = native === "claude" ? "Anthropic" : "OpenAI";
         if (!await confirmDialog({
           title: `Use your ${vendor} API key?`,
@@ -201,7 +203,7 @@ export function BotSettings({
     } finally {
       setSwitchingModel(false);
     }
-  }, [bot.id, bot.brain?.modelId, bot.name, home.kind, identity, switchingModel, target]);
+  }, [bot.id, bot.brain?.modelId, bot.name, home.kind, identity, plans, switchingModel, target]);
 
   const currentModelId = liveSummary?.modelId ?? identity?.modelPreferences?.modelId ?? bot.brain?.modelId ?? "";
   const currentEffort = liveSummary?.reasoningEffort ?? identity?.modelPreferences?.reasoningEffort ?? bot.brain?.reasoningEffort ?? null;

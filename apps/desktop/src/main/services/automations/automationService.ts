@@ -4181,7 +4181,7 @@ export function createAutomationService({
       if (chat) {
         // A Cloud launch uses the executing computer's key store and turn gate.
         if (chat.cloud) {
-          resolveCloudAutomationModelRoute(chat.config, "lane", chat.provider, chat.cli);
+          resolveCloudAutomationModelRoute(chat.config, "lane", chat.provider);
         } else if (!chat.fork) {
           // A missing or unsupported key fails here, before anything starts.
           resolveAutomationModelRoute(chat.config, chat.cliProvider);

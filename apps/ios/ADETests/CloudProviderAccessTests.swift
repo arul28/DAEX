@@ -3,6 +3,77 @@ import XCTest
 
 @MainActor
 final class CloudProviderAccessTests: XCTestCase {
+  /// A new Cloud computer is signed in to exactly the saved accounts whose sign-in works, and to none of them while that
+  /// provider's switch is off. Only then does a new Cloud chat stay off the free default.
+  func testSavedSubscriptionsFollowTheServersSwitches() throws {
+    func signIns(claude: Bool, codex: Bool, codexEnded: Bool = false) throws -> CloudAccountSignIns {
+      try JSONDecoder().decode(CloudAccountSignIns.self, from: Data(#"""
+      {"signIns":[{"id":"claude-setup","providers":[],"enabled":\#(claude),"saved":false,
+        "accounts":[{"id":"claude-cloud-work1234","name":"Work","savedAt":1},{"id":"../escape","name":"Bad"},{"id":"codex-cloud-work1234","name":"Other"}]},
+       {"id":"codex-plan","providers":[],"enabled":\#(codex),"saved":true,"name":"me@example.com","needsSignIn":\#(codexEnded),
+        "accounts":[{"id":"codex-cloud-gone1234","name":"old@example.com","needsSignIn":true}]}],
+       "unknown":false,"carried":{"claude":false,"codex":false}}
+      """#.utf8))
+    }
+    let on = try signIns(claude: true, codex: true)
+    XCTAssertEqual(on.planRow(.claude)?.accounts.map(\.id), ["claude-cloud-work1234"])
+    XCTAssertTrue(on.newComputerSignsIn("claude", selectionId: "account:claude-cloud-work1234"))
+    XCTAssertFalse(on.newComputerSignsIn("claude", selectionId: "account:claude"))
+    XCTAssertFalse(on.newComputerSignsIn("claude", selectionId: "account:claude-cloud-gone1234"))
+    XCTAssertTrue(on.newComputerSignsIn("codex", selectionId: "account:codex"))
+    XCTAssertFalse(on.newComputerSignsIn("codex", selectionId: "account:codex-cloud-gone1234"), "ChatGPT ended it")
+    XCTAssertEqual(workCloudNothingSignedIn(WorkCloudSignInFacts(on)), false)
+
+    // Each switch answers for its own provider only.
+    let claudeOnly = try signIns(claude: true, codex: false)
+    XCTAssertTrue(claudeOnly.planRuns(.claude))
+    XCTAssertFalse(claudeOnly.newComputerSignsIn("codex", selectionId: "account:codex"))
+    let off = try signIns(claude: false, codex: false)
+    XCTAssertFalse(off.newComputerSignsIn("claude", selectionId: "account:claude-cloud-work1234"))
+    XCTAssertEqual(workCloudNothingSignedIn(WorkCloudSignInFacts(off)), true, "a saved sign-in that can't run is not one")
+    XCTAssertFalse(try signIns(claude: false, codex: true, codexEnded: true).planRuns(.codex))
+
+    // A Cloud chat moves from an API key to the subscription only while that runs in Chat.
+    let toPlan = AgentChatUpdateSessionRequest(
+      sessionId: "chat-1", modelId: "anthropic/claude-opus-5", connection: ChatSessionConnection(id: "account:claude")
+    )
+    XCTAssertNoThrow(try toPlan.validateConnection(isCloud: true, target: .claude, currentCloudVersion: nil, cloudPlanOn: true))
+    XCTAssertThrowsError(try toPlan.validateConnection(isCloud: true, target: .claude, currentCloudVersion: nil))
+
+    for plan in CloudPlanProvider.allCases {
+      XCTAssertEqual(CloudPlanAccount.provider(of: CloudPlanAccount.newId(plan)), plan)
+      XCTAssertEqual(plan.savedId(for: nil), plan.mainId)
+      XCTAssertNil(plan.savedId(for: "work"), "an account made on the computer itself")
+    }
+
+    // Unknown vault responses never turn plans on, and an enabled plan without a chosen account still blocks while the API key check is unknown.
+    let store = AccountCloudLaunchStore.shared
+    store.reset()
+    defer { store.reset() }
+    let unknownOn = try JSONDecoder().decode(CloudAccountSignIns.self, from: Data(#"""
+    {"signIns":[{"id":"claude-setup","providers":[],"enabled":true,"saved":true}],"unknown":true}
+    """#.utf8))
+    store.noteAccountSignIns(unknownOn, readAt: store.signInsStamp())
+    XCTAssertFalse(CloudPlan.isOn("claude"), "unknown sign-ins response must not claim a plan is on")
+    store.noteAccountSignIns(on, readAt: store.signInsStamp())
+    XCTAssertTrue(CloudPlan.isOn("claude"))
+    XCTAssertEqual(
+      WorkCloudChatRoute.resolve(onCloud: true, provider: "claude", credentialId: nil, keyState: .unknown, cli: false, accountId: nil),
+      .unknown,
+      "must not risk silent automatic Cloud API key billing while key state is unknown"
+    )
+    XCTAssertEqual(
+      WorkCloudChatRoute.resolve(onCloud: true, provider: "claude", credentialId: nil, keyState: .unknown, cli: false, accountId: "claude"),
+      .ready
+    )
+    let brokenCloudAccount = ProviderAccount(
+      id: "codex-cloud-work1234", provider: "codex", label: "Work", configHome: "/tmp/codex",
+      isDefault: false, createdAt: "2026-01-01T00:00:00Z", account: nil,
+      signedIn: false, cloudToken: true, loginBroken: true, sameLoginAs: nil
+    )
+    XCTAssertFalse(brokenCloudAccount.canTakeChats, "a broken Cloud plan login must not appear usable")
+  }
+
   /// A billed Cloud choice must identify the same eligible key through first admission.
   func testCloudKeyRoutesFollowTheServersVerdictsForNewChats() throws {
     func signIns(_ rows: String, unknown: Bool = false) throws -> CloudAccountSignIns {
@@ -190,6 +261,11 @@ final class CloudProviderAccessTests: XCTestCase {
     }
     XCTAssertEqual(try plan(create(cloud, other), [], key: .absent), 3)
     XCTAssertEqual(try plan(create(mac, claude), [], key: .absent), 3, "a person's computer runs the subscription")
+
+    // With its switch on, the subscription runs it, and a broken key the person didn't choose changes nothing.
+    XCTAssertEqual(try BotRegistry.planBatch(create(cloud, claude), rows: [], planOn: { $0 == .claude }, keyState: { _ in .rejected }).count, 3)
+    XCTAssertThrowsError(try BotRegistry.planBatch(create(cloud, claude), rows: [], planOn: { $0 == .codex }, keyState: { _ in .absent }))
+    XCTAssertThrowsError(try BotRegistry.planBatch(create(cloud, claudeOnKey), rows: [], planOn: { _ in true }, keyState: { _ in .rejected }))
 
     // Moving one, with or without the key chosen in the same batch.
     XCTAssertThrowsError(try plan([write(.home, cloud.json)], rows(mac, claude)))

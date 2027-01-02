@@ -1330,8 +1330,9 @@ Automations
 
   An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
   plan included. Check a plan's limits with daex usage limits --text. On DAEX Cloud
-  an automation runs in a chat, and plans work only in CLI sessions there, so
-  give a rule run with --cloud an API key or another provider's model.
+  nobody is there to sign in, so the person connects the plan for every Cloud
+  computer first. Where daex providers status says cli_only, give the rule an
+  API key or another provider's model.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
