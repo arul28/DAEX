@@ -1,6 +1,141 @@
 import SwiftUI
 import UIKit
 
+// Match the two deployment switches in shared/cloudClaude.ts.
+enum CloudClaude {
+  #if DAEX_CLAUDE_CLOUD_CHAT
+  static let chat = true
+  #else
+  static let chat = false
+  #endif
+  #if DAEX_CLAUDE_CLOUD_SETUP
+  static let setup = chat
+  #else
+  static let setup = false
+  #endif
+  static let setupID = "claude-setup"
+}
+
+/// A private account form. Nothing here is sent through a chat message.
+struct CloudClaudeConnection: View {
+  let syncService: SyncService
+  var inChat = false
+  var onSaved: @MainActor () async -> Void = {}
+  @ObservedObject private var launches = AccountCloudLaunchStore.shared
+  @State private var editing = false
+  @State private var removing = false
+  @State private var token = ""
+  @State private var saving = false
+  @State private var error: String?
+  @State private var submitted = false
+
+  private var saved: Bool {
+    launches.hasCurrentAccountSignIns && launches.accountSignIns?.signIns.first { $0.id == CloudClaude.setupID }?.saved == true
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if !inChat {
+        Label("Claude subscription", systemImage: "cloud").font(.subheadline.weight(.semibold))
+        Text(saved ? "Saved for all Cloud computers." : "Sign in once for current and future Cloud computers.")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+      if submitted {
+        Label("Token saved. Waiting for Claude Code…", systemImage: "checkmark.circle")
+      } else if editing {
+        Button("Back", systemImage: "chevron.left") { reset() }
+        Text("1   Run this in Terminal on your computer").font(.subheadline.weight(.semibold))
+        HStack {
+          Text("claude setup-token").font(.caption.monospaced()).textSelection(.enabled)
+          Spacer()
+          Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = "claude setup-token" }
+            .labelStyle(.iconOnly)
+        }
+        Text("Sign in through your browser. Copy the token from Terminal.")
+          .font(.caption).foregroundStyle(.secondary)
+        Text("2   Paste your setup token").font(.subheadline.weight(.semibold))
+        SecureField("Setup token", text: $token)
+          .textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
+          .privacySensitive()
+        Text("Encrypted for \(Brand.cloudName) only. Never added to messages.")
+          .font(.caption).foregroundStyle(.secondary)
+        Button(saving ? "Saving…" : inChat ? "Connect and continue" : "Save for Cloud") {
+          Task { await update(remove: false) }
+        }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(token.isEmpty)
+        if inChat {
+          DisclosureGroup("Finish on my computer") {
+            Text("Open Settings → \(Brand.cloudName) → Claude subscription on your computer. Return to this chat after connecting.")
+              .font(.caption).foregroundStyle(.secondary)
+          }.font(.footnote)
+        }
+      } else {
+        Button {
+          editing = true
+          error = nil
+        } label: {
+          Label(saved ? "Replace Cloud setup token" : inChat ? "All my \(Brand.cloudName) computers" : "Connect for all Cloud computers", systemImage: "cloud")
+        }.buttonStyle(ADEKitButtonStyle(prominent: false))
+        if inChat {
+          if let url = URL(string: "https://claude.ai/login") {
+            Link("New to Claude? Create an account ↗", destination: url).font(.footnote)
+          }
+          Text("Set up once for future Cloud computers. Your personal sign-ins stay separate.")
+            .font(.caption).foregroundStyle(.secondary)
+        } else if saved {
+          Button("Disconnect", role: .destructive) { removing = true }
+        }
+      }
+      if let error { Text(error).font(.caption).foregroundStyle(ADEColor.danger) }
+    }
+    .disabled(saving)
+    .alert("Disconnect Claude from \(Brand.cloudName)?", isPresented: $removing) {
+      Button("Cancel", role: .cancel) {}
+      Button("Disconnect", role: .destructive) { Task { await update(remove: true) } }
+    } message: { Text("New chats won't use this token. Separate computer sign-ins stay connected.") }
+    .task { await launches.loadCatalogIfNeeded(using: syncService) }
+    .onDisappear { token = "" }
+  }
+
+  private func reset() {
+    editing = false
+    token = ""
+    error = nil
+  }
+
+  @MainActor private func update(remove: Bool) async {
+    guard !saving else { return }
+    let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard remove || value.range(of: "^sk-ant-oat01-[A-Za-z0-9_-]{32,4096}$", options: .regularExpression) != nil else {
+      error = "Paste the whole token from claude setup-token."
+      return
+    }
+    let owner = AccountService.shared.currentPairingAuthorization
+    let stamp = launches.signInsStamp()
+    saving = true
+    token = ""
+    error = nil
+    defer { saving = false }
+    do {
+      guard let client = await syncService.cloudServerClient(), owner == AccountService.shared.currentPairingAuthorization else {
+        error = "Sign in to \(Brand.name) again."
+        return
+      }
+      let reply = try await (remove ? client.removeAccountSignIn(CloudClaude.setupID) : client.saveAccountSignIn(CloudClaude.setupID, key: value))
+      guard owner == AccountService.shared.currentPairingAuthorization else { return }
+      guard !reply.unknown, reply.signIns.first(where: { $0.id == CloudClaude.setupID })?.saved == !remove else {
+        error = "Couldn’t verify the change. Try again."
+        return
+      }
+      launches.noteAccountSignIns(reply, savedAt: stamp)
+      reset()
+      submitted = inChat
+      await onSaved()
+    } catch {
+      self.error = "Couldn’t save this change. Check your connection and try again."
+    }
+  }
+}
+
 // The provider sign-in step a DAEX Cloud launch or a woken chat waits on,
 // and the words around it. Showing it never wakes a computer.
 
@@ -406,7 +541,7 @@ struct CloudSignInStepDetail: View {
     if launchId != nil, let providers = launches.catalog?.providers {
       Menu("Switch model") {
         ForEach(providers, id: \.provider) { provider in
-          let needsKey = !isCli && (provider.provider == "claude" || provider.provider == "codex")
+          let needsKey = !isCli && ((provider.provider == "claude" && !CloudClaude.chat) || provider.provider == "codex")
           let version = launches.launchKeyVersion(provider.provider)
           let eligible = !isCli && version != nil
           let models = provider.models.filter {
@@ -487,6 +622,11 @@ struct CloudSignInStepDetail: View {
     return sponsored.tracking == CloudSponsoredTracking.authorized
   }
 
+  private var offersCloudSetup: Bool {
+    CloudClaude.setup && !isCli && terminalProvider == "claude" &&
+      (signIn.providerInstanceId == nil || signIn.providerInstanceId == "claude")
+  }
+
   private var terminalStep: some View {
     VStack(alignment: .leading, spacing: 8) {
       if let sentence = paidChargeSentence {
@@ -495,8 +635,9 @@ struct CloudSignInStepDetail: View {
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
       }
+      if offersCloudSetup { Text("Where should Claude stay signed in?").font(.subheadline.weight(.semibold)) }
       HStack {
-        Button(connecting ? "Connecting…" : "Sign in to \(terminalLabel)") {
+        Button(connecting ? "Connecting…" : offersCloudSetup ? "Only this computer" : "Sign in to \(terminalLabel)") {
           guard let instanceId else { return }
           connecting = true
           error = nil
@@ -514,6 +655,10 @@ struct CloudSignInStepDetail: View {
         .disabled(connecting || freeModelBusy || instanceId == nil)
         Spacer(minLength: 4)
         switchMenu
+      }
+      if offersCloudSetup {
+        CloudClaudeConnection(syncService: syncService, inChat: true, onSaved: onDone)
+          .id([instanceId, launchId])
       }
       if let error { line(error, tone: ADEColor.danger) }
     }

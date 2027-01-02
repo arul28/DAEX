@@ -1,3 +1,8 @@
+import { CloudClaudeConnection } from "../CloudClaudeConnection";
+import { ONLY_CLOUD, ProviderApiKeySheet } from "../../settings/providers/keys/ProviderApiKeySheet";
+import { useCloudKeyStatus } from "../useCloudChatRecovery";
+import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
+import { cloudClaudeChat, cloudClaudeSetup } from "../../../../shared/cloudClaude";
 import { readRecord } from "../../../../shared/guards";
 import type { AuthTerminalProvider, PendingInputRequest } from "../../../../shared/types";
 import { providerBrand } from "../../settings/providers/providerBrand";
@@ -12,7 +17,7 @@ import { refreshCloudMachines, subscribeCloudMachinesSnapshot, watchedCloudMachi
 import { useCloudComputerName } from "../../remoteTargets/useCloudComputerName";
 import { adeCloudCloudComputersNow, adeCloudInstanceIdForMachine, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
 import { BRAND } from "../../../../shared/brand";
-import { ArrowSquareOut, Check, CheckCircle, Clock, Moon } from "@phosphor-icons/react";
+import { ArrowSquareOut, Check, CheckCircle, Clock, Key, Moon } from "@phosphor-icons/react";
 import { connectMachine } from "../../../lib/machineConnect";
 import { wakeUsesCredits } from "../../settings/providers/cloud/CloudProviderSignInSheet";
 import { confirmDialog } from "../../ui/dialog/confirm";
@@ -311,6 +316,7 @@ function CloudSignInStepBody({
   if (terminal) {
     return (
       <CloudClaudeSignIn
+        subscriptionChat={!cli}
         provider={terminalProvider}
         instanceId={instanceId}
         accountId={signIn.providerInstanceId}
@@ -323,6 +329,8 @@ function CloudSignInStepBody({
         description={words.charge ?? undefined}
         onSignedIn={() => { setSignedIn(true); onChanged?.(); }}
       >
+        {cloudClaudeChat && terminalProvider === "claude" && !cli && launchId && currentModelId && (!signIn.providerInstanceId || signIn.providerInstanceId === "claude") &&
+          <CloudLaunchKeyOption launchId={launchId} modelId={currentModelId} onSwitched={onSwitched} />}
         {launchId && <CloudSignInModelSwitcher cli={cli} launchId={launchId} currentModelId={currentModelId} onSwitched={onSwitched} />}
       </CloudClaudeSignIn>
     );
@@ -631,6 +639,74 @@ function FreeModelWayOut({
   );
 }
 
+/** Saving a key only changes future defaults. This launch needs its own confirmation. */
+function CloudLaunchKeyOption({ className, launchId, modelId, onSwitched }: {
+  className?: string;
+  launchId: string;
+  modelId: string;
+  onSwitched: (choice: CloudSignInModelChoice) => void;
+}) {
+  const provider = "claude";
+  const keys = useCloudKeyStatus(launchId);
+  const status = keys[provider];
+  const vendor = "Anthropic";
+  const label = vendor;
+  const usable = status === "saved" || status === "manual";
+  const [editing, setEditing] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const switchToKey = async () => {
+    if (busy || !usable) return;
+    const stamp = accountReadStamp();
+    setError(null);
+    setBusy(true);
+    try {
+      if (!await confirmDialog({
+        title: `Use your ${label} API key?`,
+        message: `This sends the waiting prompt now. ${vendor} bills API usage separately from your subscription.`,
+        confirmLabel: "Switch and send",
+      }) || !isAccountReadCurrent(stamp)) return;
+      const reply = await window.ade.cloud?.launchSwitchModel?.({
+        launchId, provider, modelId, credentialId: "default", expectedCloudKeyVersion: keys.versions?.[provider],
+      });
+      if (!isAccountReadCurrent(stamp)) return;
+      if (!reply?.ok) {
+        setError(reply?.message ?? `Update ${BRAND.NAME} to switch this chat to your ${label} key.`);
+        keys.refresh();
+        return;
+      }
+      onSwitched({ modelId, label: `${label} API key`, declined: false });
+    } catch (cause) {
+      if (isAccountReadCurrent(stamp)) setError(extractError(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className={cn("flex flex-col items-start gap-1.5", className)}>
+      <button type="button" data-testid={`cloud-sign-in-${provider}-key-toggle`}
+        aria-haspopup={status === "unknown" ? undefined : "dialog"}
+        disabled={busy || status === "loading"}
+        onClick={() => {
+          if (usable) void switchToKey();
+          else if (status === "unknown") keys.refresh();
+          else setEditing(keys.readKey);
+        }}
+        className="inline-flex items-center gap-1 text-muted-fg underline-offset-2 hover:text-fg hover:underline">
+        <Key size={12} aria-hidden />
+        {busy ? "Switching…" : status === "loading" ? `Checking ${label} key…` : usable ? `Use ${label} API key · Billed separately`
+          : status === "unknown" ? `Check for ${label} key again` : status === "absent" ? `Add ${label} API key` : `Manage ${label} API key`}
+      </button>
+      {status === "rejected" && <p role="status">{vendor} rejected the key. Test or replace it in Providers.</p>}
+      {error && <p role="alert">{error}</p>}
+      {editing && editing === keys.readKey && (
+        <ProviderApiKeySheet provider="anthropic" defaultWhere={ONLY_CLOUD} open
+          onClose={() => { setEditing(null); keys.refresh(); }} />
+      )}
+    </div>
+  );
+}
+
 export function ClaudeSignInReceipt({ provider = "claude" }: { provider?: AuthTerminalProvider }) {
   const label = provider === "codex" ? "Codex" : "Claude";
   return (
@@ -656,8 +732,9 @@ export function claudeCloudSignInTarget(request?: PendingInputRequest | null) {
   };
 }
 
-export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey: launchKey, accountId, launchId, allowApiKey = Boolean(launchId), expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
+export function CloudClaudeSignIn({ subscriptionChat = false, provider = "claude", instanceId, machineKey: launchKey, accountId, launchId, allowApiKey = Boolean(launchId), expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
   provider?: AuthTerminalProvider;
+  subscriptionChat?: boolean;
   testId?: string;
   className?: string;
   metaClassName?: string;
@@ -696,6 +773,7 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState(false);
   const waitingForComputer = connecting;
+  const showChoice = cloudClaudeSetup && subscriptionChat && provider === "claude" && (!accountId || accountId === "claude") && !expectedEmail;
   useEffect(() => {
     if (!target && !machineKey && instanceId) void refreshCloudMachines();
   }, [target, machineKey, instanceId]);
@@ -723,12 +801,14 @@ export function CloudClaudeSignIn({ provider = "claude", instanceId, machineKey:
     <div className={className}>
       <ProviderCardFrame brandId={provider} heading={`Sign in to ${label}`} provider={provider} signInCard
         testId={testId ?? `${provider}-cloud-sign-in`} tools={<span className="ade-psc-place"><span>on {computerName}</span></span>}>
-        <p className={cn("ade-icc-reason", metaClassName)}>{description || `${label} signs in once on each cloud computer.`}</p>
+        {showChoice && <CloudClaudeConnection computer={computerName} signIn={() => void connect()}
+          busy={waitingForComputer || (!machineKey && !target && !instanceId)} onSaved={onKeySaved} />}
+        {(!showChoice || description) && <p className={cn("ade-icc-reason", metaClassName)}>{description || `${label} signs in once on each cloud computer.`}</p>}
         <div className="flex flex-wrap items-center gap-2">
-          <button className="ade-icc-primary ade-icc-primary-brand" type="button" disabled={waitingForComputer || (!machineKey && !target && !instanceId)}
+          {!showChoice && <button className="ade-icc-primary ade-icc-primary-brand" type="button" disabled={waitingForComputer || (!machineKey && !target && !instanceId)}
             onClick={() => void connect()}>
             Sign in to {label}
-          </button>
+          </button>}
           {children}
           {error ? <span role="alert">Couldn’t connect. Try again.</span>
             : waitingForComputer ? (

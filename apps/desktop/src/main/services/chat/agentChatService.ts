@@ -2,6 +2,8 @@ import {
   agentSkillShimRoot,
   resolveAgentSkillDirsAsync,
 } from "../skills/agentSkillShim";
+import { cloudClaudeChat, cloudClaudeSetup } from "../../../shared/cloudClaude";
+import { cloudClaudeSetupToken, type CloudClaudeVault } from "../adeCloud/cloudClaudeSetup";
 import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
 import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
 import { parseLaneJiraIssueValue } from "../../../shared/laneJiraIssue";
@@ -4745,6 +4747,8 @@ type ClaudeSystemPromptDirectives = {
 
 type ClaudeRuntime = {
   kind: "claude";
+  /** Vault-backed turns don't describe the computer login's health or expiry. */
+  usingCloudSetup?: boolean;
   /** When the current `query`'s process opened (ms): a teammate's older work is an earlier process's. */
   queryOpenedAt?: number;
   /** What `session_writes_lost` has already told the user about. */
@@ -11609,6 +11613,7 @@ function logClaudeStartupFailure(
  */
 function noteClaudeLoginEnd(managed: ManagedChatSession, metadata: ClaudeResultMetadata, logger: Pick<Logger, "warn">): void {
   if (!metadata.credentialExpiresAt || managed.session.provider !== "claude") return;
+  if (managed.runtime?.kind === "claude" && managed.runtime.usingCloudSetup) return;
   try {
     const store = getMachineProviderInstanceStore();
     const resolved = store.resolve("claude", managed.session.instanceId);
@@ -11631,6 +11636,7 @@ function noteClaudeSessionAuthState(
   logger: Logger,
 ): void {
   if (managed.session.provider !== "claude") return;
+  if (managed.runtime?.kind === "claude" && managed.runtime.usingCloudSetup) return;
   try {
     const store = getMachineProviderInstanceStore();
     const resolved = store.resolve("claude", managed.session.instanceId);
@@ -14495,6 +14501,7 @@ export function createAgentChatService(args: {
    * without their secret values.
    */
   readAccountSecret?: ((vaultKey: string) => string | null) | null;
+  cloudClaudeVault?: () => Promise<CloudClaudeVault | null | undefined>;
   /**
    * Add a preset a launch carried (`AgentChatCreateArgs.presetSnapshot`) to
    * this machine's copy of the account's preset list, unless it holds the same
@@ -16854,6 +16861,7 @@ export function createAgentChatService(args: {
 
   const cloudSubscriptionRefusalSync = (provider: string, presetId: string, credentialId: string, instanceId?: string | null, root = args.projectRoot): string | null => {
     if ((provider !== "claude" && provider !== "codex") || !isAdeCloudComputer()) return null;
+    if (cloudClaudeChat && provider === "claude" && !presetId && !credentialId) return null;
     if (presetId || credentialId) {
       if (!presetId && credentialId === DEFAULT_API_CREDENTIAL_ID) return nativeKeyRefusal(provider);
       const source = presetId && !isConnectionRoute(presetId) ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
@@ -16879,6 +16887,7 @@ export function createAgentChatService(args: {
 
   const cloudSubscriptionRefusal = async (provider: string, presetId: string, credentialId: string, instanceId?: string | null, root = args.projectRoot): Promise<string | null> => {
     if ((provider !== "claude" && provider !== "codex") || !isAdeCloudComputer()) return null;
+    if (cloudClaudeChat && provider === "claude" && !presetId && !credentialId) return null;
     // Resolve on this host. An account preset still uses a subscription, and a
     // credential id alone is not evidence that an API key will be used.
     if (presetId || credentialId) {
@@ -17048,6 +17057,9 @@ export function createAgentChatService(args: {
     if (managed.session.presetId?.trim() || managed.session.credentialId?.trim()) return null;
     if (resolveSessionInstance(managed)?.id !== "claude") return null;
     if (await savedSignInPresent("claude")) return null;
+    if (cloudClaudeSetup && !isLightweightSession(managed.session)
+      && !isUnattendedSession(managed.session, lookupChatAncestor) && !sessionTurnCollectors.get(managed.session.id)?.unattended
+      && await cloudClaudeSetupToken(cloudClaudeEnv(managed.laneWorktreePath), managed.laneWorktreePath, args.cloudClaudeVault)) return null;
     // Read again after the await: a sign-in may have landed meanwhile.
     const current = getProviderRuntimeHealth("claude");
     if (current?.state !== "auth-failed" || current.checkedAt !== health.checkedAt) return null;
@@ -66486,6 +66498,19 @@ export function createAgentChatService(args: {
     const options: ReturnType<typeof buildClaudeQueryOptions> = startsWarm
       ? { model: managed.session.model }
       : buildClaudeQueryOptions(managed, servers, runtime);
+    if (!startsWarm) runtime.usingCloudSetup = false;
+    if (cloudClaudeSetup && !startsWarm && options.env && runtime.quotaInstanceId === defaultProviderInstanceId("claude")
+      && !managed.session.credentialId && !managed.session.presetId && !isLightweightSession(managed.session)
+      && !isUnattendedSession(managed.session, lookupChatAncestor) && !sessionTurnCollectors.get(managed.session.id)?.unattended) {
+      const token = await cloudClaudeSetupToken(options.env, managed.laneWorktreePath, args.cloudClaudeVault, 0,
+        () => getMachineProviderInstanceStore().get("claude")?.loginBroken === true);
+      assertCurrentStart();
+      if (token) {
+        runtime.usingCloudSetup = true;
+        options.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = "1";
+        options.env.CLAUDE_CODE_OAUTH_TOKEN = token;
+      }
+    }
     if (!startsWarm) applyClaudeMcp(managed, options);
     if (runtime.forkFromSdkSessionId) {
       if (!runtime.sdkSessionId) {
@@ -67010,6 +67035,8 @@ export function createAgentChatService(args: {
   };
 
   const prewarmClaudeQuery = (managed: ManagedChatSession): void => {
+    // Resolve a Cloud subscription only for an actual interactive start.
+    if (cloudClaudeSetup && isAdeCloudComputer() && !managed.session.presetId && !managed.session.credentialId) return;
     const runtime = managed.runtime;
     if (!runtime || runtime.kind !== "claude") return;
     if (runtime.query || runtime.warmQuery || runtime.warmupDone) return;
@@ -77319,7 +77346,7 @@ export function createAgentChatService(args: {
       // Moving a native key chat never authorizes a fallback to a working login.
       return !preset && !route.targetAccount && credential === DEFAULT_API_CREDENTIAL_ID ? nativeKeyRefusal(provider) : null;
     }
-    const refusal = route.targetAccount
+    const refusal = route.targetAccount && !(cloudClaudeChat && provider === "claude")
       ? cloudSubscriptionRefusalMessage(provider)
       : credential === DEFAULT_API_CREDENTIAL_ID ? nativeKeyRefusal(provider)
       : await cloudSubscriptionRefusal(provider, preset, credential);

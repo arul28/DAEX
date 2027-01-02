@@ -1,3 +1,4 @@
+import { cloudClaudeChat } from "../../../../shared/cloudClaude";
 import { connectionModelOptions, consoleModelLabel, getModelNickname } from "../../../lib/connectionModelLabel";
 import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
 import type { CloudModelCatalog } from "../../../../shared/accountCloudLaunches";
@@ -265,7 +266,7 @@ function tailText(tail: string): string {
 }
 
 function accountBlock(harness: ConnectionHarness, cloud: boolean, mode: "chat" | "cli"): PickerBlock | null {
-  if (!cloud) return null;
+  if (!cloud || (harness === "claude" && cloudClaudeChat)) return null;
   if (mode === "chat" && (harness === "claude" || harness === "codex")) {
     const plan = NATIVE_SOURCES[harness].account!.plan;
     return { kind: "mode", reason: `${plan} are CLI-only on ${BRAND.CLOUD_NAME}. Chat needs an API key.` };

@@ -5214,7 +5214,7 @@ export type CloudLaunchStagesUpdate = {
 export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
-export type CloudAccountSignInId = "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+export type CloudAccountSignInId = "claude-setup" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 export type CloudRemoteSignInRow = {
   provider: string;
   label: string;

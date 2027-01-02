@@ -22,6 +22,44 @@ import { expect, it, test, vi } from "vitest";
 import type { AcpSpawnPlan } from "./acpHost/acpHostTypes";
 import * as harnessLaunch from "./harnessPresetLaunch";
 
+it.each([true, false])("confines the setup token to interactive Cloud SDK starts (Cloud=%s)", async (cloud) => {
+  const policy = await import("../../../shared/cloudClaude");
+  const health = await import("../ai/providerRuntimeHealth");
+  const auth = await import("../ai/providerConnectionStatus");
+  const login = vi.spyOn(auth, "savedSignInPresent").mockResolvedValue(false);
+  const chat = vi.spyOn(policy, "cloudClaudeChat", "get").mockReturnValue(true);
+  const setup = vi.spyOn(policy, "cloudClaudeSetup", "get").mockReturnValue(true);
+  const token = "sk-ant-oat01-" + "x".repeat(48);
+  const read = vi.fn(() => JSON.stringify({ v: 1, token, savedAt: 123 }));
+  try {
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", cloud ? "cloudbox01" : "");
+    vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "");
+    vi.stubEnv("CLAUDE_CONFIG_DIR", fs.mkdtempSync(path.join(tmpRoot, "setup-")));
+    for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"]) vi.stubEnv(key, "");
+    const { service } = createService({ cloudClaudeVault: async () => ({ sync: async () => "ready", get: read }) });
+    installClaudeResponseFixture({ sdkSessionId: randomUUID(), responseText: "OK" });
+    const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+    if (cloud) health.reportProviderRuntimeAuthFailure("claude", "Previous login rejected");
+    await service.runSessionTurn({ sessionId: session.id, text: "hello", timeoutMs: 15_000 });
+    const env = vi.mocked(claudeSdkCreateSessionCompat).mock.calls.at(-1)?.[0].env;
+    if (cloud) {
+      expect(read).toHaveBeenCalledWith("all", "integration", "cloud-claude-setup-v1");
+      expect(env?.CLAUDE_CODE_OAUTH_TOKEN).toBe(token);
+      expect(env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe("1");
+    } else {
+      expect(read).not.toHaveBeenCalled();
+      expect(env?.CLAUDE_CODE_OAUTH_TOKEN).toBeFalsy();
+    }
+    expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
+  } finally {
+    health.resetProviderRuntimeHealth("claude");
+    login.mockRestore();
+    chat.mockRestore();
+    setup.mockRestore();
+    vi.unstubAllEnvs();
+  }
+});
+
 it("pins the Grok Build fallback for new signed-out chats only and keeps the login home separate", async () => {
   const home = fs.mkdtempSync(path.join(tmpRoot, "grok-fallback-"));
   vi.stubEnv("ADE_HOME", home);

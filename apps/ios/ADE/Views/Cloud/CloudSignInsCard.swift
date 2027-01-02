@@ -105,6 +105,10 @@ struct CloudSignInsCard: View {
     let readyCount = ready.count + (githubReady ? 1 : 0)
     ADEKitCard(title: "Sign-ins on \(Brand.cloudName)", symbol: "key", count: readyCount == 0 ? nil : "\(readyCount)", flush: true) {
       VStack(alignment: .leading, spacing: 0) {
+        if CloudClaude.setup {
+          CloudClaudeConnection(syncService: store.syncService).padding(14)
+          ADESettingsHairline()
+        }
         CloudGitHubSignInRow(syncService: store.syncService, status: store.signIns)
         if let status = store.signIns {
           ADESettingsHairline()

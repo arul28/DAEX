@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CloudClaudeConnection } from "../chat/CloudClaudeConnection";
 import { useNavigate } from "react-router-dom";
 import { GithubLogo, Plugs, ShareNetwork } from "@phosphor-icons/react";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
@@ -143,6 +144,7 @@ export function WebSignInSharingCard() {
         Sign-ins on {BRAND.CLOUD_NAME}
       </header>
       <div className="kit-card-body adecd-signins">
+        <CloudClaudeConnection />
         <ul className="kit-panel adecd-signin-list">
           <li>
             <button type="button" className="adecd-signin" onClick={() => navigate(settingsRouteFor("integrations.github"))}>

@@ -1,3 +1,4 @@
+import { CloudClaudeConnection } from "../../chat/CloudClaudeConnection";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { CaretRight, GithubLogo, Key } from "@phosphor-icons/react";
@@ -214,6 +215,7 @@ export function CloudSignIns() {
         </button>
       </header>
       <div className="kit-card-body adecd-signins">
+        <CloudClaudeConnection />
         {failed ? (
           <>
             <ul className="kit-panel adecd-signin-list">{githubRow}</ul>

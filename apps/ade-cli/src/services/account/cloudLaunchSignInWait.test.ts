@@ -1147,6 +1147,16 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     expect(await ready(provider, { cli: true, useStoredKey: vi.fn() })).toBe("missing");
   });
 
+  it("starts an interactive Claude chat on the signed-in computer when Cloud Chat is enabled", async () => {
+    const policy = await import("../../../../desktop/src/shared/cloudClaude");
+    vi.spyOn(policy, "cloudClaudeChat", "get").mockReturnValue(true);
+    await noKeychainLogin();
+    writeClaudeLogin(path.join(dir, ".claude"));
+    const { started } = await bootLaunch(chatRequest("claude"), createProviderReady(async () => [], claudeEnv()));
+    expect(started).toHaveLength(1);
+    expect(started[0]?.chat?.create?.credentialId).toBeUndefined();
+  });
+
   it("refuses a signed-in Claude subscription at boot, before the agent starts", async () => {
     await noKeychainLogin();
     writeClaudeLogin(path.join(dir, ".claude"));
@@ -1176,7 +1186,9 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     expect(reports.some(entry => /can only run in a CLI session/.test(String(entry.error ?? "")))).toBe(false);
   });
 
-  it("refuses a continued chat on a named account at boot rather than restoring it on the default account", async () => {
+  it.each([true, false])("refuses a continued chat on a named account at boot (subscription chat=%s)", async (enabled) => {
+    const policy = await import("../../../../desktop/src/shared/cloudClaude");
+    vi.spyOn(policy, "cloudClaudeChat", "get").mockReturnValue(enabled);
     await noKeychainLogin();
     writeClaudeLogin(path.join(dir, ".claude"));
     const { reports, started } = await bootLaunch(

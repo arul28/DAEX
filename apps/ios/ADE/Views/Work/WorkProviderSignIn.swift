@@ -725,7 +725,10 @@ struct WorkProviderSignInCard: View {
           Text("API key saved. Select it in the model picker or sign in to continue with this subscription.")
             .font(.caption)
         }
-        Button(wakingCloud ? "Waking \(Brand.cloudName)…" : "Sign in to \(shortLabel)") {
+        let offersSetup = CloudClaude.setup && provider == "claude" && cloudInstanceId != nil
+          && (safeInstanceId == nil || safeInstanceId == "claude")
+        if offersSetup { Text("Where should Claude stay signed in?").font(.subheadline.weight(.semibold)) }
+        Button(wakingCloud ? "Waking \(Brand.cloudName)…" : offersSetup ? "Only this computer" : "Sign in to \(shortLabel)") {
           if let sleepingCloudId {
             wakeFailed = false
             wakingCloud = true
@@ -757,6 +760,9 @@ struct WorkProviderSignInCard: View {
               onKeySaved: { savedClaudeKey = true }
             ) { _ in onSignedIn() }
           }
+        }
+        if offersSetup {
+          CloudClaudeConnection(syncService: SyncMenuSafePublisher.shared.service, inChat: true) { onSignedIn() }
         }
         if wakeFailed {
           Text("Couldn’t wake \(Brand.cloudName). Try again.")

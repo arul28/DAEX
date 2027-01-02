@@ -1,3 +1,5 @@
+import { DAEX_CLOUD_WHERE_KEY } from "../whereScope";
+import { CLAUDE_SETUP_ID, CLAUDE_SETUP_VAULT_KEY, cloudClaudeSetup, isClaudeSetupToken } from "../../../desktop/src/shared/cloudClaude";
 import {
   nativeKeyProvider, cloudProviderKeyEligible, providerKeyMetadataKey, readProviderKeySettings,
 } from "../../../desktop/src/shared/types/apiCredentials";
@@ -167,6 +169,7 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   if (!listed.ok && listed.reason === "failed") return { items: null, carried: null };
   if (listed.ok) {
     const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
+    if (cloudClaudeSetup) signInKeys.add(CLAUDE_SETUP_VAULT_KEY);
     const apiStoreKeys = new Set<string>(["anthropic"]);
     for (const provider of ["anthropic", "openai", "antigravity-gemini", "copilot", "xai"]) signInKeys.add(providerKeyMetadataKey(provider));
     for (const spec of CLOUD_SIGN_INS) {
@@ -262,6 +265,11 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
       savedAt: excluded ? null : found.get(keyOf) ?? null,
     };
   });
+  // A setup token is never an API key or a carried computer login.
+  if (cloudClaudeSetup) signIns.push({
+    id: CLAUDE_SETUP_ID, label: "Claude subscription", providers: [], method: "key", keyName: "Setup token",
+    keyUrl: null, saved: found.has(CLAUDE_SETUP_VAULT_KEY), savedAt: found.get(CLAUDE_SETUP_VAULT_KEY) ?? null,
+  });
   if (apiStoreFound.has("anthropic")) signIns.push({
     id: "claude", label: "Claude Code", providers: ["claude"], method: "key", keyName: "Anthropic API key",
     keyUrl: null, saved: true, savedAt: null, ...eligibility("claude", true),
@@ -270,7 +278,7 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
 }
 
 /** One write of one item through the relay. True when it landed. */
-async function writeItem(env: RelayEnv, authorization: string, item: { kind: string; key: string; value: string }): Promise<boolean> {
+async function writeItem(env: RelayEnv, authorization: string, item: { kind: string; key: string; value: string; where?: { mode: "only"; machines: string[] } }): Promise<boolean> {
   const relay = callerRelayFetch(env, authorization);
   if (!relay) return false;
   const at = new Date().toISOString();
@@ -412,6 +420,22 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
   if (!callerRelayFetch(env, authorization)) return unavailable();
   if (rest.length === 0) {
     return request.method === "GET" ? json(await statusOf(env, authorization)) : fail("not_found", "DAEX Cloud has no such sign-in.", 404);
+  }
+  if (rest.length === 1 && rest[0] === CLAUDE_SETUP_ID) {
+    if (request.method === "DELETE") {
+      if (!await deleteItem(env, authorization, KEY_KIND, CLAUDE_SETUP_VAULT_KEY)) return unavailable();
+      return json(await statusOf(env, authorization));
+    }
+    if (cloudClaudeSetup && request.method === "PUT") {
+      const body = await readJson(request);
+      const token = typeof body?.key === "string" ? body.key.trim() : "";
+      if (!isClaudeSetupToken(token)) return fail("bad_request", "Use the token printed by claude setup-token.", 400);
+      if (!await writeItem(env, authorization, {
+        kind: KEY_KIND, key: CLAUDE_SETUP_VAULT_KEY, value: encodeCloudSignIn(token, now),
+        where: { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] },
+      })) return unavailable();
+      return json(await statusOf(env, authorization));
+    }
   }
   if (!id) return fail("not_found", "DAEX Cloud has no such sign-in.", 404);
 

@@ -1,3 +1,4 @@
+import { cloudClaudeChat } from "../../../desktop/src/shared/cloudClaude";
 import { cliOnlySubscriptionSentence, cloudLaunchIsUnattended, unattendedCloudCliRefusal } from "../../../desktop/src/shared/cloudSignIns";
 import { allowsAutomaticCloudKey, cloudLaunchConnection, cloudConnectionPreset, hasCloudConnection, needsCloudConsoleKey, CLOUD_CONNECTION_MISMATCH, type CloudConnectionRoute } from "../../../desktop/src/shared/cloudConnectionRoute";
 import { isConnectionRoute } from "../../../desktop/src/shared/connectionRoute";
@@ -1647,6 +1648,7 @@ async function cloudChatStartRefusal(parsed: ParsedLaunchRequest, deps: LaunchRo
     }
     return null;
   }
+  if (cloudClaudeChat && provider === "claude" && !explicit && !chat.expectedCloudKeyVersion && !chat.cloudKeyVersion) return null;
   return explicit
     ? fail("key_unavailable", "The chosen API key is unavailable on DAEX Cloud. Check its computers, test it or replace it in Providers.", 400)
     : fail("cli_only", cliOnlySubscriptionSentence(provider), 400);
@@ -3831,7 +3833,7 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     if (refusal) return fail("key_required", refusal, 400);
   }
   let cloudKeyVersion: string | undefined;
-  if (!stored.cli && (nextProvider === "claude" || nextProvider === "codex" || (explicit && (nextProvider === "antigravity" || nextProvider === "grok")))) {
+  if (!stored.cli && ((nextProvider === "claude" && (explicit || !cloudClaudeChat)) || nextProvider === "codex" || (explicit && (nextProvider === "antigravity" || nextProvider === "grok")))) {
     if (!explicit) return fail("cli_only", cliOnlySubscriptionSentence(nextProvider), 400);
     cloudKeyVersion = await deps.cloudKeyVersion?.(nextProvider, true).catch(() => undefined);
     if (cloudKeyVersion) {

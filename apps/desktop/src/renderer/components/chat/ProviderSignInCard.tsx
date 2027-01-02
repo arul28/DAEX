@@ -1,3 +1,5 @@
+import { cloudClaudeSetup } from "../../../shared/cloudClaude";
+import { CloudClaudeConnection } from "./CloudClaudeConnection";
 /**
  * The sign-in card: a chat whose provider is signed out on the chat's machine.
  *
@@ -630,6 +632,7 @@ export type ProviderSignInNeed = {
  */
 export function ProviderSignInComposer({
   need,
+  cloudSubscription = false,
   pin,
   runsHere,
   machineName,
@@ -640,6 +643,7 @@ export function ProviderSignInComposer({
   onOpenSettings,
 }: {
   need: ProviderSignInNeed;
+  cloudSubscription?: boolean;
   /** The chat's machine; null is the tab's own machine. */
   pin: OpenProjectBinding | null;
   /** The chat runs on the computer in front of the person. */
@@ -769,6 +773,8 @@ export function ProviderSignInComposer({
   const target = need.reason === "failed-turn" ? need.signInTarget?.trim() || null : null;
   // "Again" only where a sign-in is known to have expired (a named target).
   // A failed turn is also what a computer that was never signed in reports.
+  const cloudChoice = cloudClaudeSetup && cloudSubscription && !target && need.provider === "claude"
+    && (!instanceId || instanceId === "claude") && !accountEmail;
   const heading = target ? `Sign in to ${target} again` : `Sign in to ${spec.label}`;
   const startLabel = spec.via ? `Continue with ${spec.via}` : `Sign in to ${spec.label}`;
   const reason = keySaved && need.provider === "grok"
@@ -924,7 +930,9 @@ export function ProviderSignInComposer({
           </span>
         ) : null}
 
-        {stage === "form" || stage === "failed" ? (
+        {cloudChoice && stage === "form" ? (
+          <CloudClaudeConnection computer={computerName} signIn={begin} busy={terminalOpen} onSaved={onSignedIn} />
+        ) : stage === "form" || stage === "failed" ? (
           <div className="ade-psc-footer">
             {/* A provider set up in Settings has that as its main button. */}
             {spec.kind !== "settings" ? (

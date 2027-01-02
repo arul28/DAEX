@@ -1,3 +1,4 @@
+import { cloudClaudeChat } from "../../desktop/src/shared/cloudClaude";
 /**
  * `ade providers status`: every provider ADE runs, and whether it can start on
  * this machine (or `--machine`): signed in, needs a sign-in, not installed, or
@@ -51,7 +52,7 @@ export type ProviderApiKeyStatus = {
  * for Cloud chats, not refused (saved, not tested here). `unknown`: not enough to
  * say. `none`: no route yet. Null for a provider this status does not cover.
  */
-export type ProviderCloudChatRoute = "cli_only" | "api_key" | "unknown" | "none";
+export type ProviderCloudChatRoute = "cli_only" | "subscription" | "api_key" | "unknown" | "none";
 
 /** Keep the existing target on the usual command. Only the second form provisions a computer. */
 export function cloudCliCommands(machineName: string | null) {
@@ -201,7 +202,7 @@ function cloudChatFor(
   if (!SUBSCRIPTION_PROVIDERS.has(provider) && provider !== "antigravity") return null;
   if (apiKey?.state === "unknown") return "unknown";
   if (apiKey?.state === "saved" && apiKey.availableOnCloud && apiKey.useForCloudChats === true) return "api_key";
-  if (state === "signed_in" && authMethod === "subscription") return "cli_only";
+  if (state === "signed_in" && authMethod === "subscription") return provider === "claude" && cloudClaudeChat ? "subscription" : "cli_only";
   return state === "signed_in" ? "unknown" : "none";
 }
 
@@ -254,6 +255,7 @@ const STATE_WORDS: Record<ProviderSignInState, string> = {
 };
 
 const CLOUD_CHAT_WORDS: Record<ProviderCloudChatRoute, string> = {
+  subscription: "Claude subscription in Chat or CLI",
   cli_only: "CLI session only",
   api_key: "new interactive chats use the saved API key (not tested here)",
   unknown: "unknown",
@@ -302,7 +304,7 @@ export function formatProviderSignIns(value: unknown, machineName: string | null
       ? `A link opens that provider's page in ${BRAND.NAME} Settings (pick the machine there when it is not this one); the person signs in there.`
       : "",
     ...(cliOnly ? [
-      "On DAEX Cloud, Claude and ChatGPT subscriptions require a CLI session. Sign in on the computer that runs it.",
+      cloudClaudeChat ? "On DAEX Cloud, Claude subscriptions support interactive Chat. ChatGPT subscriptions require a CLI session." : "On DAEX Cloud, Claude and ChatGPT subscriptions require a CLI session. Sign in on the computer that runs it.",
       `  Existing computer and lane    ${commands.cloudCliCommand}`,
       `  Create a new Cloud computer   ${commands.newCloudComputerCliCommand}`,
       "Workers do not inherit a personal Cloud key default. Use a key only with explicit permission. For invalid_api_key, test or replace the key instead of retrying sign-in.",

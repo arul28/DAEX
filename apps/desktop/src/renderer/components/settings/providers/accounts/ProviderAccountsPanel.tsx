@@ -1,3 +1,6 @@
+import { Link as CloudSettingsLink } from "react-router-dom";
+import { settingsRouteFor as cloudRouteFor } from "../../../../../shared/settingsManifest";
+import { cloudClaudeChat, cloudClaudeSetup } from "../../../../../shared/cloudClaude";
 /**
  * Settings → Agents & Models → Claude Code / Codex CLI → Accounts.
  *
@@ -710,7 +713,9 @@ function ProviderAccountsView({
             current={currentId === null ? null : currentId === keyId ? { source: machineKeys!.spec.store, id: currentId, ...storedVersion } : { source: ACCOUNT_SOURCE[provider].id, id: currentId }}
             savedLabel={sources.flatMap((source) => source.options).find((option) => option.id === connections.savedDefault?.id)?.label ?? null} />
         ) : null}
-        {inCloudLane ? (
+        {provider === "claude" && cloudClaudeSetup ? (
+          <CloudSettingsLink className="ade-pv-signcard-note" to={cloudRouteFor("integrations.ade-cloud-sign-ins")}>Manage Claude for all {BRAND.CLOUD_NAME} computers →</CloudSettingsLink>
+        ) : inCloudLane && !(provider === "claude" && cloudClaudeChat) ? (
           <span className="ade-pv-signcard-note">
             {`On ${BRAND.CLOUD_NAME}, ${provider === "claude" ? "Claude" : "ChatGPT"} subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.`}
           </span>

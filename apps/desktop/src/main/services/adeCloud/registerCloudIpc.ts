@@ -1,3 +1,4 @@
+import { CLAUDE_SETUP_ID, cloudClaudeSetup, isClaudeSetupToken } from "../../../shared/cloudClaude";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";
@@ -633,7 +634,7 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!answer || answer.unknown || account().getStatus().userId !== owner) return null;
-    return answer.signIns.filter(row => row.id === "claude" || row.id === "codex" || row.id === "antigravity" || row.id === "grok")
+    return answer.signIns.filter(row => row.id === CLAUDE_SETUP_ID || row.id === "claude" || row.id === "codex" || row.id === "antigravity" || row.id === "grok")
       .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }) =>
         ({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
   });
@@ -647,6 +648,18 @@ export function registerCloudIpc(args: {
   for (const [channel, action, toArgs] of cloudSignInHandlers) {
     ipcMain.handle(channel, async (event, arg?: Record<string, unknown>): Promise<CloudSignInStatus | null> => {
       if (!isTrustedAdeRendererSenderOrWarn(event, logger, channel)) return null;
+      if (arg?.id === CLAUDE_SETUP_ID && (channel === IPC.cloudSignInSaveKey || channel === IPC.cloudSignInRemove)) {
+        const remove = channel === IPC.cloudSignInRemove;
+        if (!remove && (!cloudClaudeSetup || !isClaudeSetupToken(arg.key))) return null;
+        const owner = account().getStatus().userId;
+        if (!owner) return null;
+        const result = remove ? await accountApi().removeAccountSignIn(CLAUDE_SETUP_ID)
+          : await accountApi().saveAccountSignIn(CLAUDE_SETUP_ID, String(arg.key));
+        if (account().getStatus().userId !== owner) return null;
+        sendToAllWindows(IPC.cloudSignInChanged);
+        return { unknown: result.unknown, saved: result.signIns.filter(row => row.id === CLAUDE_SETUP_ID)
+          .map(({ saved, savedAt }) => ({ id: CLAUDE_SETUP_ID, saved, savedAt })) };
+      }
       return await cloudSignIn(action, toArgs(arg));
     });
   }

@@ -1,3 +1,4 @@
+import { CloudClaudeConnection } from "../../chat/CloudClaudeConnection";
 import { LockSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
 import { CloudLogo } from "../../remoteTargets/cloudBrand";
@@ -31,20 +32,23 @@ export function UnlockButtons({ actions, before }: { actions: readonly NoticeAct
 export function TourCloudOffer() {
   const { cloudCredits, locked } = useFreeOffers();
   return (
-    <div className="ade-tour-cloud" data-locked={locked ? "true" : undefined}>
-      <span className="ade-tour-cloud-mark">
-        <CloudLogo size={17} />
-        {locked ? <LockSimple size={9} weight="fill" aria-label="Locked" /> : null}
-      </span>
-      <span className="ade-tour-cloud-text">
-        <b>{BRAND.CLOUD_NAME}</b>
-        <span>{locked?.line ?? (cloudCredits ? `You have ${cloudCredits}.` : "A computer of its own for each new lane.")}</span>
-      </span>
-      {locked?.actions.length ? (
-        <span className="ade-tour-cloud-actions">
-          <UnlockButtons actions={locked.actions} />
+    <>
+      <div className="ade-tour-cloud" data-locked={locked ? "true" : undefined}>
+        <span className="ade-tour-cloud-mark">
+          <CloudLogo size={17} />
+          {locked ? <LockSimple size={9} weight="fill" aria-label="Locked" /> : null}
         </span>
-      ) : null}
-    </div>
+        <span className="ade-tour-cloud-text">
+          <b>{BRAND.CLOUD_NAME}</b>
+          <span>{locked?.line ?? (cloudCredits ? `You have ${cloudCredits}.` : "A computer of its own for each new lane.")}</span>
+        </span>
+        {locked?.actions.length ? (
+          <span className="ade-tour-cloud-actions">
+            <UnlockButtons actions={locked.actions} />
+          </span>
+        ) : null}
+      </div>
+      {!locked && <CloudClaudeConnection onboarding />}
+    </>
   );
 }

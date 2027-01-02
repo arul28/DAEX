@@ -4331,6 +4331,7 @@ export async function createAdeRuntime(args: {
         embeddedProviderLoginsIsolated: shouldIsolateEmbeddedProviderLogins(runtimeProfileLabel, process.env),
         jevDecide: jevService.decide,
         // The MCP registry's secret values: the generic vault kind, account-wide.
+        cloudClaudeVault: isAdeCloudComputer() && !isBotsScope ? async () => effectiveVaultStore : undefined,
         readAccountSecret: (vaultKey) => effectiveVaultStore?.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null,
         adoptHarnessPreset: (preset) => {
           if (!effectiveSettingsStore) return null;

@@ -1,3 +1,4 @@
+import { CLAUDE_SETUP_VAULT_KEY } from "../../desktop/src/shared/cloudClaude";
 /**
  * The vault: the half of "sign in once and your setup follows you" that IS a
  * secret.
@@ -484,6 +485,9 @@ function nextMirrorRevision(now: number, primary: string, legacy: string): strin
 
 async function vaultRowWhere(key: CryptoKey | null, userId: string, row: VaultRowRecord): Promise<WhereScope | null> {
   const stored = storedWhere(row.where_scope);
+  if (row.item_kind === "integration" && row.item_key === CLAUDE_SETUP_VAULT_KEY) {
+    return intersectWhereScopes({ mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] }, stored);
+  }
   if (!row.copilot_cloud) return copilotCloudKeyScope(row.item_kind, row.item_key, stored) ?? stored;
   const mirror = await copilotMirror(key, userId, row);
   return mirror === undefined ? { mode: "only", machines: [] } : mirror?.where ?? null;

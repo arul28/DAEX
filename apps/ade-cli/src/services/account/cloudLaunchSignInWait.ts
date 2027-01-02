@@ -1,3 +1,5 @@
+import { cloudClaudeChat } from "../../../../desktop/src/shared/cloudClaude";
+import { cloudClaudeSetupToken, type CloudClaudeVault } from "../../../../desktop/src/main/services/adeCloud/cloudClaudeSetup";
 /**
  * A server launch's wait for its chat's provider sign-in (C8), on the cloud
  * computer: whether the provider can run here, and the wait that shows the
@@ -293,6 +295,7 @@ export function createProviderReady(
   env: NodeJS.ProcessEnv = process.env,
   readCliSignIns?: ReadCliSignIns,
   logger?: WarnLogger,
+  getVault?: () => Promise<CloudClaudeVault | null | undefined>,
 ): ProviderReady {
   return async (provider, options) => {
     if (options?.subscriptionOnly) {
@@ -552,7 +555,7 @@ export function createProviderReady(
           const loggedIn = await readClaudeFileLogin(instance.configHome)
             || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present");
           if (!loggedIn) return "missing";
-          if (options?.cli !== false) return "ready";
+          if (options?.cli !== false || cloudClaudeChat) return "ready";
           // A named subscription cannot take the base account's API route.
           return cliOnlySubscriptionRefusal(provider);
         }
@@ -563,6 +566,9 @@ export function createProviderReady(
       }
       if (isAdeCloudComputer(env)) stripUnboundCloudKeys(provider, loginEnv);
       const signedIn = await savedSignInPresent(provider, loginEnv);
+      if (cloudClaudeChat && provider === "claude" && options?.cli === false) {
+        if (signedIn || (!options.presetId && await cloudClaudeSetupToken(loginEnv, options.projectRoot, getVault, 5_000))) return "ready";
+      }
       if (options?.cli === false) {
         // A subscription that cannot run in SDK Chat is still a login. Never
         // substitute a paid key for it. Existing non-subscription routes work.
@@ -621,7 +627,7 @@ export function createProviderReady(
 }
 
 /** Brain's standard `ProviderReady` wired to `detectAllAuth`, `detectCliAuthStatuses`, and Muse's read. */
-export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, logger?: WarnLogger): ProviderReady {
+export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, logger?: WarnLogger, getVault?: () => Promise<CloudClaudeVault | null | undefined>): ProviderReady {
   const ready = createProviderReady(
     async (options) => (await import("../../../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options),
     env,
@@ -636,7 +642,7 @@ export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, l
         { cli: "muse", authenticated: muse.source != null, verified: false },
       ];
     },
-    logger,
+    logger, getVault,
   );
   return async (provider, options) => {
     const state = await ready(provider, options);

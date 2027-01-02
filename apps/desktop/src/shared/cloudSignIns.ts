@@ -43,7 +43,7 @@ export function unattendedCloudCliRefusal(provider: unknown, controls?: unknown)
 
 /** Cloud key ids, plus "claude" for legacy refusal and removal only. */
 export type CloudSignInId =
-  "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+  "claude-setup" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 
 export type CloudSignInSpec = {
   id: CloudSignInId;
