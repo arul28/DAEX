@@ -1,8 +1,9 @@
 /**
  * What is around DAEX Verify in the browser preview (`?mockVerify=`, see `browserMockVerify.ts`): the
- * computer that has the repositories, their secrets, the chats of a review, and Verify's own comments
- * and check on every pull request.
+ * computer that has the repositories, their secrets, open PRs for the Check a PR picker, the chats
+ * of a review, and Verify's own comments and check on every pull request.
  */
+import type { GithubDirectPull } from "../shared/types";
 import { buildVerifyInlineComment, buildVerifySummaryComment, formatVerifyMarker, VERIFY_CHECK_NAME } from "../shared/verify/verifyGithubFormat";
 import type { VerifyFinding, VerifyRun } from "../shared/verify/verifyTypes";
 import { accountProject } from "./browserMockProjectFlows";
@@ -15,10 +16,45 @@ function places(ade: any, repos: readonly string[]): void {
   const projects = repos.map((repo, index) => {
     const [owner = "", name = ""] = repo.split("/");
     const project = accountProject(`f${index}`, { storageKind: "github", owner, name });
-    // The last one is on no computer, so turning it on has to say what is missing.
+    // The last one is on no computer, so turning it on shows the clone action.
     return { ...project, copies: index === repos.length - 1 ? [] : [{ projectId: project.id, machineKey: "mock-machine", checkoutId: `mock-${name}`, rootPath: `/Users/demo/Projects/${name}`, isMain: true, lastSeenAt: Date.now() }] };
   });
   ade.project.accountList = async () => ({ state: "ready", projects });
+}
+
+const OPEN_PULLS_BY_REPO: Record<string, () => GithubDirectPull[]> = {
+  "pocket-sql/pocket-sql": () => [
+    { number: 85, title: "Add partial index syntax for JSONB columns", state: "open", draft: false, merged: false, user: { login: "ada", avatarUrl: null }, headRef: "feat/jsonb-partial-index", headSha: "c4f1e2a900000000000000000000000000000000", headRepoFullName: "pocket-sql/pocket-sql", baseRef: "main", labels: ["sql"], createdAt: at(120), updatedAt: at(8), mergedAt: null, closedAt: null, htmlUrl: "https://github.com/pocket-sql/pocket-sql/pull/85" },
+    { number: 84, title: "Fix WAL checkpoint stall on concurrent read snapshots", state: "open", draft: false, merged: false, user: { login: "mina", avatarUrl: null }, headRef: "fix/wal-checkpoint-stall", headSha: "b2d4a10000000000000000000000000000000000", headRepoFullName: "pocket-sql/pocket-sql", baseRef: "main", labels: ["bug"], createdAt: at(310), updatedAt: at(34), mergedAt: null, closedAt: null, htmlUrl: "https://github.com/pocket-sql/pocket-sql/pull/84" },
+    { number: 81, title: "Stream large imports", state: "open", draft: false, merged: false, user: { login: "ada", avatarUrl: null }, headRef: "feat/stream-imports", headSha: "a1b2c3d400000000000000000000000000000000", headRepoFullName: "pocket-sql/pocket-sql", baseRef: "main", labels: [], createdAt: at(420), updatedAt: at(45), mergedAt: null, closedAt: null, htmlUrl: "https://github.com/pocket-sql/pocket-sql/pull/81" },
+    { number: 82, title: "Faster indexes", state: "open", draft: false, merged: false, user: { login: "devon", avatarUrl: null }, headRef: "perf/btree-pack", headSha: "e5f6a70000000000000000000000000000000000", headRepoFullName: "pocket-sql/pocket-sql", baseRef: "main", labels: ["perf"], createdAt: at(600), updatedAt: at(70), mergedAt: null, closedAt: null, htmlUrl: "https://github.com/pocket-sql/pocket-sql/pull/82" },
+    { number: 79, title: "Restore from a backup file", state: "open", draft: false, merged: false, user: { login: "ada", avatarUrl: null }, headRef: "feat/backup-restore", headSha: "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4", headRepoFullName: "pocket-sql/pocket-sql", baseRef: "main", labels: [], createdAt: at(900), updatedAt: at(55), mergedAt: null, closedAt: null, htmlUrl: "https://github.com/pocket-sql/pocket-sql/pull/79" },
+    { number: 77, title: "WIP: experimental columnar storage engine", state: "open", draft: true, merged: false, user: { login: "priya", avatarUrl: null }, headRef: "exp/columnar-v1", headSha: "99a8b70000000000000000000000000000000000", headRepoFullName: "pocket-sql/pocket-sql", baseRef: "main", labels: ["rfc"], createdAt: at(2_400), updatedAt: at(290), mergedAt: null, closedAt: null, htmlUrl: "https://github.com/pocket-sql/pocket-sql/pull/77" },
+  ],
+  "kite-ui/kite": () => [
+    { number: 218, title: "Support keyboard roving focus inside SplitButton menu", state: "open", draft: false, merged: false, user: { login: "mina", avatarUrl: null }, headRef: "a11y/split-button-roving", headSha: "f1e2d30000000000000000000000000000000000", headRepoFullName: "kite-ui/kite", baseRef: "main", labels: ["a11y"], createdAt: at(90), updatedAt: at(12), mergedAt: null, closedAt: null, htmlUrl: "https://github.com/kite-ui/kite/pull/218" },
+    { number: 215, title: "Prevent popover flicker when anchor resizes during scroll", state: "open", draft: false, merged: false, user: { login: "leo", avatarUrl: null }, headRef: "fix/popover-resize-flicker", headSha: "d1c2b30000000000000000000000000000000000", headRepoFullName: "kite-ui/kite", baseRef: "main", labels: ["bug"], createdAt: at(480), updatedAt: at(140), mergedAt: null, closedAt: null, htmlUrl: "https://github.com/kite-ui/kite/pull/215" },
+    { number: 212, title: "Fix tooltips near the edge", state: "open", draft: false, merged: false, user: { login: "someone-new", avatarUrl: null }, headRef: "fix/edge-tooltip", headSha: "a2b3c40000000000000000000000000000000000", headRepoFullName: "someone-new/kite", baseRef: "main", labels: [], createdAt: at(1_100), updatedAt: at(300), mergedAt: null, closedAt: null, htmlUrl: "https://github.com/kite-ui/kite/pull/212" },
+  ],
+};
+
+function directPulls(ade: any): void {
+  const prev = ade.githubDirect?.request?.bind(ade.githubDirect);
+  ade.githubDirect = {
+    ...ade.githubDirect,
+    request: async (request: { op: string; params?: { owner?: string; name?: string } }, options?: unknown) => {
+      if (request?.op === "listPulls" && request.params?.owner && request.params?.name) {
+        const key = `${request.params.owner}/${request.params.name}`.toLowerCase();
+        const factory = OPEN_PULLS_BY_REPO[key];
+        const data = factory ? factory() : [
+          { number: 12, title: "Update core config defaults", state: "open", draft: false, merged: false, user: { login: "ada", avatarUrl: null }, headRef: "chore/defaults", headSha: "1122334400000000000000000000000000000000", headRepoFullName: key, baseRef: "main", labels: [], createdAt: at(150), updatedAt: at(25), mergedAt: null, closedAt: null, htmlUrl: `https://github.com/${key}/pull/12` },
+        ];
+        return { ok: true, data, meta: { pagesRead: 1, notModified: 0, truncated: false, fetchedAt: Date.now() } };
+      }
+      if (prev) return await prev(request, options);
+      return { ok: false, error: { kind: "github_unavailable", message: "Not in this preview." } };
+    },
+  };
 }
 
 const CHATS: Record<string, { ask: string; think: string; say: string; tool: string }> = {
@@ -46,7 +82,7 @@ function chats(ade: any): void {
   ade.agentChat = {
     ...was,
     getSummary: async (args: any, pin: any) => (isOurs(args) ? {
-      sessionId: args.sessionId, verifyRunId: String(args.sessionId).replace(/-[a-z]+$/, ""), laneId: "lane-main", provider: "claude", model: "sonnet", modelId: "anthropic/claude-sonnet-5-6", status: "ended",
+      sessionId: args.sessionId, verifyRunId: String(args.sessionId).replace(/-(?:logic-\d+|timing|callers|forward|reversed|scientist|judge)$/, ""), laneId: "lane-main", provider: "claude", model: "sonnet", modelId: "anthropic/claude-sonnet-5-6", status: "ended",
       startedAt: at(52), endedAt: at(45), lastActivityAt: at(45), title: null, goal: null, summary: null, lastOutputPreview: null,
     } : was.getSummary(args, pin)),
     getEventHistory: async (args: any, pin: any) => (isOurs(args) ? { sessionId: args.sessionId, events: events(args.sessionId), truncated: false, hasOlderHistory: false, tailStartOffset: null } : was.getEventHistory(args, pin)),
@@ -60,7 +96,6 @@ function pullRequests(ade: any, run: VerifyRun, findings: readonly VerifyFinding
   const comment = (id: string, fields: object) => ({ id, source: "issue", url: null, path: null, line: null, createdAt: at(50), updatedAt: null, ...fields });
   const comments = [
     comment("verify-summary", { ...app, body: buildVerifySummaryComment(run, findings, findings.filter((finding) => !finding.inDiff), link) }),
-    // Somebody who copies the marker stays a comment like any other.
     comment("verify-fake", { author: "someone-new", authorAvatarUrl: null, createdAt: at(30), body: `${formatVerifyMarker({ kind: "summary", runId: run.id, sha: run.headSha })}\n\n### DAEX Verify\n\nFound no bugs.` }),
   ];
   const threads = findings.filter((finding) => finding.inDiff).map((finding) => ({
@@ -86,6 +121,7 @@ function pullRequests(ade: any, run: VerifyRun, findings: readonly VerifyFinding
 
 export function applyBrowserMockAroundVerify(ade: any, repos: readonly string[], review: { run: VerifyRun; findings: readonly VerifyFinding[] } | null): void {
   places(ade, repos);
+  directPulls(ade);
   chats(ade);
   ade.projectSecrets = { ...ade.projectSecrets, list: async () => ({ secrets: ["DEMO_API_KEY", "TEST_DATABASE_URL", "STRIPE_TEST_KEY"].map((name) => ({ name, createdAt: at(9_000), updatedAt: at(900), valueLength: 24, storage: "account" })) }) };
   if (review) pullRequests(ade, review.run, review.findings);

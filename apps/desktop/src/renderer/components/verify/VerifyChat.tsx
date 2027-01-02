@@ -21,7 +21,7 @@ import { clampWorkSidebarWidthPct } from "../terminals/workSidebarSplitter";
 import { ChatRows, useVerifyRunDetail } from "./VerifyRunDetail";
 import { VerifyBack, VerifyMessage, VerifyPill } from "./verifyParts";
 import type { VerifyPlaces } from "./verifyPlaces";
-import { bugCounts, chatName, verdictOf } from "./verifyWords";
+import { bugCounts, labelledRunChats, verdictOf } from "./verifyWords";
 
 /**
  * A chat of a review: its agents at the side, and DAEX's own chat with its
@@ -128,9 +128,8 @@ function Pane({ run, summary, pin }: { run: VerifyRun; summary: AgentChatSession
   const view = useToolsView();
   const contextTarget = useMemo<WorkSidebarContextTarget>(() => ({ kind: "chat", sessionId }), [sessionId]);
   const tools = useWorkToolsPane({ active: true, activeSession: null, laneId, runtimePin: pin, lanePin: pin, contextTarget, view, scopeKey: null });
-  const chat = run.chats.find((entry) => entry.sessionId === sessionId);
-  const { role, about } = chat ? chatName(chat) : { role: null, about: null };
-  const title = role && about ? `${role}: ${about}` : role;
+  const entry = labelledRunChats(run.chats).find((item) => item.chat.sessionId === sessionId);
+  const title = entry ? (entry.about ? `${entry.role} · ${entry.about}` : entry.role) : null;
   const presentation = useMemo(() => ({ mode: "standard" as const, title }), [title]);
   return (
     <WorkToolsFrame tools={tools} lanes={NO_LANES} contextDisabledReason={null}>

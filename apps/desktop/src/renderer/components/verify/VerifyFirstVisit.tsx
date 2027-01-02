@@ -1,44 +1,62 @@
+import { CheckCircle, Eye, GithubLogo } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import type { VerifyHome } from "../../../shared/verify/verifyTypes";
 import { VerifyAddRepos } from "./VerifyAddRepos";
 import { VerifyMark } from "./VerifyMark";
 import type { VerifyPlaces } from "./verifyPlaces";
 
-/** Nothing is set up: what it does, drawn as the comment people get, and the person's repositories with one button each. */
+const BEATS = [
+  {
+    icon: Eye,
+    title: "Watches PRs in the background",
+    text: "Runs automatically when pull requests open or become ready for review, using the computer and AI model you choose.",
+  },
+  {
+    icon: CheckCircle,
+    title: "Proves real bugs before posting",
+    text: "Reproduces issues on your code and running app against base, with optional screenshots and video proof.",
+  },
+  {
+    icon: GithubLogo,
+    title: "Posts clean comments on GitHub",
+    text: "Leaves concise inline findings with reproduction details and resolves threads automatically once fixed.",
+  },
+] as const;
+
+/** First-visit screen: clear plain-English overview plus a fast repository picker with explicit 1-step setup. */
 export function VerifyFirstVisit({ home, places }: { home: VerifyHome; places: VerifyPlaces }) {
   return (
     <div className="vf-page vf-first">
-      <section className="vf-hero">
-        <div className="vf-hero-words">
-          <h1>Bugs in your pull requests, proven.</h1>
-          <p>{BRAND.VERIFY_NAME} runs the code with and without each change, and only calls a bug proven when it breaks.</p>
+      <header className="vf-welcome-head">
+        <div className="vf-welcome-badge">
+          <VerifyMark size={18} />
+          <span>{BRAND.VERIFY_NAME}</span>
         </div>
-        <SampleComment />
-      </section>
-      <section className="kit-card vf-first-list" aria-label="Your GitHub repositories">
-        <header>
-          <h2>Turn it on for a repository</h2>
-          <p>Checks code right away, on your computer with your own AI plan. Testing your app is an optional next step.</p>
-        </header>
-        <VerifyAddRepos home={home} places={places} />
-      </section>
-    </div>
-  );
-}
+        <h1>Automated PR reviews that prove every bug.</h1>
+        <p>
+          Choose a repository below to pick where reviews run, which AI model to use, and how visual proof is attached.
+        </p>
+      </header>
 
-/** What lands on GitHub. A drawing: it can't be pressed, and screen readers get one sentence. */
-function SampleComment() {
-  return (
-    <div className="vf-sample" role="img" aria-label="Example: a comment on a pull request that shows a bug, which fails with the change and passes without it.">
-      <div className="vf-sample-head"><VerifyMark size={20} /><b>{BRAND.VERIFY_NAME}</b><span>on src/cart.ts</span></div>
-      <div className="vf-sample-body">
-        <span className="vf-pill" data-tone="crit">PROVEN 2/2</span>
-        <strong>Removing the last item leaves the old total</strong>
-        <div className="vf-sample-runs">
-          <span data-bad><i />With this change<b>total: $24</b></span>
-          <span data-good><i />Without it<b>total: $0</b></span>
-        </div>
-      </div>
+      <ol className="vf-beats" aria-label={`How ${BRAND.VERIFY_NAME} works`}>
+        {BEATS.map(({ icon: Glyph, title, text }) => (
+          <li key={title} className="kit-card vf-beat">
+            <span className="vf-beat-icon" aria-hidden><Glyph size={17} weight="duotone" /></span>
+            <h2>{title}</h2>
+            <p>{text}</p>
+          </li>
+        ))}
+      </ol>
+
+      <section className="kit-card vf-first-list" aria-label="Choose a repository">
+        <header>
+          <div>
+            <h2>Enable {BRAND.VERIFY_TAB_LABEL} on a repository</h2>
+            <p>Your active {BRAND.NAME} projects appear first. Search to find any other repository on GitHub.</p>
+          </div>
+        </header>
+        <VerifyAddRepos home={home} places={places} setupPresentation="dialog" />
+      </section>
     </div>
   );
 }

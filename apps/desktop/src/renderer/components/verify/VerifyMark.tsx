@@ -1,12 +1,35 @@
-/** Verify's mark, where the other tabs have an icon: a check with its proof, two dots that agree. It keeps its colours in every theme. */
-export function VerifyMark({ size = 16 }: { size?: number }) {
+import { cn } from "../ui/cn";
+
+/**
+ * DAEX Verify's mark: a chamfered precision seal with a clean check stroke.
+ * Uses `currentColor` so it integrates natively across TopBar tabs, Home,
+ * PR cards, and Verify views in every dark and light theme.
+ */
+export function VerifyMark({ size = 16, className }: { size?: number; className?: string }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden className="shrink-0">
-      <rect width="32" height="32" rx="8" fill="#0d6b50" />
-      <path d="M0 8a8 8 0 0 1 8-8h16a8 8 0 0 1 8 8v5C22 9.5 10 9.5 0 13z" fill="#18946f" />
-      <path d="m8.2 16.8 5.3 5.3L24 11.3" stroke="#eafff5" strokeWidth="3.6" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx="21.4" cy="23.6" r="1.9" fill="#7df0c0" />
-      <circle cx="26" cy="23.6" r="1.9" fill="#7df0c0" />
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden
+      className={cn("shrink-0", className)}
+    >
+      <path
+        d="M12 2.5 19.75 6.1v5.95c0 4.65-3.3 8.15-7.75 9.45-4.45-1.3-7.75-4.8-7.75-9.45V6.1L12 2.5Z"
+        fill="currentColor"
+        fillOpacity="0.11"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinejoin="round"
+      />
+      <path
+        d="m8.6 12.15 2.35 2.35 4.7-5.1"
+        stroke="currentColor"
+        strokeWidth="1.85"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
     </svg>
   );
 }
