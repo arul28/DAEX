@@ -126,13 +126,16 @@ it("runs nothing of a fork, whatever the agent hands over, and marks an earlier 
   }
   // A bug that was only read and is proven now, in another file, stays one bug: with its id, so its thread, and with the proof.
   const read: VerifyFinding = { id: "read", tier: "VERIFIED_STATIC", severity: "high", file: "total.cjs", line: 9, inDiff: false, title: "The total of an empty cart throws", explanation: "" };
-  const sameBug = (prompt: string) => {
+  const sameBug = (copy: "earlier" | "new") => (prompt: string) => {
     const fresh = [...prompt.matchAll(/^id: (\S+)$/gm)].map(([, id]) => id!).find((id) => id !== "read")!;
-    return [{ id: fresh, keep: true, reason: "REAL" }, { id: "read", keep: false, reason: "DUPLICATE", of: fresh }].map((line) => JSON.stringify(line)).join("\n");
+    const [stays, goes] = copy === "earlier" ? [fresh, "read"] : ["read", fresh];
+    return [{ id: stays, keep: true, reason: "REAL" }, { id: goes, keep: false, reason: "DUPLICATE", of: stays }].map((line) => JSON.stringify(line)).join("\n");
   };
-  const merged = await review(assignment({ priorFindings: [read] }), { detective: () => suspect, scientist: () => script("threw"), judge: sameBug });
-  expect(merged.findings).toMatchObject([{ id: "read", tier: "PROVEN", file: "sum.cjs" }]);
-  expect(merged.rechecks).toEqual([{ findingId: "read", status: "still_failing" }]);
+  for (const copy of ["earlier", "new"] as const) {
+    const merged = await review(assignment({ priorFindings: [read] }), { detective: () => suspect, scientist: () => script("threw"), judge: sameBug(copy) });
+    expect(merged.findings).toMatchObject([{ id: "read", tier: "PROVEN", file: "sum.cjs" }]);
+    expect(merged.rechecks).toEqual([{ findingId: "read", status: "still_failing" }]);
+  }
   // With dependencies that don't install, "ok" may only mean that there was nothing to look at.
   const broken = assignment({ priorFindings: [earlier("gone", "false")], lastReviewedSha: head });
   broken.config.environmentConfig.bootRecipe = { install: ["exit 1"], start: null, smoke: [], port: null };
@@ -203,12 +206,15 @@ it("lets the judge drop a proven bug only for a named reason, and needs its yes 
   const said = judgeVerdictsIn('{"id":"rare","keep":false,"reason":"too rare"}\n{"id":"meant","keep":false,"reason":"intended behavior"}\n{"id":"read","keep":true,"reason":"REAL"}');
   expect(judgedFindings(all, said).map((entry) => entry.id)).toEqual(["rare", "read"]);
   expect(judgedFindings(all, new Map()).map((entry) => entry.id)).toEqual(["rare", "meant"]);
-  // The same bug twice is shown once, but never not at all: not for a pair that names each other, one that is dropped, or one that was only read.
+  // The same bug twice is shown once, but never not at all: not for reports that name each other, one that is dropped, or one that was only read.
   const copies = (...lines: string[]) => judgedFindings(all, judgeVerdictsIn(lines.join("\n"))).map((entry) => entry.id);
   const copy = (id: string, of: string) => JSON.stringify({ id, keep: false, reason: "DUPLICATE", of });
   const yes = (id: string) => JSON.stringify({ id, keep: true, reason: "REAL" });
   expect(copies(copy("rare", "meant"), yes("meant"))).toEqual(["meant"]);
-  expect(copies(copy("rare", "meant"), copy("meant", "rare"))).toEqual(["rare", "meant"]);
+  expect(copies(copy("rare", "meant"), copy("meant", "rare"))).toEqual(["rare"]);
+  expect(copies(copy("read", "silent"), copy("silent", "read"), copy("rare", "meant"), yes("meant"))).toEqual(["meant", "read"]);
+  expect(copies(copy("read", "rare"), copy("rare", "read"))).toEqual(["rare", "meant"]);
+  expect(copies(copy("rare", "silent"), copy("silent", "meant"), yes("meant"))).toEqual(["meant"]);
   expect(copies(copy("rare", "meant"), '{"id":"meant","keep":false,"reason":"INTENDED_BEHAVIOR"}')).toEqual(["rare"]);
   expect(copies(copy("rare", "read"), yes("read"), copy("meant", "nobody"))).toEqual(["rare", "meant", "read"]);
 });

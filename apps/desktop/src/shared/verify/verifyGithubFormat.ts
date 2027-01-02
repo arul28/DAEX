@@ -141,7 +141,8 @@ const SUMMARY_ROWS = 25;
 const SUMMARY_DETAILS = 10;
 /** GitHub takes 65,536 characters, and an entity makes six out of one. Scripts are left out before a bug is. */
 const SUMMARY_MAX = 60_000;
-const SUMMARY_ROWS_MAX = 25_000;
+/** Room for 25 titles of entities only: an iPhone shows a shorter table as a plain comment. Only very long paths can fill it. */
+const SUMMARY_ROWS_MAX = 45_000;
 /** The first of `texts` that fit in `room`, each with the line breaks between them. */
 function thatFit(texts: readonly string[], room: number): string[] {
   let left = room;

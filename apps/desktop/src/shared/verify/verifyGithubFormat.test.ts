@@ -86,7 +86,9 @@ it("shows the script of a bug outside the change after every bug, and leaves scr
   const wordy = plan(Array.from({ length: 30 }, (_, at) => caller(`f${at}`, "run()")).map((entry) => ({ ...entry, title: "[".repeat(200), explanation: "[".repeat(3_000), proofMedia: [{ kind: "image" as const, url: `https://x.example/${"p".repeat(900)}` }] }))).summary!.body;
   expect(wordy.length).toBeLessThan(65_536);
   const counted = (pattern: RegExp) => Number(pattern.exec(wordy)?.[1]);
-  expect(wordy.split("\n| Medium |").length + wordy.split("\n| High |").length + wordy.split("\n| Critical |").length - 3 + counted(/(\d+) more are in DAEX/)).toBe(30);
+  // The iPhones that are out read a table of 25 rows, or none.
+  expect(wordy.match(/^\| (?:Critical|High|Medium) \|/gm)).toHaveLength(25);
+  expect(counted(/(\d+) more are in DAEX/)).toBe(5);
   expect(wordy.split("\n#### ").length - 1 + counted(/(\d+) more of these are in DAEX/)).toBe(30);
 });
 

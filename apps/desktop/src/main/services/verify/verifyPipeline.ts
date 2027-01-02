@@ -27,7 +27,7 @@ import { redactSecrets } from "../../utils/redaction";
 import { resolveHeadlessChromiumBinary } from "../scenes/headlessScenePreviewRenderer";
 import { parseVerifyDiff, shardVerifyDiff, shuffledFor, type VerifyDiffFile, type VerifyShard } from "./verifyDiff";
 import {
-  candidatesIn, checkedFilesIn, classifyProof, dedupeCandidates, isSameBug, judgeVerdictsIn, judgedFindings, scientistAnswerIn, verdictOfPair,
+  candidatesIn, checkedFilesIn, classifyProof, dedupeCandidates, isCopy, isSameBug, judgeVerdictsIn, judgedFindings, scientistAnswerIn, verdictOfPair,
   type ScriptRun, type VerifyCandidate,
 } from "./verifyFindings";
 import { VERIFY_LENSES, WRAP_UP_PROMPT, detectivePrompt, judgePrompt, keepLookingPrompt, scientistPrompt, scriptFeedbackPrompt, type VerifyLens } from "./verifyPrompts";
@@ -402,7 +402,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     /* Judge */
     const earlier = priorFindings.filter((finding) => !rechecks.some((entry) => entry.findingId === finding.id));
     let kept: VerifyFinding[] = [];
-    const proven = new Map<string, VerifyFinding>();
+    const renewed = new Map<string, VerifyFinding>();
     if (fresh.length || earlier.length) {
       board.set("judge", "running");
       const verdicts: ReturnType<typeof judgeVerdictsIn> = new Map();
@@ -425,21 +425,22 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       kept = judgedFindings(fresh, verdicts, earlier.filter((finding) => verdicts.get(finding.id)?.keep));
       for (const finding of earlier) {
         const verdict = verdicts.get(finding.id);
-        // The same bug, proven now: the earlier one takes the proof and keeps its id, and with it its thread and what the person said.
-        const proof = verdict?.keep === false && verdict.reason === "DUPLICATE" ? kept.find((entry) => entry.id === verdict.of && entry.tier === "PROVEN") : undefined;
-        if (proof) {
-          proven.set(finding.id, { ...proof, id: finding.id });
-          kept = kept.filter((entry) => entry !== proof);
+        // One bug, reported again: the earlier one takes the new report and keeps its id, and with it its thread and what the person said.
+        const again = kept.find((entry) => (entry.tier === "PROVEN" || finding.tier !== "PROVEN")
+          && ((isCopy(verdict) && verdict?.of === entry.id) || (verdict?.keep && isCopy(verdicts.get(entry.id)) && verdicts.get(entry.id)?.of === finding.id)));
+        if (again) {
+          renewed.set(finding.id, { ...again, id: finding.id });
+          kept = kept.filter((entry) => entry !== again);
         }
-        rechecks.push({ findingId: finding.id, status: verdict?.keep || proof ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
+        rechecks.push({ findingId: finding.id, status: verdict?.keep || again ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
       }
       const left = fresh.filter(unanswered).length + earlier.filter(unanswered).length;
       board.set("judge", finished && !left ? "done" : "failed", !verdicts.size ? "The judge did not answer. Only proven bugs are kept"
-        : `${plural(kept.length + proven.size, "bug")} kept${left ? `, no answer about ${left}` : finished ? "" : ", stopped before its end"}`);
+        : `${plural(kept.length + renewed.size, "bug")} kept${left ? `, no answer about ${left}` : finished ? "" : ", stopped before its end"}`);
     } else {
       board.set("judge", "skipped", "Nothing to judge");
     }
-    const open = priorFindings.filter((finding) => stateOf(finding) !== "fixed").map((finding) => proven.get(finding.id) ?? finding);
+    const open = priorFindings.filter((finding) => stateOf(finding) !== "fixed").map((finding) => renewed.get(finding.id) ?? finding);
     const news = kept.filter((finding) => !open.some((bug) => isSameBug(bug, finding)));
     return { findings: verifyFindingsThatFit([...news, ...open]), rechecks, steps: board.steps };
   } finally {

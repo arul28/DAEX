@@ -181,23 +181,40 @@ export const judgeVerdictsIn = (text: string): Map<string, JudgeVerdict> =>
   new Map(jsonObjectsIn(text).flatMap((raw) => (typeof raw.id === "string" && typeof raw.keep === "boolean"
     ? [[raw.id, { id: raw.id, keep: raw.keep, reason: textOf(raw.reason, 60).toUpperCase().replace(/[\s-]+/g, "_"), severity: severityOf(raw.severity), of: textOf(raw.of, 80) || null }] as const] : [])));
 
+export const isCopy = (verdict: JudgeVerdict | undefined): boolean => verdict?.keep === false && verdict.reason === "DUPLICATE";
+
+/** The report that speaks for a copy: where the names it gives end. Reports that name each other in a ring have their best one. */
+function spokenForBy(finding: VerifyFinding, findings: readonly VerifyFinding[], verdicts: ReadonlyMap<string, JudgeVerdict>): string | null {
+  const passed = [finding.id];
+  for (;;) {
+    const next = verdicts.get(passed.at(-1)!)?.of;
+    if (!next) return null;
+    if (passed.includes(next)) {
+      const ring = findings.filter((entry) => passed.indexOf(entry.id) >= passed.indexOf(next));
+      return (ring.find((entry) => entry.tier === "PROVEN") ?? ring[0])?.id ?? null;
+    }
+    if (!isCopy(verdicts.get(next)) || !findings.some((entry) => entry.id === next)) return next;
+    passed.push(next);
+  }
+}
+
 /**
  * The findings the judge lets through. A proven one stays unless the judge names one of the three
  * reasons above, and stays when there is no judge. One that was only read needs the judge's yes.
- * A duplicate goes only when the report it names stays (or is one of `earlier`, which are open still)
- * and is at least as sure, so the bug itself is always shown.
+ * A copy goes only when the report that speaks for it stays (or is one of `earlier`, which are open
+ * still), and a proven copy only when that one is proven too, so the bug itself is always shown.
  */
 export function judgedFindings(findings: readonly VerifyFinding[], verdicts: ReadonlyMap<string, JudgeVerdict>, earlier: readonly VerifyFinding[] = []): VerifyFinding[] {
-  const isCopy = (finding: VerifyFinding) => { const verdict = verdicts.get(finding.id); return verdict?.keep === false && verdict.reason === "DUPLICATE"; };
-  const kept = findings
-    .filter((finding) => {
-      const verdict = verdicts.get(finding.id);
-      if (finding.tier === "PROVEN") return !verdict || verdict.keep || !DROPS_A_PROVEN_BUG.has(verdict.reason);
-      return verdict?.keep === true;
-    });
-  const shown = new Map([...earlier, ...kept.filter((finding) => !isCopy(finding))].map((finding) => [finding.id, finding]));
-  return kept
-    .filter((finding) => !isCopy(finding) || shown.get(verdicts.get(finding.id)?.of ?? "")?.tier !== "PROVEN")
+  const shown = new Map(earlier.map((finding) => [finding.id, finding]));
+  const copies = new Map(findings.filter((finding) => isCopy(verdicts.get(finding.id))).map((finding) => [finding.id, spokenForBy(finding, findings, verdicts)]));
+  for (const finding of findings) {
+    const verdict = verdicts.get(finding.id);
+    const stays = copies.has(finding.id) ? copies.get(finding.id) === finding.id
+      : finding.tier === "PROVEN" ? !verdict || verdict.keep || !DROPS_A_PROVEN_BUG.has(verdict.reason) : verdict?.keep === true;
+    if (stays) shown.set(finding.id, finding);
+  }
+  return findings
+    .filter((finding) => shown.has(finding.id) || (copies.has(finding.id) && finding.tier === "PROVEN" && shown.get(copies.get(finding.id) ?? "")?.tier !== "PROVEN"))
     .map((finding) => ({ ...finding, severity: verdicts.get(finding.id)?.severity ?? finding.severity }))
     .sort((a, b) => (a.tier === b.tier ? rank(a.severity) - rank(b.severity) : a.tier === "PROVEN" ? -1 : 1));
 }

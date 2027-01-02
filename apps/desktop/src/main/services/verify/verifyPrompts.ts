@@ -138,7 +138,7 @@ export function judgePrompt(assignment: VerifyRunAssignment, findings: readonly 
       "That a PROVEN bug is rare, small or unlikely is never a reason.",
       "When several reports say the same bug (one fix corrects them all), keep the one whose place and words are clearest, a PROVEN one if there is one. For each of the others say keep:false, the reason DUPLICATE, and the id you keep as \"of\". Two bugs on one line that need two fixes are not duplicates.",
       "Keep a bug that was only read when you traced it yourself and are sure it happens. Otherwise say keep:false with a short reason.",
-      "For an EARLIER bug, say keep:false with the reason FIXED only when you read the code that fixes it, or the code with the bug is gone, or the reason DUPLICATE when a PROVEN report that is not EARLIER says the same bug. In every other case say keep:true.",
+      "For an EARLIER bug, say keep:false with the reason FIXED only when you read the code that fixes it, or the code with the bug is gone, or the reason DUPLICATE when a report that is not EARLIER says the same bug. In every other case say keep:true.",
     ].join("\n"),
     quoted("reports", [...findings.map((finding) => shown(finding, false)), ...earlier.map((finding) => shown(finding, true))].join("\n\n---\n\n")),
     `Write one line of JSON for EVERY id:\n{"id":"…","keep":true,"reason":"REAL|INTENDED_BEHAVIOR|UNREALISTIC_CALLER|BROKEN_HARNESS|DUPLICATE|NOT_A_BUG|FIXED","severity":"critical|high|medium"}
