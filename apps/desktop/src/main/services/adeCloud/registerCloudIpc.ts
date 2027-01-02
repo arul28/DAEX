@@ -9,6 +9,7 @@ import {
   type CloudComputerStatus,
   isCloudInstanceId,
   isPaidPlanId,
+  normalizeCloudLinuxRefusedAt,
   parseCloudAlwaysAllowRulesStrict,
   cloudMachineState,
   type CloudMachineActionArgs,
@@ -60,6 +61,7 @@ import {
   cloudAccessDepsFor,
   cloudAccessEnabled,
   cloudNoProviderSentence,
+  accessTokenOfThisAccount,
   cloudVaultFromBridge,
   DESKTOP_CLOUD_TOKEN_WAIT_MS,
   readCloudAccessView,
@@ -83,7 +85,7 @@ import { setCloudDesktopActions } from "./cloudDesktopActions";
 import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import type { CloudCopyDeps } from "./cloudMachineCopy";
 import { sendToAllWindows } from "./broadcast";
-import { CLOUD_ALWAYS_ALLOW_VAULT_KEY, createCloudAlwaysAllowStore } from "./cloudAlwaysAllow";
+import { CLOUD_ALWAYS_ALLOW_VAULT_KEY, createCloudAlwaysAllowStore, refuseStaleAlwaysAllow } from "./cloudAlwaysAllow";
 import {
   cloudInstanceForMachine,
   wakeCloudMachineForUse,
@@ -359,7 +361,7 @@ export function registerCloudIpc(args: {
   const accountApi = () => {
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new AdeExpectedError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "environment");
-    return createCloudApiClient({ baseUrl, accessToken: getAccountToken });
+    return createCloudApiClient({ baseUrl, accessToken: accessTokenOfThisAccount(credentials.accountId, getAccountToken) });
   };
   // Sponsored cards on Free-plan ADE Cloud chats (`gravity.ts`). Account level,
   // so no pin: the server checks the plan, the answer, and that the chat's
@@ -666,6 +668,7 @@ export function registerCloudIpc(args: {
 
   const alwaysAllow = createCloudAlwaysAllowStore({
     vault: () => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, CLOUD_ALWAYS_ALLOW_VAULT_KEY) : null),
+    accountId: credentials.accountId,
     machineStore: getMachineStore,
     accountApi: () => (credentials.signedIn() && directoryBaseUrl() ? accountApi() : null),
     logger,
@@ -878,11 +881,19 @@ export function registerCloudIpc(args: {
     return await alwaysAllow.read();
   });
 
-  ipcMain.handle(IPC.cloudSetAgentLimits, async (event, arg: { limits?: Partial<CloudAlwaysAllow> }): Promise<CloudAlwaysAllow | null> => {
+  ipcMain.handle(IPC.cloudSetAgentLimits, async (event, arg: { limits?: Partial<CloudAlwaysAllow>; base?: Partial<CloudAlwaysAllow> }): Promise<CloudAlwaysAllow | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudSetAgentLimits)) return null;
     const rules = parseCloudAlwaysAllowRulesStrict(arg?.limits?.alwaysAllow);
     if (!rules) throw new Error(`${BRAND.NAME} couldn't read the always-allowed list to save.`);
-    const answer = await alwaysAllow.update(() => rules).catch((error: unknown) => {
+    const { linuxRefusedAt, linuxLastNoAt } = arg.limits!;
+    const answer = await alwaysAllow.update((current) => {
+      refuseStaleAlwaysAllow(arg.base, current);
+      return {
+        alwaysAllow: rules,
+        ...(linuxRefusedAt !== undefined ? { linuxRefusedAt: normalizeCloudLinuxRefusedAt(linuxRefusedAt) } : {}),
+        ...(linuxLastNoAt !== undefined ? { linuxLastNoAt: normalizeCloudLinuxRefusedAt(linuxLastNoAt) } : {}),
+      };
+    }).catch((error: unknown) => {
       // IPC keeps only the message: a refusal carries a code, so the card shows it with no Report.
       if (error instanceof AdeExpectedError && error.adeExpected === "user") {
         throw new AdeExpectedError(encodeCodedErrorMessage("limits_refused", error.message), "user");

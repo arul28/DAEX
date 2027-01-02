@@ -300,6 +300,34 @@ export function parseAgentChatSendArgs(value: Record<string, unknown>): AgentCha
   };
 }
 
+/** The prompt of a launch a person started, as the host verified it: its `@cloud:` tags count as theirs. */
+export function notePersonLaunchPrompt(
+  chats: {
+    expectPersonCloudTags?(args: { sessionId: string; text: string; clientSendId?: string }): void;
+    noteCliPersonText?(args: { sessionId: string; text: string; messageId?: string }): void;
+  } | null | undefined,
+  launch: ChatLaunchArgs,
+): void {
+  const { launchId } = launch;
+  // The launch's chat or CLI session has the launch's id.
+  if (launch.kind === "cli") chats?.noteCliPersonText?.({ sessionId: launchId, text: launch.prompt ?? "", messageId: launchId });
+  else if (launch.chat) {
+    chats?.expectPersonCloudTags?.({ sessionId: launchId, text: launch.chat.message.displayText ?? launch.chat.message.text, clientSendId: launchId });
+  }
+}
+
+/** A message a person typed while the launch's lane is set up, as the host verified it. */
+export function notePersonLaunchMessage(
+  chats: { expectPersonCloudTags?(args: { sessionId: string; text: string; clientSendId?: string }): void } | null | undefined,
+  message: ChatLaunchQueueMessageArgs,
+): void {
+  chats?.expectPersonCloudTags?.({
+    sessionId: message.launchId,
+    text: message.displayText ?? message.text,
+    ...(message.clientSendId ? { clientSendId: message.clientSendId } : {}),
+  });
+}
+
 /**
  * A launch's chat: the `chat.create` fields plus the harness selection the
  * desktop composer names by id (the brain resolves it against its own preset

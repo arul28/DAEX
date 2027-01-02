@@ -2433,7 +2433,7 @@ describe("adeRpcServer", () => {
     // A user's desktop client keeps the flag: the comments are the person's to send.
     const userFixture = createRuntime();
     const userHandler = createAdeRpcRequestHandler({ runtime: userFixture.runtime, serverVersion: "test" });
-    await initialize(userHandler, { callerId: "ade-desktop:test", role: "cto" }, { clientName: "ade-desktop" });
+    await initialize(userHandler, { callerId: "ade-desktop:test", role: "cto" }, { clientName: "ade-desktop-remote" });
     await callTool(userHandler, "run_ade_action", {
       domain: "chat",
       action: "sendMessage",
@@ -2444,8 +2444,9 @@ describe("adeRpcServer", () => {
     );
     expect(getSessionInputOrigin("chat-1")).toEqual(desktopStamp);
     // "The person is at this computer" opens its screen to a Scout, so only the
-    // DAEX app of this computer may say it; a web or remote client may not.
-    for (const [clientName, local] of [["ade-desktop-remote", false], ["ade-desktop", false], ["ade-desktop-local", true]] as const) {
+    // DAEX app of this computer may say it; a remote one may not. A plain shell
+    // (which may be an agent's) is no desktop: its text is nobody's typing.
+    for (const [clientName, local] of [["ade-desktop-remote", false], ["ade-cli", null], ["ade-desktop-local", true]] as const) {
       const fixture = createRuntime();
       const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
       await initialize(handler, { callerId: `${clientName}:test`, role: "cto" }, { clientName });
@@ -2454,7 +2455,7 @@ describe("adeRpcServer", () => {
         action: "sendMessage",
         args: { sessionId: "chat-1", text: "hello", inputOrigin: { clientId: "mine", local: true } },
       });
-      expect(getSessionInputOrigin("chat-1"), clientName).toEqual({ clientId: "mine", local });
+      expect(getSessionInputOrigin("chat-1"), clientName).toEqual(local === null ? null : { clientId: "mine", local });
     }
   });
 

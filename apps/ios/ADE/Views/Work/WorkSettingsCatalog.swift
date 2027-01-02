@@ -279,7 +279,7 @@ enum WorkSettingsCatalog {
     "ade-cloud.plans": Setting(id: "ade-cloud.plans", path: "DAEX Cloud › DAEX Cloud plans and billing", page: "ade-cloud", locked: true),
     "ade-cloud.invite": Setting(id: "ade-cloud.invite", path: "DAEX Cloud › Invite friends to DAEX Cloud", page: "ade-cloud", locked: false),
     "ade-cloud.sizes": Setting(id: "ade-cloud.sizes", path: "DAEX Cloud › DAEX Cloud sizes", page: "ade-cloud", locked: true),
-    "integrations.ade-cloud-agent-limits": Setting(id: "integrations.ade-cloud-agent-limits", path: "DAEX Cloud › Always allowed to start on DAEX Cloud", page: "ade-cloud", locked: true),
+    "integrations.ade-cloud-agent-limits": Setting(id: "integrations.ade-cloud-agent-limits", path: "DAEX Cloud › Can agents use DAEX Cloud?", page: "ade-cloud", locked: true),
     "integrations.jira-projects": Setting(id: "integrations.jira-projects", path: "Integrations › Jira projects for this project", page: "integrations", locked: false),
     "integrations.jira-top-bar": Setting(id: "integrations.jira-top-bar", path: "Integrations › Show Jira in the top bar", page: "integrations", locked: false),
     "integrations.linear-top-bar": Setting(id: "integrations.linear-top-bar", path: "Integrations › Show Linear in the top bar", page: "integrations", locked: false),

@@ -74,9 +74,14 @@ const IOS_INSPECT_PROMPT_HEADER = [
   "When the packet surface is xcode-preview, treat it as fast fixture/mock-data feedback rather than live app state. Keep SwiftUI changes previewable with nearby #Preview definitions and deterministic mock fixtures.",
 ];
 
+/** A picked element's label as inline code. The label is the page's text, so it must not close the code itself. */
+function contextChip(label: string): string {
+  return `\`${label.replace(/[`\s]+/g, " ").trim() || "element"}\``;
+}
+
 export function formatIosElementContextChipsForDisplay(items: IosElementContextItem[]): string {
   if (!items.length) return "";
-  return items.map((item) => `\`${iosContextLabel(item)}\``).join(" ");
+  return items.map((item) => contextChip(iosContextLabel(item))).join(" ");
 }
 
 export function getIosContextAttachmentPath(item: IosElementContextItem): string | null {
@@ -177,7 +182,7 @@ function appControlContextLabel(item: AppControlContextItem): string {
 
 export function formatAppControlContextChipsForDisplay(items: AppControlContextItem[]): string {
   if (!items.length) return "";
-  return items.map((item) => `\`${appControlContextLabel(item)}\``).join(" ");
+  return items.map((item) => contextChip(appControlContextLabel(item))).join(" ");
 }
 
 export function getAppControlContextAttachmentPath(item: AppControlContextItem): string | null {
@@ -313,7 +318,7 @@ function builtInBrowserContextLabel(item: BuiltInBrowserContextItem): string {
 
 export function formatBuiltInBrowserContextChipsForDisplay(items: BuiltInBrowserContextItem[]): string {
   if (!items.length) return "";
-  return items.map((item) => `\`${builtInBrowserContextLabel(item)}\``).join(" ");
+  return items.map((item) => contextChip(builtInBrowserContextLabel(item))).join(" ");
 }
 
 export function getBuiltInBrowserContextAttachmentPath(item: BuiltInBrowserContextItem): string | null {

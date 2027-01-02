@@ -156,32 +156,74 @@ export function cloudMentionChipLabel(mention: CloudMention): string {
 
 export const CLOUD_MENTION_MAX_PER_MESSAGE = 4;
 
-export type ExplicitCloudRunnerMention =
-  | { os: "mac"; size: null; token: string }
-  | { os: "linux"; size: CloudSizeId; token: string };
+/** A computer a tag asks for. `size: null` on Linux: no size named, so the account's default one. */
+export type CloudTagAsk = { os: CloudMentionOs; size: CloudSizeId | null; token: string };
+
+/** The first line of picked page, app or simulator content, on every client. Nothing marks where it ends. */
+const PICKED_CONTEXT = / context attached by the user\./;
 
 /**
- * Extract explicit `@cloud:` mentions that pin a concrete runner spec
- * (`@cloud:mac` or `@cloud:linux?size=<validSize>`). Unqualified `@cloud:linux`
- * (`size === "auto"`) and unrecognized size parameters are excluded so naming
- * Cloud alone without choosing a size never pre-approves spend.
+ * Inline code out of one paragraph. A backtick with no partner can't be told
+ * apart from a real one: then everything from the paragraph's first backtick goes.
  */
-export function extractExplicitCloudRunnerMentions(text: string): ExplicitCloudRunnerMention[] {
-  if (!text || !text.includes("@cloud:")) return [];
-  const seen = new Set<string>();
-  const out: ExplicitCloudRunnerMention[] = [];
-  for (const mention of parseCloudMentions(text)) {
-    if (seen.has(mention.token)) continue;
-    seen.add(mention.token);
-    if (mention.ignoredSize) continue;
-    if (mention.os === "mac") {
-      out.push({ os: "mac", size: null, token: mention.token });
-    } else if (mention.size && mention.size !== "auto") {
-      out.push({ os: "linux", size: mention.size, token: mention.token });
-    }
-    if (out.length >= CLOUD_MENTION_MAX_PER_MESSAGE) break;
+function withoutInlineCode(paragraph: string): { text: string; unpaired: boolean } {
+  const runs = [...paragraph.matchAll(/`+/g)];
+  let text = "";
+  let at = 0;
+  for (let open = 0; open < runs.length; open++) {
+    let close = open + 1;
+    while (close < runs.length && runs[close]![0].length !== runs[open]![0].length) close++;
+    if (close >= runs.length) return { text: paragraph.slice(0, runs[0]!.index), unpaired: true };
+    text += `${paragraph.slice(at, runs[open]!.index)} `;
+    at = runs[close]!.index! + runs[close]![0].length;
+    open = close;
   }
-  return out;
+  return { text: text + paragraph.slice(at), unpaired: false };
+}
+
+/**
+ * The person's own words in a message: without what they quoted (an earlier
+ * answer, a review comment's quote, `>` lines), what an `@` mention or an
+ * attached issue brought in, attached file names, and code. In doubt it is a
+ * quote: then DAEX asks.
+ */
+function withoutQuotes(text: string): string {
+  if (PICKED_CONTEXT.test(text)) return "";
+  const lines: string[] = [];
+  let fence = "";
+  for (const line of text.replace(/<(ade-chat-context|ade-mention|quote|untrusted-data)\b[^>]{0,2000}>[\s\S]*?(?:<\/\1>|$)/gi, "\n\n").split(/\r?\n/)) {
+    const lead = /^(?:\s|>|[-*+]\s|\d{1,9}[.)]\s)*/.exec(line)![0];
+    const rest = line.slice(lead.length);
+    const mark = /^(?:`{3,}|~{3,})/.exec(rest)?.[0] ?? "";
+    if (fence) {
+      if (mark[0] === fence[0] && mark.length >= fence.length && !rest.slice(mark.length).trim()) fence = "";
+    } else if (mark) fence = mark;
+    else if (!lead.includes(">") && (lead.trim() || !/^(?: {4}|\t)/.test(line)) && !/^\d+\. (?:Image file|Image URL|File): /.test(line)) {
+      lines.push(line);
+      continue;
+    }
+    // What was left out ends the paragraph, so a backtick can't pair across it.
+    lines.push("");
+  }
+  const own: string[] = [];
+  for (const paragraph of lines.join("\n").split(/\n\s*\n/)) {
+    const { text: words, unpaired } = withoutInlineCode(paragraph);
+    own.push(words);
+    if (unpaired) break;
+  }
+  return own.join("\n\n");
+}
+
+/** The cloud computers the person tagged in their own words. A tag with a size DAEX doesn't know asks for nothing. */
+export function cloudTagsOf(text: string): CloudTagAsk[] {
+  if (!text || !text.includes("@cloud:")) return [];
+  const out = new Map<string, CloudTagAsk>();
+  for (const mention of parseCloudMentions(withoutQuotes(text))) {
+    if (mention.ignoredSize || out.has(mention.token)) continue;
+    out.set(mention.token, { os: mention.os, size: mention.size === "auto" ? null : mention.size, token: mention.token });
+    if (out.size >= CLOUD_MENTION_MAX_PER_MESSAGE) break;
+  }
+  return [...out.values()];
 }
 
 /**
@@ -213,7 +255,7 @@ export function buildCloudMentionDetail(
     ? `Mac uses ${BRAND.CLOUD_NAME} Mac's fixed spec.`
     : explicitSize
       ? `Use exact size \`${explicitSize}\`.`
-      : "No size selected. Pick the smallest size that fits the job (`small` for light scripts, `medium` for Electron/dev servers, `large` or `xlarge` for Docker, Android, or heavy monorepo builds).";
+      : `No size selected. Pick the smallest size that fits the job (\`small\` for light scripts, \`medium\` for Electron/dev servers, \`large\` or \`xlarge\` for Docker, Android, or heavy monorepo builds). The tag covers the person's default size; ${BRAND.NAME} may ask them about a bigger one.`;
   const androidRunsHere = normalized.os === "linux" && (!explicitSize || cloudShapeOfSizeId(explicitSize).type === "vm");
   const pinExamples = normalized.os === "mac"
     ? `\`${BRAND.CLI} devices use app@cloud --os mac\` (or \`screen@cloud --os mac\`, \`ios@cloud --os mac\`)`
