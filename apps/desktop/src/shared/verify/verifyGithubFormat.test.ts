@@ -78,6 +78,7 @@ it("shows the script of a bug outside the change after every bug, and leaves scr
   expect(body).toContain("saw it");
   // The iPhone reads this comment again and takes the first place that looks like bug b.
   expect(body.indexOf("#### Bug b")).toBeLessThan(body.indexOf("Fake"));
+  expect(body.slice(body.indexOf("#### Bug b"))).toContain("Why.");
   expect(body.indexOf("Why.", body.indexOf("#### Bug b"))).toBeLessThan(body.indexOf("<details>"));
   const many = plan(Array.from({ length: 30 }, (_, at) => ({ ...caller(`f${at}`, "x".repeat(3_900)), headOutput: "y".repeat(3_000), explanation: "z".repeat(3_000) }))).summary!.body;
   expect(many.length).toBeLessThan(65_536);

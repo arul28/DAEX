@@ -204,10 +204,10 @@ it("lets the judge drop a proven bug only for a named reason, and needs its yes 
   const finding = (id: string, tier: VerifyFinding["tier"]): VerifyFinding => ({ id, tier, severity: "high", file: "a.ts", line: 1, inDiff: true, title: id, explanation: "" });
   const all = [finding("rare", "PROVEN"), finding("meant", "PROVEN"), finding("read", "VERIFIED_STATIC"), finding("silent", "VERIFIED_STATIC")];
   const said = judgeVerdictsIn('{"id":"rare","keep":false,"reason":"too rare"}\n{"id":"meant","keep":false,"reason":"intended behavior"}\n{"id":"read","keep":true,"reason":"REAL"}');
-  expect(judgedFindings(all, said).map((entry) => entry.id)).toEqual(["rare", "read"]);
-  expect(judgedFindings(all, new Map()).map((entry) => entry.id)).toEqual(["rare", "meant"]);
+  expect(judgedFindings(all, said).kept.map((entry) => entry.id)).toEqual(["rare", "read"]);
+  expect(judgedFindings(all, new Map()).kept.map((entry) => entry.id)).toEqual(["rare", "meant"]);
   // The same bug twice is shown once, but never not at all: not for reports that name each other, one that is dropped, or one that was only read.
-  const copies = (...lines: string[]) => judgedFindings(all, judgeVerdictsIn(lines.join("\n"))).map((entry) => entry.id);
+  const copies = (...lines: string[]) => judgedFindings(all, judgeVerdictsIn(lines.join("\n"))).kept.map((entry) => entry.id);
   const copy = (id: string, of: string) => JSON.stringify({ id, keep: false, reason: "DUPLICATE", of });
   const yes = (id: string) => JSON.stringify({ id, keep: true, reason: "REAL" });
   expect(copies(copy("rare", "meant"), yes("meant"))).toEqual(["meant"]);
@@ -215,6 +215,12 @@ it("lets the judge drop a proven bug only for a named reason, and needs its yes 
   expect(copies(copy("read", "silent"), copy("silent", "read"), copy("rare", "meant"), yes("meant"))).toEqual(["meant", "read"]);
   expect(copies(copy("read", "rare"), copy("rare", "read"))).toEqual(["rare", "meant"]);
   expect(copies(copy("rare", "silent"), copy("silent", "meant"), yes("meant"))).toEqual(["meant"]);
+  // An earlier bug finds its new report through a copy too, and the other way round.
+  for (const lines of [[copy("old", "read"), copy("read", "rare"), yes("rare")], [copy("rare", "read"), copy("read", "old"), yes("old")]]) {
+    const { kept, renewed } = judgedFindings(all, judgeVerdictsIn(lines.join("\n")), [finding("old", "VERIFIED_STATIC")]);
+    expect(kept.map((entry) => entry.id)).toEqual(["meant"]);
+    expect([...renewed]).toMatchObject([["old", { id: "old", tier: "PROVEN", title: "rare" }]]);
+  }
   expect(copies(copy("rare", "meant"), '{"id":"meant","keep":false,"reason":"INTENDED_BEHAVIOR"}')).toEqual(["rare"]);
   expect(copies(copy("rare", "read"), yes("read"), copy("meant", "nobody"))).toEqual(["rare", "meant", "read"]);
 });
