@@ -9,8 +9,8 @@ what it found. On the iPhone, its comments show as cards in a pull request.
 | Part | Path |
 |---|---|
 | Contract | `apps/desktop/src/shared/verify/`: `verifyTypes.ts` (settings, runs, findings, and the parsers every side uses), `verifyPolicy.ts` (what starts a review, what its computer may hold), `verifyGithubFormat.ts` (the hidden marker, the comments, and the plan of what to post), `verifyRoutes.ts` (routes and `type=verify` links), `verifyBridge.ts` (`window.ade.verify`), `verifyTrust.ts` (whether DAEX's App wrote a comment or made a check) |
-| Server | `apps/account-directory/src/cloud/verify.ts` (`/cloud/verify/*`), `verifyGithubAccess.ts` (GitHub reads as the account), `verifyCredits.ts` (rates), migrations `0180_cloud_verify.sql` and `0181_cloud_verify_run_model.sql` |
-| GitHub | `apps/webhook-relay/src/verifyGithub.ts` (events in, reviews out), `githubAppAuth.ts` (the App's key) |
+| Server | `apps/account-directory/src/cloud/verify.ts` (`/cloud/verify/*`), `verifyCloudRunner.ts` (zero-token disposable Cloud Verify runner, scoped callbacks, orphan reaper), `verifyGithubAccess.ts` (GitHub reads as the account), `verifyCredits.ts` (full non-ad rates and atomic credit settlement), migrations `0180_cloud_verify.sql`, `0181_cloud_verify_run_model.sql`, and `0183_cloud_verify_runners.sql` |
+| GitHub | `apps/webhook-relay/src/verifyGithub.ts` (events in, reviews out, short-lived `contents: read` token mint and revoke), `githubAppAuth.ts` (the App's key) |
 | Engine | `apps/desktop/src/main/services/verify/`: `verifyService.ts` (takes runs, lanes, chats, reports), `verifyPipeline.ts` (one review), `verifyFindings.ts` (what counts as proof), `verifyPrompts.ts`, `verifyDiff.ts`, `verifyWorkspace.ts` (checkouts, commands, the app), `verifyEnvironment.ts` (finding out how a project starts, and testing it) |
 | Brain | `apps/ade-cli/src/bootstrap.ts`, action domain `verify`, sync commands `verify.*`, `cliVerify.ts` (`daex verify`) |
 | Page | `apps/desktop/src/renderer/components/verify/`: `VerifyPage.tsx` (routes), `VerifyHome.tsx` (overview + environments/snapshots), `VerifyFirstVisit.tsx`, `VerifyAddRepos.tsx` (fast searchable repo picker), `VerifyEnableSetup.tsx` (1-step setup sheet), `VerifyPrPicker.tsx` (on-demand searchable open PR picker), `VerifyRunDetail.tsx`, `VerifyChat.tsx`, `VerifyRepoConfig.tsx` and its four tabs, `verifyPickers.tsx` (machine/model pickers), `verifyProofMode.ts` (visual proof mode helper), `verifyWords.ts` (every label), `verify.css`; `state/verifyHomeStore.ts` (the one read both tabs share) |
@@ -119,26 +119,56 @@ what it found. On the iPhone, its comments show as cards in a pull request.
 
 ## DAEX Cloud
 
-Cloud sizes can be saved and are refused when Verify is turned on with one
-(`VERIFY_CLOUD_COMPUTERS`). A Cloud computer is signed in with the person's
-whole account, so a pull request's code there could read their vault. Reviews
-can run there once those computers get a limited sign-in.
+Verify runs on DAEX Cloud using **zero-token disposable single-run sandboxes**
+(`apps/account-directory/src/cloud/verifyCloudRunner.ts`) across all offered Cloud Linux
+sizes (`c-2x4` Small, `c-4x8` Medium, `c-4x16`, `c-4x32`), Full VMs (`vm-2x8`, `vm-4x8`,
+`vm-4x16`, `vm-8x32`), and Cloud Mac (`mac`, including path-based machine routing and
+optional `own_machine` with `cloudFallback` when a personal machine is offline).
 
-The price is set already (`verifyCredits.ts`). A review shows no ads, so every
-size bills at its full rate, Small too (5 credits an hour, on every plan). The
-server counts by its own clock. A live review holds its whole time cap of the
-month's cap, and one that is stopped or lost is charged up to that. A review on the person's own computer uses no
-credits.
-
-`refreshSnapshotFromVerify` (`repoSnapshots.ts`) makes the shared snapshot again
-when the default branch moved. It refuses a computer that ever checked out a
-pull request. Nothing calls it until reviews run on DAEX Cloud.
+- **Strict zero-token isolation**: Disposable Verify boxes live in `cloud_verify_runners`
+  (never `cloud_computers`), receive no `ADE_LAUNCH_ID`/`ADE_LAUNCH_JOIN`, no personal
+  GitHub token (`github.token.v1`), no personal password vault, and no user AI API keys.
+  `assertZeroTokenVerifyEnv` fails closed before create, and a prelude check inside the
+  sandbox fails closed (exit 42) if any personal credential artifact exists. Persistent
+  DAEX Cloud lanes (`cloud_computers`) remain refused as `own_machine` targets.
+- **Short-lived read-only GitHub token**: `BASE` and `HEAD` commits are fetched with a
+  single-repo GitHub App installation token scoped strictly to `contents: read` via
+  `webhook-relay` (`/github/verify/read-token`), passed via an ephemeral `mktemp` git
+  config wiped on shell exit, and explicitly revoked via `/github/verify/revoke-token`
+  before any install or PR script runs.
+- **Shared scrubbed snapshot piggyback**: Linux/VM Verify boxes boot from the account's
+  shared scrubbed repo snapshot (`repoSnapshots.ts`) or clean base template. On clean
+  `BASE` (`main`) before untrusted PR code touches disk (`untrusted_code_seen = 0`), if
+  lockfile or commit drift is detected, clean `main` dependencies install with zero
+  secrets and `refreshSnapshotFromVerify(..., { eagerFork: true })` completes the CoW
+  disk fork synchronously before `untrusted_code_seen` flips irreversibly to `1`. Untrusted
+  PR branches and forks can never trigger a snapshot refresh. `snapshot_health` updates
+  to `fresh`, `stale`, or `boot_failed`.
+- **Full non-ad credit metering**: Verify runs unattended with no ads, so every Cloud
+  size bills at its full non-ad rate (`verifyCredits.ts`) — Small (`c-2x4`) is always
+  5 credits/hr (`SMALL_NO_CARDS_RATE_MILLI = 500`), never free on any plan — bounded by
+  `monthlyCreditCap`, `timeCapMinutes`, and the account's Cloud credit balance, settled
+  atomically into `cloud_accounts.used_milli`. A review on the person's own computer uses
+  no credits.
+- **Guaranteed cleanup**: Disposable Verify boxes are destroyed immediately on run
+  completion, cancellation, error, timeout, push supersede, PR close, Verify disable, or
+  account deletion, backed by a minute-cron orphan reaper (`sweepOrphanVerifyRunners` in
+  `cron.ts`) covering D1-tracked rows, leaked Agent 37 boxes, and leaked NoMac sessions.
 
 ## Deploy
 
-Apply migrations `0180_cloud_verify.sql` and `0181_cloud_verify_run_model.sql`, then deploy the account directory, then
-the relay. Both already share `CLOUD_EVENT_WAKE_SECRET`. The GitHub App needs
-"Checks: write" and "Pull requests: write". Without the first, a review is
-posted without its check and the run says `checksPermissionMissing`. Resolving a
-fixed bug's thread may also need "Contents: write"; without it the thread stays
-open and the relay logs `verify_threads_not_resolved`.
+1. Deploy `apps/webhook-relay` first so `/github/verify/read-token` and
+   `/github/verify/revoke-token` are live before `account-directory` calls them.
+2. Apply D1 migrations `0180_cloud_verify.sql`, `0181_cloud_verify_run_model.sql`, and
+   `0183_cloud_verify_runners.sql` to `account-directory`.
+3. Deploy `apps/account-directory`.
+4. Rebuild and promote the Agent 37 Linux template with the updated
+   `infra/ade-cloud/template/ade-entrypoint.sh` (`ADE_VERIFY_RUNNER=1` dormant guard),
+   then deploy desktop/web clients.
+
+Both workers already share `CLOUD_EVENT_WAKE_SECRET`. The GitHub App needs
+"Contents: read" (for short-lived Verify clone tokens), "Checks: write", and
+"Pull requests: write". Without "Checks: write", a review is posted without its
+check and the run says `checksPermissionMissing`. Resolving a fixed bug's thread
+may also need "Contents: write"; without it the thread stays open and the relay
+logs `verify_threads_not_resolved`.

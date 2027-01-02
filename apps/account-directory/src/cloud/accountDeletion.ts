@@ -11,6 +11,7 @@ import { CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./
 import { deletedAccountKey } from "./deletedAccount";
 import { deleteScoutTexts } from "./scoutTexts";
 import { deleteVerifyStatements } from "./verify";
+import { destroyAccountVerifyRunners } from "./verifyCloudRunner";
 import {
   isPendingId,
   listComputers,
@@ -59,6 +60,13 @@ export async function deleteCloudAccount(
     await deleteAccountRepoSnapshots(env, createComputerProvider(env as CloudEnv), userId, now);
   } catch (error) {
     snapshotFailure = error;
+  }
+  // Disposable DAEX Cloud Verify sandboxes: destroy any live boxes before deleting their rows.
+  let verifyRunnerFailure: unknown = null;
+  try {
+    await destroyAccountVerifyRunners(env as CloudEnv, createComputerProvider(env as CloudEnv), userId, now);
+  } catch (error) {
+    verifyRunnerFailure = error;
   }
 
   // The ADE Cloud iPhone's saved states, replays and workspace at NoMac, and the beta list.
@@ -112,8 +120,8 @@ export async function deleteCloudAccount(
     env.DB.prepare("delete from cloud_upstream_credits where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_upstream_testers where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_mac_testers where user_id = ?").bind(userId),
-    // DAEX Verify: its settings, reviews, findings and learned rules.
-    ...deleteVerifyStatements(env, userId),
+    // DAEX Verify: its settings, reviews, findings and learned rules (keep runner rows on transient delete failure so retry/reaper cleans up).
+    ...deleteVerifyStatements(env, userId, { keepRunners: verifyRunnerFailure !== null }),
     // The spend cap's counted turns (repository addresses, providers, costs) and day counts.
     env.DB.prepare("delete from account_spend_turns where user_id = ?").bind(userId),
     env.DB.prepare("delete from account_spend_days where user_id = ?").bind(userId),
@@ -247,6 +255,7 @@ export async function deleteCloudAccount(
   const relay = await purgeRelayAccountData(env, userId);
   if (!relay.ok) throw new Error(`relay_purge_failed: ${relay.reason}`);
   if (snapshotFailure) throw snapshotFailure;
+  if (verifyRunnerFailure) throw verifyRunnerFailure;
   if (phoneFailure) throw phoneFailure;
   if (textsFailure) throw textsFailure;
 }

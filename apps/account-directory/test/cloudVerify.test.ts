@@ -76,12 +76,19 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllGlobals(); });
 
-it("turns on only for someone who can push, on their own computer, and for one account at a time", async () => {
+it("turns on only for someone who can push, allows zero-token DAEX Cloud while refusing persistent cloud computers as own_machine, and allows one account at a time", async () => {
   expect((await turnOn({}, "user_c")).status).toBe(400);
   canPush.delete("user_a");
   expect((await turnOn()).status).toBe(403);
   canPush.add("user_a");
-  expect((await turnOn({ computeConfig: { target: { kind: "cloud", shape: { kind: "linux", size: "small" } } } })).status).toBe(409);
+  // Retired legacy Cloud shapes are refused; offered zero-token Cloud Verify targets are allowed.
+  expect((await turnOn({ computeConfig: { target: { kind: "cloud", shape: { kind: "linux", size: "vm-2x4" } } } })).status).toBe(409);
+  expect((await turnOn({ computeConfig: { target: { kind: "cloud", shape: { kind: "linux", size: "small" } } } })).status).toBe(200);
+  // A persistent DAEX Cloud computer holds personal vault & GitHub tokens and is still refused as `own_machine`.
+  sql.exec(`insert into machines (user_id, machine_key) values ('user_a', 'cloud-lane-1')`);
+  sql.exec(`insert into cloud_computers (instance_id, user_id, machine_key, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
+    values ('inst-cloud-1', 'user_a', 'cloud-lane-1', 'default', 2, 4, 12, 0, 'running', 0, 0)`);
+  expect((await turnOn({ computeConfig: { target: { kind: "own_machine", machineKey: "cloud-lane-1" } } })).status).toBe(400);
   expect((await turnOn()).status).toBe(200);
   expect((await turnOn({}, "user_b")).status).toBe(409);
   // A value where a secret's name belongs is refused, so none is ever stored.
@@ -309,4 +316,56 @@ it("refreshes the shared snapshot only from a clean default branch on a computer
   sql.exec(`insert into cloud_verify_runs (run_id, user_id, repo_key, repo, pr_number, pr_title, is_fork, head_sha, base_sha, head_ref, base_ref, trigger_kind, status, target_json, steps_json, machine_key, created_at, updated_at)
     values ('r', 'user_a', 'kite/app', 'Kite/App', 1, '', 0, '', '', '', '', 'push', 'completed', '{}', '[]', 'CLOUD-1', 0, 0)`);
   expect(await ask()).toMatch(/checked out a pull request/);
+});
+
+it("freezes running and pending steps with endedAt on cancel, push supersede, PR close, and legacy cancelled rows", async () => {
+  await turnOn();
+  const runningSteps = [
+    { id: "snapshot_boot", status: "done", startedAt: NOW, endedAt: NOW + 10_000, detail: "Ready" },
+    { id: "detectives", status: "running", startedAt: NOW + 10_000, endedAt: null, detail: "Reading diff" },
+    { id: "scientist", status: "pending", startedAt: null, endedAt: null, detail: null },
+    { id: "judge", status: "pending", startedAt: null, endedAt: null, detail: null },
+    { id: "publish", status: "pending", startedAt: null, endedAt: null, detail: null },
+  ] as const;
+
+  // 1. User cancels a live run at +2m 56s: running step -> 'cancelled' with endedAt = cancelledAt; pending -> 'skipped'.
+  const { runId: cancelledId } = await read<{ runId: string }>(deliver({ prNumber: 7, headSha: sha("a"), pullUpdatedAt: NOW }));
+  await claim("mac-1", NOW);
+  await call("POST", `/cloud/verify/runs/${cancelledId}/update`, { steps: runningSteps }, { at: NOW + 20_000 });
+  const cancelledAt = NOW + 176_000;
+  const cancelled = (await read<{ run: VerifyRun }>(call("POST", `/cloud/verify/runs/${cancelledId}/cancel`, {}, { at: cancelledAt }))).run;
+  expect(cancelled.status).toBe("cancelled");
+  expect(cancelled.endedAt).toBe(cancelledAt);
+  expect(cancelled.steps).toEqual([
+    { id: "snapshot_boot", status: "done", startedAt: NOW, endedAt: NOW + 10_000, detail: "Ready" },
+    { id: "detectives", status: "cancelled", startedAt: NOW + 10_000, endedAt: cancelledAt, detail: "Reading diff" },
+    { id: "scientist", status: "skipped", startedAt: null, endedAt: cancelledAt, detail: null },
+    { id: "judge", status: "skipped", startedAt: null, endedAt: cancelledAt, detail: null },
+    { id: "publish", status: "skipped", startedAt: null, endedAt: cancelledAt, detail: null },
+  ]);
+  // Verify the persisted D1 JSON itself was finalized atomically (not only on read).
+  const storedCancelled = await env.DB.prepare("select steps_json from cloud_verify_runs where run_id = ?").bind(cancelledId).first<{ steps_json: string }>();
+  expect(JSON.parse(storedCancelled!.steps_json)).toEqual(cancelled.steps);
+
+  // 2. Push supersedes a live run: running step -> 'cancelled' with endedAt = supersededAt; pending -> 'skipped'.
+  const { runId: oldId } = await read<{ runId: string }>(deliver({ prNumber: 8, headSha: sha("b"), pullUpdatedAt: NOW + 1 }));
+  await claim("mac-1", NOW + 1);
+  await call("POST", `/cloud/verify/runs/${oldId}/update`, { steps: runningSteps }, { at: NOW + 30_000 });
+  const supersededAt = NOW + 180_000;
+  await deliver({ prNumber: 8, headSha: sha("c"), pullUpdatedAt: supersededAt }, "s", supersededAt);
+  const replaced = (await read<VerifyRunDetail>(call("GET", `/cloud/verify/runs/${oldId}`, undefined, { at: supersededAt + 30 * MINUTE }))).run;
+  expect(replaced.status).toBe("cancelled");
+  expect(replaced.steps.find((s) => s.id === "detectives")).toMatchObject({ status: "cancelled", startedAt: NOW + 10_000, endedAt: supersededAt });
+  expect(replaced.steps.filter((s) => s.status === "running")).toEqual([]);
+  expect(replaced.steps.filter((s) => s.status === "pending")).toEqual([]);
+  const storedReplaced = await env.DB.prepare("select steps_json from cloud_verify_runs where run_id = ?").bind(oldId).first<{ steps_json: string }>();
+  expect(JSON.parse(storedReplaced!.steps_json).find((s: { id: string }) => s.id === "detectives")).toMatchObject({ status: "cancelled", endedAt: supersededAt });
+
+  // 3. Historical cancelled row already in D1 with stale 'running' step (e.g. pre-fix PR #4403 run) is healed on read.
+  const legacyEnd = NOW + 176_000;
+  sql.exec(`insert into cloud_verify_runs (run_id, user_id, repo_key, repo, pr_number, pr_title, is_fork, head_sha, base_sha, head_ref, base_ref, trigger_kind, status, target_json, steps_json, created_at, started_at, ended_at, updated_at)
+    values ('legacy-4403', 'user_a', 'kite/app', 'Kite/App', 4403, 'Legacy', 0, '${sha("d")}', '${sha("0")}', 'f', 'main', 'push', 'cancelled', '${JSON.stringify(MACHINE)}', '${JSON.stringify(runningSteps)}', ${NOW}, ${NOW}, ${legacyEnd}, ${legacyEnd})`);
+  const healed = (await read<VerifyRunDetail>(call("GET", "/cloud/verify/runs/legacy-4403", undefined, { at: NOW + 30 * MINUTE }))).run;
+  expect(healed.steps.find((s) => s.id === "detectives")).toMatchObject({ status: "cancelled", startedAt: NOW + 10_000, endedAt: legacyEnd });
+  expect(healed.steps.find((s) => s.id === "scientist")).toMatchObject({ status: "skipped", startedAt: null, endedAt: legacyEnd });
 });

@@ -48,14 +48,16 @@ async function reader(env: GithubAppEnv, userId: string): Promise<Answer<Get>> {
 type RepoBody = { full_name?: unknown; private?: unknown; default_branch?: unknown; permissions?: { push?: unknown } | null };
 const repoPath = (repo: string): string => `/repos/${repo.split("/").map(encodeURIComponent).join("/")}`;
 
-/** Whether the account can push to the repository, and GitHub's spelling of its name. */
-export async function verifyPushAccess(env: GithubAppEnv, userId: string, repo: string): Promise<Answer<{ repo: string; push: boolean }>> {
+/** Whether the account can push to the repository, GitHub's spelling of its name, and its authoritative default branch. */
+export async function verifyPushAccess(env: GithubAppEnv, userId: string, repo: string): Promise<Answer<{ repo: string; push: boolean; defaultBranch: string | null }>> {
   const get = await reader(env, userId);
   if (get.state !== "ok") return get;
   const answer = await get.value(repoPath(repo));
   if (answer.state !== "ok") return answer;
-  const { full_name: name, permissions } = answer.value as RepoBody;
-  return typeof name === "string" ? { state: "ok", value: { repo: name, push: permissions?.push === true } } : { state: "unavailable" };
+  const { full_name: name, permissions, default_branch: defaultBranch } = answer.value as RepoBody;
+  return typeof name === "string"
+    ? { state: "ok", value: { repo: name, push: permissions?.push === true, defaultBranch: typeof defaultBranch === "string" && defaultBranch.trim() ? defaultBranch.trim() : null } }
+    : { state: "unavailable" };
 }
 
 /** The repositories the DAEX GitHub App reaches and the account can push to. `complete` is false when GitHub did not list some of them. */

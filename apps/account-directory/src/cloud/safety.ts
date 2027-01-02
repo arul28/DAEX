@@ -5,7 +5,7 @@ import { stopAccountMacs } from "./macProvider";
 import { deletedAccountKey, deletedKeyOf } from "./deletedAccount";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { cancelAccountSubscription, savedCardFingerprints } from "./billing";
-import { blockEmailOf, blockedUsersAmong, forgetNotBlocked, isCloudBlocked, normalizeEmailDomain, setBlockedEmailDomain } from "./blocks";
+import { ACCOUNT_BLOCKED_MESSAGE, blockEmailOf, blockedUsersAmong, forgetNotBlocked, isCloudBlocked, normalizeEmailDomain, setBlockedEmailDomain } from "./blocks";
 import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import { lastFreeNetwork } from "./freeNetworks";
 import { fail, json, readJson } from "./http";
@@ -14,6 +14,8 @@ import { OWNER_LEDGER_PATH, handleOwnerLedger } from "../agentLedger/routes";
 import { OWNER_PROMO_PATH, handleOwnerPromo } from "./promoCodes";
 import { OWNER_PHONE_BETA_PATH, handleOwnerPhoneBeta } from "./phoneBeta";
 import { stopAccountPhones } from "./phones";
+import { destroyAccountVerifyRunners } from "./verifyCloudRunner";
+import { CHARGE_ENDED_RUN_SQL, finalizeVerifyStepsSql, settleUserVerifyCreditsStatements } from "./verifyCredits";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import {
   applyCloudCompChange,
@@ -306,6 +308,20 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   // Its ADE Cloud iPhone stops too: a phone token still drives it at NoMac otherwise.
   await stopAccountPhones(env, userId, now, "account_blocked").catch((error: unknown) => {
     reportCloudFailure("cloud.block_phone_stop_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+  });
+  // Live DAEX Cloud Verify runs and disposable sandboxes stop and destroy immediately on block.
+  await env.DB.batch([
+    env.DB.prepare(`
+      update cloud_verify_runs
+      set status = 'cancelled', error = ?1, ${finalizeVerifyStepsSql("?2", "cancelled")}, ${CHARGE_ENDED_RUN_SQL.replace("?", "?2")}, ended_at = ?2, updated_at = ?2
+      where user_id = ?3 and status in ('queued', 'running')
+    `).bind(ACCOUNT_BLOCKED_MESSAGE, now, userId),
+    ...settleUserVerifyCreditsStatements(env, userId, now),
+  ]).catch((error: unknown) => {
+    reportCloudFailure("cloud.block_verify_cancel_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+  });
+  await destroyAccountVerifyRunners(env, provider, userId, now).catch((error: unknown) => {
+    reportCloudFailure("cloud.block_verify_runner_destroy_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
   });
 
   const account = await env.DB.prepare("select user_id, stripe_subscription_id, stripe_customer_id from cloud_accounts where user_id = ?")

@@ -79,6 +79,7 @@ import {
   type ComputerRow,
 } from "./store";
 import { deleteThroughGate } from "./deleteGate";
+import { sweepOrphanVerifyRunners } from "./verifyCloudRunner";
 
 /**
  * The minute cron for ADE Cloud (README, "ADE Cloud account"). One provider
@@ -186,8 +187,11 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
   // The router: a Mac's row goes to NoMac, every other computer to Agent 37 (`createComputerProvider`).
   const provider = options.provider ?? createComputerProvider(env);
   if (!provider) return;
-  // The account jobs (disk days to bill, the month's cost against the owner's limit) run with no computer left too.
+  // The account jobs (disk days to bill, the month's cost against the owner's limit) and Verify orphan reaper run with no computer left too.
   if (computers.length === 0) {
+    await sweepOrphanVerifyRunners(env, provider, now, { waitUntil }).catch((error: unknown) => {
+      reportCloudFailure("cloud.verify_orphan_sweep_failed", { message: error instanceof Error ? error.message : "unknown" });
+    });
     await runOwnerChecks(env, provider, [], [], now);
     await runDaily(env, provider, [], now, waitUntil);
     return;
@@ -198,6 +202,9 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
     // The list only moves statuses and finds gone computers; the zero stop and the warnings read the rows. So an
     // unreadable list (Agent 37 down or its key missing, or the Mac's key missing) never lets a computer of either
     // kind run past 0 credits unwarned: each stop goes to its own provider, and one that fails is reported.
+    await sweepOrphanVerifyRunners(env, provider, now, { instances: null, waitUntil }).catch((error: unknown) => {
+      reportCloudFailure("cloud.verify_orphan_sweep_failed", { message: error instanceof Error ? error.message : "unknown" });
+    });
     await settleAccounts(env, provider, computers.filter((computer) => !isPendingId(computer.instance_id)), now);
     await runOwnerChecks(env, provider, [], computers, now);
     return;
@@ -306,7 +313,13 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
   }
   // Run `sleepUnseen` before `sleepHungComputers` so both never race on the same silent computer row.
   await sleepUnseen(env, provider, live, now);
-  await Promise.all([sleepHungComputers(env, provider, live, now), askSilentSignIns(env, provider, live, now)]);
+  await Promise.all([
+    sleepHungComputers(env, provider, live, now),
+    askSilentSignIns(env, provider, live, now),
+    sweepOrphanVerifyRunners(env, provider, now, { instances, waitUntil }).catch((error: unknown) => {
+      reportCloudFailure("cloud.verify_orphan_sweep_failed", { message: error instanceof Error ? error.message : "unknown" });
+    }),
+  ]);
   await runOwnerChecks(env, provider, instances, live, now);
   await runDaily(env, provider, live, now, waitUntil);
 }

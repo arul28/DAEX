@@ -77,6 +77,10 @@ regexes = [
   # Google/Anthropic keys before sending context to Gemini Live.
   '''AIzaSySecretKey12345678901234567890''',
   '''sk-ant-api03-secretsecretsecret''',
+  # Synthetic fake read-only GitHub installation tokens in verifyGithub.test.ts and
+  # cloudVerifyRunner.test.ts (present in PR history) proving fail-closed revocation.
+  '''ghs_explicit_revoke_9876543210''',
+  '''ghs_unrevoked_test_1234567890''',
 ]
 paths = [
   '''\.env\.example$''',

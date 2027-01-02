@@ -4,6 +4,7 @@ import { isRecord, json, readNested, readString, type RelayEnv } from "./shared"
 import { constantTimeEqual } from "../../worker-common/src/crypto";
 import { GITHUB_APP_SLUGS } from "../../desktop/src/shared/github/githubAppIdentity";
 import { VERIFY_CHECK_NAME, parseVerifyMarkerFromComment, planVerifyGithubPublish, verifyCommentableLines, type VerifyPriorSummary, type VerifyPriorThread } from "../../desktop/src/shared/verify/verifyGithubFormat";
+import { verifyRepoRefOf } from "../../desktop/src/shared/verify/verifyRoutes";
 import type { VerifyIngressEvent, VerifyIngressResult, VerifyPublishRequest, VerifyPublishResult } from "../../desktop/src/shared/verify/verifyTypes";
 
 /**
@@ -234,6 +235,145 @@ export async function handleVerifyPublish(request: Request, env: RelayEnv): Prom
     console.warn(JSON.stringify({ kind: "verify_publish_failed", error: error instanceof Error ? error.name : "unknown" }));
     deliveryFailed("github", "deliver", "transport", "none", true);
     return json({ ok: false, error: "GitHub did not answer. Try again." }, { status: 502 });
+  }
+}
+
+const READ_TOKEN_BODY_BYTES = 4_096;
+/** Only `contents: read` (and GitHub's implicit `metadata: read`) may ever be on a Verify fetch token. */
+function hasOnlyReadContentsPermissions(permissions: unknown): boolean {
+  if (!isRecord(permissions)) return false;
+  if (permissions.contents !== "read") return false;
+  return Object.entries(permissions).every(([key, value]) => (key === "contents" || key === "metadata") && value === "read");
+}
+
+async function revokeGithubInstallationToken(base: string, token: string): Promise<{ ok: boolean; status: number }> {
+  const response = await fetch(`${base}/installation/token`, {
+    method: "DELETE",
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${token}`,
+      "user-agent": "DAEX",
+      "x-github-api-version": GITHUB_REST_API_VERSION,
+    },
+    signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+  });
+  await response.body?.cancel().catch(() => {});
+  // 204 revoked now, 401 already expired/revoked.
+  return { ok: response.status === 204 || response.status === 401, status: response.status };
+}
+
+/**
+ * `POST /github/verify/read-token`, for the account directories only.
+ * Mints a short-lived GitHub App installation token scoped strictly to `contents: read`
+ * for ONE repository so a disposable zero-token Verify box can fetch `BASE` and `HEAD`
+ * without ever holding a personal GitHub token. Revoked immediately after fetch via
+ * `POST /github/verify/revoke-token`.
+ */
+export async function handleVerifyReadToken(request: Request, env: RelayEnv): Promise<Response> {
+  const secret = env.CLOUD_EVENT_WAKE_SECRET?.trim();
+  if (!secret) return json({ ok: false, error: "Verify is not set up on the relay." }, { status: 503 });
+  if (request.method !== "POST" || !constantTimeEqual(request.headers.get(SECRET_HEADER)?.trim() ?? "", secret)) {
+    return json({ ok: false, error: "not found" }, { status: 404 });
+  }
+  const appId = env.GITHUB_APP_ID?.trim();
+  const privateKey = env.GITHUB_APP_PRIVATE_KEY?.trim();
+  if (!appId || !privateKey) return json({ ok: false, error: "The DAEX GitHub App is not set up on this server." }, { status: 503 });
+
+  const raw = await request.text();
+  let repo: string;
+  try {
+    const parsed = JSON.parse(raw.length > READ_TOKEN_BODY_BYTES ? "" : raw) as { repo?: unknown };
+    const ref = typeof parsed.repo === "string" ? verifyRepoRefOf(parsed.repo) : null;
+    if (!ref) throw new TypeError();
+    repo = `${ref.owner}/${ref.repo}`;
+  } catch {
+    return json({ ok: false, error: "Name a repository as owner/name." }, { status: 400 });
+  }
+
+  const row = await env.DB.prepare("select installation_id from github_app_repositories where repository_key = ? and installed = 1 limit 1")
+    .bind(repo.toLowerCase()).first<{ installation_id: number | null }>();
+  if (!row?.installation_id) {
+    return json({ ok: false, error: "DAEX for GitHub is not installed on this repository." }, { status: 409 });
+  }
+
+  const base = (env.GITHUB_API_BASE_URL?.trim() || "https://api.github.com").replace(/\/+$/, "");
+  try {
+    const jwt = await createGitHubAppJwt(appId, privateKey);
+    const response = await fetch(`${base}/app/installations/${row.installation_id}/access_tokens`, {
+      method: "POST",
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${jwt}`,
+        "user-agent": "DAEX",
+        "x-github-api-version": GITHUB_REST_API_VERSION,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        repositories: [repo.split("/")[1]],
+        permissions: { contents: "read" },
+      }),
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    });
+    const made = await response.json().catch(() => null) as { token?: unknown; expires_at?: unknown; permissions?: unknown } | null;
+    if (response.status === 404 || response.status === 422) {
+      return json({ ok: false, error: "DAEX for GitHub is not installed on this repository." }, { status: 409 });
+    }
+    if (!response.ok || typeof made?.token !== "string" || !made.token) {
+      console.warn(JSON.stringify({ kind: "verify_read_token_refused", status: response.status }));
+      return json({ ok: false, error: `GitHub refused the App's read token (${response.status}).` }, { status: 502 });
+    }
+    if (!hasOnlyReadContentsPermissions(made.permissions)) {
+      await revokeGithubInstallationToken(base, made.token).catch(() => undefined);
+      console.warn(JSON.stringify({ kind: "verify_read_token_scope_violation" }));
+      return json({ ok: false, error: "GitHub returned unexpected permissions for Verify read token." }, { status: 502 });
+    }
+    return json(
+      {
+        token: made.token,
+        expiresAt: typeof made.expires_at === "string" ? made.expires_at : null,
+        permissions: { contents: "read" as const },
+      },
+      { headers: { "cache-control": "no-store" } },
+    );
+  } catch (error) {
+    console.warn(JSON.stringify({ kind: "verify_read_token_failed", error: error instanceof Error ? error.name : "unknown" }));
+    return json({ ok: false, error: "GitHub did not answer. Try again." }, { status: 502 });
+  }
+}
+
+/**
+ * `POST /github/verify/revoke-token`, for the account directories only.
+ * Explicitly revokes a short-lived Verify installation token via `DELETE /installation/token`
+ * right after fetching `BASE`/`HEAD`, before any untrusted PR script executes.
+ */
+export async function handleVerifyRevokeToken(request: Request, env: RelayEnv): Promise<Response> {
+  const secret = env.CLOUD_EVENT_WAKE_SECRET?.trim();
+  if (!secret) return json({ ok: false, error: "Verify is not set up on the relay." }, { status: 503 });
+  if (request.method !== "POST" || !constantTimeEqual(request.headers.get(SECRET_HEADER)?.trim() ?? "", secret)) {
+    return json({ ok: false, error: "not found" }, { status: 404 });
+  }
+  const raw = await request.text();
+  let token: string;
+  try {
+    const parsed = JSON.parse(raw.length > READ_TOKEN_BODY_BYTES ? "" : raw) as { token?: unknown };
+    if (typeof parsed.token !== "string" || parsed.token.length < 10 || parsed.token.length > 512 || /\s/.test(parsed.token)) {
+      throw new TypeError();
+    }
+    token = parsed.token;
+  } catch {
+    return json({ ok: false, error: "Invalid token payload." }, { status: 400 });
+  }
+  const base = (env.GITHUB_API_BASE_URL?.trim() || "https://api.github.com").replace(/\/+$/, "");
+  try {
+    const revoked = await revokeGithubInstallationToken(base, token);
+    if (!revoked.ok) {
+      console.warn(JSON.stringify({ kind: "verify_revoke_token_refused", status: revoked.status }));
+      return json({ ok: false, revoked: false }, { status: 502 });
+    }
+    return json({ ok: true, revoked: true }, { headers: { "cache-control": "no-store" } });
+  } catch (error) {
+    console.warn(JSON.stringify({ kind: "verify_revoke_token_failed", error: error instanceof Error ? error.name : "unknown" }));
+    return json({ ok: false, revoked: false }, { status: 502 });
   }
 }
 

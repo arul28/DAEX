@@ -216,7 +216,7 @@ export async function unsettledPhoneMilli(env: Pick<CloudEnv, "DB">, account: Pi
 }
 
 /** Number of D1 statements returned by `accountSnapshotStatements`. */
-export const ACCOUNT_SNAPSHOT_STATEMENT_COUNT = 5;
+export const ACCOUNT_SNAPSHOT_STATEMENT_COUNT = 6;
 
 /** One account's settled Upstream free credits for its current period, as a statement for the caller's batch. */
 export function upstreamCreditsRead(db: CloudEnv["DB"], userId: string): D1PreparedStatement {
@@ -229,8 +229,9 @@ export function upstreamUsedMilliOfRead(read: D1Result | undefined, account: Pic
   return row && row.period_start === account.period_start ? row.used_milli : 0;
 }
 
-/** The 5 atomic statements behind `accountWithUnsettledPhones` (also reused by `GET /cloud/bootstrap`). */
+/** The 6 atomic statements behind `accountWithUnsettledPhones` (also reused by `GET /cloud/bootstrap`). */
 export function accountSnapshotStatements(db: CloudEnv["DB"], userId: string): [
+  D1PreparedStatement,
   D1PreparedStatement,
   D1PreparedStatement,
   D1PreparedStatement,
@@ -250,15 +251,21 @@ export function accountSnapshotStatements(db: CloudEnv["DB"], userId: string): [
           select request_id from cloud_computers where user_id = ? and deleted_at is null and request_id is not null
         )
     `).bind(userId, userId, userId),
+    // Live DAEX Cloud Verify credit reservations/unbilled usage share the account's credit balance.
+    db.prepare(`
+      select coalesce(sum(max(0, reserved_milli - billed_milli)), 0) as reserved
+      from cloud_verify_runs
+      where user_id = ? and status in ('queued', 'running') and reserved_milli > 0
+    `).bind(userId),
   ];
 }
 
-/** Parse the 5 results returned by `accountSnapshotStatements` into `{ account, computers, liveUsedMilli, upstreamCredits }`. */
+/** Parse the 6 results returned by `accountSnapshotStatements` into `{ account, computers, liveUsedMilli, liveVerifyReservedMilli, upstreamCredits }`. */
 export function parseAccountSnapshot(
   results: readonly (D1Result | undefined)[],
   now: number,
-): { account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null; upstreamCredits: CloudUpstreamCredits | null } {
-  const [accounts, computers, phones, upstreamCreditsRes, upstreamTasksRes] = results;
+): { account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null; liveVerifyReservedMilli: number; upstreamCredits: CloudUpstreamCredits | null } {
+  const [accounts, computers, phones, upstreamCreditsRes, upstreamTasksRes, verifyRes] = results;
   const account = (accounts?.results?.[0] as AccountRow | undefined) ?? null;
   const computerRows = (computers?.results ?? []) as ComputerRow[];
   const upstreamIds = new Set(((upstreamTasksRes?.results ?? []) as Array<{ launch_id: string }>).map((row) => row.launch_id));
@@ -268,12 +275,15 @@ export function parseAccountSnapshot(
       || (computer.request_id && upstreamIds.has(computer.request_id)),
     );
   }
-  if (!account) return { account: null, computers: computerRows, liveUsedMilli: null, upstreamCredits: null };
+  const verifyRow = (verifyRes?.results?.[0] as { reserved?: number } | undefined) ?? null;
+  const liveVerifyReservedMilli = Math.max(0, verifyRow?.reserved ?? 0);
+  if (!account) return { account: null, computers: computerRows, liveUsedMilli: null, liveVerifyReservedMilli, upstreamCredits: null };
   account.upstream_used_milli = upstreamUsedMilliOfRead(upstreamCreditsRes, account);
   return {
     account,
     computers: computerRows,
-    liveUsedMilli: liveUsedMilli(account, computerRows, now) + unsettledPhoneMilliOfRead(phones, account, now),
+    liveUsedMilli: liveUsedMilli(account, computerRows, now) + unsettledPhoneMilliOfRead(phones, account, now) + liveVerifyReservedMilli,
+    liveVerifyReservedMilli,
     upstreamCredits: upstreamCreditsOf(account, computerRows, now),
   };
 }
@@ -281,7 +291,7 @@ export function parseAccountSnapshot(
 /**
  * The account row, its computers and its running credits phones from one
  * read, and the hours used now from them (`liveUsedMilli` plus the phones'
- * unsettled use). A computer's or phone's save between separate reads would
+ * unsettled use and live Cloud Verify reservations). A computer's or phone's save between separate reads would
  * count its time twice: once in `used_milli`, once as running or unsettled.
  * Null `liveUsedMilli` when the account row is gone.
  */
@@ -289,7 +299,7 @@ export async function accountWithUnsettledPhones(
   env: Pick<CloudEnv, "DB">,
   userId: string,
   now: number,
-): Promise<{ account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null; upstreamCredits: CloudUpstreamCredits | null }> {
+): Promise<{ account: AccountRow | null; computers: ComputerRow[]; liveUsedMilli: number | null; liveVerifyReservedMilli: number; upstreamCredits: CloudUpstreamCredits | null }> {
   return parseAccountSnapshot(await env.DB.batch(accountSnapshotStatements(env.DB, userId)), now);
 }
 

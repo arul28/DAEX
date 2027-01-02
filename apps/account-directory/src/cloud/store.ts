@@ -3283,6 +3283,24 @@ async function startFreshPeriod(
     where user_id = ? and state = 'live' and credits = 1 and created_at < ?
       and ${accountExistsSql}
   `).bind(now, now, account.user_id, next.start, ...accountGuardBinds));
+  // Live DAEX Cloud Verify runs: settle accrued unbilled credits into the ending period
+  // before `EARNED_DRAW_SQL` and `used_milli = 0`, guarded by the same account CAS predicate.
+  const verifyAccruedAt = `min(reserved_milli, ((max(0, cast(${now} as integer) - coalesce(started_at, cast(${now} as integer))) + 999) / 1000 * rate_milli + 3599) / 3600)`;
+  statements.push(env.DB.prepare(`
+    update cloud_accounts set used_milli = used_milli + coalesce((
+      select sum(max(0, max(credits_milli, case when status = 'running' then ${verifyAccruedAt} else credits_milli end) - billed_milli))
+      from cloud_verify_runs
+      where user_id = ? and (credits_milli > billed_milli or (status = 'running' and rate_milli > 0 and reserved_milli > billed_milli))
+    ), 0)
+    where ${accountGuardSql}
+  `).bind(account.user_id, ...accountGuardBinds));
+  statements.push(env.DB.prepare(`
+    update cloud_verify_runs
+    set credits_milli = max(credits_milli, case when status = 'running' then ${verifyAccruedAt} else credits_milli end),
+        billed_milli = max(billed_milli, max(credits_milli, case when status = 'running' then ${verifyAccruedAt} else credits_milli end))
+    where user_id = ? and (credits_milli > billed_milli or (status = 'running' and rate_milli > 0 and reserved_milli > billed_milli))
+      and ${accountExistsSql}
+  `).bind(account.user_id, ...accountGuardBinds));
   // After the settles above, before `used_milli` resets below; both columns read the row as it was.
   statements.push(env.DB.prepare(`
     update cloud_accounts set earned_used_milli = earned_used_milli + ${EARNED_DRAW_SQL}
@@ -3517,9 +3535,19 @@ export async function applyCloudPlanChange(env: CloudEnv, userId: string, change
     }
     if (transition?.kind === "past_due") {
       // Read before the fresh start replaces them: a later paid invoice restores these.
-      // Include live unsettled Cloud iPhone credits so `startFreshPeriod` advancing
-      // `cloud_phones.credited_milli` never erases them across `past_due` -> restore.
-      const stashUsed = liveUsedMilli(account, await listComputers(env, userId), now) + await unsettledPhoneMilli(env, account, now);
+      // Include live unsettled Cloud iPhone AND Cloud Verify credits so `startFreshPeriod` advancing
+      // `billed_milli` never erases them across `past_due` -> `restored_same_period`.
+      const verifyAccruedNow = `min(reserved_milli, ((max(0, cast(${now} as integer) - coalesce(started_at, cast(${now} as integer))) + 999) / 1000 * rate_milli + 3599) / 3600)`;
+      const [computersNow, unsettledPhones, unsettledVerifyRow] = await Promise.all([
+        listComputers(env, userId),
+        unsettledPhoneMilli(env, account, now),
+        env.DB.prepare(`
+          select coalesce(sum(max(0, max(credits_milli, case when status = 'running' then ${verifyAccruedNow} else credits_milli end) - billed_milli)), 0) as unbilled
+          from cloud_verify_runs
+          where user_id = ? and (credits_milli > billed_milli or (status = 'running' and rate_milli > 0 and reserved_milli > billed_milli))
+        `).bind(userId).first<{ unbilled: number }>(),
+      ]);
+      const stashUsed = liveUsedMilli(account, computersNow, now) + unsettledPhones + Math.max(0, unsettledVerifyRow?.unbilled ?? 0);
       const stashPeriodEnd = change.periodEnd ?? account.period_end;
       // Extra hours go off here, but what was already used is still owed.
       const owed = extraActive(account) ? extraOwedMilli(account, stashUsed) : account.extra_owed_milli;

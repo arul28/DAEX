@@ -3,7 +3,8 @@
  * what that computer may hold, and when the shared snapshot may be made again. The server
  * decides with them and the engine checks again with them before it runs anything.
  */
-import type { VerifyIngressEvent, VerifyMachineTarget, VerifyRepoConfig, VerifySandboxPolicy, VerifySnapshotPiggyback, VerifySnapshotRefreshPolicy } from "./verifyTypes";
+import { cloudSizeIdOf, type CloudSizeId } from "../cloudTiers";
+import type { VerifyCloudShape, VerifyIngressEvent, VerifyMachineTarget, VerifyRepoConfig, VerifySandboxPolicy, VerifySnapshotPiggyback, VerifySnapshotRefreshPolicy } from "./verifyTypes";
 
 /**
  * Whether `value` matches a glob: `*` is anything but `/`, `**` anything, `**` + `/` any folders or none.
@@ -38,15 +39,36 @@ export const verifyReviewedPaths = (paths: readonly string[], { pathInclude, pat
   paths.filter((path) => (!pathInclude.length || anyOf(pathInclude, path, pathMatches)) && !anyOf(pathExclude, path, pathMatches));
 
 /**
- * DAEX Cloud can't run a review yet. A Cloud computer is signed in to the account, so an agent there
- * could read the vault and a GitHub token, which `verifySandboxPolicy` forbids. Until there is a
- * computer without them, the settings keep a Cloud choice but nothing starts on it.
+ * DAEX Cloud Verify runs on ephemeral, single-run, zero-token disposable sandboxes
+ * (`apps/account-directory/src/cloud/verifyCloudRunner.ts`) that are never hydrated with
+ * the account's personal GitHub token or password vault and are destroyed immediately on
+ * completion, cancellation, error, or timeout.
  */
-export const VERIFY_CLOUD_COMPUTERS = false;
+export const VERIFY_CLOUD_COMPUTERS = true;
+
+/** Offered DAEX Cloud Linux sizes eligible for disposable Verify runners (never retired legacy shapes). */
+const VERIFY_OFFERED_CLOUD_SIZES: ReadonlySet<CloudSizeId> = new Set([
+  "small", "medium", "large", "xlarge",
+  "c-4x16", "c-4x32", "vm-2x8", "vm-8x32",
+]);
+
+/** Whether a Cloud Verify shape is offered and supported. */
+export function isSupportedVerifyCloudShape(shape: VerifyCloudShape): boolean {
+  if (shape.kind === "full_vm" || shape.kind === "mac") return true;
+  const canonical = cloudSizeIdOf(shape.size);
+  return canonical !== null && VERIFY_OFFERED_CLOUD_SIZES.has(canonical);
+}
+
 /** Why this repository can't be turned on with its computers, or null. */
 export function verifyComputeRefusal({ computeConfig }: VerifyRepoConfig): string | null {
   const targets = [computeConfig.target, ...computeConfig.pathBasedMachines.map((entry) => entry.target)];
-  return !VERIFY_CLOUD_COMPUTERS && targets.some((target) => target.kind === "cloud" || target.cloudFallback) ? "Verify can't run on DAEX Cloud yet. Pick one of your own computers." : null;
+  for (const target of targets) {
+    const shape = target.kind === "cloud" ? target.shape : target.cloudFallback ?? null;
+    if (!shape) continue;
+    if (!VERIFY_CLOUD_COMPUTERS) return "Verify can't run on DAEX Cloud yet. Pick one of your own computers.";
+    if (!isSupportedVerifyCloudShape(shape)) return "That DAEX Cloud size is not available for Verify. Pick another size.";
+  }
+  return null;
 }
 
 /** Where a run goes: the first computer named for a changed file, else the repository's. */
