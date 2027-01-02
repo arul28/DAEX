@@ -55,9 +55,11 @@ const entity = (char: string): string => `&#${char.charCodeAt(0)};`;
  * another way than here (one in a web address opens no code span): a code span is written as `<code>`.
  */
 function safeProse(text: string): string {
-  return text.split(/(?<![`\\])`([^`\n]+)`(?!`)/).map((part, at) => (at % 2
-    ? `<code>${part.replace(/[^\w\s.,()/-]|_/g, (char) => (char.charCodeAt(0) < 128 ? entity(char) : char))}</code>`
-    : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/([@#])(?=[A-Za-z0-9])/g, "$1\u200b").replace(/[[`]|~{3,}/g, (run) => [...run].map(entity).join("")))).join("");
+  // A lone \r ends a line for GitHub too, and two of them a paragraph, code span or not.
+  return text.replace(/\r\n?/g, "\n").split(/(?<![`\\])`([^`\n]+)`(?!`)/).map((part, at) => (at % 2
+    ? `<code>${part.replace(/[^\w\s,()/-]|_/g, (char) => (char.charCodeAt(0) < 128 ? entity(char) : char))}</code>`
+    : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/([@#]|\bGH-)(?=[A-Za-z0-9])/gi, "$1\u200b")
+      .replace(/(:)(?=\/\/)|(\bwww)(?=\.)/gi, "$&\u200b").replace(/[[`]|~{3,}/g, (run) => [...run].map(entity).join("")))).join("");
 }
 const oneLine = (text: string): string => safeProse(text.replace(/\s+/g, " ").trim());
 const cell = (text: string): string => oneLine(text).replace(/\|/g, "\\|");

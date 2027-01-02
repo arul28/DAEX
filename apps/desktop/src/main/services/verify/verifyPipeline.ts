@@ -63,7 +63,7 @@ const SCRIPT_MS = 60_000;
 /** Kept back from each agent's time so it can write down what it has. */
 const WRAP_UP_MS = 40_000;
 /** How much of the run's time is over when each stage has to end. */
-const ENDS_AT = { detectives: 0.45, scientist: 0.72, base: 0.9, judge: 0.97 };
+const ENDS_AT = { detectives: 0.45, scientist: 0.72, base: 0.9, judge: 1 };
 
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
 
@@ -153,6 +153,7 @@ type Side = Awaited<ReturnType<typeof openSide>>;
 /** An agent's turn that ends in time: when its time is up it is told to write down what it has. */
 async function askInTime(io: VerifyPipelineIo, sessionId: string, prompt: string, until: number): Promise<{ text: string; finished: boolean }> {
   const left = until - Date.now();
+  if (left <= 0) return { text: "", finished: false };
   const wrapUp = Math.min(WRAP_UP_MS, left / 4);
   const first = await io.agents.ask(sessionId, prompt, { timeoutMs: Math.max(5_000, left - wrapUp), signal: io.signal });
   if (first.finished) return first;
@@ -174,7 +175,8 @@ async function detect(assignment: VerifyRunAssignment, io: VerifyPipelineIo, len
   if (first.finished && unread().length && until - Date.now() > WRAP_UP_MS) {
     text += `\n${(await askInTime(io, sessionId, keepLookingPrompt(unread()), until)).text}`;
   }
-  return { candidates: candidatesIn(text), read: [...checkedFilesIn(text, paths)] };
+  // Stopped by the time limit, but with every file read, is done too.
+  return { candidates: candidatesIn(text), read: [...checkedFilesIn(text, paths)], done: first.finished || !unread().length };
 }
 
 type Tested = { candidate: VerifyCandidate; explanation: string; outcome: "static" | "on_head" | "dropped"; script: VerifyReproScript | null; head: ScriptRun[] | null; /** Nobody got to an answer. */ untested?: boolean };
@@ -188,14 +190,16 @@ async function test(assignment: VerifyRunAssignment, io: VerifyPipelineIo, candi
     const answer = scientistAnswerIn(text);
     if (!answer) return { ...tested, untested: true };
     tested = { ...tested, explanation: answer.explanation || tested.explanation };
-    if (answer.verdict === "refuted") return { ...tested, outcome: "dropped" };
+    if (answer.verdict === "refuted") return { ...tested, outcome: "dropped", untested: false };
     if (answer.verdict === "static" || !answer.script || !side) return { ...tested, outcome: "static" };
     const head = await side.runTwice(answer.script) ?? [];
     if (!head.length) return { ...tested, outcome: "static", untested: true };
     const verdict = verdictOfPair(head);
     if (verdict === "bug") return { ...tested, outcome: "on_head", script: answer.script, head };
-    // Ran to its end twice and saw the right behavior: after a second try that is an answer.
-    tested = { ...tested, outcome: verdict === "ok" ? "dropped" : "static" };
+    // Ran to its end twice and saw the right behavior: after a second try that is an answer. Without the
+    // dependencies or the app it is none: there may have been nothing to look at.
+    const settled = verdict === "ok" && !side.problem();
+    tested = { ...tested, outcome: settled ? "dropped" : "static", untested: !settled };
     if (until - Date.now() < 20_000) return tested;
     prompt = scriptFeedbackPrompt(head, verdict);
   }
@@ -281,10 +285,13 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       board.set("detectives", "running", `${plural(jobs.length, "reviewer")} on ${plural(files.length, "file")}`);
       let failed: unknown = null;
       let answered = 0;
+      let stopped = 0;
       await runWithConcurrency(jobs, AGENTS_AT_ONCE, async ({ lens, shard, label }) => {
         try {
+          if (Date.now() >= endOf("detectives")) throw new Error("The time was up before this reviewer could start.");
           const result = await detect(assignment, io, lens, shard, label, endOf("detectives"));
           answered += 1;
+          if (!result.done) stopped += 1;
           found.push(...result.candidates);
           for (const file of result.read) read.set(file, (read.get(file) ?? 0) + 1);
         } catch (error) {
@@ -296,9 +303,10 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       if (!answered) throw failed instanceof Error ? failed : new Error("No reviewer could start.");
       const unread = [...read.values()].filter((count) => count === 0).length;
       // Not "done": a review that left something unread must not end as a clean one (`verifyIsIncomplete`).
-      board.set("detectives", answered < jobs.length || unread ? "failed" : "done", [
+      board.set("detectives", answered < jobs.length || stopped || unread ? "failed" : "done", [
         plural(found.length, "suspicion"),
         ...(answered < jobs.length ? [`${jobs.length - answered} of ${plural(jobs.length, "reviewer")} failed`] : []),
+        ...(stopped ? [`${stopped} of ${plural(jobs.length, "reviewer")} ran out of time`] : []),
         ...(unread ? [`no reviewer finished ${plural(unread, "file")}`] : []),
       ].join(", "));
     } else {
@@ -329,6 +337,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       const early = side && config.environmentConfig.mode === "code_only" ? openBase() : null;
       await runWithConcurrency(candidates, SCIENTISTS_AT_ONCE, async (candidate) => {
         try {
+          if (Date.now() >= endOf("scientist")) throw new Error("The time was up before this one could be tested.");
           tested.push(await test(assignment, io, candidate, side, endOf("scientist")));
         } catch (error) {
           io.signal.throwIfAborted();
@@ -348,10 +357,12 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
           // The same conditions on both sides, or the difference may be the conditions.
           const fair = base && base.installed === side!.installed && !base.problem() === !side!.problem();
           const runs = fair ? await base.runTwice(entry.script!) : null;
-          if (!runs?.length) untested += 1;
           const proof = classifyProof("bug", verdictOfPair(runs ?? []));
           if (proof === "proven") fresh.push(findingOf(entry, "PROVEN", runs));
-          else if (proof === "static") fresh.push(findingOf(entry, "VERIFIED_STATIC", null));
+          else if (proof === "static") {
+            untested += 1;
+            fresh.push(findingOf(entry, "VERIFIED_STATIC", null));
+          }
         }
       }
       fresh.push(...tested.filter((entry) => entry.outcome === "static").map((entry) => findingOf(entry, "VERIFIED_STATIC", null)));
@@ -367,10 +378,18 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     let kept: VerifyFinding[] = [];
     if (fresh.length || earlier.length) {
       board.set("judge", "running");
-      let verdicts: ReturnType<typeof judgeVerdictsIn> = new Map();
+      const verdicts: ReturnType<typeof judgeVerdictsIn> = new Map();
+      // A proven bug stays without an answer. One that was only read needs one.
+      const unanswered = (finding: VerifyFinding) => finding.tier !== "PROVEN" && !verdicts.has(finding.id);
+      const unansweredOld = (finding: VerifyFinding) => !verdicts.has(finding.id);
       try {
+        if (Date.now() >= endOf("judge")) throw new Error("The time was up before the judge could start.");
         const sessionId = await io.agents.open("judge", "Judge");
-        verdicts = judgeVerdictsIn((await askInTime(io, sessionId, judgePrompt(assignment, fresh, earlier), Math.max(endOf("judge"), Date.now() + 30_000))).text);
+        for (let [asked, old] = [fresh, earlier], turn = 0; turn < 2 && (asked.length || old.length); turn += 1) {
+          const { text } = await askInTime(io, sessionId, judgePrompt(assignment, asked, old), endOf("judge"));
+          for (const [id, verdict] of judgeVerdictsIn(text)) verdicts.set(id, verdict);
+          [asked, old] = [fresh.filter(unanswered), earlier.filter(unansweredOld)];
+        }
       } catch (error) {
         io.signal.throwIfAborted();
         io.log("verify.judge_failed", { runId: run.id, error: String(error) });
@@ -380,7 +399,9 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         const verdict = verdicts.get(finding.id);
         rechecks.push({ findingId: finding.id, status: verdict?.keep ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
       }
-      board.set("judge", verdicts.size ? "done" : "failed", verdicts.size ? `${plural(kept.length, "bug")} kept` : "The judge did not answer. Only proven bugs are kept");
+      const left = fresh.filter(unanswered).length + earlier.filter(unansweredOld).length;
+      board.set("judge", verdicts.size && !left ? "done" : "failed", !verdicts.size ? "The judge did not answer. Only proven bugs are kept"
+        : `${plural(kept.length, "bug")} kept${left ? `, no answer about ${left}` : ""}`);
     } else {
       board.set("judge", "skipped", "Nothing to judge");
     }

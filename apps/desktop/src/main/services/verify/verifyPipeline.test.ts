@@ -115,6 +115,27 @@ it("runs nothing of a fork, whatever the agent hands over, and marks an earlier 
   expect((await review(broken, { judge: judge({ keep: false, reason: "FIXED" }) })).rechecks).toEqual([{ findingId: "gone", status: "unknown" }]);
 }, 60_000);
 
+it("does not call a review done when the judge leaves a bug out, and reads a file that was only moved", async () => {
+  const other = JSON.stringify({ file: "sum.cjs", line: 2, severity: "high", title: "Old answers with one", explanation: "The caller wants none." });
+  const answers = { detective: () => `CHECKED sum.cjs\n${suspect}\n${other}`, scientist: () => '{"verdict":"static","explanation":"Read."}' };
+  const stepOf = (result: Awaited<ReturnType<typeof review>>) => result.steps.find((step) => step.id === "judge")?.status;
+  const yes = judge({ keep: true, reason: "REAL" });
+  const silent = await review(assignment(), { ...answers, judge: (prompt) => yes(prompt).split("\n")[0]!.replace(/"id":"[^"]+"/, `"id":"${[...prompt.matchAll(/^id: (\S+)$/gm)][0]![1]}"`) });
+  // Asked again about the one it left out, it answers.
+  expect([stepOf(silent), silent.findings.length]).toEqual(["done", 2]);
+  const first = { id: "" };
+  const never = await review(assignment(), { ...answers, judge: (prompt) => { first.id ||= /^id: (\S+)$/m.exec(prompt)![1]!; return JSON.stringify({ id: first.id, keep: false, reason: "NOT_A_BUG" }); } });
+  expect([stepOf(never), never.findings]).toEqual(["failed", []]);
+
+  git("mv", "sum.cjs", "moved.cjs");
+  git("commit", "-qm", "move");
+  const moved = assignment({ lastReviewedSha: head });
+  moved.run.headSha = head = git("rev-parse", "HEAD");
+  const seen: string[] = [];
+  await review(moved, { detective: (prompt) => { seen.push(prompt); return "CHECKED moved.cjs"; } });
+  expect(seen.length && seen.every((prompt) => prompt.includes("moved.cjs"))).toBe(true);
+}, 60_000);
+
 it("puts the same bug together across reviewers and keeps two bugs on one line apart", () => {
   const candidate = (id: string, line: number, title: string, explanation: string, severity: VerifyCandidate["severity"] = "medium"): VerifyCandidate => ({ id, file: "a.ts", line, title, explanation, severity, votes: 1 });
   const kept = dedupeCandidates([

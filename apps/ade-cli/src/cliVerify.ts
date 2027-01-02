@@ -17,6 +17,10 @@ import {
   type JsonObject,
 } from "./cli";
 
+/** Whether the review left something unchecked, so that no bug found is no clean result. */
+const leftSomething = (run: JsonObject): boolean =>
+  rows(run.steps).some((step) => step.status === "failed" && ["detectives", "scientist", "judge"].includes(asString(step.id) ?? ""));
+
 const VERIFY_DOMAIN = "verify";
 
 const record = (value: unknown): JsonObject => (isRecord(value) ? value : {});
@@ -54,14 +58,15 @@ function runText(result: unknown): string {
       asString(finding.explanation) ?? "",
       `id: ${asString(finding.id) ?? "?"}`,
     ]),
-    ...(rows(findings).length ? [] : ["", run.status === "completed" ? "No bugs found." : "No findings yet."]),
+    ...(rows(findings).length ? [] : ["", run.status === "completed" ? (leftSomething(run) ? "No bugs found, but not everything was checked." : "No bugs found.") : "No findings yet."]),
   ].filter((line) => line !== null && line !== undefined).join("\n");
 }
 
 function bootText(result: unknown): string {
   const test = record(result);
+  const started = rows(test.tiers).some((tier) => tier.status === "passed");
   return [
-    test.ok === true ? "The project starts." : "The project did not start.",
+    test.ok === true ? (started ? "The project starts." : "The install steps passed. No start command is set, so no app was started.") : "The project did not start.",
     asString(test.detail),
     ...rows(test.tiers).map((tier) => `  ${asString(tier.tier) ?? "?"}: ${asString(tier.status) ?? "?"}${asString(tier.detail) ? `, ${asString(tier.detail)}` : ""}`),
   ].filter(Boolean).join("\n");

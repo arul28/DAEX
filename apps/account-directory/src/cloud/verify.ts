@@ -46,7 +46,7 @@ const MAX_REPOS = 200;
 const RECENT_RUNS = 50;
 /** How long a yes from GitHub about push access counts. */
 const ACCESS_MS = DAY;
-const PUBLISH_TIMEOUT_MS = 60_000;
+const PUBLISH_TIMEOUT_MS = 120_000;
 
 type RepoRow = {
   user_id: string; repo_key: string; repo: string; enabled: number; config_json: string;
@@ -319,7 +319,14 @@ async function startRun(env: VerifyEnv, { row: repo, config }: SavedRepo, facts:
   const same = () => env.DB.prepare(`select * from cloud_verify_runs where user_id = ? and repo_key = ? and pr_number = ? and head_sha = ? and status in ('queued', 'running'${again ? "" : ", 'completed'"}) order by created_at desc limit 1`)
     .bind(userId, key, facts.prNumber, facts.headSha).first<RunRow>();
   const existing = await same();
-  if (existing) return { run: runOf(existing) };
+  if (existing) {
+    await env.DB.batch([
+      env.DB.prepare("update cloud_verify_runs set pull_updated_at = max(pull_updated_at, ?) where run_id = ?").bind(facts.pullUpdatedAt, existing.run_id),
+      // The pull request went back to a commit that was reviewed: the one in between is of no use.
+      ...(config.cancelStaleOnPush && facts.pullUpdatedAt ? [cancelOlder(env, userId, key, facts.prNumber, facts.headSha, now, existing.run_id, facts.pullUpdatedAt)] : []),
+    ]);
+    return { run: runOf(existing) };
+  }
   const target = verifyTargetFor(config, facts.changedPaths);
   if (target.kind === "cloud") return refused("verify_cloud_unavailable", verifyComputeRefusal(config) ?? "Pick one of your own computers.", 409);
   const use = await env.DB.prepare("select count(*) as waiting from cloud_verify_runs where user_id = ? and status = 'queued'").bind(userId).first<{ waiting: number }>();
@@ -347,11 +354,11 @@ async function startRun(env: VerifyEnv, { row: repo, config }: SavedRepo, facts:
   return { run: runOf(made) };
 }
 
-/** Ends the live reviews of a pull request that are of another commit than `headSha`; with `by`, only when that newer review was made. */
-const cancelOlder = (env: Db, userId: string, key: string, prNumber: number, headSha: string, now: number, by: string | null): D1PreparedStatement =>
+/** Ends the live reviews of a pull request that are of another commit than `headSha`; with `by`, only when that newer review was made, and with `before`, only those of an earlier event. */
+const cancelOlder = (env: Db, userId: string, key: string, prNumber: number, headSha: string, now: number, by: string | null, before: number | null = null): D1PreparedStatement =>
   env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = 'A newer commit was pushed.', ${CHARGE_ENDED_RUN_SQL}, superseded_by = (select run_id from cloud_verify_runs where run_id = ?), ended_at = ?, updated_at = ?
       where user_id = ? and repo_key = ? and pr_number = ? and head_sha <> ? and status in ('queued', 'running')
-        and (? is null or exists (select 1 from cloud_verify_runs where run_id = ?))`).bind(now, by, now, now, userId, key, prNumber, headSha, by, by);
+        and (? is null or exists (select 1 from cloud_verify_runs where run_id = ?)) and pull_updated_at < coalesce(?, pull_updated_at + 1)`).bind(now, by, now, now, userId, key, prNumber, headSha, by, by, before);
 
 async function startByHand(env: VerifyEnv, userId: string, repo: string, body: Record<string, unknown> | null, now: number): Promise<Response> {
   const prNumber = body?.prNumber;
@@ -447,7 +454,8 @@ async function updateRun(env: VerifyEnv, userId: string, runId: string, body: Re
         .bind(runId, finding!.id, userId, row.repo_key, row.pr_number, place, finding!.tier, finding!.severity, JSON.stringify(finding), known.get(finding!.id)?.thread ?? null, known.get(finding!.id)?.feedback ?? null, now, runId)),
     );
   }
-  for (const { findingId, status } of rechecks ?? []) {
+  // Only a review that is over closes an earlier bug. The next one would else miss it after this one fails or is replaced.
+  for (const { findingId, status } of body.status === "completed" ? rechecks ?? JSON.parse(row.rechecks_json) as VerifyRecheck[] : []) {
     if (status === "fixed") {
       statements.push(env.DB.prepare(`update cloud_verify_findings set resolved_at = ? where user_id = ? and repo_key = ? and pr_number = ? and finding_id = ? and run_id <> ? and resolved_at is null and ${live}`)
         .bind(now, userId, row.repo_key, row.pr_number, findingId, runId, runId));
@@ -584,7 +592,12 @@ async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number)
   const owner = await env.DB.prepare("select user_id, repo_key, repo, access_checked_at from cloud_verify_repos where repo_key = ? and enabled = 1").bind(key).first<Pick<RepoRow, "user_id" | "repo_key" | "repo" | "access_checked_at">>();
   if (!owner) return { enabled: false };
   const userId = owner.user_id;
+  // GitHub does not send deliveries in order.
+  const isLate = async (sameHead: string | null): Promise<boolean> => event.pullUpdatedAt > 0 && Boolean(await env.DB.prepare("select 1 as found from cloud_verify_runs where user_id = ? and repo_key = ? and pr_number = ? and pull_updated_at > ? and head_sha <> coalesce(?, '') limit 1")
+    .bind(userId, key, event.prNumber, event.pullUpdatedAt, sameHead).first());
   if (event.kind === "closed") {
+    // It was opened again since.
+    if (await isLate(null)) return { enabled: true };
     await env.DB.batch([
       endAll(env, userId, key, "The pull request was closed.", now, event.prNumber),
       env.DB.prepare("update cloud_verify_runs set pr_closed = 1 where user_id = ? and repo_key = ? and pr_number = ?").bind(userId, key, event.prNumber),
@@ -596,16 +609,15 @@ async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number)
   if (access === "lost") return { enabled: false };
   // With no answer from GitHub the review waits in line: it is asked again before a computer gets it.
   if (access === "not_connected") return { enabled: true, runId: null, reason: "GitHub is not connected to DAEX any more." };
-  // GitHub does not send deliveries in order. A late one of an older commit must not end the review of the newer.
-  if (event.pullUpdatedAt && await env.DB.prepare("select 1 as found from cloud_verify_runs where user_id = ? and repo_key = ? and pr_number = ? and head_sha <> ? and pull_updated_at > ? limit 1")
-    .bind(userId, key, event.prNumber, event.headSha, event.pullUpdatedAt).first()) return { enabled: true, runId: null, reason: "A newer commit was pushed." };
+  // A late one of an older commit must not end the review of the newer.
+  if (await isLate(event.headSha)) return { enabled: true, runId: null, reason: "A newer commit was pushed." };
   const saved = await savedRepo(env, userId, event.repo);
   if (!saved?.config.enabled) return { enabled: false };
   const early = verifyRunDecision(saved.config, { ...event, changedPaths: undefined });
   if (early.run && !event.changedPaths && verifyNeedsPaths(saved.config)) return { enabled: true, needsPaths: true };
   const decision = early.run ? verifyRunDecision(saved.config, event) : early;
   const writes = [
-    ...(event.kind === "opened" ? [env.DB.prepare("update cloud_verify_runs set pr_closed = 0 where user_id = ? and repo_key = ? and pr_number = ? and pr_closed = 1").bind(userId, key, event.prNumber)] : []),
+    ...(event.kind === "opened" ? [env.DB.prepare("update cloud_verify_runs set pr_closed = 0, pull_updated_at = max(pull_updated_at, ?) where user_id = ? and repo_key = ? and pr_number = ?").bind(event.pullUpdatedAt, userId, key, event.prNumber)] : []),
     // A push that starts no review of its own still ends the one of the older commit.
     ...(event.kind === "push" && !decision.run && saved.config.cancelStaleOnPush ? [cancelOlder(env, userId, key, event.prNumber, event.headSha, now, null)] : []),
   ];

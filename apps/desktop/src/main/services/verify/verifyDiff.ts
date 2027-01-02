@@ -15,13 +15,23 @@ const MAX_SHARDS = 4;
 
 const unquoted = (raw: string): string => (raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1).replace(/\\(["\\])/g, "$1") : raw);
 
+/** The file of a patch without lines: moved, given another mode, or empty. Null for a binary file, which has nothing to read. */
+function fileWithoutLines(patch: string): VerifyDiffFile | null {
+  if (!/^(?:rename to|new mode|new file mode|deleted file mode) /m.test(patch) || /^(?:Binary files|GIT binary patch)/m.test(patch)) return null;
+  const moved = /^rename to (.+)$/m.exec(patch)?.[1];
+  // Without a move both names in the header are the same one.
+  const header = /^diff --git (.+)$/m.exec(patch)?.[1]?.replace(/\r$/, "") ?? "";
+  const path = moved ? unquoted(moved.replace(/\r$/, "")) : unquoted(header.slice((header.length + 1) / 2)).replace(/^b\//, "");
+  return path ? { path, patch, lines: new Set() } : null;
+}
+
 /** The files of `git diff --no-color --no-ext-diff` output. A binary file has no lines to read and is left out. */
 export function parseVerifyDiff(text: string): VerifyDiffFile[] {
   return text.split(/^(?=diff --git )/m).flatMap((patch) => {
     const named = /^\+\+\+ (.+)$/m.exec(patch)?.[1]?.replace(/[\t\r]+$/, "");
     const old = /^--- (.+)$/m.exec(patch)?.[1]?.replace(/[\t\r]+$/, "");
     const hunks = patch.search(/^@@ /m);
-    if (!named || !old || hunks < 0) return [];
+    if (!named || !old || hunks < 0) return [fileWithoutLines(patch)].filter((file) => file !== null);
     const path = unquoted(named === "/dev/null" ? old : named).replace(/^[ab]\//, "");
     return [{ path, patch, lines: named === "/dev/null" ? new Set<number>() : verifyCommentableLines(patch.slice(hunks)) }];
   });

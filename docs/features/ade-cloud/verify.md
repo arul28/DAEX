@@ -59,7 +59,7 @@ in the apps and the iPhone screens are not built yet.
   `agentChatService.ts`). It gets no MCP server, web access, skill, `gh` or DAEX
   command, whatever the provider's mode allows, because the pull request it reads
   may tell it to use them. Claude, and every shell command DAEX is asked about,
-  is also refused a path outside the checkout. Another provider's own file tools
+  is also refused a path outside the checkout, a link to one included. Another provider's own file tools
   may still read elsewhere on the computer, which is one more reason why forks
   are skipped unless the person changes that.
 - **Nothing of a fork is run.** Its review reads the diff in a lane of the base

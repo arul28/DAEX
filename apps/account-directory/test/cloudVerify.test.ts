@@ -119,6 +119,16 @@ it("ends the older review when a newer commit comes, and ignores what its comput
   expect((await read<VerifyRunDetail>(call("GET", `/cloud/verify/runs/${old.id}`))).findings).toEqual([]);
   expect((await call("POST", `/cloud/verify/runs/${old.id}/publish`)).status).toBe(409);
   expect(published).toEqual([]);
+  // Opened again after it was closed, with the events the wrong way round: the review goes on.
+  await deliver({ kind: "opened", headSha: sha("b"), pullUpdatedAt: NOW + 5 });
+  await deliver({ kind: "closed", headSha: sha("b"), pullUpdatedAt: NOW + 4 });
+  const live = (await claim()).assignment!.run;
+  expect(live.id).toBe(next.runId);
+  // Back to a commit that was reviewed already: the review of the one in between ends.
+  await call("POST", `/cloud/verify/runs/${live.id}/update`, { status: "completed" });
+  const between = await read<{ runId: string }>(deliver({ headSha: sha("c"), pullUpdatedAt: NOW + 6 }));
+  expect(await read(deliver({ headSha: sha("b"), pullUpdatedAt: NOW + 7 }))).toMatchObject({ runId: live.id });
+  expect((await runs()).find((run) => run.id === between.runId)).toMatchObject({ status: "cancelled", supersededBy: live.id });
 });
 
 it("gives a run once, to the computer named for it, and no more at once than allowed", async () => {

@@ -176,6 +176,9 @@ const pause = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((
   signal?.addEventListener("abort", done, { once: true });
 });
 
+/** The ports that apps under test have, or are about to have: two reviews must never look at the same one. */
+const portsTaken = new Set<number>();
+
 /**
  * Starts the app and waits until it listens (and, with a ready address, until that says yes). The only
  * place a project's secrets are used: they go to this process and nowhere else. Throws with the app's
@@ -184,7 +187,15 @@ const pause = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((
 export async function startVerifyApp(options: {
   cwd: string; command: string; port: number; readyUrl: string | null; secrets: Record<string, string>; timeoutMs: number; signal?: AbortSignal;
 }): Promise<VerifyApp> {
-  if (await probeLocalhostPort(options.port)) throw new Error(`Something else on this computer already uses port ${options.port}.`);
+  const until = Date.now() + options.timeoutMs;
+  while (portsTaken.has(options.port) && Date.now() < until && !options.signal?.aborted) await pause(500, options.signal);
+  const taken = `Something else on this computer already uses port ${options.port}.`;
+  if (portsTaken.has(options.port)) throw new Error(taken);
+  portsTaken.add(options.port);
+  if (await probeLocalhostPort(options.port)) {
+    portsTaken.delete(options.port);
+    throw new Error(taken);
+  }
   const shell = shellOf(options.command);
   const child: ChildProcess = spawn(shell.file, shell.args, {
     cwd: options.cwd, env: verifyCommandEnv({ ...options.secrets, PORT: String(options.port), BROWSER: "none" }), stdio: ["ignore", "pipe", "pipe"],
@@ -199,8 +210,8 @@ export async function startVerifyApp(options: {
   child.once("exit", (code) => { ended ??= `The app ended with code ${code ?? "none"}.`; });
   // A secret the app prints must not reach a finding.
   const shown = () => withoutSecrets(output, options.secrets);
-  const stop = async () => { await terminateProcessTreeAsync(child, "SIGKILL").catch(() => undefined); };
-  const until = Date.now() + options.timeoutMs;
+  let stopped: Promise<void> | null = null;
+  const stop = () => stopped ??= terminateProcessTreeAsync(child, "SIGKILL").then(() => undefined, () => undefined).finally(() => { portsTaken.delete(options.port); });
   while (Date.now() < until && ended === null && !options.signal?.aborted) {
     if (await probeLocalhostPort(options.port)) {
       const ready = options.readyUrl ? await answers(options.readyUrl, options.signal) : null;

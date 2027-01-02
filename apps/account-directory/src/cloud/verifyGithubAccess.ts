@@ -9,7 +9,7 @@ import { logCloud } from "./store";
 
 const TIMEOUT_MS = 8_000;
 /** Pages of 100 changed files. GitHub lists at most 3,000. */
-const FILE_PAGES = 5;
+const FILE_PAGES = 30;
 const MAX_INSTALLATIONS = 20;
 
 type Answer<T> = { state: "ok"; value: T } | { state: "missing" | "not_connected" | "unavailable" };

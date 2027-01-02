@@ -591,7 +591,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** What only the computer that runs a review calls. */
     verifyClaim: (claim: VerifyClaimRequest) => request<VerifyClaim>("POST", CLOUD_PATHS.verifyClaim, { body: claim }),
     verifyUpdate: (runId: string, update: VerifyRunUpdate) => request<{ run: VerifyRun }>("POST", `${verifyRunPathOf(runId)}/update`, { body: update }),
-    verifyPublish: (runId: string) => request<{ run: VerifyRun }>("POST", `${verifyRunPathOf(runId)}/publish`, { body: {}, timeoutMs: 60_000 }),
+    verifyPublish: (runId: string) => request<{ run: VerifyRun }>("POST", `${verifyRunPathOf(runId)}/publish`, { body: {}, timeoutMs: 130_000 }),
     verifySnapshotHealth: (repo: string, report: VerifySnapshotReport) => request<unknown>("POST", `${verifyRepoPathOf(repo)}/snapshot-health`, { body: report }),
     upstreamStart: (start: CloudUpstreamStart) => request<CloudUpstreamTask>("POST", CLOUD_PATHS.upstreamTasks, { body: start }),
     /**

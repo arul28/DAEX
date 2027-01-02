@@ -9,7 +9,9 @@
  */
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { CloudApiError, type createCloudApiClient } from "../../../shared/cloudApiClient";
 import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
@@ -84,7 +86,7 @@ export type VerifyServiceDeps = {
   onRunEnded?(outcome: "completed" | "cancelled" | "failed"): void;
 };
 
-type Live = { runId: string; prNumber: number; startedAt: number; step: VerifyStepId | null; abort: AbortController };
+type Live = { runId: string; prNumber: number; startedAt: number; step: VerifyStepId | null; abort: AbortController; usesApp: boolean };
 
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
 /** How long closing waits for what a review started to end. */
@@ -159,6 +161,18 @@ export function createVerifyService(deps: VerifyServiceDeps) {
   const { projectRoot, logger } = deps;
   const root = path.join(deps.cacheDir, "verify");
   const live = new Map<string, Live>();
+  /** Names of this process's own checkouts and refs, which the sweep at the start leaves alone. */
+  const mine = new Set<string>();
+  /** A new folder for checkouts. Where the cache folder is a link to somewhere else, nothing there is DAEX's to delete, so it is a temporary one. */
+  const newWorkDir = async (name: string): Promise<string> => {
+    mine.add(name);
+    await fs.promises.mkdir(root, { recursive: true });
+    return isAtOwnPlace(projectRoot, root) ? path.join(root, name) : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-verify-")), name);
+  };
+  const removeWorkDir = async (dir: string): Promise<void> => {
+    if (path.dirname(dir) !== root) await removeTreeOffProcess(path.dirname(dir));
+    else if (isAtOwnPlace(projectRoot, dir)) await removeTreeOffProcess(dir);
+  };
   const timers = new Set<NodeJS.Timeout>();
   let next: NodeJS.Timeout | null = null;
   let checking: Promise<void> | null = null;
@@ -214,6 +228,8 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       return IDLE_MS;
     }
     for (;;) {
+      // Its app has the project's port. The next review is asked for when it ends.
+      if ([...live.values()].some((entry) => entry.usesApp)) return WATCH_MS;
       let claim: VerifyClaim;
       lastCheckedAt = Date.now();
       try {
@@ -304,14 +320,28 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     };
   }
 
+  /** Posts the review. Asked again after a failure that may pass: what is on GitHub already is found there and written over. */
+  async function publish(client: NonNullable<ReturnType<VerifyServiceDeps["api"]>>, runId: string, signal: AbortSignal) {
+    for (let tries = 0; ; tries += 1) {
+      signal.throwIfAborted();
+      try {
+        return await client.verifyPublish(runId);
+      } catch (error) {
+        if (tries >= 2 || (error instanceof CloudApiError && error.status >= 400 && error.status < 500 && error.status !== 429)) throw error;
+        warn("verify.publish_retried", error, { runId });
+        await wait(5_000 * 2 ** tries);
+      }
+    }
+  }
+
   async function runOne(assignment: VerifyRunAssignment): Promise<void> {
     const { run, sandbox } = assignment;
     const client = deps.api();
     if (!client || live.has(run.id)) return;
     const abort = new AbortController();
-    const entry: Live = { runId: run.id, prNumber: run.prNumber, startedAt: Date.now(), step: null, abort };
+    const entry: Live = { runId: run.id, prNumber: run.prNumber, startedAt: Date.now(), step: null, abort, usesApp: assignment.config.environmentConfig.mode === "code_and_ui" };
     live.set(run.id, entry);
-    const workDir = path.join(root, path.basename(run.id));
+    let workDir: string | null = null;
     const reporter = createReporter((update) => client.verifyUpdate(run.id, update), abort, (error) => warn("verify.update_failed", error, { runId: run.id }));
     const report = (update: VerifyRunUpdate): void => {
       if (update.steps) entry.step = update.steps.find((step) => step.status === "running")?.id ?? entry.step;
@@ -321,6 +351,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     let refs: string[] = [];
     logger.info("verify.run_started", { runId: run.id, trigger: run.trigger, fork: run.isFork });
     try {
+      const dir = workDir = await newWorkDir(path.basename(run.id));
       const commits = await fetchVerifyCommits(projectRoot, run, abort.signal);
       refs = commits.refs;
       const lane = await deps.laneService.create({
@@ -329,7 +360,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       }, { origin: "verify", signal: abort.signal });
       report({ laneId: lane.id });
       const review = await runVerifyReview(assignment, {
-        projectRoot, workDir, commits, report, signal: abort.signal,
+        projectRoot, workDir: dir, commits, report, signal: abort.signal,
         agents: agentsOf(assignment, lane.id, report),
         readSecrets: (names) => Object.fromEntries(names.flatMap((name) => { const value = deps.readProjectSecret(name); return value === null ? [] : [[name, value]]; })),
         log: (event, meta) => logger.warn(event, meta),
@@ -338,7 +369,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       // The findings first: a review that could not be posted is still in the app.
       const told = await reporter.settle({ findings: review.findings, rechecks: review.rechecks });
       if (told.status !== "running") return;
-      const { run: posted } = await client.verifyPublish(run.id);
+      const { run: posted } = await publish(client, run.id, abort.signal);
       board.set("publish", posted.publish?.stale ? "skipped" : "done", posted.publish?.stale ? "The pull request moved on" : null);
       await reporter.settle({ status: "completed" });
       deps.onRunEnded?.("completed");
@@ -351,7 +382,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       }
       deps.onRunEnded?.("failed");
       warn("verify.run_failed", error, { runId: run.id });
-      const why = publicText(disposed ? "DAEX closed during the review." : messageOf(error), [workDir, projectRoot]).slice(0, 480);
+      const why = publicText(disposed ? "DAEX closed during the review." : messageOf(error), [...(workDir ? [workDir] : []), projectRoot]).slice(0, 480);
       for (const step of board.steps) if (step.status === "running") board.set(step.id, "failed");
       const publishing = board.steps.find((step) => step.id === "publish")?.status === "failed";
       await reporter.settle({ status: "failed", error: why }).catch((failure: unknown) => warn("verify.update_failed", failure, { runId: run.id }));
@@ -361,7 +392,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       reporter.stop();
       live.delete(run.id);
       await dropVerifyRefs(projectRoot, refs);
-      await removeTreeOffProcess(workDir).catch((error: unknown) => warn("verify.cleanup_failed", error, { runId: run.id }));
+      if (workDir) await removeWorkDir(workDir).catch((error: unknown) => warn("verify.cleanup_failed", error, { runId: run.id }));
       await trimLanes().catch((error: unknown) => warn("verify.lane_cleanup_failed", error));
     }
   }
@@ -382,11 +413,13 @@ export function createVerifyService(deps: VerifyServiceDeps) {
   async function testBoot({ bootRecipe, readyCheckUrl, verifySecretNames }: VerifyBootTestRequest = {}): Promise<VerifyBootTest> {
     if (booting) throw new AdeExpectedError("A test is already running for this project.", "user");
     const repo = repoOr(undefined);
-    const mine = { abort: new AbortController() };
-    booting = mine;
-    const dir = path.join(root, `boot-${randomUUID()}`);
-    const ref = `refs/daex/verify/boot-${path.basename(dir)}`;
+    const test = { abort: new AbortController() };
+    booting = test;
+    const name = `boot-${randomUUID()}`;
+    const ref = `refs/daex/verify/${name}`;
+    let made: string | null = null;
     try {
+      const dir = made = await newWorkDir(name);
       const client = deps.api();
       const saved = client ? (await client.verifyHome().catch(() => null))?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase()) ?? null : null;
       const parsed = parseVerifyRepoConfig({ environmentConfig: { bootRecipe, readyCheckUrl, verifySecretNames } }, saved?.config);
@@ -397,7 +430,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       const environment = proposed?.bootRecipe ? { ...given, bootRecipe: proposed.bootRecipe, readyCheckUrl: given.readyCheckUrl ?? proposed.readyCheckUrl } : given;
       if (!environment.bootRecipe) throw new AdeExpectedError("Say how the app starts first.", "user");
       const branch = deps.defaultBranch().replace(/^origin\//, "");
-      await runGitWithGithubAuthFallbackOrThrow(["fetch", "--no-tags", "--no-write-fetch-head", "origin", `+refs/heads/${branch}:${ref}`], { cwd: projectRoot, timeoutMs: 120_000, signal: mine.abort.signal });
+      await runGitWithGithubAuthFallbackOrThrow(["fetch", "--no-tags", "--no-write-fetch-head", "origin", `+refs/heads/${branch}:${ref}`], { cwd: projectRoot, timeoutMs: 120_000, signal: test.abort.signal });
       const sha = await commitOf(projectRoot, ref);
       if (!sha || !VERIFY_SHA.test(sha)) throw new AdeExpectedError(`The branch ${branch} was not found on GitHub.`, "user");
       const checkout = await createVerifyCheckout(projectRoot, dir, sha);
@@ -405,12 +438,12 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       const missing = environment.verifySecretNames.filter((name) => !(name in secrets));
       const result = missing.length
         ? { ok: false, tiers: [], detail: `This computer has no project secret named ${missing.join(", ")}.` }
-        : await testVerifyBoot({ cwd: checkout.dir, environment, secrets, timeoutMs: BOOT_TEST_MS, signal: mine.abort.signal });
+        : await testVerifyBoot({ cwd: checkout.dir, environment, secrets, timeoutMs: BOOT_TEST_MS, signal: test.abort.signal });
       const shown: VerifyBootTest = {
         ok: result.ok, detail: result.detail && publicText(result.detail, [dir, projectRoot]),
         tiers: result.tiers.map((tier) => ({ ...tier, detail: tier.detail && publicText(tier.detail, [dir, projectRoot]) })),
       };
-      if (saved && client && !mine.abort.signal.aborted) {
+      if (saved && client && !test.abort.signal.aborted) {
         const why = shown.detail ?? shown.tiers.find((tier) => tier.status === "failed")?.detail ?? null;
         await client.verifySnapshotHealth(repo, { health: shown.ok ? "fresh" : "boot_failed", sha, detail: shown.ok ? null : why?.slice(0, 480) ?? null })
           .catch((error: unknown) => warn("verify.health_report_failed", error));
@@ -419,7 +452,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     } finally {
       booting = null;
       await dropVerifyRefs(projectRoot, [ref]);
-      await removeTreeOffProcess(dir).catch((error: unknown) => warn("verify.cleanup_failed", error));
+      if (made) await removeWorkDir(made).catch((error: unknown) => warn("verify.cleanup_failed", error));
     }
   }
 
@@ -435,12 +468,12 @@ export function createVerifyService(deps: VerifyServiceDeps) {
   };
   const unsubscribe = deps.takesReviews ? deps.subscribeToSignIn?.(() => void check()) : undefined;
   if (deps.takesReviews && deps.chat) {
-    // What a review left when DAEX was closed in the middle of it. Nothing runs yet.
+    // What a review left when DAEX was closed in the middle of it. One may have started meanwhile, so its own names are left out.
     later(20_000, () => {
       void (async () => {
-        if (!live.size && !booting) for (const name of await fs.promises.readdir(root).catch(() => [] as string[])) await removeTreeOffProcess(path.join(root, name));
+        for (const name of await fs.promises.readdir(root).catch(() => [] as string[])) if (!mine.has(name)) await removeWorkDir(path.join(root, name));
         const stale = await runGit(["for-each-ref", "--format=%(refname)", "refs/daex/verify"], { cwd: projectRoot, timeoutMs: 15_000 });
-        if (!live.size && !booting) await dropVerifyRefs(projectRoot, stale.stdout.split("\n").map((line) => line.trim()).filter(Boolean));
+        await dropVerifyRefs(projectRoot, stale.stdout.split("\n").map((line) => line.trim()).filter((ref) => ref && !mine.has(ref.split("/")[3] ?? "")));
       })().catch((error: unknown) => warn("verify.startup_cleanup_failed", error)).finally(() => void check());
     });
   }

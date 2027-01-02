@@ -746,12 +746,13 @@ function searchesElsewhereFirst(place: string): boolean {
  * folder that git takes for a repository, or go from outside DAEX's data to a
  * lane's checkout: an agent's shell can stay there, and nothing in the next
  * command shows that `cat ../../secrets/x` is a path into that data. Or a link
- * of the project leads to that data (`docs -> ../../secrets`) or a process's.
+ * of the project leads to that data (`docs -> ../../secrets`) or a process's,
+ * or, with `onlyInside`, anywhere outside `root`.
  */
-function reachesPastItsText(start: string, root: string, segments: Segment[], dialect: ReadOnlyShellDialect | "cmd", disk: ShellFolders): boolean {
+function reachesPastItsText(start: string, root: string, segments: Segment[], dialect: ReadOnlyShellDialect | "cmd", disk: ShellFolders, onlyInside = false): boolean {
   const [realRoot = root] = disk.realPlaces(root, "");
-  const leadsIntoData = (folder: string, place: string): boolean =>
-    disk.realPlaces(folder, place).some((real) => startsInsideAdeData(real, realRoot) || namesProcessData("", real));
+  const leadsIntoData = (folder: string, place: string, within = realRoot): boolean =>
+    disk.realPlaces(folder, place).some((real) => startsInsideAdeData(real, realRoot) || namesProcessData("", real) || (onlyInside && !isPathInside(real, within)));
   const namesData = (folder: string): boolean => [folder, ...disk.realPlaces(folder, "")].some((place) => ADE_DIR_ARGUMENT.test(place));
   // Many programs read the folder they run in when no argument names one.
   const refused = (folder: string): boolean => leadsIntoData(folder, "") || Boolean(disk.repository(folder).embedded);
@@ -790,7 +791,9 @@ function reachesPastItsText(start: string, root: string, segments: Segment[], di
     if (!entered || entered.some(refused)) return true;
     // Git reads the files that its options name from the folder of its last `-C`, and `git blame` from the top of the checkout.
     const tops = program === "git" ? entered.flatMap((folder) => disk.repository(folder).top ?? []) : [];
-    if ([...new Set([...folders, ...entered, ...tops])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
+    if ([...new Set([...folders, ...entered])].some((folder) => places.some((place) => leadsIntoData(folder, place)))) return true;
+    // The checkout can hold `root` as one of its folders.
+    if (tops.some((top) => places.some((place) => leadsIntoData(top, place, disk.realPlaces(top, "")[0] ?? top)))) return true;
     if (tops.some((top) => disk.hasIndexHook(top))) return true;
     if (gitSubcommand(args).rest[0] === "blame") {
       const opensData = (file: string): boolean => leadsIntoData(file, "") && !disk.isFolder(file, ".");
@@ -940,6 +943,8 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (program === "git") return gitCommandIsReadOnly(args);
   if (program === "gh") return ghCommandIsReadOnly(args);
   // `cd OLD NEW` (zsh) and `cd -Path:..` go to a folder that no argument names.
+  // A `cd` without a folder goes home.
+  if (FOLDER_PROGRAMS.has(program) && args.length === 0 && options.refuseOwnStatus === "checkout-only") return false;
   if (FOLDER_PROGRAMS.has(program) && (args.length > 1 || /^(-|\.{3,}$)/.test(args[0] ?? ""))) return false;
   if (program === "jq") return !args.some((word) => JQ_READING_WORDS.test(word) || JQ_FILTER_FILE_OPTIONS.test(word));
   if (program === "date") return dateCommandIsReadOnly(args);
@@ -962,14 +967,14 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
  * Whether a command may name a place outside `root`: a rooted path, a home folder, a `..` or a variable.
  * It judges the text, so it also refuses a search for such a word. `HEAD~1` and `main..next` are fine.
  */
-function mayLeaveCheckout(command: string, dialect: ReadOnlyShellDialect, root: string): boolean {
+function mayLeaveCheckout(command: string, windows: boolean, root: string): boolean {
   let text = command;
   for (const spelling of new Set([root, root.replace(/\\/g, "/"), root.replace(/^([a-z]):/i, (_, drive: string) => `/${drive.toLowerCase()}`).replace(/\\/g, "/")])) {
     // The name that follows stays a relative path. `/repo-two` is not inside `/repo`.
     if (spelling.length > 3) text = text.split(spelling).map((part, at) => (at && !/^(?:[\\/\s"']|$)/.test(part) ? `/${part}` : at ? part.replace(/^[\\/]/, "./") : part)).join("");
   }
-  return /(?:^|[^\w.)\]}*@+-])[~/]|(?:^|\s)-\w+[~/]|(?:^|[^a-z])[a-z]:[\\/]|(?:^|[^\w%])[a-z]:[^\s:]|\.\.(?:[\\/\s"']|$)|\$[a-z_{(]|%\w+%/i.test(text.replace(/\/dev\/null\b/g, ""))
-    || (dialect === "powershell" && /(?:^|[\s"'=(,])\\/.test(text));
+  return /(?:^|[^\w.)\]}*@+-])[~/]|(?:^|\s)-\w+[~/]|(?:^|[^a-z])[a-z]:[\\/]|(?:^|[^\w%]|(?:^|\s)-\w+)[a-z]:(?![\s:]\S|:)|\.\.(?:[\\/\s"']|$)|\$[a-z_{(]|%\w+%/i.test(text.replace(/\/dev\/null\b/g, ""))
+    || (windows && /(?:^|[\s"'=(,:])\\/.test(text));
 }
 
 /** The words a shell makes of a word's `{a,b}`, or null when there are too many to look at. */
@@ -986,10 +991,10 @@ function braceWords(word: string): string[] | null {
 }
 
 /** The same question for the words a shell makes of the command: quotes and `\\` gone, and a `..` that a pattern or `{.,}.` spells. */
-const wordsMayLeaveCheckout = (segments: Segment[] | null, dialect: ReadOnlyShellDialect, root: string): boolean =>
+const wordsMayLeaveCheckout = (segments: Segment[] | null, windows: boolean, root: string): boolean =>
   !segments || segments.some((words) => words.some(({ text, unsafe }) => {
     const spelled = braceWords(text);
-    return !spelled || spelled.some((word) => mayLeaveCheckout(word, dialect, root) || (unsafe && /(?:^|[\\/=:])\.[?*[]/.test(word)));
+    return !spelled || spelled.some((word) => mayLeaveCheckout(word, windows, root) || (unsafe && /(?:^|[\\/=:])\.[?*[]/.test(word)));
   }));
 
 export function shellCommandIsReadOnly(
@@ -999,14 +1004,16 @@ export function shellCommandIsReadOnly(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (typeof command !== "string" || !command.trim()) return false;
-  if (options.refuseOwnStatus === "checkout-only" && mayLeaveCheckout(command, dialect, options.root ?? options.cwd)) return false;
+  // A program of Windows itself reads `\x` as a place on the drive, whichever shell starts it.
+  const windows = dialect === "powershell" || platform === "win32";
+  if (options.refuseOwnStatus === "checkout-only" && mayLeaveCheckout(command, windows, options.root ?? options.cwd)) return false;
   const lines = [command];
   // More than one `bash.exe` can read the line.
   for (let next = command; dialect === "bash" && platform === "win32" && (next = lineForGitBash(next)) !== lines.at(-1);) lines.push(next);
   return lines.every((line) => {
     const segments = splitCommand(line, dialect);
     return segmentsAreReadOnly(segments, dialect, options)
-      && !(options.refuseOwnStatus === "checkout-only" && wordsMayLeaveCheckout(segments, dialect, options.root ?? options.cwd));
+      && !(options.refuseOwnStatus === "checkout-only" && wordsMayLeaveCheckout(segments, windows, options.root ?? options.cwd));
   });
 }
 
@@ -1034,7 +1041,7 @@ function staysReadOnlyOnDisk(readings: Segment[][], dialect: ReadOnlyShellDialec
   const { cwd, root = cwd } = options;
   const disk = new ShellFolders();
   try {
-    return readings.every((segments) => !reachesPastItsText(cwd, root, segments, dialect, disk) && !gitDiffWalksFolders(segments, options, disk));
+    return readings.every((segments) => !reachesPastItsText(cwd, root, segments, dialect, disk, options.refuseOwnStatus === "checkout-only") && !gitDiffWalksFolders(segments, options, disk));
   } catch (error) {
     if (error instanceof TooManyPlacesError) return false;
     throw error;

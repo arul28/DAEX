@@ -23,9 +23,9 @@ const SECRET_HEADER = "x-ade-event-wake-secret";
 const GITHUB_TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 1_000_000;
 const COMMENT_PAGES = 10;
+/** 3,000 files: all that GitHub lists. */
 const FILE_PAGES = 30;
 const THREAD_PAGES = 10;
-const PATH_PAGES = 5;
 
 type Api = <T = Record<string, unknown>>(method: string, path: string, body?: unknown) => Promise<{ status: number; body: T | null }>;
 type Installation = { api: Api; checksWrite: boolean };
@@ -121,6 +121,8 @@ async function summaryComment(api: Api, repo: string, prNumber: number, runId: s
 /** Writes the check over an earlier one of this commit. Null when GitHub says the App may not. */
 async function writeCheck(api: Api, repo: string, sha: string, runId: string, link: string, check: { conclusion: string; title: string; summary: string }): Promise<number | null> {
   const listed = await api<{ check_runs?: Array<{ id: number; app?: { slug?: string } | null }> }>("GET", `${repoPath(repo)}/commits/${sha}/check-runs?check_name=${encodeURIComponent(VERIFY_CHECK_NAME)}&per_page=100`);
+  if (listed.status === 403 || listed.status === 404) return null;
+  if (listed.status !== 200) throw new PublishRefused(`GitHub did not list the checks (${listed.status}).`);
   const earlier = listed.body?.check_runs?.find((entry) => isApp(entry.app?.slug))?.id;
   const body = { name: VERIFY_CHECK_NAME, status: "completed", conclusion: check.conclusion, external_id: runId, details_url: link, output: { title: check.title, summary: check.summary.slice(0, 65_000) } };
   const written = earlier
@@ -337,7 +339,7 @@ const readPull = (env: RelayEnv, event: VerifyIngressEvent, asker: string | null
 });
 
 const readPaths = (env: RelayEnv, event: VerifyIngressEvent): Promise<string[] | null> => withInstallation(env, event.repo, async (api) =>
-  (await readAll<{ filename: string }>(api, `${repoPath(event.repo)}/pulls/${event.prNumber}/files`, PATH_PAGES)).map((file) => file.filename));
+  (await readAll<{ filename: string }>(api, `${repoPath(event.repo)}/pulls/${event.prNumber}/files`, FILE_PAGES)).map((file) => file.filename));
 
 /** Test seam: what an isolate remembers about quiet repositories. */
 export const forgetQuietVerifyReposForTests = (): void => quiet.clear();

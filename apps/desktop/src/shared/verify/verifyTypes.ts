@@ -406,6 +406,7 @@ export type VerifyBootTier = {
   detail: string | null;
 };
 export type VerifyBootTest = {
+  /** With every step `skipped`: the install steps passed and no app is set up to start. */
   ok: boolean;
   tiers: VerifyBootTier[];
   /** Why it stopped before the app started, such as a failed install. */

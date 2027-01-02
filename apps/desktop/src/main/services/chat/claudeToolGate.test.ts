@@ -324,11 +324,30 @@ describe("claude tool CALL fences", () => {
       ["Bash", { command: "gh pr view 7" }], ["Bash", { command: "daex chat list" }], ["Bash", { command: "cat /etc/passwd" }], ["Bash", { command: "cat ~/.ssh/id_rsa" }], ["Bash", { command: "cat src/../../x" }], ["Bash", { command: "cat $HOME/x" }],
       ["Bash", { command: "grep -f/etc/passwd a" }], ["Bash", { command: `cat ${process.cwd().replace(/\\/g, "/")}-two/a` }], ["PowerShell", { command: "Get-Content \\Users\\me\\x" }], ["PowerShell", { command: "Get-Content C:\\x" }],
       ["Bash", { command: "cat d:secret.txt" }], ["PowerShell", { command: "Get-Content d:secret.txt" }],
+      ["Bash", { command: "cd && cat .ssh/id_rsa" }], ["Bash", { command: "rg foo d:" }], ["Bash", { command: "rg -fd:secret a" }], ["PowerShell", { command: "Get-Content -Path:\\Windows\\win.ini" }],
       // `..` as the shell reads it, not as it is written.
       ...["cat .''./x", 'cat ."".'  + "/x", "cat .\\./x", "cat src/.\\./.\\./x", "rg foo .''.", "cat .?/x", "cat {.,}./x", "cat .{.,x}/x", "ls {..,src}"].map((command) => ["Bash", { command }] as const),
       ["Bash", { command: "node a.js" }],
       ["WebFetch", { url: "https://x.test" }], ["WebSearch", {}], ["Skill", {}], ["Agent", {}], ["Write", { file_path: "a" }], ["mcp__mail__read", {}],
     ] as const) expect(may(tool, input), JSON.stringify(input)).toBe(false);
+  });
+
+  it("does not follow a link out of a Verify reviewer's checkout", () => {
+    const top = fs.mkdtempSync(path.join(os.tmpdir(), "daex-verify-gate-"));
+    try {
+      const root = path.join(top, "checkout");
+      fs.mkdirSync(path.join(top, "private"));
+      fs.mkdirSync(path.join(root, "src"), { recursive: true });
+      for (const file of [path.join(top, "private", "key"), path.join(root, "src", "a")]) fs.writeFileSync(file, "x");
+      fs.symlinkSync(path.join(top, "private"), path.join(root, "docs"), "junction");
+      const may = (command: string) => claudeToolCallAllowedInVerify("Bash", { command }, { cwd: root, root });
+      expect(may("cat src/a")).toBe(true);
+      expect(may("cd src && cat a")).toBe(true);
+      for (const command of ["cat docs/key", "ls docs", "cd docs && cat key", "cat src/../docs/key", "rg -L x", "rg x docs", "grep -R x .", "cat */key", "ls -L */"]) expect(may(command), command).toBe(false);
+      for (const tool of ["Read", "Grep"]) expect(claudeToolCallAllowedInVerify(tool, tool === "Read" ? { file_path: path.join(root, "docs", "key") } : { pattern: "x", path: "docs" }, { cwd: root, root }), tool).toBe(false);
+    } finally {
+      fs.rmSync(top, { recursive: true, force: true });
+    }
   });
 });
 
