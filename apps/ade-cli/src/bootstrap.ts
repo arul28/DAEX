@@ -64,7 +64,7 @@ import {
 } from "../../desktop/src/main/services/runtime/lastFailureStore";
 import { mapKvDbOpenErrorCode } from "../../desktop/src/shared/types/recovery";
 import { codedError } from "../../desktop/src/shared/codedError";
-import { markExpected } from "../../desktop/src/shared/expectedError";
+import { AdeExpectedError, markExpected } from "../../desktop/src/shared/expectedError";
 import { shippedVersionOrNull } from "../../desktop/src/shared/updateTrack";
 import { staleLaneDays } from "../../desktop/src/shared/laneCleanup";
 import {

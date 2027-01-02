@@ -27,6 +27,7 @@ beforeEach(() => {
   fs.mkdirSync(repo);
   git("init", "-q", "-b", "main");
   write("sum.cjs", "exports.sum = (list) => list.reduce((a, b) => a + b, 0);\nexports.old = () => 1;\n");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "cache\n");
   git("add", ".");
   git("commit", "-qm", "base");
   base = git("rev-parse", "HEAD");
@@ -88,6 +89,17 @@ it("drops a bug that was there before, and one its script does not show", async 
   for (const after of ["process.exit(3);", 'console.log("DAEX_VERIFY_RESULT: ok");']) {
     expect((await review(assignment(), { ...answers, scientist: () => script("threw", after) })).findings).toMatchObject([{ tier: "VERIFIED_STATIC" }]);
   }
+}, 60_000);
+
+it("starts each run without what the one before cached, and finds a new bug where an earlier one was fixed", async () => {
+  const cached = JSON.parse(script("threw && !cached")) as { fileName: string; content: string; command: string };
+  const content = `const cached = require("fs").existsSync("cache");\nrequire("fs").writeFileSync("cache", "x");\n${cached.content}`;
+  const fixed = JSON.parse(script("false")) as typeof cached;
+  const earlier: VerifyFinding = { id: "gone", tier: "PROVEN", severity: "high", file: "sum.cjs", line: 1, inDiff: true, title: JSON.parse(suspect).title, explanation: "", reproScript: { fileName: fixed.fileName, content: fixed.content, command: fixed.command } };
+  const result = await review(assignment({ priorFindings: [earlier] }), { detective: () => suspect, scientist: () => JSON.stringify({ ...cached, content }), judge: judge({ keep: true, reason: "REAL" }) });
+  expect(result.rechecks).toEqual([{ findingId: "gone", status: "fixed" }]);
+  expect(result.findings).toMatchObject([{ tier: "PROVEN", title: earlier.title }]);
+  expect(result.findings[0]!.id).not.toBe("gone");
 }, 60_000);
 
 it("runs nothing of a fork, whatever the agent hands over, and marks an earlier bug fixed only when its script says so", async () => {

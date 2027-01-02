@@ -3533,9 +3533,9 @@ export function createLaneService({
     if (!repoRootRegistered) return 0;
     if (!fs.existsSync(normalizedProjectRoot)) return 0;
 
-    const rows = db.all<{ id: string; name: string; color: string | null; worktree_path: string; branch_ref: string }>(
+    const rows = db.all<{ id: string; name: string; color: string | null; worktree_path: string; branch_ref: string; created_by_json: string | null }>(
       `
-        select id, name, color, worktree_path, branch_ref
+        select id, name, color, worktree_path, branch_ref, created_by_json
         from lanes
         where project_id = ?
           and lane_type != 'primary'

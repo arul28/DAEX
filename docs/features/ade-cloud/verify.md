@@ -22,7 +22,8 @@ in the apps and the iPhone screens are not built yet.
    review, or a comment `@daex verify` by someone who can write to the
    repository). The relay passes it to the server, which knows whether the
    repository has Verify on and whether its settings want this one. A newer
-   commit ends the older review.
+   commit ends the older review. GitHub may send events out of order, so the
+   server keeps the newest it heard of each pull request (`cloud_verify_pulls`).
 2. The brain of the computer named in the settings claims the run
    (`POST /cloud/verify/claim`). It asks when a GitHub event reaches it, when
    somebody asks for a review there, and every two minutes while it has a
@@ -58,10 +59,14 @@ in the apps and the iPhone screens are not built yet.
 - **A reviewer only reads its checkout** (`isReadOnlyChat` in
   `agentChatService.ts`). It gets no MCP server, web access, skill, `gh` or DAEX
   command, whatever the provider's mode allows, because the pull request it reads
-  may tell it to use them. Claude, and every shell command DAEX is asked about,
-  is also refused a path outside the checkout, a link to one included. Another provider's own file tools
-  may still read elsewhere on the computer, which is one more reason why forks
-  are skipped unless the person changes that.
+  may tell it to use them. Claude, Pi, and every shell command DAEX is asked about,
+  are also refused a path outside the checkout, a link to one included. Codex's
+  commands stay offline, but its sandbox has no setting for what may be read, and
+  another provider's own file tools may also read elsewhere on the computer. That
+  is one more reason why forks are skipped unless the person changes that.
+- **The pull request's own settings start nothing.** A reviewer's Claude loads
+  only the person's settings, the lane is checked out without git hooks, and DAEX
+  does not mark its folder as trusted for the agent CLIs.
 - **Nothing of a fork is run.** Its review reads the diff in a lane of the base
   commit, with no secret. GitHub says whether it is a fork, never a client.
 - **No sign-in reaches the code under review.** Commands run without the names
@@ -83,7 +88,7 @@ in the apps and the iPhone screens are not built yet.
 - **One account reviews a repository at a time**, and only one that can push
   there, which is asked at GitHub again each day before a review starts, is handed
   out or is posted. An agent may ask for a review and read it. Turning Verify on, its
-  settings and "this is intended" are the person's (`ADE_ACTION_CTO_ONLY`).
+  settings and "this is intended" are the person's (`USER_SETTING_WRITES`).
 
 ## DAEX Cloud
 

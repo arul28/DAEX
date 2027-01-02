@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { deleteVerifyStatements, handleVerifyEvent, routeVerify, type VerifyEnv } from "../src/cloud/verify";
 import { refreshSnapshotFromVerify } from "../src/cloud/repoSnapshots";
 import { verifyCloudRates, verifyCreditsMilli } from "../src/cloud/verifyCredits";
-import type { VerifyClaim, VerifyFinding, VerifyHome, VerifyIngressEvent, VerifyPublishRequest, VerifyRun, VerifyRunDetail, VerifySnapshotPiggyback } from "../../desktop/src/shared/verify/verifyTypes";
+import { pendingVerifySteps, type VerifyClaim, type VerifyFinding, type VerifyHome, type VerifyIngressEvent, type VerifyPublishRequest, type VerifyRun, type VerifyRunDetail, type VerifySnapshotPiggyback } from "../../desktop/src/shared/verify/verifyTypes";
 import { sqliteD1 } from "./sqliteD1";
 
 vi.mock("../src/githubApp/grants", async (original) => ({
@@ -206,7 +206,7 @@ it("keeps findings, their threads and what the person said about them over the n
   const first = (await claim()).assignment!.run.id;
   await call("POST", `/cloud/verify/runs/${first}/update`, { findings: [finding(), finding({ id: "f2" })] });
   expect((await call("POST", `/cloud/verify/runs/${first}/publish`)).status).toBe(200);
-  await call("POST", `/cloud/verify/runs/${first}/update`, { status: "completed" });
+  await call("POST", `/cloud/verify/runs/${first}/update`, { status: "completed", steps: pendingVerifySteps().map((step) => ({ ...step, status: "done" })) });
   const said = await read<{ memoryRules: Array<{ id: string; text: string }> }>(call("POST", `/cloud/verify/runs/${first}/findings/f2/feedback`, { feedback: "intended_behavior" }));
   expect(said.memoryRules).toMatchObject([{ text: "Intended in src/a.ts: Loses the last row", sourceFindingId: "f2" }]);
   await deliver({ headSha: sha("b") }, "s", NOW + 1);
