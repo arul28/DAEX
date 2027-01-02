@@ -29,7 +29,7 @@ import { stripCompetingGrokEnv } from "../../../shared/grokSupervision";
 import { GROK_NO_AUTO_UPDATE_ARG, providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { captureError } from "../../../shared/sentry/capture";
 import { resolveGrokExecutable } from "../ai/acpExecutables";
-import { grokBuildSession } from "../shared/grokAuthFile";
+import { grokBuildSession, grokBuildUserId } from "../shared/grokAuthFile";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { grokConfigHome } from "../shared/providerConfigHomes";
 import { runReapedCommand } from "../shared/runReapedCommand";
@@ -123,8 +123,7 @@ async function readLogin(env: NodeJS.ProcessEnv): Promise<Login | null | "unread
   }
   const secret = toOptionalString(session?.refresh_token) ?? toOptionalString(session?.key);
   if (!session || !secret) return null;
-  const userId = typeof session.user_id === "number" ? String(session.user_id) : toOptionalString(session.user_id);
-  return { id: userId ?? sha256Hex(secret), email: toOptionalString(session.email) ?? null };
+  return { id: grokBuildUserId(session) ?? sha256Hex(secret), email: toOptionalString(session.email) ?? null };
 }
 
 function parseWhoamiEmail(stdout: string): string | null {
@@ -153,13 +152,16 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
   let lastActivityAtMs = 0;
   let remoteRequestedAtMs = 0;
   let forceNextRead = false;
-  /** Another login was here: what the snapshot holds is its reading until this one has its own. */
-  let switched = false;
+  /**
+   * True until this login has a reading of its own: what the snapshot holds is
+   * another login's, or (after a restart) one nothing ties to this login.
+   */
+  let unverified = true;
   /** A read for an earlier login never overwrites this one. */
   let generation = 0;
 
   const reset = (next: Login | null): void => {
-    if (next?.id !== login?.id) switched = login !== null;
+    if (next?.id !== login?.id) unverified = true;
     generation += 1;
     inFlight = null;
     login = next;
@@ -256,7 +258,7 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
         unpublished = true;
         if (next.kind === "failed") return;
         reading = next.kind === "reading" ? next : null;
-        switched = false;
+        unverified = false;
       })
       .finally(() => {
         if (inFlight === task) inFlight = null;
@@ -270,8 +272,11 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
     const own = login?.email ? usageAccountId({ provider: "grok", email: login.email }) : null;
     const unnamed = usageAccountId({ provider: "grok" });
     return (context.previousSnapshot?.windows ?? []).flatMap(({ provider, accountId }) =>
-      provider === "grok" && accountId && accountId !== own && (switched || (own && accountId !== unnamed)) ? [accountId] : []);
+      provider === "grok" && accountId && accountId !== own && (unverified || (own && accountId !== unnamed)) ? [accountId] : []);
   };
+
+  /** A reading may come without a reset time; that one is not past it. */
+  const pastReset = (window: UsageWindow, now: number): boolean => Date.parse(window.resetsAt) <= now;
 
   const absent: UsageProviderPollResult = { disposition: "not_signed_in", windows: [], errors: [] };
   const preserve: UsageProviderPollResult = { disposition: "preserve_previous", windows: [], errors: [] };
@@ -306,7 +311,7 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
       if (context.localOnly) {
         // Nothing asks Grok now: a current reading of this login stays. An old
         // one goes, and so does one from before a restart, which has no login to match.
-        return reading?.windows.every((window) => Date.parse(window.resetsAt) > now) ? preserve : absent;
+        return reading && !reading.windows.some((window) => pastReset(window, now)) ? preserve : absent;
       }
       // `remote` with `explicitRefresh` is a person's Refresh on the phone or Web.
       const byPerson = context.reason === "user" || context.explicitRefresh === true;
@@ -318,7 +323,7 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
       // The limit reset and nobody is looking: the old percent is no longer true.
       // No card until the next look reads the new one, never an empty ring.
       const shown = (context.previousSnapshot?.windows ?? []).filter((window) => window.provider === "grok");
-      if (!asked && shown.length && shown.every((window) => Date.parse(window.resetsAt) <= now)) return absent;
+      if (!asked && shown.length && shown.every((window) => pastReset(window, now))) return absent;
       if (asked && !inFlight && (forceNextRead || due(byPerson, now))) void startRead(login, env);
       if (asked && inFlight) await inFlight;
       const latest = outcome as Outcome | null;
@@ -328,7 +333,7 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
       // The snapshot can lose a published reading (the provider switched off and on).
       const lost = latest.kind === "reading" && context.previousSnapshot != null && now - lastAttemptAtMs < CACHE_MS
         && !context.previousSnapshot.windows.some((window) => window.provider === "grok")
-        && latest.windows.every((window) => Date.parse(window.resetsAt) > now);
+        && !latest.windows.some((window) => pastReset(window, now));
       if (!unpublished && !lost) return preserve;
       unpublished = false;
       if (latest.kind === "failed") {

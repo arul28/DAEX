@@ -41,6 +41,7 @@ import {
   emptyAppliedState,
   hasAppliedTargets,
   readAppliedState,
+  oldGrokLoginFile,
   readBackLoginHashes,
   readBackLogins,
   entryOfLocalLogin,
@@ -453,6 +454,7 @@ export function createApplyPass(s: SyncShared) {
 
   /** May apply replace this provider's file here? Only when the login in it is safe in the account, or is the account's. */
   function mayOverwrite(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null): boolean {
+    if (oldGrokLoginFile(provider, ctx) && !(have && appliedEntryUnchanged(have))) return false;
     for (const local of localSlotsAt(provider, place)) {
       if (OVERWRITE_SAFE.has(local.state)) continue;
       if (local.state === "from_saved_key" && isSavedKeySource(have?.source)) continue;
@@ -641,6 +643,7 @@ export function createApplyPass(s: SyncShared) {
    */
   function mayOverwriteUnobserved(provider: ProviderLoginProvider, place: string, have: AppliedEntry | null): boolean {
     if (have) return appliedEntryUnchanged(have);
+    if (oldGrokLoginFile(provider, ctx)) return false;
     return readBackLoginHashes(provider, piSlotOf(provider, place), ctx).length === 0;
   }
 

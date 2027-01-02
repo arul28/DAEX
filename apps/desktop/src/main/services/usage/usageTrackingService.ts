@@ -5664,11 +5664,13 @@ export function createUsageTrackingService({
         }
         // An on-demand reader's own line (AI credits, pay-as-you-go): replaced by
         // a read that ran, kept through a poll that read nothing or failed,
-        // dropped on a sign-out.
+        // dropped on a sign-out and when the last reading was another account's.
         const onDemandMessages = onDemandReaders.flatMap(({ provider }) => {
           const entry = resultsByProvider.get(provider);
           if (!entry || entry.absent) return [];
           if (!entry.skipped && !entry.result.errors.length) return entry.result.providerMessages ?? [];
+          const { absentAccounts }: UsageProviderPollResult = entry.result;
+          if (absentAccounts?.length) return [];
           return (lastSnapshot.providerMessages ?? []).filter((message) => message.provider === provider);
         });
         const providerMessages = [

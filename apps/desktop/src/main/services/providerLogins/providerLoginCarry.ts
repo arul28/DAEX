@@ -34,7 +34,7 @@ import {
 } from "../shared/providerConfigHomes";
 import { kimiCodeLoginInKeyring, parseProviderConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { parseQwenUserSettings } from "../ai/qwenUserSettings";
-import { grokBuildLogins, grokBuildSession, hasOnlyOldGrokLogins } from "../shared/grokAuthFile";
+import { grokBuildAuthOnly, grokBuildLogins, grokBuildSession, grokBuildUserId, hasOnlyOldGrokLogins } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import { OPENCODE_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
 import { BRAND } from "../../../shared/brand";
@@ -305,6 +305,8 @@ const ROWS: CarryRow[] = [
     parse: (bundle, contents) => {
       const data = json(contents, "auth.json");
       if (!data) return { unreadable: true };
+      // A 1.x login in the same file is the terminal Grok's: it stays on this computer.
+      const own = grokBuildAuthOnly(data);
       // The account first: a file can also hold a saved key.
       const session = grokBuildSession(data);
       for (const entry of [...(session ? [session] : []), ...grokBuildLogins(data).map((login) => login.entry)]) {
@@ -314,7 +316,7 @@ const ROWS: CarryRow[] = [
         const expires = Date.parse(str(entry, "expires_at") ?? "");
         const email = str(entry, "email");
         // 2.x leaves `email` empty: the user id still tells two accounts apart.
-        const id = email ? null : str(entry, "user_id");
+        const id = email ? null : grokBuildUserId(entry);
         return {
           logins: [{
             slot: "base",
@@ -322,7 +324,7 @@ const ROWS: CarryRow[] = [
             familySecret: (refresh?.[1] as string | undefined) ?? key,
             account: email || id ? { email, id } : null,
             expiresAt: Number.isNaN(expires) ? null : expires,
-            files: carriedFiles(bundle, contents),
+            files: carriedFiles(bundle, own ? new Map([["auth.json", Buffer.from(own, "utf8")]]) : contents),
           }],
           skipped: [],
         };

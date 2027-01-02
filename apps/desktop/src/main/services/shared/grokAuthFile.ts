@@ -19,6 +19,19 @@ export function hasOnlyOldGrokLogins(auth: unknown): boolean {
   return isRecord(auth) && Object.values(auth).some(isRecord) && grokBuildLogins(auth).length === 0;
 }
 
+/** The file's text with only Grok Build's logins, when it also holds others (1.x); null when there is nothing to leave out. */
+export function grokBuildAuthOnly(auth: unknown): string | null {
+  const logins = grokBuildLogins(auth);
+  if (!isRecord(auth) || !logins.length || Object.keys(auth).length === logins.length) return null;
+  return `${JSON.stringify(Object.fromEntries(logins.map(({ scope, entry }) => [scope, entry])), null, 2)}\n`;
+}
+
+/** 2.x writes the account's `user_id` as text or as a number. */
+export function grokBuildUserId(session: Record<string, unknown> | null): string | null {
+  const id = session?.user_id;
+  return typeof id === "number" ? String(id) : typeof id === "string" && id.trim() ? id.trim() : null;
+}
+
 /** The account login (not a key), the only one with a plan. */
 export function grokBuildSession(auth: unknown): Record<string, unknown> | null {
   return grokBuildLogins(auth).find((login) => login.scope === "cursor::session")?.entry ?? null;

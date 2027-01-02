@@ -96,6 +96,9 @@ describe("Grok Build usage reader", () => {
       accountEmail: "bob@example.test",
       absentAccounts: [{ accountId: "grok:ada@example.test" }],
     });
+    // After a restart nothing ties the saved reading to a login that names no email.
+    signIn(LOGIN);
+    expect((await createGrokQuotaReader().poll({ reason: "automatic", previousSnapshot })).disposition).toBe("not_signed_in");
     // A file caught half-written is not a sign-out.
     fs.writeFileSync(path.join(home, "auth.json"), "{\"cursor::ses");
     expect((await reader.poll({ reason: "automatic" })).disposition).toBe("preserve_previous");

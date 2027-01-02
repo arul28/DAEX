@@ -40,7 +40,7 @@ import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, inspectAntigravityCredentials, storedAntigravityGeminiKey } from "../ai/antigravityAuth";
 import { writeFileAtomic } from "../state/durableFile";
 import { pathsEqual } from "../shared/pathCompare";
-import { hasOnlyOldGrokLogins } from "../shared/grokAuthFile";
+import { grokBuildAuthOnly, hasOnlyOldGrokLogins } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import {
   accessOnlyFile,
@@ -444,7 +444,12 @@ export function entryOfLocalLogin(provider: ProviderLoginProvider, key: string, 
     if (file.rel === "device_id") continue;
     const dir = carryRootDir(file.root, ctx);
     if (!dir) return null;
-    entry.files.push({ abs: path.join(dir, ...file.rel.split("/")), hash: shortHash(carriedFileBytes(file)) });
+    const abs = path.join(dir, ...file.rel.split("/"));
+    const read = carriedFileBytes(file);
+    // A Grok file that also holds a 1.x login was read without it: the same login there, the file as it is.
+    const whole = provider === "grok" ? readBytes(abs) : null;
+    const mixed = whole && grokBuildAuthOnly(readJsonObject(abs)) === read.toString("utf8");
+    entry.files.push({ abs, hash: shortHash(mixed ? whole : read) });
   }
   if (provider === "pi" && isRecord(login.parts?.piEntry)) {
     entry.pi = { authPath: path.join(carryRootDir("piAgent", ctx)!, "auth.json"), slot: login.slot, entryHash: shortHash(JSON.stringify(login.parts.piEntry)) };
@@ -699,6 +704,22 @@ function modeOf(abs: string): number {
   }
 }
 
+/** The renewed Grok Build login plus the 1.x logins the file here holds, which are never copied; null when either can't be read. */
+function withOldGrokLogins(abs: string, renewed: Buffer): Buffer | null {
+  const current = readJsonObject(abs);
+  if (!isRecord(current)) return null;
+  if (!grokBuildAuthOnly(current)) return renewed;
+  let incoming: unknown;
+  try {
+    incoming = JSON.parse(renewed.toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!isRecord(incoming)) return null;
+  const old = Object.entries(current).filter(([scope]) => !scope.startsWith("cursor::"));
+  return encodeJson({ ...Object.fromEntries(old), ...incoming });
+}
+
 /**
  * Write the newer copy of this computer's own sign-in into its login file
  * (step 3b). The caller checked the account side (the origin, the family,
@@ -747,7 +768,9 @@ export async function writeBackSignIn(back: WriteBack, ctx: CarryContext): Promi
       // Only over the login file that is there: a sign-out here is never undone.
       if (!fs.existsSync(target.abs)) return { ok: false, reason: "local_changed" };
       if (!stillOurs()) return { ok: false, reason: "local_changed" };
-      writePrivateFileAtomic(target.abs, target.bytes, modeOf(target.abs));
+      const bytes = back.provider === "grok" ? withOldGrokLogins(target.abs, target.bytes) : target.bytes;
+      if (!bytes) return { ok: false, reason: "unreadable_target" };
+      writePrivateFileAtomic(target.abs, bytes, modeOf(target.abs));
     }
   } catch (error) {
     return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
