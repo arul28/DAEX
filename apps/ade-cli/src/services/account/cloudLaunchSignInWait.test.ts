@@ -932,12 +932,20 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     resetSharedProviderInstanceStoresForTests();
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-only-"));
   });
-  afterEach(() => {
+  afterEach(async () => {
+    const { setCloudClaudeSwitchReader } = await import("../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch");
+    setCloudClaudeSwitchReader(null);
+    vi.unstubAllEnvs();
     resetSharedProviderInstanceStoresForTests();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  const claudeSwitch = async (enabled: boolean) => {
+    const { setCloudClaudeSwitchReader } = await import("../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch");
+    vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "cloudbox01");
+    setCloudClaudeSwitchReader(async () => ({ signIns: [{ id: "claude-setup", enabled }] }));
+  };
   const claudeEnv = (): NodeJS.ProcessEnv => ({
     HOME: dir, ADE_HOME: dir, CODEX_HOME: path.join(dir, ".codex"), CLAUDE_CONFIG_DIR: path.join(dir, ".claude"),
   });
@@ -1148,8 +1156,7 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
   });
 
   it("starts an interactive Claude chat on the signed-in computer when Cloud Chat is enabled", async () => {
-    const policy = await import("../../../../desktop/src/shared/cloudClaude");
-    vi.spyOn(policy, "cloudClaudeChat", "get").mockReturnValue(true);
+    await claudeSwitch(true);
     await noKeychainLogin();
     writeClaudeLogin(path.join(dir, ".claude"));
     const { started } = await bootLaunch(chatRequest("claude"), createProviderReady(async () => [], claudeEnv()));
@@ -1187,8 +1194,7 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
   });
 
   it.each([true, false])("refuses a continued chat on a named account at boot (subscription chat=%s)", async (enabled) => {
-    const policy = await import("../../../../desktop/src/shared/cloudClaude");
-    vi.spyOn(policy, "cloudClaudeChat", "get").mockReturnValue(enabled);
+    await claudeSwitch(enabled);
     await noKeychainLogin();
     writeClaudeLogin(path.join(dir, ".claude"));
     const { reports, started } = await bootLaunch(

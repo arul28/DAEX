@@ -1,4 +1,4 @@
-import { cloudClaudeChat } from "../../../../desktop/src/shared/cloudClaude";
+import { refreshCloudClaudeSwitch } from "../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch";
 import { cloudClaudeSetupToken, type CloudClaudeVault } from "../../../../desktop/src/main/services/adeCloud/cloudClaudeSetup";
 /**
  * A server launch's wait for its chat's provider sign-in (C8), on the cloud
@@ -547,15 +547,20 @@ export function createProviderReady(
       );
       const loginEnv = { ...env };
       if (provider === "claude") {
+        const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
+        // A chat that names no account starts on the default one, which may be a named account.
+        if (!instanceId && !options?.presetId && options?.cli === false) {
+          instanceId = getMachineProviderInstanceStore(env).getDefault("claude").id;
+        }
         if (instanceId && instanceId !== "claude") {
-          const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
           const instance = getMachineProviderInstanceStore(env).get(instanceId);
           if (instance?.provider !== "claude" || instance.id !== instanceId) return "missing";
           const { readClaudeFileLogin, probeClaudeKeychainLogin } = await import("../../../../desktop/src/main/services/ai/providerCredentialSources");
           const loggedIn = await readClaudeFileLogin(instance.configHome)
             || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present");
           if (!loggedIn) return "missing";
-          if (options?.cli !== false || cloudClaudeChat) return "ready";
+          // Chat creation still refuses an account preset, so it is not ready here either.
+          if (options?.cli !== false || (!options.presetId && await refreshCloudClaudeSwitch())) return "ready";
           // A named subscription cannot take the base account's API route.
           return cliOnlySubscriptionRefusal(provider);
         }
@@ -566,9 +571,9 @@ export function createProviderReady(
       }
       if (isAdeCloudComputer(env)) stripUnboundCloudKeys(provider, loginEnv);
       const signedIn = await savedSignInPresent(provider, loginEnv);
-      if (cloudClaudeChat && provider === "claude" && options?.cli === false) {
-        if (signedIn || (!options.presetId && await cloudClaudeSetupToken(loginEnv, options.projectRoot, getVault, 5_000))) return "ready";
-      }
+      if (provider === "claude" && !options?.presetId && !signedIn
+        && await cloudClaudeSetupToken(loginEnv, options?.projectRoot, getVault, 5_000)) return "ready";
+      if (provider === "claude" && options?.cli === false && !options.presetId && signedIn && await refreshCloudClaudeSwitch()) return "ready";
       if (options?.cli === false) {
         // A subscription that cannot run in SDK Chat is still a login. Never
         // substitute a paid key for it. Existing non-subscription routes work.

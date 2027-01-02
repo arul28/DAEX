@@ -1,21 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { ArrowLeft, CaretRight, CheckCircle, Cloud, Copy, Desktop, LockSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import { CLAUDE_SETUP_ID, cloudClaudeSetup, isClaudeSetupToken } from "../../../shared/cloudClaude";
+import { CLAUDE_SETUP_ID, isClaudeSetupToken } from "../../../shared/cloudClaude";
+import { captureError } from "../../../shared/sentry/capture";
+import { noteCloudClaude, refreshCloudClaude, useCloudClaude } from "../../lib/cloudClaudeSwitch";
 import { openExternalUrl } from "../../lib/openExternal";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../../state/accountScopedStorage";
 import "./cloudClaudeConnection.css";
 
-async function connection(token?: string | null) {
+/** Saves (or, with null, removes) the token. True or false is what the account holds now. */
+async function change(token: string | null): Promise<boolean | undefined> {
   const web = window.ade.cloudLaunches;
   if (isWebClientMode() && web) {
-    const status = token === undefined ? await web.signIns()
-      : token === null ? await web.removeSignIn(CLAUDE_SETUP_ID) : await web.saveSignIn(CLAUDE_SETUP_ID, token);
-    return status && !status.unknown ? status.signIns.find(row => row.id === CLAUDE_SETUP_ID)?.saved : undefined;
+    const status = token === null ? await web.removeSignIn(CLAUDE_SETUP_ID) : await web.saveSignIn(CLAUDE_SETUP_ID, token);
+    if (!status || status.unknown) return undefined;
+    noteCloudClaude(status.signIns);
+    return status.signIns.find(row => row.id === CLAUDE_SETUP_ID)?.saved;
   }
   const api = window.ade.cloud;
-  if (token === undefined) return (await api?.providerKeys?.())?.find(row => row.id === CLAUDE_SETUP_ID)?.saved;
   const status = token === null ? await api?.cloudSignInRemove?.(CLAUDE_SETUP_ID) : await api?.cloudSignInSaveKey?.(CLAUDE_SETUP_ID, token);
   return status && !status.unknown ? status.saved.find(row => row.id === CLAUDE_SETUP_ID)?.saved : undefined;
 }
@@ -24,32 +27,27 @@ type Props = { onboarding?: boolean; computer?: string; signIn?: () => void; bus
 
 export function CloudClaudeConnection(props: Props) {
   const owner = useAccountScope();
-  return cloudClaudeSetup ? <Connection key={JSON.stringify([owner, props.computer])} {...props} /> : null;
+  const { enabled, saved } = useCloudClaude();
+  // While the switch is off, Settings still lets a person disconnect a saved token.
+  if (!enabled && (!saved || props.onboarding || props.signIn)) return null;
+  return <Connection key={JSON.stringify([owner, props.computer])} {...props} saved={saved} locked={!enabled} />;
 }
 
-function Connection({ onboarding, computer, signIn, busy, onSaved }: Props) {
+/** The sharing switch does not cover the setup token, so its Off text says what does. */
+export function CloudClaudeSharingNote() {
+  const { enabled, saved } = useCloudClaude();
+  return enabled && saved ? <> Your Claude setup token still works there. Use Disconnect to stop it.</> : null;
+}
+
+function Connection({ onboarding, computer, signIn, busy, onSaved, saved, locked }: Props & { saved: boolean; locked: boolean }) {
   const [step, setStep] = useState<"start" | "setup" | "remove" | "saved">("start");
-  const [saved, setSaved] = useState<boolean>();
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const inFlight = useRef(false);
-  const generation = useRef(0);
   const chat = Boolean(signIn);
   const command = "claude setup-token";
-  useEffect(() => {
-    const stamp = accountReadStamp();
-    const load = () => {
-      const read = ++generation.current;
-      void connection().catch(() => undefined).then(value => {
-        if (read === generation.current && isAccountReadCurrent(stamp)) setSaved(value);
-      });
-    };
-    load();
-    const off = window.ade.cloud?.onCloudSignInChanged?.(load);
-    return () => { generation.current++; off?.(); };
-  }, []);
   function go(next: typeof step) {
     setCopied(false);
     setError("");
@@ -68,15 +66,16 @@ function Connection({ onboarding, computer, signIn, busy, onSaved }: Props) {
     setSaving(true);
     setError("");
     try {
-      generation.current++;
-      const next = await connection(remove ? null : value);
+      const next = await change(remove ? null : value);
       if (!isAccountReadCurrent(stamp)) return;
-      if (next !== !remove) throw new Error();
-      generation.current++;
-      setSaved(next);
+      if (next !== !remove) throw new Error("The account did not confirm the setup token change.");
+      await refreshCloudClaude();
+      if (!isAccountReadCurrent(stamp)) return;
       go(chat ? "saved" : "start");
       onSaved?.();
-    } catch {
+    } catch (cause) {
+      // The form's value never goes with the report.
+      captureError(cause, { level: "warning", handled: true, fingerprint: ["cloud-claude", remove ? "remove" : "save"] });
       setError("Couldn’t confirm the change. Check your connection and try again.");
     } finally {
       inFlight.current = false;
@@ -96,7 +95,10 @@ function Connection({ onboarding, computer, signIn, busy, onSaved }: Props) {
         <div className="ccc-field"><code>{command}</code>
           <button type="button" onClick={async () => {
             try { await navigator.clipboard.writeText(command); setCopied(true); }
-            catch { setError("Select the command and copy it manually."); }
+            catch (cause) {
+              console.warn("[cloud-claude] copy failed", cause);
+              setError("Select the command and copy it manually.");
+            }
           }}><Copy />{copied ? "Copied" : "Copy"}</button></div>
         <small>Sign in with Claude in your browser. Copy the token that appears in Terminal.</small>
       </div></div>
@@ -122,9 +124,9 @@ function Connection({ onboarding, computer, signIn, busy, onSaved }: Props) {
       <button type="button" className="ccc-back" onClick={() => void openExternalUrl("https://claude.ai/login")}>New to Claude? Create an account ↗</button>
     </> : <>
       <div className="ccc-row"><Cloud /><div><b>Claude subscription</b>
-        <small>{saved ? "Saved for all Cloud computers" : onboarding ? "Connect once, or decide in your first Cloud chat." : "Sign in once for current and future Cloud computers."}</small></div></div>
+        <small>{locked ? "Setup tokens are off right now. Sign in on each Cloud computer." : saved ? "Saved for all Cloud computers" : onboarding ? "Connect once, or decide in your first Cloud chat." : "Sign in once for current and future Cloud computers."}</small></div></div>
       {onboarding && saved ? <div className="ccc-row" role="status"><CheckCircle weight="fill" />Setup token saved</div> :
-      <div className="ccc-row"><button type="button" className="kit-btn" onClick={() => go("setup")}>{saved ? "Replace token" : onboarding ? "Set up Claude" : "Connect for all Cloud computers"}</button>
+      <div className="ccc-row">{!locked && <button type="button" className="kit-btn" onClick={() => go("setup")}>{saved ? "Replace token" : onboarding ? "Set up Claude" : "Connect for all Cloud computers"}</button>}
       {saved && <button type="button" className="ccc-back" onClick={() => go("remove")}>Disconnect</button>}</div>}
     </>}
     {error && <small role="alert">{error}</small>}

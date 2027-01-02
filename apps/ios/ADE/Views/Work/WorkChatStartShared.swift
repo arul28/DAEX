@@ -50,7 +50,7 @@ enum WorkCloudChatRoute: Equatable {
       return picked(keyState)
     }
     // Subscription CLI runs on the subscription, whatever the saved key's state.
-    if cli || (CloudClaude.chat && provider == "claude") { return .ready }
+    if cli || (CloudClaude.isOn && provider == "claude") { return .ready }
     switch keyState {
     case .automatic: return accountId == nil ? .ready : .chooseKey
     case .explicit: return .chooseKey
@@ -1119,7 +1119,7 @@ final class WorkPayerModel: ObservableObject {
     case .opencode: nil
     }
     if let signIn {
-      let planBlock = place.isCloud && !cli && ((harness == .claude && !CloudClaude.chat) || harness == .codex)
+      let planBlock = place.isCloud && !cli && ((harness == .claude && !CloudClaude.isOn) || harness == .codex)
         ? WorkPayerBlock(kind: openChat == nil ? .mode : .cliOnly,
                          reason: "On \(Brand.cloudName), \(signIn.plan) work in the CLI. Chat needs an API key, billed separately.")
         : nil

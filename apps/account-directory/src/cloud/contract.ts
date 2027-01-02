@@ -5415,6 +5415,8 @@ export type CloudAccountSignIn = {
   saved: boolean;
   /** When it was saved (epoch ms), when known. */
   savedAt: number | null;
+  /** Only on `claude-setup`: whether Claude subscriptions run in Cloud Chat and the setup token is used. */
+  enabled?: boolean;
 };
 /**
  * `GET /cloud/sign-ins`, and the answer to a save or a removal. `unknown`:

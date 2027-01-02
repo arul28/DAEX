@@ -1,4 +1,4 @@
-import { cloudClaudeSetup } from "../../../shared/cloudClaude";
+import { useCloudClaude } from "../../lib/cloudClaudeSwitch";
 import { CloudClaudeConnection } from "./CloudClaudeConnection";
 /**
  * The sign-in card: a chat whose provider is signed out on the chat's machine.
@@ -658,6 +658,7 @@ export function ProviderSignInComposer({
   onOpenSettings: () => void;
 }) {
   const spec = providerSignInSpec(need.provider) ?? { label: need.provider, via: need.provider, kind: "settings" as const };
+  const cloudClaude = useCloudClaude();
   const computerName = useCloudComputerName({ pin }, machineName);
   // The machine inside a sentence or the chip: "this computer" for the local
   // one (never its stored "This computer"), else its own name.
@@ -773,7 +774,7 @@ export function ProviderSignInComposer({
   const target = need.reason === "failed-turn" ? need.signInTarget?.trim() || null : null;
   // "Again" only where a sign-in is known to have expired (a named target).
   // A failed turn is also what a computer that was never signed in reports.
-  const cloudChoice = cloudClaudeSetup && cloudSubscription && !target && need.provider === "claude"
+  const cloudChoice = cloudClaude.enabled && cloudSubscription && !target && need.provider === "claude"
     && (!instanceId || instanceId === "claude") && !accountEmail;
   const heading = target ? `Sign in to ${target} again` : `Sign in to ${spec.label}`;
   const startLabel = spec.via ? `Continue with ${spec.via}` : `Sign in to ${spec.label}`;

@@ -1,4 +1,3 @@
-import { cloudClaudeChat } from "../../desktop/src/shared/cloudClaude";
 /**
  * `ade providers status`: every provider ADE runs, and whether it can start on
  * this machine (or `--machine`): signed in, needs a sign-in, not installed, or
@@ -192,17 +191,18 @@ function apiKeyFor(provider: string, apiKeys: Record<string, unknown>[] | null):
   };
 }
 
-/** The Cloud route. A subscription is CLI-only there; a key counts only when the person turned it on and it was not refused. */
+/** The Cloud route. A subscription is CLI-only there, unless a Cloud computer reports Claude's works in Chat; a key counts only when the person turned it on and it was not refused. */
 function cloudChatFor(
   provider: string,
   state: ProviderSignInState,
   authMethod: ProviderAuthMethod | null,
   apiKey: ProviderApiKeyStatus | null,
+  claudePlanInChat: boolean,
 ): ProviderCloudChatRoute | null {
   if (!SUBSCRIPTION_PROVIDERS.has(provider) && provider !== "antigravity") return null;
   if (apiKey?.state === "unknown") return "unknown";
   if (apiKey?.state === "saved" && apiKey.availableOnCloud && apiKey.useForCloudChats === true) return "api_key";
-  if (state === "signed_in" && authMethod === "subscription") return provider === "claude" && cloudClaudeChat ? "subscription" : "cli_only";
+  if (state === "signed_in" && authMethod === "subscription") return provider === "claude" && claudePlanInChat ? "subscription" : "cli_only";
   return state === "signed_in" ? "unknown" : "none";
 }
 
@@ -239,7 +239,7 @@ export function providerSignInRows(status: unknown, apiKeys?: unknown): Provider
       signInLink: signInLinkFor(provider),
       authMethod,
       apiKey,
-      cloudChat: cloudChatFor(provider, state, authMethod, apiKey),
+      cloudChat: cloudChatFor(provider, state, authMethod, apiKey, record.cloudClaudePlanInChat === true),
       cloudWorker: SUBSCRIPTION_PROVIDERS.has(provider) ? (authMethod === "subscription" ? "cli_only" : "check_sign_in")
         : provider === "antigravity" ? (authMethod === "google" ? "google_chat" : "check_sign_in") : null,
     };
@@ -304,7 +304,7 @@ export function formatProviderSignIns(value: unknown, machineName: string | null
       ? `A link opens that provider's page in ${BRAND.NAME} Settings (pick the machine there when it is not this one); the person signs in there.`
       : "",
     ...(cliOnly ? [
-      cloudClaudeChat ? "On DAEX Cloud, Claude subscriptions support interactive Chat. ChatGPT subscriptions require a CLI session." : "On DAEX Cloud, Claude and ChatGPT subscriptions require a CLI session. Sign in on the computer that runs it.",
+      rows.some((row) => row.cloudChat === "subscription") ? "On DAEX Cloud, Claude subscriptions run in Chat and the CLI. ChatGPT subscriptions require a CLI session." : "On DAEX Cloud, Claude and ChatGPT subscriptions require a CLI session. Sign in on the computer that runs it.",
       `  Existing computer and lane    ${commands.cloudCliCommand}`,
       `  Create a new Cloud computer   ${commands.newCloudComputerCliCommand}`,
       "Workers do not inherit a personal Cloud key default. Use a key only with explicit permission. For invalid_api_key, test or replace the key instead of retrying sign-in.",

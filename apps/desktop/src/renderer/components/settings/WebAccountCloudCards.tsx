@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CloudClaudeConnection } from "../chat/CloudClaudeConnection";
+import { CloudClaudeConnection, CloudClaudeSharingNote } from "../chat/CloudClaudeConnection";
 import { useNavigate } from "react-router-dom";
 import { GithubLogo, Plugs, ShareNetwork } from "@phosphor-icons/react";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
@@ -169,6 +169,7 @@ export function WebSignInSharingCard() {
               {on === false
                 ? "Off: you sign in to AI providers on each cloud computer yourself. GitHub is managed in Settings › Integrations › GitHub."
                 : "Cloud computers use the AI provider sign-ins and keys saved in your account. GitHub is managed in Settings › Integrations › GitHub."}
+              {on === false ? <CloudClaudeSharingNote /> : null}
             </small>
           </div>
           <SettingsToggle

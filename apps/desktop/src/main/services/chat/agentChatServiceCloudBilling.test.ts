@@ -22,13 +22,12 @@ import { expect, it, test, vi } from "vitest";
 import type { AcpSpawnPlan } from "./acpHost/acpHostTypes";
 import * as harnessLaunch from "./harnessPresetLaunch";
 
-it.each([true, false])("confines the setup token to interactive Cloud SDK starts (Cloud=%s)", async (cloud) => {
-  const policy = await import("../../../shared/cloudClaude");
+it.each([[true, true], [true, false], [false, true]])("confines the setup token to interactive Cloud SDK starts (Cloud=%s, switch=%s)", async (cloud, enabled) => {
+  const { setCloudClaudeSwitchReader } = await import("../adeCloud/cloudClaudeSwitch");
   const health = await import("../ai/providerRuntimeHealth");
   const auth = await import("../ai/providerConnectionStatus");
   const login = vi.spyOn(auth, "savedSignInPresent").mockResolvedValue(false);
-  const chat = vi.spyOn(policy, "cloudClaudeChat", "get").mockReturnValue(true);
-  const setup = vi.spyOn(policy, "cloudClaudeSetup", "get").mockReturnValue(true);
+  setCloudClaudeSwitchReader(async () => ({ signIns: [{ id: "claude-setup", enabled }] }));
   const token = "sk-ant-oat01-" + "x".repeat(48);
   const read = vi.fn(() => JSON.stringify({ v: 1, token, savedAt: 123 }));
   try {
@@ -38,6 +37,12 @@ it.each([true, false])("confines the setup token to interactive Cloud SDK starts
     for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"]) vi.stubEnv(key, "");
     const { service } = createService({ cloudClaudeVault: async () => ({ sync: async () => "ready", get: read }) });
     installClaudeResponseFixture({ sdkSessionId: randomUUID(), responseText: "OK" });
+    if (cloud && !enabled) {
+      // Switched off: today's CLI-only rule, and the saved token stays unread.
+      await expect(service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" })).rejects.toThrow(/CLI session/);
+      expect(read).not.toHaveBeenCalled();
+      return;
+    }
     const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
     if (cloud) health.reportProviderRuntimeAuthFailure("claude", "Previous login rejected");
     await service.runSessionTurn({ sessionId: session.id, text: "hello", timeoutMs: 15_000 });
@@ -54,8 +59,7 @@ it.each([true, false])("confines the setup token to interactive Cloud SDK starts
   } finally {
     health.resetProviderRuntimeHealth("claude");
     login.mockRestore();
-    chat.mockRestore();
-    setup.mockRestore();
+    setCloudClaudeSwitchReader(null);
     vi.unstubAllEnvs();
   }
 });

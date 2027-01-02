@@ -1,4 +1,4 @@
-import { CloudClaudeConnection } from "../../chat/CloudClaudeConnection";
+import { CloudClaudeConnection, CloudClaudeSharingNote } from "../../chat/CloudClaudeConnection";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { CaretRight, GithubLogo, Key } from "@phosphor-icons/react";
@@ -303,7 +303,7 @@ export function CloudSignIns() {
         <div className="adecd-signin-switch">
           <div>
             <b>Share my sign-ins with {BRAND.CLOUD_NAME}</b>
-            <small>{on ? "Cloud computers use the AI provider accounts you're signed in to on your computers. GitHub is managed in Settings › Integrations › GitHub." : "Off: you sign in to AI providers on each cloud computer yourself. GitHub is managed in Settings › Integrations › GitHub."}</small>
+            <small>{on ? "Cloud computers use the AI provider accounts you're signed in to on your computers. GitHub is managed in Settings › Integrations › GitHub." : "Off: you sign in to AI providers on each cloud computer yourself. GitHub is managed in Settings › Integrations › GitHub."}{on ? null : <CloudClaudeSharingNote />}</small>
           </div>
           <SettingsToggle
             checked={pending ?? on}

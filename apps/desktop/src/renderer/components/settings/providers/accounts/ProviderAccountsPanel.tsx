@@ -1,6 +1,6 @@
 import { Link as CloudSettingsLink } from "react-router-dom";
 import { settingsRouteFor as cloudRouteFor } from "../../../../../shared/settingsManifest";
-import { cloudClaudeChat, cloudClaudeSetup } from "../../../../../shared/cloudClaude";
+import { useCloudClaude } from "../../../../lib/cloudClaudeSwitch";
 /**
  * Settings → Agents & Models → Claude Code / Codex CLI → Accounts.
  *
@@ -187,6 +187,7 @@ function ProviderAccountsView({
   onFocusHandled = null,
   routing = true,
 }: AccountsPanelProps & { accounts: ReturnType<typeof useMachineAccounts>; machineKeys?: ProviderKeyState | null; onSignInChanged?: () => void }) {
+  const cloudClaude = useCloudClaude();
   const machineFirst = machineKeys !== null;
   const inCloudLane = machineKeys?.place.kind === "cloud-computer";
   const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce, snapshot } = accounts;
@@ -713,9 +714,9 @@ function ProviderAccountsView({
             current={currentId === null ? null : currentId === keyId ? { source: machineKeys!.spec.store, id: currentId, ...storedVersion } : { source: ACCOUNT_SOURCE[provider].id, id: currentId }}
             savedLabel={sources.flatMap((source) => source.options).find((option) => option.id === connections.savedDefault?.id)?.label ?? null} />
         ) : null}
-        {provider === "claude" && cloudClaudeSetup ? (
+        {provider === "claude" && cloudClaude.enabled ? (
           <CloudSettingsLink className="ade-pv-signcard-note" to={cloudRouteFor("integrations.ade-cloud-sign-ins")}>Manage Claude for all {BRAND.CLOUD_NAME} computers →</CloudSettingsLink>
-        ) : inCloudLane && !(provider === "claude" && cloudClaudeChat) ? (
+        ) : inCloudLane ? (
           <span className="ade-pv-signcard-note">
             {`On ${BRAND.CLOUD_NAME}, ${provider === "claude" ? "Claude" : "ChatGPT"} subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.`}
           </span>

@@ -38054,6 +38054,10 @@ async function runServe(
         : null),
     });
   };
+  if (isAdeCloudComputer()) {
+    const { setCloudClaudeSwitchReader } = await import("../../desktop/src/main/services/adeCloud/cloudClaudeSwitch");
+    setCloudClaudeSwitchReader(async () => await (await accountCloudApi())?.accountSignIns());
+  }
   if (readCloudBusy && cloudInstanceId) {
     const { createCloudActivityReporter, createSystemResourceReader, readDriveSpace } = await import("./services/account/cloudActivityReporter");
     // A DAEX Cloud Mac's fixed drive is its own volume at `~/drive`; a Linux computer's disk has its own measure.

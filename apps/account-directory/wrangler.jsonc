@@ -95,6 +95,12 @@
   // existing computers keep working (wakes, moves, chats). Set it out of band
   // (`wrangler secret put` or a dashboard var) only while it is needed.
   //
+  // CLOUD_CLAUDE_SUBSCRIPTION (Claude subscriptions on ADE Cloud, deliberately absent below)
+  // Unset is on: a Claude subscription runs in Cloud Chat, and one setup token
+  // can sign in every Cloud computer. "0" turns both off without a release:
+  // subscriptions run in the CLI only, each computer signs in by itself, and
+  // saved tokens stay locked (people can still disconnect them).
+  //
   // SECRET — CLOUD_OWNER_TOKEN (ADE Cloud owner routes)
   // 32 random bytes, base64 (`openssl rand -base64 32`). The bearer of
   // `POST /cloud/owner/block` and `/cloud/owner/unblock` (src/cloud/safety.ts).

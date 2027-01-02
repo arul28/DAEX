@@ -1,5 +1,5 @@
 import { runtimeCatalogModelIds } from "./runtimeCatalogModelIds";
-import { cloudClaudeChat, cloudClaudeSetup } from "../../../shared/cloudClaude";
+import { useCloudClaude } from "../../lib/cloudClaudeSwitch";
 import { isProviderSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
@@ -10575,6 +10575,7 @@ function AgentChatPaneContent({
     if (!selectedSessionId && draftOpenCode) return "opencode";
     return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors));
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget, draftOpenCode, sessionRoutePick, activeLaunchTarget]);
+  const { enabled: claudePlanInCloud } = useCloudClaude();
   const cloudSubscriptionProvider: "claude" | "codex" | null =
     (sessionProvider === "claude" || sessionProvider === "codex")
     && (selectedSessionId || !draftCredentialId || draftCredentialId === "default")
@@ -22593,7 +22594,7 @@ function AgentChatPaneContent({
       ? sessionRoutePick.cloudKeyVersion ?? "unverified" : null,
     visible: isTileVisible,
     provider: sessionProvider,
-    nativePick: cloudSubscriptionProvider !== null && !(cloudClaudeChat && cloudSubscriptionProvider === "claude" && !selectedSession?.credentialId),
+    nativePick: cloudSubscriptionProvider !== null && !(claudePlanInCloud && cloudSubscriptionProvider === "claude" && !selectedSession?.credentialId),
     machineRoute: Boolean(cloudWorkChat && cloudSubscriptionProvider
       && (!cloudWorkChat.instanceId || isDefaultProviderInstanceId(cloudWorkChat.instanceId))
       && connectionsByProvider?.[cloudSubscriptionProvider]?.authMethod === "custom"),
@@ -27719,7 +27720,7 @@ function AgentChatPaneContent({
   const showCloudBilling = Boolean(billingProvider && (useCloudKey || ((googleDraft || grokDraft) && (canUseKey || nativeSignInKeyBlocked))));
   const directMachineRoute = directCloudDraft && nativeCloudDraft && !draftAccountId && !activeHarnessPresetId
     && connectionsByProvider?.[nativeCloudDraft]?.authMethod === "custom";
-  const cloudClaudeCli = Boolean(nativeCloudDraft && !(nativeCloudDraft === "claude" && cloudClaudeChat && !requestedCloudKey) && !useCloudKey && (!directMachineRoute || requestedCloudKey));
+  const cloudClaudeCli = Boolean(nativeCloudDraft && !(nativeCloudDraft === "claude" && claudePlanInCloud && !requestedCloudKey) && !useCloudKey && (!directMachineRoute || requestedCloudKey));
   const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
   const grokUnsettledBlock = grokDraft && !draftPayer.grokAccount && !requestedCloudKey && !draftPayer.automaticCloudKey
     && !isFreeModelId(modelId) && (draftKeyStatus === "loading" || draftKeyStatus === "unknown");
@@ -27744,7 +27745,7 @@ function AgentChatPaneContent({
     // on: its next message goes through the account to a new computer.
     if (!signInProvider || awaitingTerminalSignIn === signInProvider || turnActive || subagentView || chatScope || draftSkipsLocalSignIn || chatComputerDeleted) return null;
     // Keep paid key recovery separate from the interactive subscription flow.
-    if (cloudWorkChat && cloudSubscriptionProvider === signInProvider && !(cloudClaudeChat && signInProvider === "claude" && !selectedSession?.credentialId)) return null;
+    if (cloudWorkChat && cloudSubscriptionProvider === signInProvider && !(claudePlanInCloud && signInProvider === "claude" && !selectedSession?.credentialId)) return null;
     const machineKey = activeComposerRuntimeBinding?.key ?? "tab";
     // A failed sign-in asks for a login only when this chat runs on that login:
     // a custom provider or a key brings its own, so the harness's sign-out is
@@ -27760,14 +27761,14 @@ function AgentChatPaneContent({
     }
     if (
       !sessionRunsInACloud
-      && !(cloudClaudeSetup && cloudWorkChat && signInProvider === "claude" && !selectedSession?.credentialId && !activeHarnessPresetId)
+      && !(claudePlanInCloud && cloudWorkChat && signInProvider === "claude" && !selectedSession?.credentialId && !activeHarnessPresetId)
       && signInLoginProvider
       && providerLoginMissing(signInLoginProvider, connectionsByProvider?.[signInLoginProvider])
     ) {
       return { provider: signInLoginProvider, reason: "no-login", key: `${machineKey}:${signInLoginProvider}:no-login` };
     }
     return null;
-  }, [activeHarnessPresetId, selectedSession?.credentialId, activeComposerRuntimeBinding?.key, awaitingTerminalSignIn, chatComputerDeleted, chatSignInFailure, chatSignInOwnerOff, cloudWorkChat, cloudSubscriptionProvider, draftSkipsLocalSignIn, chatScope, sessionRunsInACloud, connectionsByProvider, signInLoginProvider, signInProvider, subagentView, turnActive]);
+  }, [claudePlanInCloud, activeHarnessPresetId, selectedSession?.credentialId, activeComposerRuntimeBinding?.key, awaitingTerminalSignIn, chatComputerDeleted, chatSignInFailure, chatSignInOwnerOff, cloudWorkChat, cloudSubscriptionProvider, draftSkipsLocalSignIn, chatScope, sessionRunsInACloud, connectionsByProvider, signInLoginProvider, signInProvider, subagentView, turnActive]);
   /**
    * The same card for a draft bound for ADE Cloud, asked of the account's ADE
    * Cloud sign-ins (`useAdeCloudSignInNeed`), not of this computer. Send stays

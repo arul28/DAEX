@@ -1,4 +1,4 @@
-import { CLAUDE_SETUP_ID, cloudClaudeSetup, isClaudeSetupToken } from "../../../shared/cloudClaude";
+import { CLAUDE_SETUP_ID, isClaudeSetupToken } from "../../../shared/cloudClaude";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";
@@ -357,10 +357,10 @@ export function registerCloudIpc(args: {
   // continues the chat in the same row), and the computer sends it. Account
   // level, by the chat's machine key: no pin, and nothing goes to this
   // window's machine.
-  const accountApi = () => {
+  const accountApi = (accessToken: typeof getAccountToken = getAccountToken) => {
     const baseUrl = directoryBaseUrl();
     if (!baseUrl) throw new AdeExpectedError(`${BRAND.NAME}'s account service isn't set up on this computer.`, "environment");
-    return createCloudApiClient({ baseUrl, accessToken: getAccountToken });
+    return createCloudApiClient({ baseUrl, accessToken });
   };
   // Sponsored cards on Free-plan ADE Cloud chats (`gravity.ts`). Account level,
   // so no pin: the server checks the plan, the answer, and that the chat's
@@ -635,8 +635,8 @@ export function registerCloudIpc(args: {
     });
     if (!answer || answer.unknown || account().getStatus().userId !== owner) return null;
     return answer.signIns.filter(row => row.id === CLAUDE_SETUP_ID || row.id === "claude" || row.id === "codex" || row.id === "antigravity" || row.id === "grok")
-      .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }) =>
-        ({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
+      .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse, enabled }) =>
+        ({ enabled, id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
   });
   // The models a chat on ADE Cloud can run, for the composer's picker while
   // ADE Cloud is the destination: no computer of the person's own needs to be
@@ -650,11 +650,17 @@ export function registerCloudIpc(args: {
       if (!isTrustedAdeRendererSenderOrWarn(event, logger, channel)) return null;
       if (arg?.id === CLAUDE_SETUP_ID && (channel === IPC.cloudSignInSaveKey || channel === IPC.cloudSignInRemove)) {
         const remove = channel === IPC.cloudSignInRemove;
-        if (!remove && (!cloudClaudeSetup || !isClaudeSetupToken(arg.key))) return null;
+        if (!remove && !isClaudeSetupToken(arg.key)) return null;
         const owner = account().getStatus().userId;
         if (!owner) return null;
-        const result = remove ? await accountApi().removeAccountSignIn(CLAUDE_SETUP_ID)
-          : await accountApi().saveAccountSignIn(CLAUDE_SETUP_ID, String(arg.key));
+        // A retry asks for the bearer again. After an account change it gets none, so the
+        // token never lands in, or leaves, the other account.
+        const api = accountApi(async (options) => {
+          const token = account().getStatus().userId === owner ? await getAccountToken(options) : null;
+          return account().getStatus().userId === owner ? token : null;
+        });
+        const result = remove ? await api.removeAccountSignIn(CLAUDE_SETUP_ID)
+          : await api.saveAccountSignIn(CLAUDE_SETUP_ID, String(arg.key));
         if (account().getStatus().userId !== owner) return null;
         sendToAllWindows(IPC.cloudSignInChanged);
         return { unknown: result.unknown, saved: result.signIns.filter(row => row.id === CLAUDE_SETUP_ID)

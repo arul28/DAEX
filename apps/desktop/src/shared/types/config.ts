@@ -2352,6 +2352,8 @@ export type AiIntegrationStatus = {
   runtimeConnections?: AiRuntimeConnections;
   availableModelIds?: ModelId[];
   piInstallation?: AiPiInstallationStatus;
+  /** A Cloud computer's read of the account server's switch: Claude plans run in Chat there. */
+  cloudClaudePlanInChat?: boolean;
 };
 
 export type ProjectUiConfig = {

@@ -1,4 +1,4 @@
-import { cloudClaudeChat } from "../../../../desktop/src/shared/cloudClaude";
+import { cloudClaudeOn, refreshCloudClaudeSwitch } from "../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch";
 /**
  * A server launch, run by the new computer itself (docs/features/ade-cloud/
  * README.md, "A new lane with no computer of your own"). ADE's server made this computer for a caller with
@@ -914,7 +914,7 @@ function beginLaunchSignIn(
   // Native SDK chats wait for scoped keys without opening a terminal
   // subscription sign-in sheet. The host still enforces billing policy.
   const claudeControls = request.launch as Partial<ChatLaunchArgs> | undefined;
-  const interactiveClaude = cloudClaudeChat && request.chat?.provider === "claude"
+  const interactiveClaude = cloudClaudeOn() && request.chat?.provider === "claude"
     && !cloudLaunchIsUnattended(request) && !request.chat.automaticCloudKey && !request.chat.credentialId && !request.chat.cloudKeyVersion
     && !claudeControls?.chat?.create?.credentialId && !claudeControls?.chat?.create?.presetId;
   const isNativeSdkChat = (request.chat?.automaticCloudKey || (request.chat?.provider === "claude" && !interactiveClaude) || request.chat?.provider === "codex")
@@ -1169,7 +1169,8 @@ function beginLaunchSignIn(
           request.chat.cloudKeyVersion = outcome.cloudKeyVersion;
           request.chat.effort = null;
           request.chat.fast = false;
-          if (request.continueChat?.kind !== "cli" && ((target.provider === "claude" && (!cloudClaudeChat || outcome.credentialId)) || target.provider === "codex"
+          const claudePlan = target.provider === "claude" && !outcome.credentialId && !unattended && await refreshCloudClaudeSwitch();
+          if (request.continueChat?.kind !== "cli" && ((target.provider === "claude" && !claudePlan) || target.provider === "codex"
             || (outcome.credentialId === "default" && (target.provider === "antigravity" || target.provider === "grok")))) {
             storedKey = undefined;
             await syncLogin();
@@ -1466,6 +1467,10 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     const startStages: CloudLaunchStage[] = [computerStage, joinStage, { id: "clone", status: "running", detail: repository }];
     // A restart during sign-in must not report success (and charge the wait) before rechecking.
     if (record.state !== "waiting_for_sign_in") await report({ state: "joined", stages: startStages });
+    // The account is signed in here by now. Without this read a Claude plan would be refused as CLI-only.
+    if (request.chat?.provider === "claude") {
+      await refreshCloudClaudeSwitch((error) => logger.warn("cloud_boot_launch.claude_switch_unread", { launchId, error: errorText(error) }));
+    }
     const providerGate = beginLaunchSignIn(deps, request, startStages, record.state === "waiting_for_sign_in" ? record.signIn : null, report, sleep);
     const { controller, setupReport } = providerGate;
 

@@ -1,5 +1,5 @@
 import { DAEX_CLOUD_WHERE_KEY } from "../whereScope";
-import { CLAUDE_SETUP_ID, CLAUDE_SETUP_VAULT_KEY, cloudClaudeSetup, isClaudeSetupToken } from "../../../desktop/src/shared/cloudClaude";
+import { CLAUDE_SETUP_ID, CLAUDE_SETUP_VAULT_KEY, cloudClaudeSwitchOn, isClaudeSetupToken } from "../../../desktop/src/shared/cloudClaude";
 import {
   nativeKeyProvider, cloudProviderKeyEligible, providerKeyMetadataKey, readProviderKeySettings,
 } from "../../../desktop/src/shared/types/apiCredentials";
@@ -169,7 +169,7 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   if (!listed.ok && listed.reason === "failed") return { items: null, carried: null };
   if (listed.ok) {
     const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
-    if (cloudClaudeSetup) signInKeys.add(CLAUDE_SETUP_VAULT_KEY);
+    signInKeys.add(CLAUDE_SETUP_VAULT_KEY);
     const apiStoreKeys = new Set<string>(["anthropic"]);
     for (const provider of ["anthropic", "openai", "antigravity-gemini", "copilot", "xai"]) signInKeys.add(providerKeyMetadataKey(provider));
     for (const spec of CLOUD_SIGN_INS) {
@@ -265,8 +265,10 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
       savedAt: excluded ? null : found.get(keyOf) ?? null,
     };
   });
-  // A setup token is never an API key or a carried computer login.
-  if (cloudClaudeSetup) signIns.push({
+  // A setup token is never an API key or a carried computer login. The row
+  // stays while the switch is off, so a saved token can still be disconnected.
+  signIns.push({
+    enabled: cloudClaudeSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION),
     id: CLAUDE_SETUP_ID, label: "Claude subscription", providers: [], method: "key", keyName: "Setup token",
     keyUrl: null, saved: found.has(CLAUDE_SETUP_VAULT_KEY), savedAt: found.get(CLAUDE_SETUP_VAULT_KEY) ?? null,
   });
@@ -426,7 +428,10 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       if (!await deleteItem(env, authorization, KEY_KIND, CLAUDE_SETUP_VAULT_KEY)) return unavailable();
       return json(await statusOf(env, authorization));
     }
-    if (cloudClaudeSetup && request.method === "PUT") {
+    if (request.method === "PUT") {
+      if (!cloudClaudeSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION)) {
+        return fail("bad_request", "Claude setup tokens are off right now. Sign in to Claude on each Cloud computer.", 410);
+      }
       const body = await readJson(request);
       const token = typeof body?.key === "string" ? body.key.trim() : "";
       if (!isClaudeSetupToken(token)) return fail("bad_request", "Use the token printed by claude setup-token.", 400);

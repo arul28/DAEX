@@ -788,9 +788,36 @@ Only the native Anthropic, OpenAI and Gemini keys have a separate
   without waking a computer. See [agent routing](../chat/agent-routing.md#api-connections)
   for formats and the limits on native OpenCode selections.
 
+### Claude subscriptions on DAEX Cloud: the switch
+
+The account server's `CLOUD_CLAUDE_SUBSCRIPTION` var decides (`cloudClaude.ts`).
+Unset is on. `0` is off, with no release: everything below the next heading
+applies to Claude as well as Codex.
+
+On, for a person's own work on the default Claude account:
+
+- A Claude subscription runs in Cloud Chat as well as the CLI.
+- The sign-in step offers **Only this computer** (the private terminal) or **All
+  my DAEX Cloud computers** (a token from `claude setup-token`, pasted once).
+  Onboarding and Cloud settings offer the token too.
+- The token is the vault item `integration/cloud-claude-setup-v1`. The push relay
+  gives it to Cloud computers only. Status answers say whether it is saved, never
+  its value. It reaches one Claude process's environment at start
+  (`cloudClaudeSetup.ts`, `ptyService.ts`), and the commands Claude runs don't see it.
+- A computer's own working sign-in, an API key or a custom route comes first.
+- Automations, Scouts and added accounts never use the token. An automation still
+  needs an API key.
+
+Clients read the switch from the `claude-setup` row of `GET /cloud/sign-ins`
+(`enabled`). A Cloud computer reads the same row before a start
+(`cloudClaudeSwitch.ts`, kept 30 s; a failed read keeps the last answer). No row,
+or no answer yet, is off. While it is off the server refuses a new token, no
+computer uses a saved one, and Settings still offers **Disconnect**.
+
 ### Claude and Codex subscriptions on DAEX Cloud: CLI only
 
-A Claude subscription (Claude Code) or a ChatGPT/Codex subscription runs on DAEX
+This is the rule for Codex, and for Claude while the switch above is off. A Claude
+subscription (Claude Code) or a ChatGPT/Codex subscription runs on DAEX
 Cloud only in a **CLI session**. DAEX enforces this at launch and before sending.
 The host refuses a subscription SDK chat there
 (`can only run in a CLI session`, from `cloudBootLaunch.ts`), on a new chat, a
@@ -2849,8 +2876,10 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   DAEX Cloud, the person runs `claude auth login` in a private terminal.
   The `authOnly` session stays out of agent tools and saved transcripts.
   DAEX never carries that login through the account vault.
-  DAEX Cloud runs a Claude subscription in the CLI only. The host refuses
-  subscription SDK chats. Choose **Run locally + Cloud** to keep the chat on
+  The one exception is a setup token the person saves for DAEX Cloud
+  ([the switch](#claude-subscriptions-on-daex-cloud-the-switch)).
+  With that switch off, DAEX Cloud runs a Claude subscription in the CLI only and
+  the host refuses subscription SDK chats. Choose **Run locally + Cloud** to keep the chat on
   your own computer and offload work, or switch models. An Anthropic API key
   runs on the cloud host only when the person picks it or turns on its Cloud-chat
   setting.

@@ -1,4 +1,4 @@
-import { cloudClaudeChat } from "../../../../shared/cloudClaude";
+import { cloudClaudeOnNow } from "../../../lib/cloudClaudeSwitch";
 import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
 import { useCallback, useEffect, useState } from "react";
 import { BRAND } from "../../../../shared/brand";
@@ -54,7 +54,7 @@ export function useCloudKeyChoice(scope: string) {
 
 function noticeText({ provider, isDefault, status, canUse, chosen }: CloudChatKeyState): string {
   const { agent, plan, key } = COPY[provider];
-  if (cloudClaudeChat && provider === "claude" && !chosen && !isDefault) return `Use your Claude subscription on ${BRAND.CLOUD_NAME}. API usage is billed separately.`;
+  if (cloudClaudeOnNow() && provider === "claude" && !chosen && !isDefault) return `Use your Claude subscription on ${BRAND.CLOUD_NAME}. API usage is billed separately.`;
   if (status === "rejected") return `Check or replace the ${key} before using it in Chat. Your ${plan} plan works in the CLI.`;
   if (status === "loading") return `Checking for a saved ${key}…`;
   if (status === "unknown") return `Couldn’t check the ${key}. Your ${plan} plan works in the CLI.`;

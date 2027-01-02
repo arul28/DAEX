@@ -1314,7 +1314,8 @@ final class AccountCloudLaunchStore: ObservableObject {
         NSLocalizedDescriptionKey: "Start a new session to choose this API key."
       ])
     }
-    if expectedCloudKeyVersion == nil, !cli, provider == "claude" || provider == "codex" {
+    if expectedCloudKeyVersion == nil, !cli,
+       provider == "codex" || (provider == "claude" && accountSignIns?.claudePlanOn != true) {
       throw NSError(domain: "ADE", code: 46, userInfo: [
         NSLocalizedDescriptionKey: "Choose an API key to use this model on \(Brand.cloudName)."
       ])

@@ -390,4 +390,6 @@ export type CloudProviderKeySummary = {
   useForCloudChats?: boolean;
   eligibleForExplicitUse?: boolean;
   eligibleForAutomaticUse?: boolean;
+  /** Only on `claude-setup` (`CloudAccountSignIn.enabled`). */
+  enabled?: boolean;
 };

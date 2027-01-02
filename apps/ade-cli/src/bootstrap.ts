@@ -2035,6 +2035,8 @@ export async function createAdeRuntime(args: {
       ? () => borrowedVaultBridge
       : accountRuntimeLifecycle.getAccountVault;
     const keyVault = effectiveVaultStore || embeddedRuntime ? null : resolvedArgs.computerKeyVault?.() ?? null;
+    const readCloudClaudeVault = isAdeCloudComputer() && !isBotsScope
+      ? async () => effectiveVaultStore ?? keyVault : undefined;
     const keyVaultBridge = keyVault ? createHeadlessAccountVaultBridge(() => keyVault) : null;
     if (computerSettings) {
       projectConfigService.setAccountSettingsStore({
@@ -2464,6 +2466,13 @@ export async function createAdeRuntime(args: {
       diskPressureMonitor,
       // An ADE Cloud computer that the server deletes now opens no new terminal (`cloudDeleteFreeze.ts`).
       ...(isAdeCloudComputer() ? { launchRefusal: () => cloudDeleteFreezeRefusal() } : {}),
+      // The account's Claude setup token, for a CLI a person opens on a Cloud computer.
+      ...(readCloudClaudeVault ? {
+        cloudClaudeToken: async (env: NodeJS.ProcessEnv, root: string | null) => {
+          const { cloudClaudeSetupToken } = await import("../../desktop/src/main/services/adeCloud/cloudClaudeSetup");
+          return await cloudClaudeSetupToken(env, root, readCloudClaudeVault, 5_000);
+        },
+      } : {}),
       // The spend cap warns a CLI (it can't be stopped mid-turn); late-bound, made below.
       launchSpendNotice: async ({ provider }) => {
         const decision = await spendCapServiceRef?.checkSpendCap({ surface: "cli", provider });
@@ -4330,8 +4339,9 @@ export async function createAdeRuntime(args: {
         isRuntimeInRestartLoop: brainStartIsInRestartLoop,
         embeddedProviderLoginsIsolated: shouldIsolateEmbeddedProviderLogins(runtimeProfileLabel, process.env),
         jevDecide: jevService.decide,
+        // Personal chats have no vault of their own: theirs is the computer's, lent for keys.
+        cloudClaudeVault: readCloudClaudeVault,
         // The MCP registry's secret values: the generic vault kind, account-wide.
-        cloudClaudeVault: isAdeCloudComputer() && !isBotsScope ? async () => effectiveVaultStore : undefined,
         readAccountSecret: (vaultKey) => effectiveVaultStore?.get("all", MCP_SECRET_VAULT_KIND, vaultKey) ?? null,
         adoptHarnessPreset: (preset) => {
           if (!effectiveSettingsStore) return null;

@@ -3596,6 +3596,7 @@ export function createPtyService({
   onSessionAttentionResolved,
   diskPressureMonitor,
   launchRefusal,
+  cloudClaudeToken,
   launchSpendNotice,
   releaseChatBrowser,
   appVersion,
@@ -3655,6 +3656,8 @@ export function createPtyService({
    * Absent: no such refusal.
    */
   launchRefusal?: (() => string | null) | null;
+  /** The account's Claude setup token on a Cloud computer. Null where the CLI uses the computer's own sign-in. */
+  cloudClaudeToken?: ((env: NodeJS.ProcessEnv, root: string | null) => Promise<string | null>) | null;
   /**
    * The spend cap's sentence for a tracked agent CLI that just started, or
    * null. DAEX can't stop a CLI's turn, so a reached cap is said in the
@@ -12128,6 +12131,19 @@ export function createPtyService({
           stripUnboundCloudKeys(pinnedCliProvider, launchEnv, cwd || projectRoot);
           // A removed ambient key cannot authorize the subscription left behind.
           if (automated && pinnedCliProvider !== "grok") await checkRoute(launchEnv);
+        }
+        const claudeAccount = initialResumeMetadata?.launch?.instanceId?.trim() || initialResumeMetadata?.instanceId?.trim() || "";
+        if (cloudLogin && !automated && pinnedCliProvider === "claude" && cloudClaudeToken
+          && (!claudeAccount || isDefaultProviderInstanceId(claudeAccount))) {
+          const token = await cloudClaudeToken(launchEnv, cwd || projectRoot).catch((error: unknown) => {
+            logger.warn("pty.cloud_claude_token_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
+            return null;
+          });
+          if (token) {
+            launchEnv.CLAUDE_CODE_OAUTH_TOKEN = token;
+            // The commands Claude runs never see the token.
+            launchEnv.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = "1";
+          }
         }
         if (cloudLogin && pinnedCliProvider === "codex") {
           const { cloudCodexKeyFileRefusal } = await import("../ai/providerConnectionStatus");

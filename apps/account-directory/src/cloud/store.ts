@@ -67,6 +67,8 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   WEBHOOK_RELAY?: { fetch: typeof fetch };
   /** `1`: ADE Cloud makes no new computers or launches (the owner's kill switch); existing computers keep working. */
   CLOUD_CREATES_PAUSED?: string;
+  /** `0`: Claude subscriptions on ADE Cloud go back to the CLI only and saved setup tokens stay locked (`cloudClaude.ts`). Unset: on. */
+  CLOUD_CLAUDE_SUBSCRIPTION?: string;
   /** `1`: disables automatic per-repo snapshot building and snapshot-born creates (`repoSnapshots.ts`). */
   CLOUD_REPO_SNAPSHOTS_DISABLED?: string;
   /** Secret. The bearer of the owner's block and unblock routes (`safety.ts`). Unset: those routes answer 503. */

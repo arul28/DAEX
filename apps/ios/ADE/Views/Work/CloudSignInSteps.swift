@@ -1,19 +1,15 @@
 import SwiftUI
 import UIKit
 
-// Match the two deployment switches in shared/cloudClaude.ts.
-enum CloudClaude {
-  #if DAEX_CLAUDE_CLOUD_CHAT
-  static let chat = true
-  #else
-  static let chat = false
-  #endif
-  #if DAEX_CLAUDE_CLOUD_SETUP
-  static let setup = chat
-  #else
-  static let setup = false
-  #endif
-  static let setupID = "claude-setup"
+/// Whether Claude subscriptions run in Cloud Chat, and whether one setup token
+/// signs in every Cloud computer. The account server decides
+/// (shared/cloudClaude.ts). Unread, or from an older server, it is off and the
+/// CLI-only rule applies.
+@MainActor enum CloudClaude {
+  static var isOn: Bool { AccountCloudLaunchStore.shared.accountSignIns?.claudePlanOn == true }
+  static var tokenSaved: Bool { AccountCloudLaunchStore.shared.currentAccountSignIns?.claudeTokenSaved == true }
+  /// Settings keeps Disconnect for a saved token while the switch is off.
+  static var showsInSettings: Bool { isOn || tokenSaved }
 }
 
 /// A private account form. Nothing here is sent through a chat message.
@@ -28,16 +24,16 @@ struct CloudClaudeConnection: View {
   @State private var saving = false
   @State private var error: String?
   @State private var submitted = false
+  @State private var dismissed = false
 
-  private var saved: Bool {
-    launches.hasCurrentAccountSignIns && launches.accountSignIns?.signIns.first { $0.id == CloudClaude.setupID }?.saved == true
-  }
+  private var saved: Bool { launches.currentAccountSignIns?.claudeTokenSaved == true }
+  private var locked: Bool { launches.accountSignIns?.claudePlanOn != true }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       if !inChat {
         Label("Claude subscription", systemImage: "cloud").font(.subheadline.weight(.semibold))
-        Text(saved ? "Saved for all Cloud computers." : "Sign in once for current and future Cloud computers.")
+        Text(locked ? "Setup tokens are off right now. Sign in on each Cloud computer." : saved ? "Saved for all Cloud computers." : "Sign in once for current and future Cloud computers.")
           .font(.caption).foregroundStyle(.secondary)
       }
       if submitted {
@@ -69,12 +65,14 @@ struct CloudClaudeConnection: View {
           }.font(.footnote)
         }
       } else {
-        Button {
-          editing = true
-          error = nil
-        } label: {
-          Label(saved ? "Replace Cloud setup token" : inChat ? "All my \(Brand.cloudName) computers" : "Connect for all Cloud computers", systemImage: "cloud")
-        }.buttonStyle(ADEKitButtonStyle(prominent: false))
+        if !locked {
+          Button {
+            editing = true
+            error = nil
+          } label: {
+            Label(saved ? "Replace Cloud setup token" : inChat ? "All my \(Brand.cloudName) computers" : "Connect for all Cloud computers", systemImage: "cloud")
+          }.buttonStyle(ADEKitButtonStyle(prominent: false))
+        }
         if inChat {
           if let url = URL(string: "https://claude.ai/login") {
             Link("New to Claude? Create an account ↗", destination: url).font(.footnote)
@@ -93,7 +91,11 @@ struct CloudClaudeConnection: View {
       Button("Disconnect", role: .destructive) { Task { await update(remove: true) } }
     } message: { Text("New chats won't use this token. Separate computer sign-ins stay connected.") }
     .task { await launches.loadCatalogIfNeeded(using: syncService) }
-    .onDisappear { token = "" }
+    .onAppear { dismissed = false }
+    .onDisappear {
+      token = ""
+      dismissed = true
+    }
   }
 
   private func reset() {
@@ -120,17 +122,21 @@ struct CloudClaudeConnection: View {
         error = "Sign in to \(Brand.name) again."
         return
       }
-      let reply = try await (remove ? client.removeAccountSignIn(CloudClaude.setupID) : client.saveAccountSignIn(CloudClaude.setupID, key: value))
+      let reply = try await (remove ? client.removeAccountSignIn(CloudAccountSignIns.claudeSetupID) : client.saveAccountSignIn(CloudAccountSignIns.claudeSetupID, key: value))
       guard owner == AccountService.shared.currentPairingAuthorization else { return }
-      guard !reply.unknown, reply.signIns.first(where: { $0.id == CloudClaude.setupID })?.saved == !remove else {
+      guard !reply.unknown, reply.claudeTokenSaved == !remove else {
         error = "Couldn’t verify the change. Try again."
         return
       }
       launches.noteAccountSignIns(reply, savedAt: stamp)
       reset()
       submitted = inChat
+      // "Not now" during the save keeps the token but must not send the waiting message.
+      guard !dismissed else { return }
       await onSaved()
     } catch {
+      // The token is never part of the report.
+      CrashReporting.capture(error, context: ["operation": remove ? "claude_setup_token_remove" : "claude_setup_token_save"])
       self.error = "Couldn’t save this change. Check your connection and try again."
     }
   }
@@ -541,7 +547,7 @@ struct CloudSignInStepDetail: View {
     if launchId != nil, let providers = launches.catalog?.providers {
       Menu("Switch model") {
         ForEach(providers, id: \.provider) { provider in
-          let needsKey = !isCli && ((provider.provider == "claude" && !CloudClaude.chat) || provider.provider == "codex")
+          let needsKey = !isCli && ((provider.provider == "claude" && !CloudClaude.isOn) || provider.provider == "codex")
           let version = launches.launchKeyVersion(provider.provider)
           let eligible = !isCli && version != nil
           let models = provider.models.filter {
@@ -562,6 +568,17 @@ struct CloudSignInStepDetail: View {
                                     expectedCloudKeyVersion: useKey ? version : nil)
                   if useKey { billingChoice = next } else { switchModel(next) }
                 }
+              }
+            }
+          }
+        }
+        // With the plan on, a Claude model above runs on it. The saved key stays a separate, confirmed choice.
+        if !isCli, CloudClaude.isOn, let version = launches.launchKeyVersion("claude"),
+           let models = providers.first(where: { $0.provider == "claude" })?.models, !models.isEmpty {
+          Menu("Claude on my API key") {
+            ForEach(models, id: \.id) { model in
+              Button(model.displayName) {
+                billingChoice = Choice(provider: "claude", modelId: model.id, label: model.displayName, expectedCloudKeyVersion: version)
               }
             }
           }
@@ -623,7 +640,7 @@ struct CloudSignInStepDetail: View {
   }
 
   private var offersCloudSetup: Bool {
-    CloudClaude.setup && !isCli && terminalProvider == "claude" &&
+    CloudClaude.isOn && terminalProvider == "claude" &&
       (signIn.providerInstanceId == nil || signIn.providerInstanceId == "claude")
   }
 

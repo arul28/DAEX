@@ -725,7 +725,7 @@ struct WorkProviderSignInCard: View {
           Text("API key saved. Select it in the model picker or sign in to continue with this subscription.")
             .font(.caption)
         }
-        let offersSetup = CloudClaude.setup && provider == "claude" && cloudInstanceId != nil
+        let offersSetup = CloudClaude.isOn && provider == "claude" && cloudInstanceId != nil
           && (safeInstanceId == nil || safeInstanceId == "claude")
         if offersSetup { Text("Where should Claude stay signed in?").font(.subheadline.weight(.semibold)) }
         Button(wakingCloud ? "Waking \(Brand.cloudName)…" : offersSetup ? "Only this computer" : "Sign in to \(shortLabel)") {

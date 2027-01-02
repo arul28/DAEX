@@ -407,9 +407,9 @@ struct ProviderAccountDefaultNotices: View {
       ADESettingsNotice(message: error, tone: .crit, dismiss: { writer.error = nil })
     }
     if connections.offered, choices.loaded {
-      if choices.provider == .claude && CloudClaude.setup, let destination = URL(string: "daex://settings/integrations.ade-cloud-sign-ins") {
+      if choices.provider == .claude && CloudClaude.isOn, let destination = URL(string: "daex://settings/integrations.ade-cloud-sign-ins") {
         Link("Manage Claude for all \(Brand.cloudName) computers", destination: destination)
-      } else if connections.onCloud && !(choices.provider == .claude && CloudClaude.chat) {
+      } else if connections.onCloud && !(choices.provider == .claude && CloudClaude.isOn) {
         ADESettingsNotice(
           message: "On \(Brand.cloudName), \(choices.provider == .claude ? "Claude" : "ChatGPT") subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.",
           tone: .neutral

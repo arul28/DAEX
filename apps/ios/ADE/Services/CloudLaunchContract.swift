@@ -523,6 +523,8 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   let eligibleForAutomaticUse: Bool?
   /// The server's verdict: a chat that picks this key may run on it. Nil from an older server.
   let eligibleForExplicitUse: Bool?
+  /// Only on `claude-setup`: the account server's switch for Claude subscriptions in Cloud Chat.
+  let enabled: Bool?
 
   /// What this key can do for a new chat (see `keyState`).
   var keyState: CloudSignInKeyState {
@@ -535,7 +537,7 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, label, providers, keyName, keyUrl, saved, savedAt, keyVersion, useForCloudChats, rejectedAt, eligibleForAutomaticUse, eligibleForExplicitUse
+    case id, label, providers, keyName, keyUrl, saved, savedAt, keyVersion, useForCloudChats, rejectedAt, eligibleForAutomaticUse, eligibleForExplicitUse, enabled
   }
 
   init(from decoder: Decoder) throws {
@@ -543,6 +545,7 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
     id = try c.decode(String.self, forKey: .id)
     label = c.lenient(String.self, forKey: .label) ?? id
     providers = c.lenient([String].self, forKey: .providers) ?? []
+    enabled = c.lenient(Bool.self, forKey: .enabled)
     keyName = c.lenient(String.self, forKey: .keyName) ?? "API key"
     keyUrl = c.lenient(String.self, forKey: .keyUrl)
     saved = c.lenient(Bool.self, forKey: .saved) ?? false
@@ -588,6 +591,12 @@ struct CloudKeyVersion: Equatable, Sendable {
 }
 
 extension CloudAccountSignIns {
+  static let claudeSetupID = "claude-setup"
+  private var claudeSetup: CloudAccountSignIn? { signIns.first { $0.id == Self.claudeSetupID } }
+  /// The account server's switch. A server that leaves the row out reads as off.
+  var claudePlanOn: Bool { claudeSetup?.enabled == true }
+  var claudeTokenSaved: Bool { claudeSetup?.saved == true }
+
   /// A fresh explicit choice must name exactly one usable credential revision.
   func launchKeyVersion(_ id: String) -> CloudKeyVersion? {
     guard !unknown, ["claude", "codex", "antigravity", "grok"].contains(id) else { return nil }

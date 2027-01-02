@@ -105,7 +105,7 @@ struct CloudSignInsCard: View {
     let readyCount = ready.count + (githubReady ? 1 : 0)
     ADEKitCard(title: "Sign-ins on \(Brand.cloudName)", symbol: "key", count: readyCount == 0 ? nil : "\(readyCount)", flush: true) {
       VStack(alignment: .leading, spacing: 0) {
-        if CloudClaude.setup {
+        if CloudClaude.showsInSettings {
           CloudClaudeConnection(syncService: store.syncService).padding(14)
           ADESettingsHairline()
         }
@@ -160,7 +160,9 @@ struct CloudSignInsCard: View {
             title: "Share my sign-ins with \(Brand.cloudName)",
             hint: status.cloud.enabled
               ? "AI provider sign-ins from your computers. GitHub is managed in Integrations."
-              : "Off: sign in to AI providers on each cloud computer. GitHub is in Integrations."
+              : CloudClaude.isOn && CloudClaude.tokenSaved
+                ? "Off: sign in to AI providers on each cloud computer. Your Claude setup token still works there until you disconnect it."
+                : "Off: sign in to AI providers on each cloud computer. GitHub is in Integrations."
           ) {
             Toggle("", isOn: Binding(
               get: { status.cloud.enabled },

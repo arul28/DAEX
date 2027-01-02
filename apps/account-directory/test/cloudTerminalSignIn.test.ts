@@ -72,8 +72,6 @@ describe("Claude CLI launch sign-in", () => {
   }
 
   it("keeps Claude setup separate from API keys and returns only status on save and removal", async () => {
-    const policy = await import("../../desktop/src/shared/cloudClaude");
-    const gate = vi.spyOn(policy, "cloudClaudeSetup", "get").mockReturnValue(true);
     const route = "/cloud/sign-ins/claude-setup";
     const token = "sk-ant-oat01-" + "x".repeat(48);
     let items: Record<string, unknown>[] = [];
@@ -87,26 +85,25 @@ describe("Claude CLI launch sign-in", () => {
         return Response.json({ ok: true, items, truncated: false });
       },
     } });
-    try {
-      expect((await harness.send(OWNER, "PUT", route, { key: "not-an-oauth-token" })).status).toBe(400);
-      expect(items).toHaveLength(0);
-      const response = await harness.send(OWNER, "PUT", route, { key: token });
-      expect(response.status).toBe(200);
-      const body = await response.json() as { signIns: Record<string, unknown>[] };
-      expect(JSON.stringify(body)).not.toContain(token);
-      expect(body.signIns).toContainEqual(expect.objectContaining({ id: "claude-setup", saved: true, providers: [] }));
-      expect(items).toMatchObject([{ kind: "integration", key: "cloud-claude-setup-v1", where: { mode: "only", machines: ["__ade_cloud__"] } }]);
-      const removed = await harness.send(OWNER, "DELETE", route);
-      expect(removed.status).toBe(200);
-      expect(items).toHaveLength(0);
-    } finally {
-      gate.mockRestore();
-    }
+    expect((await harness.send(OWNER, "PUT", route, { key: "not-an-oauth-token" })).status).toBe(400);
+    expect(items).toHaveLength(0);
+    const response = await harness.send(OWNER, "PUT", route, { key: token });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { signIns: Record<string, unknown>[] };
+    expect(JSON.stringify(body)).not.toContain(token);
+    expect(body.signIns).toContainEqual(expect.objectContaining({ id: "claude-setup", enabled: true, saved: true, providers: [] }));
+    expect(items).toMatchObject([{ kind: "integration", key: "cloud-claude-setup-v1", where: { mode: "only", machines: ["__ade_cloud__"] } }]);
+    // Switched off: no new token, and the saved one can still be removed.
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+    expect((await harness.send(OWNER, "PUT", route, { key: token })).status).toBe(410);
+    const listed = await (await harness.send(OWNER, "GET", "/cloud/sign-ins")).json() as { signIns: Record<string, unknown>[] };
+    expect(listed.signIns).toContainEqual(expect.objectContaining({ id: "claude-setup", enabled: false, saved: true }));
+    const removed = await harness.send(OWNER, "DELETE", route);
+    expect(removed.status).toBe(200);
+    expect(items).toHaveLength(0);
   });
 
   it("admits an interactive Cloud Claude subscription without granting an unattended launch or key fallback", async () => {
-    const policy = await import("../../desktop/src/shared/cloudClaude");
-    vi.spyOn(policy, "cloudClaudeChat", "get").mockReturnValue(true);
     const body = {
       launchId: "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21", kind: "chat", sizeId: "medium", project: request.project,
       lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "New chat" },
@@ -115,6 +112,9 @@ describe("Claude CLI launch sign-in", () => {
     const start = (over = {}) => harness.send(OWNER, "POST", "/cloud/launches", { ...body, ...over });
     cloudKeyFixture("anthropic", false);
     expect(await (await start({ madeBy: { kind: "agent", agent: "automation" } })).json()).toMatchObject({ error: { code: "key_required" } });
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+    expect(await (await start()).json()).toMatchObject({ error: { code: "cli_only" } });
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: undefined });
     const made = { id: "subscribedbox01", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
     harness.net.instances.set(made.id, made);
     harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
@@ -134,6 +134,8 @@ describe("Claude CLI launch sign-in", () => {
   });
 
   it.each(["claude", "codex", "antigravity"])("checks %s key consent before allocating a computer", async provider => {
+    // Claude plans off: the CLI-only rule, as for Codex.
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
     const vendor = provider === "codex" ? "openai" : provider === "antigravity" ? "antigravity-gemini" : "anthropic";
     const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const body = {
@@ -1063,6 +1065,7 @@ describe("Claude CLI launch sign-in", () => {
   });
 
   it.each(["claude", "codex", "antigravity", "grok"] as const)("checks the %s key and preserves explicit billing on a waiting chat switch", async provider => {
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
     const chatId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const chatPath = "/cloud/launches/" + chatId;
     const made = { id: "chatbox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
@@ -1112,7 +1115,8 @@ describe("Claude CLI launch sign-in", () => {
     expect(switched.status).toBe(200);
     expect(await switched.json()).toMatchObject({ request: { chat: { ...choice, credentialId: "default", cloudKeyVersion: "vault:" + keyRevision } } });
     // Switching back from explicit key to subscription on the same model must clear key billing fields instead of short-circuiting as a no-op.
-    if (provider === "antigravity" || provider === "grok") {
+    if (provider === "claude") Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: undefined });
+    if (provider !== "codex") {
       const backToSub = await change(false);
       expect(backToSub.status).toBe(200);
       const bodyAfter = await backToSub.json() as { request: { chat: Record<string, unknown> } };

@@ -2,7 +2,8 @@ import { CloudClaudeConnection } from "../CloudClaudeConnection";
 import { ONLY_CLOUD, ProviderApiKeySheet } from "../../settings/providers/keys/ProviderApiKeySheet";
 import { useCloudKeyStatus } from "../useCloudChatRecovery";
 import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
-import { cloudClaudeChat, cloudClaudeSetup } from "../../../../shared/cloudClaude";
+import { useCloudClaude } from "../../../lib/cloudClaudeSwitch";
+import { captureError } from "../../../../shared/sentry/capture";
 import { readRecord } from "../../../../shared/guards";
 import type { AuthTerminalProvider, PendingInputRequest } from "../../../../shared/types";
 import { providerBrand } from "../../settings/providers/providerBrand";
@@ -235,6 +236,7 @@ function CloudSignInStepBody({
 }) {
   const terminal = signIn.kind === "terminal" || signIn.provider === "claude" || signIn.provider === "codex";
   const terminalProvider: AuthTerminalProvider = signIn.provider === "codex" ? "codex" : "claude";
+  const { enabled: claudePlanInChat } = useCloudClaude();
   const [signedIn, setSignedIn] = useState(false);
   const [mountedAt] = useState(() => Date.now());
   const [codeActive, setCodeActive] = useState(false);
@@ -316,7 +318,7 @@ function CloudSignInStepBody({
   if (terminal) {
     return (
       <CloudClaudeSignIn
-        subscriptionChat={!cli}
+        offerSetupToken
         provider={terminalProvider}
         instanceId={instanceId}
         accountId={signIn.providerInstanceId}
@@ -329,7 +331,7 @@ function CloudSignInStepBody({
         description={words.charge ?? undefined}
         onSignedIn={() => { setSignedIn(true); onChanged?.(); }}
       >
-        {cloudClaudeChat && terminalProvider === "claude" && !cli && launchId && currentModelId && (!signIn.providerInstanceId || signIn.providerInstanceId === "claude") &&
+        {claudePlanInChat && terminalProvider === "claude" && !cli && launchId && currentModelId && (!signIn.providerInstanceId || signIn.providerInstanceId === "claude") &&
           <CloudLaunchKeyOption launchId={launchId} modelId={currentModelId} onSwitched={onSwitched} />}
         {launchId && <CloudSignInModelSwitcher cli={cli} launchId={launchId} currentModelId={currentModelId} onSwitched={onSwitched} />}
       </CloudClaudeSignIn>
@@ -677,6 +679,7 @@ function CloudLaunchKeyOption({ className, launchId, modelId, onSwitched }: {
       }
       onSwitched({ modelId, label: `${label} API key`, declined: false });
     } catch (cause) {
+      captureError(cause, { level: "warning", handled: true, fingerprint: ["cloud-launch", "claude-key-switch"] });
       if (isAccountReadCurrent(stamp)) setError(extractError(cause));
     } finally {
       setBusy(false);
@@ -732,9 +735,10 @@ export function claudeCloudSignInTarget(request?: PendingInputRequest | null) {
   };
 }
 
-export function CloudClaudeSignIn({ subscriptionChat = false, provider = "claude", instanceId, machineKey: launchKey, accountId, launchId, allowApiKey = Boolean(launchId), expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
+export function CloudClaudeSignIn({ offerSetupToken = false, provider = "claude", instanceId, machineKey: launchKey, accountId, launchId, allowApiKey = Boolean(launchId), expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
   provider?: AuthTerminalProvider;
-  subscriptionChat?: boolean;
+  /** The launch waits for this sign-in, so a saved setup token can start it, in Chat or the CLI. */
+  offerSetupToken?: boolean;
   testId?: string;
   className?: string;
   metaClassName?: string;
@@ -773,7 +777,8 @@ export function CloudClaudeSignIn({ subscriptionChat = false, provider = "claude
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState(false);
   const waitingForComputer = connecting;
-  const showChoice = cloudClaudeSetup && subscriptionChat && provider === "claude" && (!accountId || accountId === "claude") && !expectedEmail;
+  const { enabled: claudePlanInChat } = useCloudClaude();
+  const showChoice = claudePlanInChat && offerSetupToken && provider === "claude" && (!accountId || accountId === "claude") && !expectedEmail;
   useEffect(() => {
     if (!target && !machineKey && instanceId) void refreshCloudMachines();
   }, [target, machineKey, instanceId]);

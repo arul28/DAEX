@@ -3142,7 +3142,7 @@ switcher. The following rules apply to Claude and Codex.
 
 A **harness preset** pairs a harness with a source of intelligence (account,
 stored key, or supported proxy subscription) plus model, effort and subagent
-pins. Claude accounts work only in Claude Code. A Claude subscription on
+pins. Claude accounts work only in Claude Code. An account preset on
 DAEX Cloud requires a CLI session. Presets carry no permission mode. See
 [harness presets](../onboarding-and-settings/harness-presets.md).
 

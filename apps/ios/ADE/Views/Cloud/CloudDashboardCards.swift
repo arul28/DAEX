@@ -72,7 +72,7 @@ struct CloudDashboardScreen: View {
     if store.isDirect {
       // No computer answers for the account: show GitHub and the account's ADE Cloud provider sign-ins directly.
       ADEKitCard(title: "Sign-ins on \(Brand.cloudName)", symbol: "key", flush: true) {
-        if CloudClaude.setup {
+        if CloudClaude.showsInSettings {
           CloudClaudeConnection(syncService: store.syncService).padding(14)
           ADESettingsHairline()
         }
