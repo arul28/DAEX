@@ -85,6 +85,25 @@ function withUntrustedChatMetadata(
   return stripped ? { ...rest, metadata: stripped } : rest;
 }
 
+/** The text of a message with the caller's claim on who typed it: only the person's own client may make one. */
+function asTypedBy(
+  service: { expectPersonCloudTags?(args: { sessionId: string; text: string; clientSendId?: string }): void },
+  args: Record<string, unknown>,
+  userClient: boolean,
+): Record<string, unknown> {
+  const { sentByUser: _claimed, ...rest } = args;
+  if (!userClient) return rest;
+  const text = typeof args.displayText === "string" ? args.displayText : args.text;
+  if (typeof text === "string") {
+    service.expectPersonCloudTags?.({
+      sessionId: readSessionId(args),
+      text,
+      ...(typeof args.clientSendId === "string" ? { clientSendId: args.clientSendId } : {}),
+    });
+  }
+  return args;
+}
+
 type PersonalChatScopeOptions = {
   createRuntime?: typeof import("../../bootstrap").createAdeRuntime;
   /**
@@ -555,7 +574,7 @@ export class PersonalChatScope {
             : "default",
         } as AgentChatCreateArgs);
         if (kickoffText) {
-          await service.sendMessage({ sessionId: created.id, text: kickoffText }, { awaitDispatch: false });
+          await service.sendMessage(asTypedBy(service, { sessionId: created.id, text: kickoffText }, verifiedUserClient) as never, { awaitDispatch: false });
         }
         result = await service.getSessionSummary(created.id);
         break;
@@ -581,12 +600,12 @@ export class PersonalChatScope {
       case "send":
         await this.requirePersonalSession(service, readSessionId(args));
         this.claimForAssistant(service, readSessionId(args), args);
-        result = await service.sendMessage(withUntrustedChatMetadata(withoutAssistantClaim(args)) as never, { routeActiveToSteer: true });
+        result = await service.sendMessage(asTypedBy(service, withUntrustedChatMetadata(withoutAssistantClaim(args)), verifiedUserClient) as never, { routeActiveToSteer: true });
         break;
       case "steer":
         await this.requirePersonalSession(service, readSessionId(args));
         this.claimForAssistant(service, readSessionId(args), args);
-        result = await service.steer(withUntrustedChatMetadata(withoutAssistantClaim(args)) as never);
+        result = await service.steer(asTypedBy(service, withUntrustedChatMetadata(withoutAssistantClaim(args)), verifiedUserClient) as never);
         break;
       case "cancelSteer":
         await this.requirePersonalSession(service, readSessionId(args));

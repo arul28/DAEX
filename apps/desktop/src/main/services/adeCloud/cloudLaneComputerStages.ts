@@ -118,13 +118,14 @@ export function createCloudLaneComputerStages(
   const providerClient = async (): Promise<CloudProvider> => await deps.creator.client();
 
   /** ADE's server launcher for this account, or a plain sentence why there is none. */
-  const launcher = (onToken?: (token: string | null) => void) => {
+  const launcher = (onToken?: (token: string | null) => void, isItsAccount: () => boolean = () => true) => {
     const baseUrl = deps.creator.directoryBaseUrl();
     if (!baseUrl) throw new LaunchStepError(`${BRAND.NAME}'s account service isn't set up on this computer, so it can't add a computer to your account.`);
     return createCloudApiClient({
       baseUrl,
       accessToken: async (options) => {
-        const token = await deps.creator.getAccountToken(options);
+        const read = isItsAccount() ? await deps.creator.getAccountToken(options) : null;
+        const token = isItsAccount() ? read : null;
         onToken?.(token);
         return token;
       },
@@ -294,8 +295,15 @@ export function createCloudLaneComputerStages(
     signal: AbortSignal,
     onToken?: (token: string | null) => void,
   ): Promise<CloudLaunchRecord> => {
+    // The approved start is one account's: it never lands on another one that signed in meanwhile.
+    const isItsAccount = (): boolean =>
+      !record.accountId || !deps.creator.getAccountUserId || deps.creator.getAccountUserId() === record.accountId;
+    const assertItsAccount = (): void => {
+      if (!isItsAccount()) throw new LaunchStepError(`Another ${BRAND.NAME} account is signed in now, so this lane did not start. Sign in to the first account and retry, or start it again here.`);
+    };
+    assertItsAccount();
     if ((record.onServer || record.snapshot.cloud.instanceId) && record.retryOnServer !== true) return await readUntilAnswered(record, signal, onToken);
-    const api = launcher(onToken);
+    const api = launcher(onToken, isItsAccount);
     if (!(await deps.creator.getAccountToken())) throw new LaunchStepError(`Sign in to ${BRAND.NAME} on this computer first. The new computer joins your account.`);
     const files = await uploadFiles(record, api);
     assertActive(record, signal);
@@ -303,6 +311,7 @@ export function createCloudLaneComputerStages(
     // From the first failed try: that try alone may have waited the server's whole create.
     let waitUntil: number | null = null;
     for (;;) {
+      assertItsAccount();
       try {
         // The same id starts a launch that the server no longer has from the beginning, and its prompt may have run.
         if ((record.onServer || record.snapshot.cloud.instanceId) && await readOnServer(record) === null) throw new LaunchEndedOnServer(null);

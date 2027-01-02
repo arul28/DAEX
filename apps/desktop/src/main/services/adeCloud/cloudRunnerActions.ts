@@ -49,8 +49,8 @@ import type { CloudLogger } from "./cloudProvider";
 import type { createCloudMachines } from "./cloudMachines";
 import { cancelPendingWakes, hasPendingWake, trackPendingWake } from "./cloudPendingWakes";
 import { adeCloudComputerOs, cloudRunnerSameOsRefusal } from "./cloudComputerRules";
+import { releaseCloudTagGrant } from "./cloudRunnerMentionApproval";
 import { deleteRunnerCard, startLinuxRunnerCard, startMacRunnerCard, wakeRunnerCard, type CloudRunnerCard } from "./cloudRunnerCards";
-import { findCloudRunnerMentionPreApproval } from "./cloudRunnerMentionApproval";
 import { resolveCloudRunnerOwner, runnerFlightOwnerKey, runnerFactsMatchOwner, runnerOwnedBy, type CloudRunnerLaneResolver, type CloudRunnerOwner } from "./cloudRunnerOwner";
 import { ANDROID_CLOUD_SIZE } from "../devicePicks/devicePlaces";
 
@@ -92,6 +92,8 @@ const joining = new Set<{ map: RunnerFlights; key: string; attempt: RunnerAttemp
 export type CloudRunnerApproveFn = (approval: CloudApproval, card: CloudRunnerCard, stillWanted?: () => void) => Promise<{
   maker: CloudAgentMaker | null;
   choice: "confirm" | "alternative";
+  /** The person picked another size on the card. */
+  size?: CloudSizeId | null;
 }>;
 
 export type CloudRunnerActionDeps = {
@@ -438,6 +440,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     };
     checkStart();
     const onCloud = adeCloudComputerOs() !== null;
+    const asked = { why: text(args, "why"), runs: text(args, "command") };
     // 1. Check if this chat (or its lane) already owns a live runner computer for this OS (preferring running).
     const before = await deps.readMachines();
     const candidates = before.machines
@@ -452,13 +455,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     checkStart();
     const catalogBefore = cloudCatalogOf(before.account);
 
-    const mentionPreApprovalFor = (targetShape: CloudComputerShape | null): { token: string } | null => {
-      if (approval.by !== "agent" || approval.viaAdeMcp || approval.viaCli || approval.automation || !approval.chatSessionId) {
-        return null;
-      }
-      const grant = findCloudRunnerMentionPreApproval(owner, { os, shape: targetShape }, now());
-      return grant ? { token: grant.token } : null;
-    };
+    const tagTargetOf = (targetShape: CloudComputerShape | null) => ({ os, shape: targetShape, sharedLaneId: owner.laneId });
 
     if (existing) {
       checkRunnerAvailable(existing.box);
@@ -482,7 +479,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
             confirm: "Use it",
             running: true,
             deviceWork,
-            mentionPreApproved: mentionPreApprovalFor(existingShape),
+            tagTarget: tagTargetOf(existingShape),
             laneStart: {
               os,
               projectOrigin: projectOriginFor(existing.summary.projectOrigin),
@@ -504,6 +501,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         onCloud,
         shared,
         projectOrigin: projectOriginFor(existing.summary.projectOrigin),
+        ...asked,
       });
       if (approval.by === "agent" && card.usesHours !== false && cloudOutOfHours(before.account)) {
         throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
@@ -511,7 +509,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       await deps.approve(approval, {
         ...card,
         deviceWork: deviceWorkOf(args, os, existing.summary.shape ?? null, cloudCatalogOf(before.account)),
-        mentionPreApproved: mentionPreApprovalFor(existingShape),
+        tagTarget: tagTargetOf(existingShape),
       }, checkStart);
       checkStart();
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
@@ -545,7 +543,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     const account = await deps.newComputerCheck(effectiveSize ?? null, os === "mac" ? "mac" : null);
     checkStart();
     await deps.outsideAgentCheck(approval, account);
-    const cardContext = { account, onCloud, projectOrigin, shared };
+    const cardContext = { account, onCloud, projectOrigin, shared, ...asked };
     let card: CloudRunnerCard;
     let shape: CloudComputerShape | null = null;
     checkStart();
@@ -571,13 +569,18 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       effectiveSize = tier.id;
       card = startLinuxRunnerCard(tier, cardContext);
     }
+    if (card.laneStart?.os === "linux") card.laneStart = { ...card.laneStart, sizeId: effectiveSize ?? null };
     const yes = await deps.approve(approval, {
       ...card,
       launchId,
       deviceWork: deviceWorkOf(args, os, shape, cloudCatalogOf(account)),
-      mentionPreApproved: mentionPreApprovalFor(shape),
-    }, checkStart);
+      tagTarget: tagTargetOf(shape),
+    }, checkStart).catch((error: unknown) => {
+      releaseCloudTagGrant(launchId);
+      throw error;
+    });
     checkStart();
+    if (yes.size) effectiveSize = yes.size;
 
     const existedBefore = new Set(before.machines.map((machine) => machine.instanceId));
     const payload: CloudRunnerLaunchRequest = {
@@ -612,6 +615,8 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       }
     };
     let recordNow: CloudLaunchRecord = await api.startLaunch(payload, beforeSend).catch(async (error: unknown) => {
+      // Never sent, or the server said no: there is no Mac. After a lost reply there may be one.
+      if (!attempt.sent || (error instanceof CloudApiError && error.status >= 400 && error.status < 500)) releaseCloudTagGrant(launchId);
       if (!attempt.sent || (!attempt.stopped && !attempt.stoppedInstances.size)) throw error;
       const found = await readStoppedLaunch();
       if (!attempt.stopped && (!found.instanceId || !attempt.stoppedInstances.has(found.instanceId))) throw error;
@@ -650,6 +655,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         throw chatEndedError();
       }
       if (recordNow.state === "failed" || recordNow.state === "cancelled") {
+        if (!recordNow.instanceId) releaseCloudTagGrant(launchId);
         throw new Error(recordNow.error || `${BRAND.CLOUD_NAME} runner failed to start.`);
       }
       // Sleep may have reached the server before the start returned. Reapply
@@ -682,6 +688,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
             const cancelResult = await api.cancelLaunch(recordNow.launchId, { beforeSend: beforeCancel });
             cancelled = true;
             keptComputerId = cancelResult?.keptComputerId ?? null;
+            if (!keptComputerId) releaseCloudTagGrant(launchId);
           } catch (error: unknown) {
             if (attempt.stopped && (error === superseded || (error instanceof CloudApiError && error.code === "launch_started"))) {
               // The server may have finished between the last read and Cancel.
@@ -742,7 +749,8 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       throw error;
     }
     const summary = summarizeRunner(ready.box, ready.all);
-    const shortfall = runnerTooSmall(summary, requestedSize);
+    // A size the person picked on the card stands for the one asked for.
+    const shortfall = runnerTooSmall(summary, yes.size ? null : requestedSize);
     if (shortfall) await failRunnerTooSmall(owner, approval, ready.box.instanceId, shortfall, args, checkStart);
     logger.info?.("cloud.runner_launch_ready", {
       launchId: recordNow.launchId,

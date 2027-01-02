@@ -3798,7 +3798,8 @@ async function callChatLaunchById<T>(
     }
     if (launchId) rememberRuntimeLaunch(launchId);
   }
-  return await callChatLaunchAction<T>(pin, action, { args });
+  // The person typed a queued message in this window.
+  return await callChatLaunchAction<T>(pin, action, { args: method === "queueMessage" ? { ...args, inputOrigin: await sessionInputOriginFor(pin) } : args });
 }
 
 async function readLegacySyncStatuses(
@@ -10174,7 +10175,7 @@ const adeBridge = {
         return snapshot;
       }
       const snapshot = await callChatLaunchAction<ChatLaunchSnapshot>(pin, "startLaunch", {
-        args: args.kind === "cli" ? { ...withPreset, inputOrigin: await sessionInputOriginFor(pin) } : withPreset,
+        args: { ...withPreset, inputOrigin: await sessionInputOriginFor(pin) },
       });
       // Not a cloud start: later calls by its id go straight to the runtime.
       if (snapshot?.launchId && !snapshot.cloud) rememberRuntimeLaunch(snapshot.launchId);
@@ -15650,8 +15651,9 @@ const adeBridge = {
       ipcRenderer.invoke(IPC.cloudMachineAction, args),
     /** The account's always-allow rules (the names date from when agent limits sat beside them). */
     getAgentLimits: (): Promise<CloudAlwaysAllow | null> => ipcRenderer.invoke(IPC.cloudGetAgentLimits),
-    setAgentLimits: (limits: Pick<CloudAlwaysAllow, "alwaysAllow">): Promise<CloudAlwaysAllow | null> =>
-      ipcRenderer.invoke(IPC.cloudSetAgentLimits, { limits }),
+    /** `base`: the list the person saw, so a newer one is never undone. */
+    setAgentLimits: (limits: Omit<CloudAlwaysAllow, "fallback">, base?: Omit<CloudAlwaysAllow, "fallback">): Promise<CloudAlwaysAllow | null> =>
+      ipcRenderer.invoke(IPC.cloudSetAgentLimits, { limits, base }),
     setExtraHours: (enabled: boolean): Promise<CloudAccountState | null> => ipcRenderer.invoke(IPC.cloudSetExtraHours, { enabled }),
     setSponsoredConsent: (consent: CloudSponsoredChoice, confirmed?: boolean, noticeSeen?: boolean): Promise<CloudSponsoredState | CloudSponsoredRefusal | null> =>
       ipcRenderer.invoke(IPC.cloudSponsoredConsent, { consent, confirmed: confirmed === true, noticeSeen: noticeSeen === true }),
