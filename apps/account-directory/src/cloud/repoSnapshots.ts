@@ -26,6 +26,7 @@ import {
   REPO_SNAPSHOT_JOB_KIND,
   SNAPSHOT_SAVING_MAX_MS,
   deleteTemporaryFork,
+  executeRepoSnapshotForkNow,
   type SnapshotJobParams,
 } from "./repoSnapshotJob";
 import {
@@ -329,6 +330,11 @@ export type EnqueueSnapshotDeps = {
   provider?: Pick<CloudProvider, "deleteInstance" | "deleteTemplate"> | null;
   jobDeps?: CloudJobDeps;
   waitUntil?: CloudWaitUntil;
+  /**
+   * When true (Verify clean-`main` piggyback), runs the `fork` step synchronously BEFORE
+   * returning so the CoW disk fork completes strictly before untrusted PR code touches disk.
+   */
+  eagerFork?: boolean;
 };
 
 /**
@@ -523,6 +529,22 @@ export async function enqueueRepoSnapshotBuild(
   ).run();
 
   logCloud("cloud.repo_snapshot_queued", { userId, snapshotId, jobId, sourceInstanceId, instanceType, hadPriorReady });
+  if (deps?.eagerFork && deps.jobDeps?.provider) {
+    const forkOutcome = await executeRepoSnapshotForkNow(env, jobId, deps.jobDeps);
+    if (!forkOutcome.forked) {
+      // Schedule undo/cleanup in background if the eager fork failed or became busy.
+      if (deps.waitUntil) {
+        deps.waitUntil(runJob(env, jobId, deps.jobDeps, { fromRequest: true }).catch((error: unknown) => {
+          reportCloudFailure("cloud.repo_snapshot_eager_undo_nudge_failed", {
+            snapshotId,
+            jobId,
+            message: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+          });
+        }));
+      }
+      return { queued: false, snapshotId, reason: forkOutcome.reason };
+    }
+  }
   if (deps?.jobDeps?.provider && deps.waitUntil) {
     deps.waitUntil(runJob(env, jobId, deps.jobDeps, { fromRequest: true }).catch((error) => {
       logCloud("cloud.repo_snapshot_nudge_failed", {
@@ -555,6 +577,17 @@ export async function enqueueRepoSnapshotForComputer(
   const computer = await ownedComputer(env, args.userId, args.instanceId);
   if (!computer) return { queued: false, reason: "computer_not_found" };
   if (isMacRow(computer)) return { queued: false, reason: "mac_unsupported" };
+  // Never allow a computer that has run a Verify review (or a Verify runner instance) to populate the shared snapshot via the generic refresh route.
+  if (computer.machine_key) {
+    const reviewed = await env.DB.prepare(
+      "select 1 as found from cloud_verify_runs where user_id = ? and lower(machine_key) = lower(?) limit 1",
+    ).bind(args.userId, computer.machine_key).first<{ found: number }>();
+    if (reviewed) return { queued: false, reason: "verify_untrusted_code_seen" };
+  }
+  const verifyRunner = await env.DB.prepare(
+    "select untrusted_code_seen from cloud_verify_runners where instance_id = ? limit 1",
+  ).bind(args.instanceId).first<{ untrusted_code_seen: number }>();
+  if (verifyRunner) return { queued: false, reason: "verify_runner_must_use_verify_path" };
   // A pre-publish checkout cannot populate a warm image for the new remote (or vice versa).
   const source = launchOriginOf(computer.lane_project_origin);
   const target = launchOriginOf(args.repoOrigin);
@@ -595,13 +628,74 @@ export async function enqueueRepoSnapshotForComputer(
  * DAEX Verify's way to refresh the shared snapshot: it starts computers of the repository anyway, so
  * the one that finds clean main changed pays for the next ones. Every later computer of the account
  * starts from that disk, so a pull request's code must never be on it (`verifyMayRefreshSnapshot`).
- * A computer that took a review is refused by the server's own record, whatever it says about itself.
+ * A computer that took a review — or a disposable Verify runner whose `untrusted_code_seen` latch
+ * has flipped to 1 — is refused by the server's own record, whatever it says about itself.
  */
 export async function refreshSnapshotFromVerify(
   env: CloudEnv,
   { userId, repo, at, policy, lastRefreshAt, now }: { userId: string; repo: string; at: VerifySnapshotPiggyback; policy: VerifySnapshotRefreshPolicy; lastRefreshAt: number | null; now: number },
   deps?: EnqueueSnapshotDeps,
 ): Promise<CloudRepoSnapshotRefreshResult> {
+  // Path 1: Disposable zero-token Cloud Verify runner (`cloud_verify_runners`).
+  const runner = await env.DB.prepare(`
+    select instance_id, user_id, repo_key, instance_type, base_template_version, channel, disk_gb, state, untrusted_code_seen, destroyed_at
+    from cloud_verify_runners
+    where instance_id = ? and user_id = ?
+    limit 1
+  `).bind(at.instanceId, userId).first<{
+    instance_id: string;
+    user_id: string;
+    repo_key: string;
+    instance_type: string;
+    base_template_version: string | null;
+    channel: string;
+    disk_gb: number;
+    state: string;
+    untrusted_code_seen: number;
+    destroyed_at: number | null;
+  }>();
+  if (runner) {
+    if (runner.repo_key !== repo.toLowerCase()) return { queued: false, reason: "invalid_repo" };
+    if (runner.instance_type === "mac") return { queued: false, reason: "mac_unsupported" };
+    if (runner.destroyed_at != null || runner.state === "destroyed" || runner.state === "destroying") {
+      return { queued: false, reason: "computer_not_found" };
+    }
+    const decision = verifyMayRefreshSnapshot(
+      policy,
+      { ...at, untrustedCodeSeen: at.untrustedCodeSeen || runner.untrusted_code_seen === 1 },
+      { commitDrift: SNAPSHOT_REFRESH_COMMIT_DRIFT, lastRefreshAt, now },
+    );
+    if (!decision.run) return { queued: false, reason: decision.reason };
+    const targets = await readUpdateTargets(env);
+    const channel: CloudUpdateChannel = runner.channel === "beta" ? "beta" : "stable";
+    if (!runner.base_template_version) return { queued: false, reason: "no_template_version" };
+    if (!isSnapshotBaseCurrent(runner.base_template_version, channelTemplate(targets, channel))) {
+      return { queued: false, reason: "outdated_base_template" };
+    }
+    if (!await takeRequest(env, userId, "repo_snapshot_refresh", now)) return { queued: false, reason: "rate_limited" };
+    return await enqueueRepoSnapshotBuild(
+      env,
+      {
+        userId,
+        sourceInstanceId: runner.instance_id,
+        repoOrigin: `github.com/${repo.toLowerCase()}`,
+        setupKey: at.setupKey ?? "",
+        instanceType: runner.instance_type === "vm" ? "vm" : "default",
+        channel,
+        baseTemplateVersion: runner.base_template_version,
+        diskGb: runner.disk_gb,
+        now,
+        forceRefresh: true,
+        forceRefreshMinIntervalMs: SNAPSHOT_FORCE_REFRESH_MIN_INTERVAL_MS,
+        // Use root lockfile hash (matching Verify's clean-main lockfile fingerprint check) so
+        // fresh snapshots never falsely report drift on the next PR.
+        verifiedDeps: false,
+      },
+      deps,
+    );
+  }
+
+  // Path 2: Legacy owned computer check (preserved for non-runner compatibility).
   const computer = await ownedComputer(env, userId, at.instanceId);
   if (!computer) return { queued: false, reason: "computer_not_found" };
   const reviewed = computer.machine_key && await env.DB.prepare("select 1 as found from cloud_verify_runs where user_id = ? and lower(machine_key) = lower(?) limit 1").bind(userId, computer.machine_key).first<{ found: number }>();

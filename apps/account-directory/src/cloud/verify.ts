@@ -10,6 +10,7 @@
  *
  * There is no timer. A run whose computer went away is closed when somebody next reads or asks.
  */
+import { DEFAULT_ONLINE_WINDOW_MS } from "../directory";
 import type { GithubAppEnv } from "../githubApp/grants";
 import { buildDeeplink } from "../../../desktop/src/shared/deeplinks";
 import { verifyRepoRefOf } from "../../../desktop/src/shared/verify/verifyRoutes";
@@ -17,16 +18,36 @@ import { verifyIsIncomplete } from "../../../desktop/src/shared/verify/verifyGit
 import { verifyComputeRefusal, verifyNeedsPaths, verifyRunDecision, verifySandboxPolicy, verifyTargetFor } from "../../../desktop/src/shared/verify/verifyPolicy";
 import {
   VERIFY_FEEDBACK, VERIFY_ID, VERIFY_LIMITS, VERIFY_SHA, VERIFY_SNAPSHOT_HEALTH,
-  defaultVerifyRepoConfig, parseVerifyFinding, parseVerifyRepoConfig, parseVerifySteps, pendingVerifySteps,
-  type VerifyClaim, type VerifyFeedback, type VerifyFinding, type VerifyHome, type VerifyIngressEvent, type VerifyIngressResult, type VerifyMachineTarget, type VerifyMemoryRule,
+  defaultVerifyRepoConfig, finalizeVerifySteps, isVerifyRunLive, parseVerifyFinding, parseVerifyRepoConfig, parseVerifySteps, pendingVerifySteps,
+  type VerifyClaim, type VerifyCloudShape, type VerifyFeedback, type VerifyFinding, type VerifyHome, type VerifyIngressEvent, type VerifyIngressResult, type VerifyMachineTarget, type VerifyMemoryRule,
   type VerifyPublishRequest, type VerifyPublishResult, type VerifyRecheck, type VerifyRepoConfig, type VerifyRepoSummary, type VerifyRun, type VerifyRunChat, type VerifyRunDetail,
   type VerifyRunStatus, type VerifyRunTrigger, type VerifySnapshotHealth, type VerifySnapshotPiggyback, type VerifyStats,
 } from "../../../desktop/src/shared/verify/verifyTypes";
+import { ACCOUNT_BLOCKED_MESSAGE, isCloudBlocked } from "./blocks";
 import { CLOUD_EVENT_WAKE_HEADER, CLOUD_PATHS, type CloudRepoSnapshotRefreshResult } from "./contract";
 import { presentsEventWakeSecret } from "./eventWakes";
 import { badRequest, clippedText, fail, json, readJson, shortString, tooManyRequests, UNREADABLE_REQUEST_MESSAGE } from "./http";
+import { macReaches } from "./macSwitch";
 import { logCloud, reportCloudFailure, takeRequest, type CloudEnv } from "./store";
-import { CHARGE_ENDED_RUN_SQL, accruedCreditsSql, verifyCloudRates, verifyCreditsMilli, verifyReservation } from "./verifyCredits";
+import {
+  CHARGE_ENDED_RUN_SQL,
+  accruedCreditsSql,
+  checkVerifyAccountCredits,
+  checkVerifyCloudEligibility,
+  finalizeVerifyStepsSql,
+  settleUserVerifyCreditsStatements,
+  settleVerifyRunCreditsStatements,
+  verifyCloudRates,
+  verifyCloudSizeOf,
+  verifyCreditsMilli,
+  verifyReservation,
+} from "./verifyCredits";
+import {
+  destroyVerifyRunnerForRun,
+  destroyVerifyRunnersForRepo,
+  enqueueCloudVerifyRun,
+  type VerifyCloudRunnerDeps,
+} from "./verifyCloudRunner";
 import { verifyAvailableRepos, verifyPull, verifyPushAccess } from "./verifyGithubAccess";
 
 export type VerifyEnv = CloudEnv & GithubAppEnv & { CLOUD_EVENT_WAKE_SECRET?: string };
@@ -52,7 +73,7 @@ const PUBLISH_TIMEOUT_MS = 120_000;
 const PUBLISH_CLAIM_MS = PUBLISH_TIMEOUT_MS + 10_000;
 
 type RepoRow = {
-  user_id: string; repo_key: string; repo: string; enabled: number; config_json: string;
+  user_id: string; repo_key: string; repo: string; enabled: number; config_json: string; default_branch?: string | null;
   snapshot_health: VerifySnapshotHealth; snapshot_sha: string | null; snapshot_detail: string | null; snapshot_checked_at: number | null; snapshot_refreshed_at: number | null;
   access_checked_at: number; updated_at: number;
 };
@@ -66,14 +87,20 @@ type RunRow = {
 type FindingRow = { finding_id: string; finding_json: string; thread_id: string | null; feedback: VerifyFeedback; resolved_at: number | null };
 type RuleRow = { repo_key: string; rule_id: string; text: string; source_run_id: string | null; source_finding_id: string | null; created_at: number };
 
-const runOf = (row: RunRow): VerifyRun => ({
-  id: row.run_id, repo: row.repo, prNumber: row.pr_number, prTitle: row.pr_title, prUrl: `https://github.com/${row.repo}/pull/${row.pr_number}`,
-  author: row.author, isFork: row.is_fork === 1, headSha: row.head_sha, baseSha: row.base_sha, headRef: row.head_ref, baseRef: row.base_ref,
-  trigger: row.trigger_kind, status: row.status, steps: JSON.parse(row.steps_json) as VerifyRun["steps"], chats: JSON.parse(row.chats_json) as VerifyRunChat[],
-  target: JSON.parse(row.target_json) as VerifyMachineTarget, machineKey: row.machine_key, laneId: row.lane_id, modelId: row.model_id ?? null, rechecks: JSON.parse(row.rechecks_json) as VerifyRecheck[],
-  publish: row.publish_json ? JSON.parse(row.publish_json) as VerifyRun["publish"] : null, creditsMilli: row.credits_milli, error: row.error, supersededBy: row.superseded_by,
-  createdAt: row.created_at, startedAt: row.started_at, endedAt: row.ended_at, updatedAt: row.updated_at,
-});
+const runOf = (row: RunRow): VerifyRun => {
+  const rawSteps = JSON.parse(row.steps_json) as VerifyRun["steps"];
+  const steps = isVerifyRunLive(row.status)
+    ? rawSteps
+    : finalizeVerifySteps(rawSteps, row.ended_at ?? row.updated_at, row.status === "failed" ? "failed" : "cancelled");
+  return {
+    id: row.run_id, repo: row.repo, prNumber: row.pr_number, prTitle: row.pr_title, prUrl: `https://github.com/${row.repo}/pull/${row.pr_number}`,
+    author: row.author, isFork: row.is_fork === 1, headSha: row.head_sha, baseSha: row.base_sha, headRef: row.head_ref, baseRef: row.base_ref,
+    trigger: row.trigger_kind, status: row.status, steps, chats: JSON.parse(row.chats_json) as VerifyRunChat[],
+    target: JSON.parse(row.target_json) as VerifyMachineTarget, machineKey: row.machine_key, laneId: row.lane_id, modelId: row.model_id ?? null, rechecks: JSON.parse(row.rechecks_json) as VerifyRecheck[],
+    publish: row.publish_json ? JSON.parse(row.publish_json) as VerifyRun["publish"] : null, creditsMilli: row.credits_milli, error: row.error, supersededBy: row.superseded_by,
+    createdAt: row.created_at, startedAt: row.started_at, endedAt: row.ended_at, updatedAt: row.updated_at,
+  };
+};
 const findingOf = (row: FindingRow): VerifyFinding => ({
   ...JSON.parse(row.finding_json) as VerifyFinding,
   ...(row.thread_id ? { githubThreadId: row.thread_id } : {}), ...(row.resolved_at ? { resolvedAt: row.resolved_at } : {}), feedback: row.feedback,
@@ -112,29 +139,38 @@ const noRepo = (): Response => fail("not_found", "Verify is not set up for that 
 /** Closes what nobody works on: a run whose computer went silent, and one no computer took in a day. */
 async function closeLost(env: Db, userId: string, now: number): Promise<void> {
   await env.DB.batch([
-    env.DB.prepare(`update cloud_verify_runs set status = 'failed', error = 'The computer stopped answering.', ${CHARGE_ENDED_RUN_SQL}, ended_at = ?, updated_at = ? where user_id = ? and status = 'running' and updated_at < ?`).bind(now, now, now, userId, now - LOST_MS),
-    env.DB.prepare("update cloud_verify_runs set status = 'skipped', error = 'No computer picked it up within a day.', ended_at = ?, updated_at = ? where user_id = ? and status = 'queued' and created_at < ?").bind(now, now, userId, now - WAITING_MS),
+    env.DB.prepare(`update cloud_verify_runs set status = 'failed', error = 'The computer stopped answering.', ${finalizeVerifyStepsSql("?1", "failed")}, ${CHARGE_ENDED_RUN_SQL.replace("?", "?1")}, ended_at = ?1, updated_at = ?1 where user_id = ?2 and status = 'running' and updated_at < ?3`).bind(now, userId, now - LOST_MS),
+    env.DB.prepare(`update cloud_verify_runs set status = 'skipped', error = 'No computer picked it up within a day.', ${finalizeVerifyStepsSql("?1", "cancelled")}, ended_at = ?1, updated_at = ?1 where user_id = ?2 and status = 'queued' and created_at < ?3`).bind(now, userId, now - WAITING_MS),
+    ...settleUserVerifyCreditsStatements(env, userId, now),
   ]);
 }
 
 /* ---- Routes ---- */
 
 /** Every `/cloud/verify` route, or null for another path. */
-export async function routeVerify(request: Request, path: string, env: VerifyEnv, userId: string, now: number, refreshSnapshot: VerifySnapshotRefresh): Promise<Response | null> {
+export async function routeVerify(
+  request: Request,
+  path: string,
+  env: VerifyEnv,
+  userId: string,
+  now: number,
+  refreshSnapshot: VerifySnapshotRefresh,
+  cloudDeps?: VerifyCloudRunnerDeps,
+): Promise<Response | null> {
   if (!path.startsWith(`${CLOUD_PATHS.verify}/`)) return null;
   const parts = path.slice(CLOUD_PATHS.verify.length + 1).split("/");
   const { method } = request;
   if (!await takeRequest(env, userId, method === "GET" ? "verify_reads" : "verify_writes", now)) return tooManyRequests();
   if (method === "GET" && path === CLOUD_PATHS.verifyHome) return json(await verifyHome(env, userId, now, new URL(request.url).searchParams.get("available") !== "0"));
-  if (method === "POST" && path === CLOUD_PATHS.verifyClaim) return claimRun(env, userId, await readJson(request), now);
-  if (parts[0] === "runs" && VERIFY_ID.test(parts[1] ?? "")) return routeRun(request, env, userId, parts[1]!, parts.slice(2), now);
+  if (method === "POST" && path === CLOUD_PATHS.verifyClaim) return claimRun(env, userId, await readJson(request), now, cloudDeps);
+  if (parts[0] === "runs" && VERIFY_ID.test(parts[1] ?? "")) return routeRun(request, env, userId, parts[1]!, parts.slice(2), now, cloudDeps);
   if (parts[0] === "repos" && parts.length >= 3) {
     const ref = verifyRepoRefOf(`${parts[1]}/${parts[2]}`);
     if (!ref) return badRequest("Name a repository as owner/name.");
     const repo = `${ref.owner}/${ref.repo}`;
     const [what, ruleId, ...rest] = parts.slice(3);
-    if (method === "PUT" && !what) return saveRepo(env, userId, repo, await readJson(request), now);
-    if (method === "POST" && what === "runs" && !ruleId) return startByHand(env, userId, repo, await readJson(request), now);
+    if (method === "PUT" && !what) return saveRepo(env, userId, repo, await readJson(request), now, cloudDeps);
+    if (method === "POST" && what === "runs" && !ruleId) return startByHand(env, userId, repo, await readJson(request), now, cloudDeps);
     if (method === "POST" && what === "snapshot-health" && !ruleId) return reportSnapshot(env, userId, repo, await readJson(request), now, refreshSnapshot);
     if (method === "DELETE" && what === "memory" && ruleId && !rest.length) {
       const gone = await env.DB.prepare("delete from cloud_verify_memory_rules where user_id = ? and repo_key = ? and rule_id = ?").bind(userId, repo.toLowerCase(), ruleId).run();
@@ -144,7 +180,15 @@ export async function routeVerify(request: Request, path: string, env: VerifyEnv
   return fail("not_found", "DAEX Cloud has no such route.", 404);
 }
 
-async function routeRun(request: Request, env: VerifyEnv, userId: string, runId: string, rest: string[], now: number): Promise<Response> {
+async function routeRun(
+  request: Request,
+  env: VerifyEnv,
+  userId: string,
+  runId: string,
+  rest: string[],
+  now: number,
+  cloudDeps?: VerifyCloudRunnerDeps,
+): Promise<Response> {
   const [what, findingId, feedback] = rest;
   if (request.method === "GET" && !what) {
     await closeLost(env, userId, now);
@@ -154,10 +198,14 @@ async function routeRun(request: Request, env: VerifyEnv, userId: string, runId:
     return json({ run: runOf(row), findings, ...(saved ? { proofPolicy: saved.config.proofPolicy } : {}) } satisfies VerifyRunDetail);
   }
   if (request.method === "POST" && rest.length === 1) {
-    if (what === "update") return updateRun(env, userId, runId, await readJson(request), now);
-    if (what === "publish") return publishRun(env, userId, runId, now);
+    if (what === "update") return updateRun(env, userId, runId, await readJson(request), now, cloudDeps);
+    if (what === "publish") return publishRun(env, userId, runId, now, cloudDeps);
     if (what === "cancel") {
-      await env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', ${CHARGE_ENDED_RUN_SQL}, ended_at = ?, updated_at = ? where run_id = ? and user_id = ? and status in ('queued', 'running')`).bind(now, now, now, runId, userId).run();
+      await env.DB.batch([
+        env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', ${finalizeVerifyStepsSql("?1", "cancelled")}, ${CHARGE_ENDED_RUN_SQL.replace("?", "?1")}, ended_at = ?1, updated_at = ?1 where run_id = ?2 and user_id = ?3 and status in ('queued', 'running')`).bind(now, runId, userId),
+        ...settleVerifyRunCreditsStatements(env, userId, runId, now),
+      ]);
+      await destroyVerifyRunnerForRun(env, cloudDeps?.provider ?? null, runId, now, "user_cancelled", { waitUntil: cloudDeps?.waitUntil, jobDeps: cloudDeps?.jobDeps });
       const row = await runRow(env, userId, runId);
       return row ? json({ run: runOf(row) }) : noRun();
     }
@@ -227,35 +275,63 @@ async function verifyHome(env: VerifyEnv, userId: string, now: number, listAvail
 
 const snapshotOf = (row: RepoRow): VerifyRepoSummary["snapshot"] => ({ health: row.snapshot_health, checkedAt: row.snapshot_checked_at, sha: row.snapshot_sha, detail: row.snapshot_detail });
 
-/** Why the account may not use this computer, or null. */
+/** Why the account may not use this computer as `own_machine`, or null. Persistent DAEX Cloud lanes hold personal vault & GitHub tokens, so only zero-token disposable Cloud Verify targets or the person's own computers are allowed. */
 async function machineRefusal(env: Db, userId: string, machineKey: string): Promise<string | null> {
   const row = await env.DB.prepare(`select exists (select 1 from machines where user_id = ?1 and machine_key = ?2) as own,
       exists (select 1 from cloud_computers where user_id = ?1 and lower(machine_key) = lower(?2)) as cloud`).bind(userId, machineKey).first<{ own: number; cloud: number }>();
-  return row?.cloud ? "Verify can't run on DAEX Cloud yet. Pick one of your own computers." : row?.own ? null : "That computer is not signed in to your account.";
+  return row?.cloud ? "Persistent DAEX Cloud computers hold your account vault and can't run Verify. Pick DAEX Cloud (zero-token disposable sandbox) or one of your own computers." : row?.own ? null : "That computer is not signed in to your account.";
 }
 
-async function saveRepo(env: VerifyEnv, userId: string, asked: string, body: Record<string, unknown> | null, now: number): Promise<Response> {
+function cloudShapesOf(config: VerifyRepoConfig): VerifyCloudShape[] {
+  const targets = [config.computeConfig.target, ...config.computeConfig.pathBasedMachines.map((entry) => entry.target)];
+  const shapes: VerifyCloudShape[] = [];
+  for (const target of targets) {
+    if (target.kind === "cloud") shapes.push(target.shape);
+    else if (target.cloudFallback) shapes.push(target.cloudFallback);
+  }
+  return shapes;
+}
+
+async function cloudTargetRefusal(env: VerifyEnv, userId: string, shape: VerifyCloudShape): Promise<{ code: string; message: string; status: number } | null> {
+  if (!verifyCloudSizeOf(shape)) return { code: "bad_request", message: "That DAEX Cloud size is not available for Verify.", status: 400 };
+  if (await isCloudBlocked(env, userId)) return { code: "account_blocked", message: ACCOUNT_BLOCKED_MESSAGE, status: 403 };
+  if (shape.kind === "mac" && !(await macReaches(env, userId))) {
+    return { code: "mac_unavailable", message: "DAEX Cloud Mac is not enabled for this account.", status: 403 };
+  }
+  return null;
+}
+
+async function saveRepo(env: VerifyEnv, userId: string, asked: string, body: Record<string, unknown> | null, now: number, cloudDeps?: VerifyCloudRunnerDeps): Promise<Response> {
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const was = await savedRepo(env, userId, asked);
   const read = parseVerifyRepoConfig(body, was?.config);
   if (!read.ok) return badRequest(read.message);
   const config = read.value;
   let repo = was?.row.repo ?? asked;
+  let defaultBranch = was?.row.default_branch ?? null;
   let accessAt = was?.row.access_checked_at ?? 0;
-  const keys = new Set([config.computeConfig.target, ...config.computeConfig.pathBasedMachines.map((entry) => entry.target)].flatMap((target) => (target.kind === "own_machine" ? [target.machineKey] : [])));
+  const allTargets = [config.computeConfig.target, ...config.computeConfig.pathBasedMachines.map((entry) => entry.target)];
+  const keys = new Set(allTargets.flatMap((target) => (target.kind === "own_machine" ? [target.machineKey] : [])));
+  const cloudShapes = cloudShapesOf(config);
+  const hasCloud = cloudShapes.length > 0;
   if (config.enabled) {
     const refusal = verifyComputeRefusal(config);
     if (refusal) return fail("verify_cloud_unavailable", refusal, 409);
+    for (const shape of cloudShapes) {
+      const cloudWrong = await cloudTargetRefusal(env, userId, shape);
+      if (cloudWrong) return fail(cloudWrong.code, cloudWrong.message, cloudWrong.status);
+    }
     for (const key of keys) {
       const wrong = await machineRefusal(env, userId, key);
       if (wrong) return badRequest(wrong);
     }
-    if (!was?.row.enabled || now - accessAt > ACCESS_MS) {
+    if (!was?.row.enabled || !defaultBranch || now - accessAt > ACCESS_MS) {
       const access = await verifyPushAccess(env, userId, asked);
       if (access.state === "not_connected") return fail("github_not_connected", "Connect GitHub to DAEX first.", 409);
       if (access.state === "unavailable") return fail("unavailable", "GitHub did not answer. Try again in a minute.", 503);
       if (access.state !== "ok" || !access.value.push) return fail("forbidden", "You need write access to that repository to turn Verify on.", 403);
       repo = access.value.repo;
+      defaultBranch = access.value.defaultBranch ?? defaultBranch;
       accessAt = now;
     }
   }
@@ -263,19 +339,26 @@ async function saveRepo(env: VerifyEnv, userId: string, asked: string, body: Rec
   const { memoryRules, ...kept } = config;
   try {
     await env.DB.batch([
-      env.DB.prepare(`insert into cloud_verify_repos (user_id, repo_key, repo, enabled, config_json, access_checked_at, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?)
-        on conflict (user_id, repo_key) do update set repo = excluded.repo, enabled = excluded.enabled, config_json = excluded.config_json, access_checked_at = excluded.access_checked_at, updated_at = excluded.updated_at`)
-        .bind(userId, key, repo, config.enabled ? 1 : 0, JSON.stringify(kept), accessAt, now, now),
+      env.DB.prepare(`insert into cloud_verify_repos (user_id, repo_key, repo, enabled, config_json, default_branch, access_checked_at, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        on conflict (user_id, repo_key) do update set repo = excluded.repo, enabled = excluded.enabled, config_json = excluded.config_json, default_branch = coalesce(excluded.default_branch, cloud_verify_repos.default_branch), access_checked_at = excluded.access_checked_at, updated_at = excluded.updated_at`)
+        .bind(userId, key, repo, config.enabled ? 1 : 0, JSON.stringify(kept), defaultBranch, accessAt, now, now),
       // A rule left out is kept: only its own delete removes it, so a page that was open a while can't lose a new one.
       ...(body.memoryRules === undefined ? [] : memoryRules.map((rule) => saveRule(env, userId, key, rule, now))),
       // A review that waits for a computer Verify no longer uses would wait for nothing. One that runs goes on.
-      config.enabled ? env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = 'Verify now uses another computer. Start the review again.', ended_at = ?, updated_at = ?
-          where user_id = ? and repo_key = ? and status = 'queued' and json_extract(target_json, '$.machineKey') not in (select value from json_each(?))`).bind(now, now, userId, key, JSON.stringify([...keys]))
-        : endAll(env, userId, key, "Verify was turned off.", now),
+      // Separate own_machine vs cloud targets so NULL machineKey on Cloud runs is never falsely cancelled.
+      ...(config.enabled
+        ? [env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = 'Verify now uses another computer. Start the review again.', ${finalizeVerifyStepsSql("?1", "cancelled")}, ended_at = ?1, updated_at = ?1
+            where user_id = ?2 and repo_key = ?3 and status = 'queued'
+              and ((json_extract(target_json, '$.kind') = 'own_machine' and json_extract(target_json, '$.machineKey') not in (select value from json_each(?4)))
+                or (json_extract(target_json, '$.kind') = 'cloud' and ?5 = 0))`).bind(now, userId, key, JSON.stringify([...keys]), hasCloud ? 1 : 0)]
+        : [endAll(env, userId, key, "Verify was turned off.", now), ...settleUserVerifyCreditsStatements(env, userId, now)]),
     ]);
   } catch (error) {
     if (!/UNIQUE constraint failed: cloud_verify_repos\.repo_key/i.test(String(error instanceof Error ? error.message : error))) throw error;
     return fail("verify_taken", "Someone else with access to this repository already has Verify on for it.", 409);
+  }
+  if (!config.enabled) {
+    await destroyVerifyRunnersForRepo(env, cloudDeps?.provider ?? null, userId, key, now, "verify_disabled");
   }
   logCloud("cloud.verify_saved", { enabled: config.enabled });
   const saved = (await savedRepo(env, userId, asked))!;
@@ -288,27 +371,35 @@ const notSince = (closed: 0 | 1): string => `not exists (select 1 from cloud_ver
 const NOT_REOPENED = notSince(0);
 /** Stops the live reviews of a repository, or those of the pull request a close event names. */
 const endAll = (env: Db, userId: string, key: string, why: string, now: number, closed: PullPoint | null = null): D1PreparedStatement =>
-  env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = ?, ${CHARGE_ENDED_RUN_SQL}, ended_at = ?, updated_at = ?
-      where user_id = ? and repo_key = ? and pr_number = coalesce(?, pr_number) and status in ('queued', 'running') and ${NOT_REOPENED}`).bind(why, now, now, now, userId, key, closed?.prNumber ?? null, closed?.pullUpdatedAt ?? 0);
+  env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = ?1, ${finalizeVerifyStepsSql("?2", "cancelled")}, ${CHARGE_ENDED_RUN_SQL.replace("?", "?2")}, ended_at = ?2, updated_at = ?2
+      where user_id = ?3 and repo_key = ?4 and pr_number = coalesce(?5, pr_number) and status in ('queued', 'running') and ${NOT_REOPENED}`).bind(why, now, userId, key, closed?.prNumber ?? null, closed?.pullUpdatedAt ?? 0);
 
 /**
  * Whether the account can still push to the repository, asked at GitHub again after a day. A review reads
  * private code and posts as the App, so each step that starts, hands out or posts one asks. Someone
  * who lost access has it turned off here.
  */
-async function pushAccess(env: VerifyEnv, { user_id: userId, repo_key: key, repo, access_checked_at: checkedAt }: Pick<RepoRow, "user_id" | "repo_key" | "repo" | "access_checked_at">, now: number): Promise<"ok" | "lost" | "not_connected" | "unavailable"> {
+async function pushAccess(
+  env: VerifyEnv,
+  { user_id: userId, repo_key: key, repo, access_checked_at: checkedAt }: Pick<RepoRow, "user_id" | "repo_key" | "repo" | "access_checked_at">,
+  now: number,
+  cloudDeps?: VerifyCloudRunnerDeps,
+): Promise<"ok" | "lost" | "not_connected" | "unavailable"> {
   if (now - checkedAt <= ACCESS_MS) return "ok";
   const access = await verifyPushAccess(env, userId, repo);
   if (access.state === "missing" || (access.state === "ok" && !access.value.push)) {
     await env.DB.batch([
       env.DB.prepare("update cloud_verify_repos set enabled = 0, updated_at = ? where user_id = ? and repo_key = ?").bind(now, userId, key),
       endAll(env, userId, key, "You can no longer push to this repository.", now),
+      ...settleUserVerifyCreditsStatements(env, userId, now),
     ]);
+    await destroyVerifyRunnersForRepo(env, cloudDeps?.provider ?? null, userId, key, now, "push_access_lost");
     logCloud("cloud.verify_access_lost");
     return "lost";
   }
   if (access.state !== "ok") return access.state === "not_connected" ? "not_connected" : "unavailable";
-  await env.DB.prepare("update cloud_verify_repos set access_checked_at = ? where user_id = ? and repo_key = ?").bind(now, userId, key).run();
+  await env.DB.prepare("update cloud_verify_repos set access_checked_at = ?, default_branch = coalesce(?, default_branch) where user_id = ? and repo_key = ?")
+    .bind(now, access.value.defaultBranch, userId, key).run();
   return "ok";
 }
 const accessRefusal = (access: Exclude<Awaited<ReturnType<typeof pushAccess>>, "ok">): Response =>
@@ -329,8 +420,15 @@ type StartFacts = Pick<VerifyIngressEvent, "prNumber" | "title" | "author" | "is
 type Started = { run: VerifyRun } | { refused: { code: string; message: string; status: number } };
 const refused = (code: string, message: string, status: number): Started => ({ refused: { code, message, status } });
 
-/** Puts a review in line for the computer named for it, and ends the older ones of that pull request. */
-async function startRun(env: VerifyEnv, { row: repo, config }: SavedRepo, facts: StartFacts, trigger: VerifyRunTrigger, now: number): Promise<Started> {
+/** Puts a review in line for the computer named for it (or zero-token DAEX Cloud), and ends the older ones of that pull request. */
+async function startRun(
+  env: VerifyEnv,
+  { row: repo, config }: SavedRepo,
+  facts: StartFacts,
+  trigger: VerifyRunTrigger,
+  now: number,
+  cloudDeps?: VerifyCloudRunnerDeps,
+): Promise<Started> {
   const { user_id: userId, repo_key: key } = repo;
   if (!VERIFY_SHA.test(facts.headSha) || !VERIFY_SHA.test(facts.baseSha) || !facts.headRef || !facts.baseRef) return refused("bad_request", "GitHub did not say which commits to review.", 400);
   await closeLost(env, userId, now);
@@ -341,35 +439,68 @@ async function startRun(env: VerifyEnv, { row: repo, config }: SavedRepo, facts:
   const existing = await same();
   if (existing) {
     // The pull request went back to a commit that was reviewed: the one in between is of no use.
-    if (config.cancelStaleOnPush && facts.pullUpdatedAt) await cancelOlder(env, userId, key, facts, now, existing.run_id).run();
+    if (config.cancelStaleOnPush && facts.pullUpdatedAt) {
+      await env.DB.batch([cancelOlder(env, userId, key, facts, now, existing.run_id), ...settleUserVerifyCreditsStatements(env, userId, now)]);
+      await destroyVerifyRunnersForRepo(env, cloudDeps?.provider ?? null, userId, key, now, "superseded", { prNumber: facts.prNumber, exceptRunId: existing.run_id });
+    }
     return { run: runOf(existing) };
   }
-  const target = verifyTargetFor(config, facts.changedPaths);
-  if (target.kind === "cloud") return refused("verify_cloud_unavailable", verifyComputeRefusal(config) ?? "Pick one of your own computers.", 409);
+  const chosen = verifyTargetFor(config, facts.changedPaths);
+  let target: VerifyMachineTarget = chosen;
+  let fallbackToCloud = 0;
+  // Personal machine with DAEX Cloud fallback: if the personal machine is currently offline, route directly to zero-token Cloud!
+  if (chosen.kind === "own_machine" && chosen.cloudFallback) {
+    const machine = await env.DB.prepare("select last_seen_at from machines where user_id = ? and machine_key = ?")
+      .bind(userId, chosen.machineKey).first<{ last_seen_at: number | null }>();
+    const onlineWindowMs = cloudDeps?.onlineWindowMs ?? DEFAULT_ONLINE_WINDOW_MS;
+    const isOnline = machine?.last_seen_at != null && now - machine.last_seen_at <= onlineWindowMs;
+    if (!isOnline) {
+      target = { kind: "cloud", shape: chosen.cloudFallback };
+      fallbackToCloud = 1;
+    }
+  }
+  const { rateMilli, reservedMilli, capMilli } = verifyReservation(config.computeConfig, target);
+  if (target.kind === "cloud") {
+    const cloudWrong = await cloudTargetRefusal(env, userId, target.shape);
+    if (cloudWrong) return refused(cloudWrong.code, cloudWrong.message, cloudWrong.status);
+    if (env.CLOUD_CREATES_PAUSED?.trim() === "1") {
+      return refused("creates_paused", "DAEX Cloud isn't making new computers right now. Try again later.", 503);
+    }
+    const eligible = await checkVerifyCloudEligibility(env, userId, now, { waitUntil: cloudDeps?.waitUntil });
+    if (!eligible.ok) return refused(eligible.code, eligible.message, eligible.status);
+    const creditCheck = await checkVerifyAccountCredits(env, userId, reservedMilli, now);
+    if (!creditCheck.ok) return refused("out_of_hours", creditCheck.message, 402);
+  }
   const use = await env.DB.prepare("select count(*) as waiting from cloud_verify_runs where user_id = ? and status = 'queued'").bind(userId).first<{ waiting: number }>();
   if ((use?.waiting ?? 0) >= MAX_WAITING) return refused("verify_busy", "Too many reviews are waiting already.", 429);
   const runId = crypto.randomUUID();
-  const { rateMilli, reservedMilli, capMilli } = verifyReservation(config.computeConfig, target);
   await env.DB.batch([
     // The cap is looked at as the row is written, so two starts at once can't both take what is left of it.
     // A live review counts with its whole time cap. One that this one is about to end counts with what it used.
-    env.DB.prepare(`insert into cloud_verify_runs (run_id, user_id, repo_key, repo, pr_number, pr_title, author, is_fork, head_sha, base_sha, head_ref, base_ref, trigger_kind, status, target_json, steps_json, created_at, updated_at, rate_milli, reserved_milli)
-      select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued', ?14, ?15, ?17, ?17, ?18, ?19
+    env.DB.prepare(`insert into cloud_verify_runs (run_id, user_id, repo_key, repo, pr_number, pr_title, author, is_fork, head_sha, base_sha, head_ref, base_ref, trigger_kind, status, target_json, steps_json, created_at, updated_at, rate_milli, reserved_milli, fallback_to_cloud)
+      select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued', ?14, ?15, ?17, ?17, ?18, ?19, ?23
       where ${notOutdated("?2", "?3", "?5", "?9", "?16")} and (?19 = 0 or ?20 is null or ?19 + (select coalesce(sum(max(credits_milli, case when status not in ('queued', 'running') then 0
           when not (?22 and pr_number = ?5 and head_sha <> ?9) then reserved_milli when status = 'running' then ${accruedCreditsSql("?17")} else 0 end)), 0)
         from cloud_verify_runs where user_id = ?2 and repo_key = ?3 and created_at >= ?21) <= ?20)
       on conflict do nothing`)
       .bind(runId, userId, key, repo.repo, facts.prNumber, facts.title.slice(0, 300), facts.author, facts.isFork ? 1 : 0, facts.headSha, facts.baseSha, facts.headRef.slice(0, 250), facts.baseRef.slice(0, 250),
-        trigger, JSON.stringify(target), JSON.stringify(pendingVerifySteps()), facts.pullUpdatedAt, now, rateMilli, reservedMilli, capMilli, monthStart(now), config.cancelStaleOnPush ? 1 : 0),
-    ...(config.cancelStaleOnPush ? [cancelOlder(env, userId, key, facts, now, runId)] : []),
+        trigger, JSON.stringify(target), JSON.stringify(pendingVerifySteps()), facts.pullUpdatedAt, now, rateMilli, reservedMilli, capMilli, monthStart(now), config.cancelStaleOnPush ? 1 : 0, fallbackToCloud),
+    ...(config.cancelStaleOnPush ? [cancelOlder(env, userId, key, facts, now, runId), ...settleUserVerifyCreditsStatements(env, userId, now)] : []),
     env.DB.prepare("delete from cloud_verify_findings where user_id = ? and created_at < ?").bind(userId, now - KEPT_MS),
     env.DB.prepare("delete from cloud_verify_runs where user_id = ? and created_at < ?").bind(userId, now - KEPT_MS),
     env.DB.prepare("delete from cloud_verify_pulls where user_id = ? and changed_at < ?").bind(userId, now - KEPT_MS),
   ]);
-  const made = await runRow(env, userId, runId) ?? await same();
+  let made = await runRow(env, userId, runId) ?? await same();
   if (!made && await isLate(env, userId, key, facts)) return refused("verify_superseded", NEWER_COMMIT, 409);
   if (!made) return reservedMilli && capMilli !== null ? refused("verify_credit_cap", "This repository used its Verify credits for this month.", 402) : refused("unavailable", "The review could not be started. Try again.", 503);
-  logCloud("cloud.verify_run_queued", { trigger, fork: facts.isFork });
+  if (config.cancelStaleOnPush) {
+    await destroyVerifyRunnersForRepo(env, cloudDeps?.provider ?? null, userId, key, now, "superseded", { prNumber: facts.prNumber, exceptRunId: made.run_id });
+  }
+  if (target.kind === "cloud" && made.status === "queued" && cloudDeps?.provider) {
+    await enqueueCloudVerifyRun(env, made.run_id, cloudDeps, now);
+    made = (await runRow(env, userId, made.run_id)) ?? made;
+  }
+  logCloud("cloud.verify_run_queued", { trigger, fork: facts.isFork, cloud: target.kind === "cloud", fallbackToCloud: fallbackToCloud === 1 });
   return { run: runOf(made) };
 }
 
@@ -388,16 +519,16 @@ const notePull = (env: Db, userId: string, key: string, { prNumber, headSha, pul
 
 /** Ends the live reviews of a pull request that are of another commit than the event names, unless a newer event is known; with `by`, only when that newer review was made. */
 const cancelOlder = (env: Db, userId: string, key: string, { prNumber, headSha, pullUpdatedAt }: PullPoint, now: number, by: string | null): D1PreparedStatement =>
-  env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = '${NEWER_COMMIT}', ${CHARGE_ENDED_RUN_SQL.replace("?", "?1")}, superseded_by = (select run_id from cloud_verify_runs where run_id = ?2), ended_at = ?1, updated_at = ?1
+  env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = '${NEWER_COMMIT}', ${finalizeVerifyStepsSql("?1", "cancelled")}, ${CHARGE_ENDED_RUN_SQL.replace("?", "?1")}, superseded_by = (select run_id from cloud_verify_runs where run_id = ?2), ended_at = ?1, updated_at = ?1
       where user_id = ?3 and repo_key = ?4 and pr_number = ?5 and head_sha <> ?6 and status in ('queued', 'running')
         and (?2 is null or exists (select 1 from cloud_verify_runs where run_id = ?2)) and ${notOutdated("?3", "?4", "?5", "?6", "?7")}`).bind(now, by, userId, key, prNumber, headSha, pullUpdatedAt);
 
-async function startByHand(env: VerifyEnv, userId: string, repo: string, body: Record<string, unknown> | null, now: number): Promise<Response> {
+async function startByHand(env: VerifyEnv, userId: string, repo: string, body: Record<string, unknown> | null, now: number, cloudDeps?: VerifyCloudRunnerDeps): Promise<Response> {
   const prNumber = body?.prNumber;
   if (typeof prNumber !== "number" || !Number.isSafeInteger(prNumber) || prNumber < 1) return badRequest("Name a pull request by its number.");
   const saved = await savedRepo(env, userId, repo);
   if (!saved) return noRepo();
-  const access = await pushAccess(env, saved.row, now);
+  const access = await pushAccess(env, saved.row, now, cloudDeps);
   if (access !== "ok") return accessRefusal(access);
   const read = await verifyPull(env, userId, saved.row.repo, prNumber, verifyNeedsPaths(saved.config));
   if (read.state === "not_connected") return fail("github_not_connected", "Connect GitHub to DAEX first.", 409);
@@ -408,7 +539,7 @@ async function startByHand(env: VerifyEnv, userId: string, repo: string, body: R
   const decision = verifyRunDecision(saved.config, { ...pull, changedPaths, kind: "manual" });
   if (!decision.run) return fail("verify_skipped", decision.reason, 409);
   await notePull(env, userId, saved.row.repo_key, pull, false).run();
-  const started = await startRun(env, saved, { ...pull, changedPaths }, "manual", now);
+  const started = await startRun(env, saved, { ...pull, changedPaths }, "manual", now, cloudDeps);
   return "run" in started ? json({ run: started.run }, 201) : fail(started.refused.code, started.refused.message, started.refused.status);
 }
 
@@ -416,7 +547,7 @@ async function startByHand(env: VerifyEnv, userId: string, repo: string, body: R
  * The next waiting review for a computer. One statement takes it, so two asks never get the same
  * run, and never more at once than the repository allows.
  */
-async function claimRun(env: VerifyEnv, userId: string, body: Record<string, unknown> | null, now: number): Promise<Response> {
+async function claimRun(env: VerifyEnv, userId: string, body: Record<string, unknown> | null, now: number, cloudDeps?: VerifyCloudRunnerDeps): Promise<Response> {
   const machineKey = shortString(body?.machineKey, 160);
   const ref = typeof body?.repo === "string" ? verifyRepoRefOf(body.repo) : null;
   const runId = body?.runId === undefined ? null : shortString(body.runId, 80);
@@ -426,7 +557,7 @@ async function claimRun(env: VerifyEnv, userId: string, body: Record<string, unk
   if (!saved?.config.enabled || !targets.some((target) => target.kind === "own_machine" && target.machineKey === machineKey)) return json({ assignment: null, watch: false } satisfies VerifyClaim);
   const wrong = await machineRefusal(env, userId, machineKey);
   if (wrong) return fail("forbidden", wrong, 403);
-  const access = await pushAccess(env, saved.row, now);
+  const access = await pushAccess(env, saved.row, now, cloudDeps);
   // GitHub not answering is no reason to stop asking for work.
   if (access !== "ok") return json({ assignment: null, watch: access === "unavailable" } satisfies VerifyClaim);
   await closeLost(env, userId, now);
@@ -468,7 +599,7 @@ const rechecksOf = (raw: unknown): VerifyRecheck[] | null => (!Array.isArray(raw
     ? [{ findingId: entry.findingId, status: entry.status }] : [])));
 
 /** What a computer says about its run. Only a running one takes it: a run that was cancelled meanwhile stays cancelled. */
-async function updateRun(env: VerifyEnv, userId: string, runId: string, body: Record<string, unknown> | null, now: number): Promise<Response> {
+async function updateRun(env: VerifyEnv, userId: string, runId: string, body: Record<string, unknown> | null, now: number, cloudDeps?: VerifyCloudRunnerDeps): Promise<Response> {
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const row = await runRow(env, userId, runId);
   if (!row) return noRun();
@@ -501,17 +632,27 @@ async function updateRun(env: VerifyEnv, userId: string, runId: string, body: Re
         .bind(now, userId, row.repo_key, row.pr_number, findingId, runId, runId));
     }
   }
-  statements.push(env.DB.prepare(`update cloud_verify_runs set status = ?, steps_json = ?, chats_json = ?, rechecks_json = ?, lane_id = ?, model_id = ?, base_sha = ?, credits_milli = max(credits_milli, ?), error = ?, ended_at = ?, updated_at = ?
-      where run_id = ? and status = 'running'`)
-    .bind(ends ? body.status as string : "running", steps ? JSON.stringify(steps) : row.steps_json, chats ? JSON.stringify(chats) : row.chats_json, rechecks ? JSON.stringify(rechecks) : row.rechecks_json,
-      body.laneId === undefined ? row.lane_id : shortString(body.laneId, 80), shortString(body.modelId, 200) ?? row.model_id ?? null, typeof body.baseSha === "string" && VERIFY_SHA.test(body.baseSha) ? body.baseSha : row.base_sha, credits, body.error === undefined ? row.error : clippedText(body.error, 500), ends ? now : null, now, runId));
+  const baseSteps = steps ?? (JSON.parse(row.steps_json) as VerifyRun["steps"]);
+  const nextStepsJson = ends
+    ? JSON.stringify(finalizeVerifySteps(baseSteps, now, body.status === "failed" ? "failed" : "cancelled"))
+    : (steps ? JSON.stringify(steps) : row.steps_json);
+  statements.push(
+    env.DB.prepare(`update cloud_verify_runs set status = ?, steps_json = ?, chats_json = ?, rechecks_json = ?, lane_id = ?, model_id = ?, base_sha = ?, credits_milli = max(credits_milli, case when reserved_milli > 0 then min(reserved_milli, ?) else ? end), error = ?, ended_at = ?, updated_at = ?
+        where run_id = ? and status = 'running'`)
+      .bind(ends ? body.status as string : "running", nextStepsJson, chats ? JSON.stringify(chats) : row.chats_json, rechecks ? JSON.stringify(rechecks) : row.rechecks_json,
+        body.laneId === undefined ? row.lane_id : shortString(body.laneId, 80), shortString(body.modelId, 200) ?? row.model_id ?? null, typeof body.baseSha === "string" && VERIFY_SHA.test(body.baseSha) ? body.baseSha : row.base_sha, credits, credits, body.error === undefined ? row.error : clippedText(body.error, 500), ends ? now : null, now, runId),
+    ...settleVerifyRunCreditsStatements(env, userId, runId, now),
+  );
   await env.DB.batch(statements);
-  if (ends) logCloud("cloud.verify_run_ended", { status: body.status, findings: findings?.length ?? null });
+  if (ends) {
+    logCloud("cloud.verify_run_ended", { status: body.status, findings: findings?.length ?? null });
+    await destroyVerifyRunnerForRun(env, cloudDeps?.provider ?? null, runId, now, `run_${String(body.status)}`, { waitUntil: cloudDeps?.waitUntil, jobDeps: cloudDeps?.jobDeps });
+  }
   return json({ run: runOf((await runRow(env, userId, runId))!) });
 }
 
 /** Posts a review on the pull request, through the relay. Safe to ask again: the relay finds what it posted by its markers. */
-async function publishRun(env: VerifyEnv, userId: string, runId: string, now: number): Promise<Response> {
+async function publishRun(env: VerifyEnv, userId: string, runId: string, now: number, cloudDeps?: VerifyCloudRunnerDeps): Promise<Response> {
   const row = await runRow(env, userId, runId);
   if (!row) return noRun();
   const saved = await savedRepo(env, userId, row.repo_key);
@@ -519,7 +660,7 @@ async function publishRun(env: VerifyEnv, userId: string, runId: string, now: nu
   const stopped = ({ status, superseded_by: by }: RunRow) => status === "queued" || status === "cancelled" || status === "skipped" || by !== null;
   const refusal = () => fail("verify_superseded", "That review was replaced or stopped, so it is not posted.", 409);
   if (stopped(row)) return refusal();
-  const access = await pushAccess(env, saved.row, now);
+  const access = await pushAccess(env, saved.row, now, cloudDeps);
   if (access !== "ok") return accessRefusal(access);
   const secret = env.CLOUD_EVENT_WAKE_SECRET?.trim();
   if (!env.WEBHOOK_RELAY || !secret) return fail("unavailable", "Posting to GitHub is not set up on this server.", 503);
@@ -650,16 +791,43 @@ function eventOf(body: Record<string, unknown> | null): VerifyIngressEvent | nul
 
 export const isVerifyEventRequest = (path: string): boolean => path === INTERNAL_VERIFY_EVENT_PATH;
 
+/** Scoped callbacks invoked by `handleVerifyRunnerRequest` after authenticating a single-run runner token. */
+export const updateVerifyRunForCaller = (
+  env: VerifyEnv,
+  userId: string,
+  runId: string,
+  body: Record<string, unknown> | null,
+  now: number,
+  cloudDeps?: VerifyCloudRunnerDeps,
+): Promise<Response> => updateRun(env, userId, runId, body, now, cloudDeps);
+
+export const publishVerifyRunForCaller = (
+  env: VerifyEnv,
+  userId: string,
+  runId: string,
+  now: number,
+  cloudDeps?: VerifyCloudRunnerDeps,
+): Promise<Response> => publishRun(env, userId, runId, now, cloudDeps);
+
+export const reportVerifySnapshotForCaller = (
+  env: VerifyEnv,
+  userId: string,
+  repo: string,
+  body: Record<string, unknown> | null,
+  now: number,
+  refresh: VerifySnapshotRefresh,
+): Promise<Response> => reportSnapshot(env, userId, repo, body, now, refresh);
+
 /** `POST /cloud/internal/verify-event`: the shared secret is the proof. Says `enabled: false` for a repository nobody reviews, so the relay stops asking for a while. */
-export async function handleVerifyEvent(request: Request, env: VerifyEnv, now: number): Promise<Response> {
+export async function handleVerifyEvent(request: Request, env: VerifyEnv, now: number, cloudDeps?: VerifyCloudRunnerDeps): Promise<Response> {
   const proven = presentsEventWakeSecret(request, env);
   if (proven === null) return fail("unavailable", "Verify events are not set up on this server.", 503);
   if (request.method !== "POST" || !proven) return fail("not_found", "DAEX Cloud has no such route.", 404);
   const event = eventOf(await readJson(request));
-  return event ? json(await takeEvent(env, event, now)) : badRequest(UNREADABLE_REQUEST_MESSAGE);
+  return event ? json(await takeEvent(env, event, now, cloudDeps)) : badRequest(UNREADABLE_REQUEST_MESSAGE);
 }
 
-async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number): Promise<VerifyIngressResult> {
+async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number, cloudDeps?: VerifyCloudRunnerDeps): Promise<VerifyIngressResult> {
   const key = event.repo.toLowerCase();
   const owner = await env.DB.prepare("select user_id, repo_key, repo, access_checked_at from cloud_verify_repos where repo_key = ? and enabled = 1").bind(key).first<Pick<RepoRow, "user_id" | "repo_key" | "repo" | "access_checked_at">>();
   if (!owner) return { enabled: false };
@@ -669,13 +837,15 @@ async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number)
       notePull(env, userId, key, event, true),
       endAll(env, userId, key, "The pull request was closed.", now, event),
       env.DB.prepare(`update cloud_verify_runs set pr_closed = 1 where user_id = ? and repo_key = ? and pr_number = ? and ${NOT_REOPENED}`).bind(userId, key, event.prNumber, event.pullUpdatedAt),
+      ...settleUserVerifyCreditsStatements(env, userId, now),
     ]);
+    await destroyVerifyRunnersForRepo(env, cloudDeps?.provider ?? null, userId, key, now, "pr_closed", { prNumber: event.prNumber });
     return { enabled: true };
   }
   if (!event.headSha) return { enabled: true, needsPull: true };
   // Kept for an event that starts no review too, so an older one that comes after it is known to be late.
   await notePull(env, userId, key, event, false).run();
-  const access = await pushAccess(env, owner, now);
+  const access = await pushAccess(env, owner, now, cloudDeps);
   if (access === "lost") return { enabled: false };
   // With no answer from GitHub the review waits in line: it is asked again before a computer gets it.
   if (access === "not_connected") return { enabled: true, runId: null, reason: "GitHub is not connected to DAEX any more." };
@@ -689,17 +859,24 @@ async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number)
   const writes = [
     ...(event.kind === "opened" ? [env.DB.prepare(`update cloud_verify_runs set pr_closed = 0 where user_id = ? and repo_key = ? and pr_number = ? and ${notSince(1)}`).bind(userId, key, event.prNumber, event.pullUpdatedAt)] : []),
     // A push that starts no review of its own still ends the one of the older commit.
-    ...(event.kind === "push" && !decision.run && saved.config.cancelStaleOnPush ? [cancelOlder(env, userId, key, event, now, null)] : []),
+    ...(event.kind === "push" && !decision.run && saved.config.cancelStaleOnPush ? [cancelOlder(env, userId, key, event, now, null), ...settleUserVerifyCreditsStatements(env, userId, now)] : []),
   ];
   if (writes.length) await env.DB.batch(writes);
+  if (event.kind === "push" && !decision.run && saved.config.cancelStaleOnPush) {
+    await destroyVerifyRunnersForRepo(env, cloudDeps?.provider ?? null, userId, key, now, "superseded_no_run", { prNumber: event.prNumber });
+  }
   if (!decision.run) return { enabled: true, runId: null, reason: decision.reason };
-  const started = await startRun(env, saved, event, event.kind, now);
+  const started = await startRun(env, saved, event, event.kind, now, cloudDeps);
   if ("run" in started) return { enabled: true, runId: started.run.id };
   // No credits or no room for a new review: the one of the older commit is of no use any more either.
-  if (event.kind === "push" && saved.config.cancelStaleOnPush) await cancelOlder(env, userId, key, event, now, null).run();
+  if (event.kind === "push" && saved.config.cancelStaleOnPush) {
+    await env.DB.batch([cancelOlder(env, userId, key, event, now, null), ...settleUserVerifyCreditsStatements(env, userId, now)]);
+    await destroyVerifyRunnersForRepo(env, cloudDeps?.provider ?? null, userId, key, now, "superseded_refused", { prNumber: event.prNumber });
+  }
   return { enabled: true, runId: null, reason: started.refused.message };
 }
 
-/** The account is gone: its settings, reviews and learned rules. What was posted on GitHub is the repository's. */
-export const deleteVerifyStatements = (env: Db, userId: string): D1PreparedStatement[] =>
-  ["cloud_verify_repos", "cloud_verify_runs", "cloud_verify_pulls", "cloud_verify_findings", "cloud_verify_memory_rules"].map((table) => env.DB.prepare(`delete from ${table} where user_id = ?`).bind(userId));
+/** The account is gone: its settings, reviews, disposable runners and learned rules. What was posted on GitHub is the repository's. */
+export const deleteVerifyStatements = (env: Db, userId: string, options?: { keepRunners?: boolean }): D1PreparedStatement[] =>
+  [...(options?.keepRunners ? [] : ["cloud_verify_runners"]), "cloud_verify_repos", "cloud_verify_runs", "cloud_verify_pulls", "cloud_verify_findings", "cloud_verify_memory_rules"]
+    .map((table) => env.DB.prepare(`delete from ${table} where user_id = ?`).bind(userId));

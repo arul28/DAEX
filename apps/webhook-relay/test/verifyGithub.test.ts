@@ -141,3 +141,57 @@ it("starts a review by comment only for someone who can push", async () => {
   await forwardVerifyEvent(env, "issue_comment", "d", comment("@daex verify"));
   expect(told.at(-1)).toMatchObject({ headSha: HEAD, isFork: false });
 });
+
+it("mints single-repo contents:read tokens only with the shared secret, revokes over-privileged tokens fail-closed, and revokes on demand", async () => {
+  // Unauthorized caller cannot mint or revoke.
+  const unauth = await handleRequest(new Request("https://relay.test/github/verify/read-token", {
+    method: "POST", headers: { "x-ade-event-wake-secret": "wrong" }, body: JSON.stringify({ repo: "Kite/App" }),
+  }), env);
+  expect(unauth.status).toBe(404);
+  expect(sent).toEqual([]);
+
+  // Authorized mint requests strictly single-repo contents: read and returns Cache-Control: no-store.
+  const origFetch = globalThis.fetch;
+  let returnedPermissions: Record<string, string> = { contents: "read", metadata: "read" };
+  let revokedHeaders: string[] = [];
+  vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+    const { pathname } = new URL(input);
+    const method = init.method ?? "GET";
+    if (pathname.endsWith("/access_tokens")) {
+      sent.push({ method, path: pathname, body: JSON.parse(String(init.body ?? "{}")) as Record<string, any> });
+      return Response.json({ token: "ghs_scoped_read_only_1234567890", expires_at: "2027-01-02T13:00:00Z", permissions: returnedPermissions });
+    }
+    if (pathname === "/installation/token" && method === "DELETE") {
+      revokedHeaders.push(new Headers(init.headers).get("authorization") ?? "");
+      return new Response(null, { status: 204 });
+    }
+    return await origFetch(input, init);
+  });
+
+  const minted = await handleRequest(new Request("https://relay.test/github/verify/read-token", {
+    method: "POST", headers: { "x-ade-event-wake-secret": "s" }, body: JSON.stringify({ repo: "Kite/App" }),
+  }), env);
+  expect(minted.status).toBe(200);
+  expect(minted.headers.get("cache-control")).toBe("no-store");
+  expect(await minted.json()).toMatchObject({
+    token: "ghs_scoped_read_only_1234567890",
+    permissions: { contents: "read" },
+  });
+  expect(sent.at(-1)?.body).toEqual({ repositories: ["App"], permissions: { contents: "read" } });
+
+  // Fail-closed: if GitHub returns any unexpected/write permission, relay immediately revokes the token and answers 502.
+  returnedPermissions = { contents: "write" };
+  const overPriv = await handleRequest(new Request("https://relay.test/github/verify/read-token", {
+    method: "POST", headers: { "x-ade-event-wake-secret": "s" }, body: JSON.stringify({ repo: "Kite/App" }),
+  }), env);
+  expect(overPriv.status).toBe(502);
+  expect(revokedHeaders).toEqual(["Bearer ghs_scoped_read_only_1234567890"]);
+
+  // Explicit revoke endpoint deletes the installation token on GitHub.
+  const revoked = await handleRequest(new Request("https://relay.test/github/verify/revoke-token", {
+    method: "POST", headers: { "x-ade-event-wake-secret": "s" }, body: JSON.stringify({ token: "ghs_explicit_revoke_9876543210" }),
+  }), env);
+  expect(revoked.status).toBe(200);
+  expect(await revoked.json()).toEqual({ ok: true, revoked: true });
+  expect(revokedHeaders).toContain("Bearer ghs_explicit_revoke_9876543210");
+});

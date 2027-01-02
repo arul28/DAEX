@@ -48,7 +48,7 @@ import {
 } from "./linearEvents";
 import { githubEventFacts, githubRepoTopic, wakeCloudComputersForTopics } from "./cloudEventWakes";
 import { createGitHubAppJwt, GITHUB_REST_API_VERSION } from "./githubAppAuth";
-import { forwardVerifyEvent, handleVerifyPublish } from "./verifyGithub";
+import { forwardVerifyEvent, handleVerifyPublish, handleVerifyReadToken, handleVerifyRevokeToken } from "./verifyGithub";
 import {
   gitHubHistoryBoundsStatement,
   insertGitHubEvent,
@@ -2333,6 +2333,8 @@ export async function handleRequest(request: Request, env: RelayEnv, ctx?: Execu
   if (hasMalformedEscape(url.pathname)) return json({ ok: false, error: "not found" }, { status: 404 });
 
   if (url.pathname === "/github/verify/publish") return await handleVerifyPublish(request, env);
+  if (url.pathname === "/github/verify/read-token") return await handleVerifyReadToken(request, env);
+  if (url.pathname === "/github/verify/revoke-token") return await handleVerifyRevokeToken(request, env);
   if (url.pathname === "/account/integrations") return await handleAccountIntegrations(request, env);
   if (url.pathname === "/hooks/register") return await handleCustomHookRegister(request, env);
   if (url.pathname === "/hooks/forward") return await handleCustomHookForward(request, env, ctx);

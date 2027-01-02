@@ -22,7 +22,7 @@ import type {
 import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
 import { verifyRepoRefOf } from "../../../shared/verify/verifyRoutes";
 import {
-  VERIFY_SHA, parseVerifyRepoConfig,
+  VERIFY_SHA, finalizeVerifySteps, parseVerifyRepoConfig,
   type VerifyBootTest, type VerifyBootTestRequest, type VerifyClaim, type VerifyEngineStatus, type VerifyEnvironmentProposal, type VerifyFeedbackRequest,
   type VerifyRepoConfigChange, type VerifyRun, type VerifyRunAssignment, type VerifyRunUpdate, type VerifyStepId,
 } from "../../../shared/verify/verifyTypes";
@@ -36,7 +36,7 @@ import type { AdeDb } from "../state/kvDb";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { detectVerifyEnvironment, testVerifyBoot } from "./verifyEnvironment";
 import { createStepBoard, publicText, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
-import { commitOf, createVerifyCheckout, dropVerifyRefs, fetchVerifyCommits, type VerifyCheckout } from "./verifyWorkspace";
+import { commitOf, createVerifyCheckout, dropVerifyRefs, fetchVerifyCommits, withoutSecrets, type VerifyCheckout } from "./verifyWorkspace";
 
 const MINUTE = 60_000;
 /** How often a computer that runs this repository's reviews asks without an event. */
@@ -163,6 +163,45 @@ function createReporter(send: (update: VerifyRunUpdate) => Promise<{ run: Verify
       timer = null;
     },
   };
+}
+
+/** Forbidden environment variables (matched case-insensitively for Windows parity) that must NEVER exist inside a zero-token Cloud Verify sandbox. */
+const FORBIDDEN_CLOUD_VERIFY_ENV_KEYS: ReadonlySet<string> = new Set([
+  "ADE_LAUNCH_ID",
+  "ADE_LAUNCH_JOIN",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITHUB_OAUTH_TOKEN",
+  "GITHUB_PAT",
+  "ADE_GITHUB_TOKEN",
+  "GIT_ASKPASS",
+  "ADE_ACCOUNT_TOKEN",
+  "ADE_CLERK_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "XAI_API_KEY",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+]);
+
+/**
+ * Fail-closed zero-token check when Verify executes inside a disposable DAEX Cloud
+ * sandbox (`ADE_VERIFY_RUNNER=1`). Case-insensitive for Windows parity. Guarantees no
+ * personal GitHub token, launch join credential, AI provider key, or account vault token
+ * leaked into the process environment.
+ */
+export function assertZeroTokenVerifyProcessEnv(env: NodeJS.ProcessEnv = process.env): void {
+  const runnerEntry = Object.entries(env).find(([key]) => key.toUpperCase() === "ADE_VERIFY_RUNNER");
+  if (runnerEntry?.[1]?.trim() !== "1") return;
+  for (const [key, value] of Object.entries(env)) {
+    if (!value?.trim()) continue;
+    const upper = key.toUpperCase();
+    if (FORBIDDEN_CLOUD_VERIFY_ENV_KEYS.has(upper) || upper.startsWith("ADE_VAULT_")) {
+      throw new Error(`Zero-token Verify sandbox violation: forbidden credential env var ${key} is set.`);
+    }
+  }
 }
 
 export function createVerifyService(deps: VerifyServiceDeps) {
@@ -376,8 +415,10 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     };
     const board = createStepBoard(report);
     let refs: string[] = [];
+    const readSecretsMap: Record<string, string> = {};
     logger.info("verify.run_started", { runId: run.id, trigger: run.trigger, fork: run.isFork });
     try {
+      assertZeroTokenVerifyProcessEnv();
       const dir = workDir = await newWorkDir(path.basename(run.id));
       const commits = await fetchVerifyCommits(projectRoot, run, abort.signal);
       refs = commits.refs;
@@ -388,10 +429,21 @@ export function createVerifyService(deps: VerifyServiceDeps) {
         createdBy: { kind: "verify", label: `#${run.prNumber}`, verifyRunId: run.id },
       }, { origin: "verify", signal: abort.signal });
       report({ laneId: lane.id, modelId: modelOf(assignment.config.modelConfig).modelId });
+      const allowedSecrets = new Set(sandbox.secretNames);
       const review = await runVerifyReview(assignment, {
         projectRoot, workDir: dir, commits, report, signal: abort.signal,
         agents: agentsOf(assignment, lane.id, report),
-        readSecrets: (names) => Object.fromEntries(names.flatMap((name) => { const value = deps.readProjectSecret(name); return value === null ? [] : [[name, value]]; })),
+        readSecrets: (names) => {
+          // Defense-in-depth: external fork PRs and non-executing sandboxes NEVER receive any secret.
+          if (run.isFork || !sandbox.runsCode) return {};
+          return Object.fromEntries(names.flatMap((name) => {
+            if (!allowedSecrets.has(name)) return [];
+            const value = deps.readProjectSecret(name);
+            if (value === null) return [];
+            readSecretsMap[name] = value;
+            return [[name, value]];
+          }));
+        },
         log: (event, meta) => logger.warn(event, meta),
       }, board);
       board.set("publish", "running");
@@ -405,16 +457,25 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       logger.info("verify.run_finished", { runId: run.id, findings: review.findings.length, ms: Date.now() - entry.startedAt });
     } catch (error) {
       if (abort.signal.aborted && !disposed) {
+        reporter.stop();
+        // Freeze any still-running or pending steps locally so no stale 'running' step can linger.
+        const finalized = finalizeVerifySteps(board.steps, Date.now(), "cancelled");
+        board.steps.splice(0, board.steps.length, ...finalized);
         deps.onRunEnded?.("cancelled");
         logger.info("verify.run_stopped", { runId: run.id, reason: messageOf(abort.signal.reason) });
         return;
       }
       deps.onRunEnded?.("failed");
       warn("verify.run_failed", error, { runId: run.id });
-      const why = publicText(disposed ? "DAEX closed during the review." : messageOf(error), [...(workDir ? [workDir] : []), projectRoot]).slice(0, 480);
-      for (const step of board.steps) if (step.status === "running") board.set(step.id, "failed");
+      const rawWhy = withoutSecrets(
+        publicText(disposed ? "DAEX closed during the review." : messageOf(error), [...(workDir ? [workDir] : []), projectRoot]),
+        readSecretsMap,
+      );
+      const why = rawWhy.slice(0, 480);
+      const finalized = finalizeVerifySteps(board.steps, Date.now(), "failed");
+      board.steps.splice(0, board.steps.length, ...finalized);
       const publishing = board.steps.find((step) => step.id === "publish")?.status === "failed";
-      await reporter.settle({ status: "failed", error: why }).catch((failure: unknown) => warn("verify.update_failed", failure, { runId: run.id }));
+      await reporter.settle({ status: "failed", error: why, steps: board.steps }).catch((failure: unknown) => warn("verify.update_failed", failure, { runId: run.id }));
       // The check on the pull request says that the review did not finish, rather than staying on "running".
       if (!publishing && !disposed) await client.verifyPublish(run.id).catch((failure: unknown) => warn("verify.publish_failed", failure, { runId: run.id }));
     } finally {
@@ -563,7 +624,8 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     },
     async run({ repo, prNumber }: { repo?: string; prNumber: number }) {
       const started = await api().verifyStart(repoOr(repo), { prNumber });
-      void check();
+      // Cloud targets (and offline own_machine runs that fell back to DAEX Cloud) dispatch server-side.
+      if (started.run.target.kind === "own_machine") void check();
       return started;
     },
     getRun: ({ runId }: { runId: string }) => api().verifyRun(runId),

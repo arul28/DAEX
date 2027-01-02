@@ -198,7 +198,15 @@ import { templateDriveFor } from "./macDrives";
 import { hiddenMacInstance, isMacRow, macExecRefusal, macsStoppedByPerson, touchMac, viewMac } from "./macProvider";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
 import { routeUpstream } from "./upstream";
-import { handleVerifyEvent, isVerifyEventRequest, routeVerify } from "./verify";
+import {
+  handleVerifyEvent,
+  isVerifyEventRequest,
+  publishVerifyRunForCaller,
+  reportVerifySnapshotForCaller,
+  routeVerify,
+  updateVerifyRunForCaller,
+} from "./verify";
+import { handleVerifyRunnerRequest, isVerifyRunnerRequest } from "./verifyCloudRunner";
 import {
   accountComputerCount,
   accountComputerCountSql,
@@ -4253,7 +4261,41 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
     return answered;
   }
   // The webhook relay's word about a pull request, for DAEX Verify: the same shared secret.
-  if (isVerifyEventRequest(path)) return handleVerifyEvent(request, env, Date.now());
+  if (isVerifyEventRequest(path)) {
+    const now = Date.now();
+    const provider = providerFor(env, waitUntil);
+    return handleVerifyEvent(request, env, now, { provider, waitUntil, jobDeps: moveDepsFor(env, provider, { now, waitUntil }) });
+  }
+  // Scoped single-run Verify runner callbacks (bearer token hashed in `cloud_verify_runners`, never a Clerk JWT or vault access).
+  if (isVerifyRunnerRequest(path)) {
+    const now = Date.now();
+    const provider = providerFor(env, waitUntil);
+    const cloudDeps = { provider, waitUntil, jobDeps: moveDepsFor(env, provider, { now, waitUntil }) };
+    return providerCall(() => handleVerifyRunnerRequest(
+      request,
+      env,
+      path,
+      now,
+      {
+        updateRun: (userId, runId, body, at) => updateVerifyRunForCaller(env, userId, runId, body, at, cloudDeps),
+        publishRun: (userId, runId, at) => publishVerifyRunForCaller(env, userId, runId, at, cloudDeps),
+        reportSnapshot: (userId, repo, body, at) => reportVerifySnapshotForCaller(
+          env,
+          userId,
+          repo,
+          body,
+          at,
+          (snapshotAt, targetRepo, { environmentConfig }, lastRefreshAt) =>
+            refreshSnapshotFromVerify(
+              env,
+              { userId, repo: targetRepo, at: snapshotAt, policy: environmentConfig.snapshotRefreshPolicy, lastRefreshAt, now: at },
+              { provider, jobDeps: cloudDeps.jobDeps, waitUntil, eagerFork: true },
+            ),
+        ),
+      },
+      provider,
+    ));
+  }
   const caller = await authenticate(request, env);
   if (!caller.ok) {
     return caller.reason === "authentication unavailable"
@@ -4504,10 +4546,11 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   // DAEX Upstream (`upstream.ts`): rows and GitHub's public API only, no provider.
   const upstream = await routeUpstream(request, url, path, env, caller.userId, now, waitUntil);
   if (upstream) return upstream;
-  // DAEX Verify (`verify.ts`): rows, GitHub and the webhook relay. Only a snapshot refresh uses the provider.
+  // DAEX Verify (`verify.ts`): rows, GitHub, webhook relay, and zero-token disposable Cloud runners.
   if (path.startsWith(`${CLOUD_PATHS.verify}/`)) {
+    const cloudDeps = { provider, waitUntil, jobDeps: moveDepsFor(env, provider, ctx) };
     return providerCall(async () => (await routeVerify(request, path, env, caller.userId, now, (at, repo, { environmentConfig }, lastRefreshAt) =>
-      refreshSnapshotFromVerify(env, { userId: caller.userId, repo, at, policy: environmentConfig.snapshotRefreshPolicy, lastRefreshAt, now }, { provider, jobDeps: moveDepsFor(env, provider, ctx), waitUntil }))) ?? notFound());
+      refreshSnapshotFromVerify(env, { userId: caller.userId, repo, at, policy: environmentConfig.snapshotRefreshPolicy, lastRefreshAt, now }, { provider, jobDeps: cloudDeps.jobDeps, waitUntil, eagerFork: true }), cloudDeps)) ?? notFound());
   }
   // ADE without a computer: rows and R2 only; a send wakes or launches through the provider.
   if (path === CLOUD_PATHS.projectsOverview) {

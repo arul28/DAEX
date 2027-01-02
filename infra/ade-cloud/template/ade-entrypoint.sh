@@ -69,6 +69,14 @@ export ADE_CLOUD_INSTANCE_ID="${AGENT37_INSTANCE_ID:-}"
 # A boot starts with no ADE running, so a sync-host lock left in /tmp is
 # stale: a fork copies its source's, naming a process that isn't there.
 rm -f /tmp/ade-sync-host-*.json
+# Zero-token DAEX Cloud Verify disposable sandbox: NEVER delete brain.snapshot-hold,
+# NEVER launch the CTO brain or hydrate personal vault/GitHub tokens; stay dormant
+# for server-driven zero-token exec steps until destroyed.
+if [ "${ADE_VERIFY_RUNNER:-}" = "1" ]; then
+  mkdir -p "$ADE_HOME"
+  : > "$ADE_HOME/brain.snapshot-hold"
+  while true; do sleep 3600; done
+fi
 # A per-repo snapshot scrubs its temporary fork under `$ADE_HOME/brain.snapshot-hold`
 # so the entrypoint stays out of the way for the entire scrub (independent of
 # `brain.paused` and never auto-deleted by its 120-minute timer). A fresh

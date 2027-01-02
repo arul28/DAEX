@@ -171,7 +171,7 @@ export function defaultVerifyRepoConfig(target: VerifyMachineTarget = { kind: "c
 
 export const VERIFY_STEP_IDS = ["snapshot_boot", "detectives", "scientist", "judge", "publish"] as const;
 export type VerifyStepId = (typeof VERIFY_STEP_IDS)[number];
-export const VERIFY_STEP_STATUSES = ["pending", "running", "done", "failed", "skipped"] as const;
+export const VERIFY_STEP_STATUSES = ["pending", "running", "done", "failed", "skipped", "cancelled"] as const;
 export type VerifyStepStatus = (typeof VERIFY_STEP_STATUSES)[number];
 
 export type VerifyRunStep = {
@@ -726,6 +726,28 @@ export function verifyFindingsThatFit(findings: readonly VerifyFinding[]): Verif
 
 export const pendingVerifySteps = (): VerifyRunStep[] =>
   VERIFY_STEP_IDS.map((id) => ({ id, status: "pending", startedAt: null, endedAt: null, detail: null }));
+
+/**
+ * Transitions any still-active or unstarted steps when a run ends (cancelled, superseded, failed, or skipped):
+ * - `'running'` → `runningStatus` (`'cancelled'` or `'failed'`) with `endedAt` set so timers freeze immediately.
+ * - `'pending'` → `'skipped'` with `endedAt` set (keeping `startedAt: null`).
+ * Already terminal steps (`done`, `failed`, `skipped`, `cancelled`) are preserved untouched.
+ */
+export function finalizeVerifySteps(
+  steps: readonly VerifyRunStep[],
+  endedAt: number,
+  runningStatus: "cancelled" | "failed" = "cancelled",
+): VerifyRunStep[] {
+  return steps.map((step) => {
+    if (step.status === "running") {
+      return { ...step, status: runningStatus, startedAt: step.startedAt ?? endedAt, endedAt: step.endedAt ?? endedAt };
+    }
+    if (step.status === "pending") {
+      return { ...step, status: "skipped", endedAt: step.endedAt ?? endedAt };
+    }
+    return step;
+  });
+}
 
 /** The steps as one list in their fixed order, from what a computer sent. */
 export function parseVerifySteps(raw: unknown): VerifyRunStep[] | null {

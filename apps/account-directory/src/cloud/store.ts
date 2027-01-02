@@ -3277,6 +3277,24 @@ async function startFreshPeriod(
     where user_id = ? and state = 'live' and credits = 1 and created_at < ?
       and ${accountExistsSql}
   `).bind(now, now, account.user_id, next.start, ...accountGuardBinds));
+  // Live DAEX Cloud Verify runs: settle accrued unbilled credits into the ending period
+  // before `EARNED_DRAW_SQL` and `used_milli = 0`, guarded by the same account CAS predicate.
+  const verifyAccruedAt = `min(reserved_milli, ((max(0, cast(${now} as integer) - coalesce(started_at, cast(${now} as integer))) + 999) / 1000 * rate_milli + 3599) / 3600)`;
+  statements.push(env.DB.prepare(`
+    update cloud_accounts set used_milli = used_milli + coalesce((
+      select sum(max(0, max(credits_milli, case when status = 'running' then ${verifyAccruedAt} else credits_milli end) - billed_milli))
+      from cloud_verify_runs
+      where user_id = ? and (credits_milli > billed_milli or (status = 'running' and rate_milli > 0 and reserved_milli > billed_milli))
+    ), 0)
+    where ${accountGuardSql}
+  `).bind(account.user_id, ...accountGuardBinds));
+  statements.push(env.DB.prepare(`
+    update cloud_verify_runs
+    set credits_milli = max(credits_milli, case when status = 'running' then ${verifyAccruedAt} else credits_milli end),
+        billed_milli = max(billed_milli, max(credits_milli, case when status = 'running' then ${verifyAccruedAt} else credits_milli end))
+    where user_id = ? and (credits_milli > billed_milli or (status = 'running' and rate_milli > 0 and reserved_milli > billed_milli))
+      and ${accountExistsSql}
+  `).bind(account.user_id, ...accountGuardBinds));
   // After the settles above, before `used_milli` resets below; both columns read the row as it was.
   statements.push(env.DB.prepare(`
     update cloud_accounts set earned_used_milli = earned_used_milli + ${EARNED_DRAW_SQL}

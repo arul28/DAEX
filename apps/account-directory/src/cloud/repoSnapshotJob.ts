@@ -1,7 +1,10 @@
 import { ACCOUNT_BLOCKED_MESSAGE, isCloudBlocked } from "./blocks";
 import type { CloudUpdateChannel } from "./contract";
 import {
+  END_STEP,
+  UNDO_STEP,
   registerJobKind,
+  type CloudJobDeps,
   type JobContext,
   type JobRow,
   type StepResult,
@@ -148,26 +151,55 @@ function failSnapshotStep(snapshotId: string, step: string, code: string, error:
   return { kind: "fail", error, code, reported: true };
 }
 
-/** Deletes a temporary snapshot fork on Agent 37. Treats `not_found` as already deleted. */
-export async function deleteTemporaryFork(
+/**
+ * Deletes an ephemeral provider instance (temporary snapshot fork or disposable Verify box)
+ * on Agent 37. Treats `not_found` (404) as already deleted.
+ *
+ * Defense-in-depth: when `env` is supplied, refuses to delete any instance that has an active
+ * persistent row in `cloud_computers` (those must ALWAYS pass `deleteThroughGate`).
+ */
+export async function deleteEphemeralInstance(
   provider: Pick<CloudProvider, "deleteInstance">,
-  forkId: string,
-  meta: { snapshotId: string; reason: string },
+  instanceId: string,
+  meta: { kind: "snapshot_fork" | "verify_runner"; ownerId: string; reason: string },
+  env?: Pick<CloudEnv, "DB">,
 ): Promise<boolean> {
+  if (env) {
+    const persistent = await env.DB.prepare(
+      "select 1 as found from cloud_computers where instance_id = ? and deleted_at is null limit 1",
+    ).bind(instanceId).first<{ found: number }>();
+    if (persistent) {
+      reportCloudFailure("cloud.ephemeral_delete_refused_persistent_computer", {
+        kind: meta.kind,
+        instanceId,
+        reason: meta.reason,
+      });
+      return false;
+    }
+  }
   try {
-    await provider.deleteInstance(forkId);
+    await provider.deleteInstance(instanceId);
     return true;
   } catch (error) {
-    if (error instanceof CloudProviderError && error.code === "not_found") return true;
-    reportCloudFailure("cloud.repo_snapshot_fork_delete_failed", {
-      snapshotId: meta.snapshotId,
-      forkId,
+    if (error instanceof CloudProviderError && (error.code === "not_found" || error.status === 404)) return true;
+    const event = meta.kind === "verify_runner" ? "cloud.verify_runner_delete_failed" : "cloud.repo_snapshot_fork_delete_failed";
+    reportCloudFailure(event, {
+      ...(meta.kind === "verify_runner" ? { runId: meta.ownerId, instanceId } : { snapshotId: meta.ownerId, forkId: instanceId }),
       reason: meta.reason,
       code: providerErrorCode(error, "delete_failed"),
       message: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
     });
     return false;
   }
+}
+
+/** Deletes a temporary snapshot fork on Agent 37. Treats `not_found` as already deleted. */
+export async function deleteTemporaryFork(
+  provider: Pick<CloudProvider, "deleteInstance">,
+  forkId: string,
+  meta: { snapshotId: string; reason: string },
+): Promise<boolean> {
+  return await deleteEphemeralInstance(provider, forkId, { kind: "snapshot_fork", ownerId: meta.snapshotId, reason: meta.reason });
 }
 
 /** Finds all non-deleted temporary forks tagged for `snapshotId` in this deployment environment. */
@@ -307,6 +339,24 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
     return { kind: "wait", delayMs: 15_000 };
   }
 
+  // Security gate (B1): if the source instance is a disposable Verify runner, verify
+  // unconditionally BEFORE adopting or forking that untrusted PR code has NEVER touched disk
+  // and the runner is still live. Prevents any delayed/retried fork from poisoning the shared snapshot.
+  const verifyRunnerSource = await env.DB.prepare(
+    "select untrusted_code_seen, state, destroyed_at from cloud_verify_runners where instance_id = ? limit 1",
+  ).bind(params.sourceInstanceId).first<{ untrusted_code_seen: number; state: string; destroyed_at: number | null }>();
+  if (
+    verifyRunnerSource
+    && (
+      verifyRunnerSource.untrusted_code_seen !== 0
+      || verifyRunnerSource.destroyed_at != null
+      || verifyRunnerSource.state === "destroying"
+      || verifyRunnerSource.state === "destroyed"
+    )
+  ) {
+    return { kind: "fail", error: "Verify sandbox is no longer eligible for a clean-main snapshot fork.", code: "verify_untrusted_code_seen", refused: true };
+  }
+
   if (!fork) {
     if (await isCloudBlocked(env, job.user_id)) {
       return { kind: "fail", error: ACCOUNT_BLOCKED_MESSAGE, code: "account_blocked", refused: true };
@@ -325,9 +375,15 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
     } catch (error) {
       if (error instanceof CloudProviderError && (error.code === "not_found" || error.code === "invalid_request")) {
         if (error.code === "not_found") {
-          const sourceRow = await env.DB.prepare("select deleted_at from cloud_computers where instance_id = ? and user_id = ?")
-            .bind(params.sourceInstanceId, job.user_id).first<{ deleted_at: number | null }>();
-          if (!sourceRow || sourceRow.deleted_at != null) {
+          const [sourceRow, verifyRunnerRow] = await Promise.all([
+            env.DB.prepare("select deleted_at from cloud_computers where instance_id = ? and user_id = ?")
+              .bind(params.sourceInstanceId, job.user_id).first<{ deleted_at: number | null }>(),
+            env.DB.prepare("select destroyed_at from cloud_verify_runners where instance_id = ? and user_id = ?")
+              .bind(params.sourceInstanceId, job.user_id).first<{ destroyed_at: number | null }>(),
+          ]);
+          const computerGone = !sourceRow || sourceRow.deleted_at != null;
+          const runnerGone = !verifyRunnerRow || verifyRunnerRow.destroyed_at != null;
+          if (computerGone && runnerGone) {
             return { kind: "fail", error: "Source computer was deleted before snapshot fork.", code: "source_deleted", refused: true };
           }
         }
@@ -806,6 +862,102 @@ async function undoRepoSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, why
     }
   }
   return true;
+}
+
+/**
+ * Executes ONLY the `fork` step of a `repo_snapshot` job synchronously under its job lease,
+ * advancing it to `wait_fork` / `scrub` before returning. Used by Verify's clean-`main`
+ * piggyback path so the CoW disk fork on Agent 37 completes strictly BEFORE untrusted PR code
+ * ever touches disk (and survives destroying the disposable Verify box after the run ends).
+ */
+export async function executeRepoSnapshotForkNow(
+  env: CloudEnv,
+  jobId: string,
+  deps: CloudJobDeps,
+): Promise<{ forked: true } | { forked: false; reason: string }> {
+  if (!deps.provider) return { forked: false, reason: "no_provider" };
+  const clock = deps.clock ?? (() => Date.now());
+  const now = clock();
+  const leaseId = crypto.randomUUID();
+  const claimed = await env.DB.prepare(`
+    update cloud_jobs set lease_id = ?, lease_until = ?
+    where job_id = ? and kind = ? and step = 'fork' and state = 'running' and (lease_until is null or lease_until <= ?)
+  `).bind(leaseId, now + 90_000, jobId, REPO_SNAPSHOT_JOB_KIND, now).run();
+  if ((claimed.meta?.changes ?? 0) !== 1) return { forked: false, reason: "claim_lost" };
+
+  try {
+    const job = await env.DB.prepare("select * from cloud_jobs where job_id = ? and lease_id = ?")
+      .bind(jobId, leaseId).first<JobRow>();
+    if (!job) return { forked: false, reason: "claim_lost" };
+    const params = paramsOf(job);
+    if (!params) return { forked: false, reason: "bad_params" };
+    const ctx: JobContext = {
+      provider: deps.provider,
+      deps,
+      now: clock(),
+      save: async (patch) => {
+        const sets: string[] = [];
+        const binds: Array<string | number | null> = [];
+        for (const [k, v] of Object.entries(patch)) {
+          if (k === "facts_json" || k === "message" || k === "state" || k === "error") {
+            sets.push(`${k} = ?`);
+            binds.push((v as string | number | null | undefined) ?? null);
+          }
+        }
+        if (!sets.length) return;
+        sets.push("updated_at = ?");
+        binds.push(clock());
+        await env.DB.prepare(`update cloud_jobs set ${sets.join(", ")} where job_id = ? and lease_id = ?`)
+          .bind(...binds, jobId, leaseId).run();
+      },
+    };
+    const result = await stepFork(env, job, ctx, params);
+    const after = clock();
+    if (result.kind === "next") {
+      await env.DB.prepare(`
+        update cloud_jobs
+        set step = ?, message = coalesce(?, message), facts_json = coalesce(?, facts_json),
+            step_started_at = ?, next_at = ?, attempts = 0, lease_id = null, lease_until = null, updated_at = ?
+        where job_id = ? and lease_id = ?
+      `).bind(result.step, result.patch?.message ?? null, result.patch?.facts_json ?? null, after, after + (result.delayMs ?? 0), after, jobId, leaseId).run();
+      return { forked: true };
+    }
+    if (result.kind === "wait") {
+      // NEVER leave an eager-fork job sitting at `step = 'fork'` for later cron retries:
+      // the Verify caller moves on to untrusted PR checkout, so a delayed fork would risk
+      // forking a dirty sandbox. Cancel immediately into `undo` cleanup.
+      await env.DB.prepare(`
+        update cloud_jobs set state = 'cancelled', step = ?, error = 'Eager snapshot fork busy; skipped before untrusted PR checkout.', next_at = ?, attempts = 0, lease_id = null, lease_until = null, updated_at = ?
+        where job_id = ? and lease_id = ?
+      `).bind(UNDO_STEP, after, after, jobId, leaseId).run();
+      return { forked: false, reason: "fork_busy" };
+    }
+    if (result.kind === "end") {
+      await env.DB.prepare(`
+        update cloud_jobs set state = 'done', step = ?, message = coalesce(?, message), lease_id = null, lease_until = null, updated_at = ?
+        where job_id = ? and lease_id = ?
+      `).bind(END_STEP, result.patch?.message ?? null, after, jobId, leaseId).run();
+      return { forked: false, reason: "superseded" };
+    }
+    await env.DB.prepare(`
+      update cloud_jobs set state = 'failed', step = ?, error = ?, message = ?, next_at = ?, attempts = 0, lease_id = null, lease_until = null, updated_at = ?
+      where job_id = ? and lease_id = ?
+    `).bind(UNDO_STEP, result.error, result.error, after, after, jobId, leaseId).run();
+    return { forked: false, reason: result.code ?? "fork_failed" };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160);
+    await env.DB.prepare(`
+      update cloud_jobs set state = 'cancelled', step = ?, error = ?, next_at = ?, attempts = 0, lease_id = null, lease_until = null, updated_at = ?
+      where job_id = ? and lease_id = ?
+    `).bind(UNDO_STEP, `Eager snapshot fork threw: ${msg}`, clock(), clock(), jobId, leaseId).run().catch((cleanupError: unknown) => {
+      reportCloudFailure("cloud.repo_snapshot_eager_fork_cancel_failed", {
+        jobId,
+        message: cleanupError instanceof Error ? cleanupError.message.slice(0, 160) : "unknown",
+      });
+    });
+    reportCloudFailure("cloud.repo_snapshot_eager_fork_threw", { jobId, message: msg });
+    return { forked: false, reason: "fork_exception" };
+  }
 }
 
 registerJobKind(REPO_SNAPSHOT_JOB_KIND, {
