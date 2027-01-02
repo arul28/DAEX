@@ -50,6 +50,12 @@ export type CloudRunnerCard = {
   launchId?: string | null;
   deviceWork?: CloudDeviceWork | null;
   running?: boolean;
+  /**
+   * Pre-approved by an explicit human-typed `@cloud:<os>` mention in this
+   * chat/lane (e.g. `@cloud:linux?size=medium` or `@cloud:mac`). Never set
+   * for deletes, resizes, or non-human/automation/MCP callers.
+   */
+  mentionPreApproved?: { token: string } | null;
 };
 
 type MacOffer = NonNullable<ReturnType<typeof cloudMacOfferOf>>;

@@ -24,7 +24,36 @@ import { processWide } from "../../shared/processWide";
 const SCRATCH_ROOT_NAME = "ade-agent-tmp";
 const OWNER_PATTERN = /^(\d+)-[a-z0-9]+-[0-9a-f]+$/;
 
-export function acpScratchRoot(): string {
+function isOwnedSafeDirectory(dirPath: string): boolean {
+  try {
+    const stat = fs.lstatSync(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function darwinScratchRoot(uid: number | null | undefined = process.getuid?.()): string {
+  const suffix = typeof uid === "number" && Number.isInteger(uid) && uid >= 0 ? String(uid) : "u";
+  return `/tmp/ade-${suffix}`;
+}
+
+/**
+ * Root directory for per-launch ACP scratch dirs.
+ *
+ * On macOS (`darwin`), `os.tmpdir()` lives under `/var/folders/xx/.../T`
+ * (~49 bytes), which leaves too little headroom under macOS's 104-byte
+ * `AF_UNIX sun_path` limit once a launch dir and child socket filename are
+ * appended. Using a per-UID root `/tmp/ade-<uid>` keeps allocated paths short
+ * (~30 bytes) without colliding on `0o700` permissions across macOS users.
+ */
+export function acpScratchRoot(
+  platform: NodeJS.Platform = process.platform,
+  uid: number | null | undefined = process.getuid?.(),
+): string {
+  if (platform === "darwin") return darwinScratchRoot(uid);
   return path.join(os.tmpdir(), SCRATCH_ROOT_NAME);
 }
 
@@ -32,11 +61,21 @@ export function acpScratchRoot(): string {
 const ownDirNames = processWide("acpScratchDirs.own", () => new Set<string>());
 
 /** A fresh path for one launch. Nothing is created until the spawn. */
-export function allocateAcpScratchDir(provider: string): string {
+export function allocateAcpScratchDir(
+  provider: string,
+  platform: NodeJS.Platform = process.platform,
+  uid: number | null | undefined = process.getuid?.(),
+): string {
   const safeProvider = provider.toLowerCase().replace(/[^a-z0-9]/g, "") || "agent";
+  if (platform === "darwin") {
+    const shortProvider = safeProvider.slice(0, 3);
+    const name = `${process.pid}-${shortProvider}-${randomBytes(3).toString("hex")}`;
+    ownDirNames.add(name);
+    return path.posix.join(darwinScratchRoot(uid), name);
+  }
   const name = `${process.pid}-${safeProvider}-${randomBytes(4).toString("hex")}`;
   ownDirNames.add(name);
-  return path.join(acpScratchRoot(), name);
+  return path.join(acpScratchRoot(platform, uid), name);
 }
 
 function processIsAlive(pid: number): boolean {
@@ -56,6 +95,7 @@ let sweepStarted = false;
  * in the background: a failure leaves the directory for the next sweep.
  */
 export async function sweepStaleAcpScratchDirs(root: string = acpScratchRoot()): Promise<number> {
+  if (!isOwnedSafeDirectory(root)) return 0;
   let names: string[];
   try {
     names = await fs.promises.readdir(root);
@@ -69,8 +109,12 @@ export async function sweepStaleAcpScratchDirs(root: string = acpScratchRoot()):
     const owner = Number(match[1]);
     if (!Number.isSafeInteger(owner) || owner <= 0) continue;
     if (owner === process.pid ? ownDirNames.has(name) : processIsAlive(owner)) continue;
+    const candidate = path.join(root, name);
     try {
-      await fs.promises.rm(path.join(root, name), { recursive: true, force: true, maxRetries: 3 });
+      const entryStat = await fs.promises.lstat(candidate);
+      if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue;
+      if (typeof process.getuid === "function" && entryStat.uid !== process.getuid()) continue;
+      await fs.promises.rm(candidate, { recursive: true, force: true, maxRetries: 3 });
       removed += 1;
     } catch {
       // Still in use on Windows, or permissions; the next sweep retries.
@@ -83,12 +127,44 @@ export async function sweepStaleAcpScratchDirs(root: string = acpScratchRoot()):
 export function startAcpScratchSweepOnce(): void {
   if (sweepStarted) return;
   sweepStarted = true;
-  void sweepStaleAcpScratchDirs().catch(() => undefined);
+  const activeRoot = acpScratchRoot();
+  void sweepStaleAcpScratchDirs(activeRoot).catch(() => undefined);
+  if (process.platform === "darwin") {
+    const legacyRoot = path.join(os.tmpdir(), SCRATCH_ROOT_NAME);
+    if (legacyRoot !== activeRoot) {
+      void sweepStaleAcpScratchDirs(legacyRoot).catch(() => undefined);
+    }
+  }
 }
 
 /** Create the launch's directory (0700) right before the spawn. */
 export function prepareAcpScratchDir(dir: string): void {
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const root = path.dirname(dir);
+  let rootExists = false;
+  try {
+    fs.lstatSync(root);
+    rootExists = true;
+  } catch {
+    rootExists = false;
+  }
+  if (rootExists) {
+    if (!isOwnedSafeDirectory(root)) {
+      throw new Error(`Refusing to use unsafe ACP scratch root: ${root}`);
+    }
+  } else {
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    if (!isOwnedSafeDirectory(root)) {
+      throw new Error(`Refusing to use unsafe ACP scratch root: ${root}`);
+    }
+  }
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+  }
+  if (!isOwnedSafeDirectory(dir)) {
+    throw new Error(`Refusing to use unsafe ACP scratch dir: ${dir}`);
+  }
   startAcpScratchSweepOnce();
 }
 

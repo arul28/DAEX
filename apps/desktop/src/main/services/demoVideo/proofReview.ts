@@ -46,12 +46,16 @@ function demoMetadataOf(metadata: Record<string, unknown> | null): Partial<DemoA
 
 export type ProofReview = {
   artifactId: string;
-  media: "video" | "image";
+  media: "video" | "image" | "file";
   /** The stored proof file. */
   path: string;
   width: number | null;
   height: number | null;
   durationSeconds: number | null;
+  /** Size in bytes for non-image/non-video proof artifacts (`.txt`, `.log`, `.md`, `.zip`, `.json`, etc.). */
+  bytes?: number;
+  /** Lowercase file extension for non-image/non-video proof artifacts, when present. */
+  fileExtension?: string;
   /** The contact sheet to look at (a video), or null with `sheetError`. */
   sheetPath: string | null;
   sheetError: string | null;
@@ -73,6 +77,9 @@ export type ProofReview = {
 };
 
 const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".m4v", ".webm"]);
+const IMAGE_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif", ".heic", ".heif", ".tif", ".tiff",
+]);
 
 /** Part of a video to look at closer, and how many frames to show. */
 export type ProofReviewWindow = {
@@ -100,9 +107,43 @@ type ReviewArgs = {
 export async function reviewProofFile(args: ReviewArgs): Promise<ProofReview> {
   const findings: string[] = [];
   if (readProofProvenance(args.artifact.metadata).recordedBeforeRequest) findings.push("Recorded before this request: record it again.");
-  return VIDEO_EXTENSIONS.has(path.extname(args.filePath).toLowerCase())
-    ? await reviewVideo(args, findings)
-    : await reviewImage(args, findings);
+  const ext = path.extname(args.filePath).toLowerCase();
+  if (VIDEO_EXTENSIONS.has(ext)) return await reviewVideo(args, findings);
+  if (IMAGE_EXTENSIONS.has(ext) || (!ext && readImageSize(args.filePath) !== null)) {
+    return await reviewImage(args, findings);
+  }
+  return reviewFile(args, findings, ext);
+}
+
+function reviewFile(args: ReviewArgs, findings: string[], ext: string): ProofReview {
+  let bytes: number | null = null;
+  try {
+    bytes = fs.statSync(args.filePath).size;
+  } catch (error) {
+    bytes = null;
+    args.logger?.warn("proof_review.file_stat_failed", {
+      artifactId: args.artifact.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    findings.push("Proof file could not be read.");
+  }
+  if (bytes === 0) findings.push("The proof file is empty (0 bytes).");
+  return {
+    artifactId: args.artifact.id,
+    media: "file",
+    ...(ext ? { fileExtension: ext } : {}),
+    ...(bytes !== null ? { bytes } : {}),
+    path: args.filePath,
+    width: null,
+    height: null,
+    durationSeconds: null,
+    sheetPath: null,
+    sheetError: null,
+    frameTimes: [],
+    frames: [],
+    columns: 0,
+    findings,
+  };
 }
 
 /** One page of a tall picture is this many widths high, about a phone or laptop viewport. */

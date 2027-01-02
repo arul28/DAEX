@@ -60,10 +60,14 @@ function parseState(raw: string, fallbackStartedAt: string): PrWatchState {
     const parsed = JSON.parse(raw) as Partial<PrWatchState>;
     const base = initialPrWatchState(fallbackStartedAt, null);
     const failedChecks = Array.isArray(parsed.failedChecks) ? parsed.failedChecks.map(String) : [];
+    const pendingReviewBotChecks = Array.isArray(parsed.pendingReviewBotChecks)
+      ? parsed.pendingReviewBotChecks.map(String)
+      : undefined;
     return {
       ...base,
       ...parsed,
       failedChecks,
+      ...(pendingReviewBotChecks && pendingReviewBotChecks.length > 0 ? { pendingReviewBotChecks } : {}),
       remarkIds: Array.isArray(parsed.remarkIds) ? parsed.remarkIds.map(String) : [],
       held: Array.isArray(parsed.held) ? parsed.held : [],
       // A watch saved before these fields existed: if it already saw checks
@@ -136,7 +140,7 @@ export function prChatWatchSummary(
     stopReason: record.stopReason,
     lastToldAt: record.lastToldAt,
     lastToldSummary: record.lastToldSummary,
-    holding: record.state.held.length > 0,
+    holding: !record.stoppedAt && record.state.held.length > 0,
   };
 }
 
@@ -317,7 +321,8 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
     const now = nowIso();
     db.run(
       `update pull_request_chat_watches
-          set stopped_at = ?, stop_reason = ?, updated_at = ?
+          set state_json = case when json_valid(state_json) then json_set(state_json, '$.held', json('[]')) else state_json end,
+              stopped_at = ?, stop_reason = ?, updated_at = ?
         where id = ? and project_id = ? and stopped_at is null`,
       [now, reason, now, watchId, projectId],
     );

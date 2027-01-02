@@ -18,7 +18,8 @@ Use `daex browser` (always via `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` i
 daex browser status --text
 daex browser open https://example.com --text                  # --background opens silently
 daex browser observe --tab <id> --text                        # --diff for compact delta, --map for targets
-daex browser click --tab <id> --handle <handle> --text
+daex browser click --tab <id> --handle <handle> --text        # --button right (or right-click) for context menus
+daex browser right-click --tab <id> --handle <handle> --text  # alias for click --button right
 daex browser fill --tab <id> --selector "input[name=email]" "ada@example.com" --text
 daex browser text --tab <id> --text
 ```

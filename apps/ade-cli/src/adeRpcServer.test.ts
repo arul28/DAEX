@@ -292,6 +292,7 @@ function createRuntime() {
         reusedExistingRuntime: false,
       })),
       dispose: vi.fn(() => ({ disposed: true, reason: "disposed" })),
+      disposeWithExitReceipt: vi.fn(async () => ({ disposed: true, reason: "disposed", processTreeExited: true })),
       writeBySessionId: vi.fn((sessionId: string, data: string): boolean => {
         void sessionId;
         void data;
@@ -1040,11 +1041,15 @@ describe("adeRpcServer", () => {
       ["pty.resize", { ptyId: peer.ptyId, cols: 100, rows: 30 }, "limited to the caller's own"],
       ["pty.dispose", { ptyId: peer.ptyId, sessionId: owned.id }, "limited to the caller's own"],
       ["pty.write", { ptyId: foreign.ptyId, data: "x" }, "limited to the caller's own"],
-      ["pty.dispose", { ptyId: "pty-ended" }, "may have ended already"],
+      ["pty.write", { ptyId: "pty-ended", data: "x" }, "may have ended already"],
     ] as const) {
       await expect(handler({ jsonrpc: "2.0", id: 7, method, params: { args } }))
         .rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied, message: expect.stringContaining(message) });
     }
+
+    await expect(handler({ jsonrpc: "2.0", id: 7, method: "pty.dispose", params: { args: { ptyId: "pty-ended" } } })).resolves.toEqual({ disposed: true, alreadyExited: true });
+    await expect(handler({ jsonrpc: "2.0", id: 71, method: "pty.dispose", params: { args: { ptyId: "pty-ended", confirmProcessExit: true } } })).resolves.toEqual({ disposed: true, reason: "disposed", processTreeExited: true });
+    expect(runtime.ptyService.disposeWithExitReceipt).toHaveBeenCalledWith(expect.objectContaining({ ptyId: "pty-ended", confirmProcessExit: true }));
 
     expect(runtime.ptyService.create).not.toHaveBeenCalled();
     expect(runtime.ptyService.sendToSession).not.toHaveBeenCalled();

@@ -12346,6 +12346,9 @@ export function registerIpc({
       ? await ctx.agentChatService.expandCliContinuation(arg)
       : arg.text;
     const result = await requirePtyService().sendToSession({ ...arg, text }, undefined, "desktop");
+    if ((arg.expandMentions || arg.attachments?.length) && arg.text.includes("@cloud:")) {
+      ctx.agentChatService?.recordCliPersonCloudMentions?.({ sessionId: arg.sessionId, text: arg.text });
+    }
     if (result.resumed) {
       try {
         ctx.agentChatService?.notifyParentOfCliChildSpawn?.(result.sessionId, { resumed: true });

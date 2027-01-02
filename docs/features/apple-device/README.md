@@ -25,7 +25,7 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `.../ios/laneDeviceLifecycle.ts` | `deviceDetach`, `deviceDelete`, takeover release, `deviceDeleteInstalled`; one teardown order. |
 | `.../ios/laneBusyReasons.ts` | Everything using a lane's device right now, each with what ends it; `shutdown` reports the list, `devicePromote` ends the passive part and refuses for the rest. |
 | `.../ios/xcresultTestSummary.ts` | A test run's verdict read from its `.xcresult` bundle, so a test whose process died counts as failed. |
-| `.../ios/laneDeviceMaintenance.ts` | Background cleanup timer, idle power-off, the shared activity file. |
+| `.../ios/laneDeviceMaintenance.ts` | Background cleanup timer, idle power-off, automatic deletion of unused shut-down DAEX simulators (remote-work > 48 h idle, beyond top 4 lane sims > 7 d idle, and oldest-first under 20 GiB free disk), the shared activity file. |
 | `.../ios/simulatorPower.ts` | The one place DAEX boots or powers off a simulator. |
 | `.../ios/simulatorMemoryReclaim.ts` | Pure memory-guard rules (`classifySimulatorForMemoryReclaim`) and the "a tool uses this device" check. |
 | `apps/ade-cli/src/services/runtime/simulatorMemoryReclaimer.ts` | The brain's memory guard: warnings and idle shutdowns. |
@@ -468,11 +468,13 @@ warnings and disables shutdowns.
 `daex apple test` (`runTests`) runs `xcodebuild test` on the lane's device with
 `-parallel-testing-enabled NO`, DerivedData in the lane's cache, result bundles
 under `.ade/cache/ios-simulator/test-results` (newest three) and logs under
-`test-logs/`. One test run per brain (`APPLE_TEST_RUN_BUSY`), and every
-compiling `xcodebuild` build/test/archive across open projects serializes
-through `sharedXcodeBuildGate` (aborting tears down the detached process group
-via `SIGTERM`→`SIGKILL` before releasing the gate or DerivedData claim). Default
-timeout 30 minutes, max 2 hours. Counts come from the run-wide XCTest summary
+`test-logs/`. One test run runs at a time per brain; concurrent runs queue FIFO
+for up to 10 minutes by default (or fail immediately with `APPLE_TEST_RUN_BUSY`
+under `--no-wait`), and every compiling `xcodebuild` build/test/archive across
+open projects serializes through `sharedXcodeBuildGate` (aborting tears down the
+detached process group via `SIGTERM`→`SIGKILL` before releasing the gate or
+DerivedData claim). Default timeout 30 minutes, max 2 hours. Counts come from the
+run-wide XCTest summary
 (corrected to failed tests, not assertions) plus Swift Testing's summary lines;
 `failures` lists each failing test once as `Mod/Class/testX` (what
 `-only-testing` takes).

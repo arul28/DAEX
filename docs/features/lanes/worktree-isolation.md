@@ -128,8 +128,9 @@ Ports, proxy hostnames, OAuth and environment setup are in
   from the worktree's gitdir (`rebase-apply/`, `rebase-merge/`, `MERGE_HEAD`)
   by `detectConflictKind` in `git/gitConflictState.ts`.
 - **Symlinks:** copy paths and mount points go through `resolvePathWithinRoot`.
-- **Git lock files:** a stray `index.lock` blocks only that lane. DAEX does not
-  remove stale locks.
+- **Git lock files:** a stray `index.lock` blocks only that lane. DAEX renames
+  a stale lock (at least two minutes old) to `index.lock.stale-<time>` once no
+  process holds it. On Windows, any running `git.exe` blocks automatic removal.
 - **Processes started outside DAEX** may hold files or ports after a delete;
   lane-owned PTYs and watchers are stopped first.
 - **Moving a worktree folder outside DAEX strands the lane.** Git keeps listing

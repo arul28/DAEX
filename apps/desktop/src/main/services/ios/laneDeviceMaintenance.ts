@@ -1,7 +1,9 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { AppleDeviceCleanupResult, AppleLaneDevice } from "../../../shared/types/iosSimulator";
 import { APPLE_DEVICE_CLEANUP_INTERVAL_MS, isAdeOwnedLaneDevice } from "../../../shared/types/iosSimulator";
+import { isRemoteWorkLaneId } from "../../../shared/types/remoteWork";
 import { appleDeviceDataRoot, parseSimctlDevices } from "./appleSimulatorCatalog";
 import {
   appleMarkerIsProject,
@@ -14,8 +16,10 @@ import {
   externalToolUsesDevice,
   simulatorAppRunning,
   simulatorReclaimFactsPhrase,
+  testRunWithUnknownDevice,
   type SimulatorReclaimFacts,
 } from "./simulatorMemoryReclaim";
+import { findRemoteWorkCopyForLane, isRemoteWorkCopyInUse } from "../remoteWork/remoteWorkCopyService";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -63,6 +67,23 @@ const IDLE_TICK_MS = 5 * 60_000;
 const CLEANUP_FIRST_MS = 60_000;
 const CLEANUP_TICK_MS = APPLE_DEVICE_CLEANUP_INTERVAL_MS;
 const TOUCH_THROTTLE_MS = 60_000;
+
+/** Layer 1: auto-delete eligible unused shutdown remote-work simulators idle longer than 48 hours. */
+export const REMOTE_WORK_SIM_IDLE_DELETE_MS = 48 * 60 * 60_000;
+/** Layer 2: keep the 4 most recently used DAEX-owned shutdown lane simulators before age-evicting older ones. */
+export const MAX_IDLE_SHUTDOWN_LANE_SIMS = 4;
+/** Layer 2: eligible unused shutdown lane simulators beyond the top 4 are auto-deleted after 7 days idle. */
+export const LANE_SIM_IDLE_DELETE_MS = 7 * 24 * 60 * 60_000;
+/** Layer 3: personal Mac low-disk backstop threshold on the CoreSimulator volume (20 GiB). */
+export const LOW_DISK_FREE_BYTES = 20 * 1024 ** 3;
+/** Minimum quiet window before Layer 3 low-disk cleanup may delete a shutdown simulator. */
+const LOW_DISK_RECENT_ACTIVITY_GUARD_MS = 5 * 60_000;
+
+export type IdleDiskCleanupResult = {
+  deleted: AppleDeviceCleanupResult["deleted"];
+  errors: AppleDeviceCleanupResult["errors"];
+  skipped?: "simulator-app-open" | "process-list-unavailable" | "test-run-active" | null;
+};
 
 type RunCommand = (
   command: string,
@@ -320,6 +341,28 @@ export type LaneDeviceMaintenanceDeps = {
    * With `onlyWatchedStreams`, a stream nobody is viewing does not count.
    */
   isBusyHere: (udid: string, options?: { onlyWatchedStreams?: boolean }) => boolean;
+  /**
+   * Whether the device's lane is actively busy/running (active lease, build,
+   * install, test run, chat session, hub session, pending stream, or recording).
+   * Checked before deleting any idle shutdown simulator.
+   */
+  isLaneBusy?: (device: AppleLaneDevice) => boolean;
+  /**
+   * Delete one eligible unused shutdown DAEX-owned simulator and forget its
+   * lane-device row so a fresh sim recreates cleanly on next launch.
+   * Must invoke `beforeDelete` inside the per-lane lifecycle lock immediately
+   * before `simctl delete` (without calling `powerOffDevice`).
+   * Returning `false` signals the delete was skipped (e.g. became busy or booted).
+   */
+  deleteDevice?: (
+    device: AppleLaneDevice,
+    beforeDelete: () => Promise<boolean>,
+  ) => Promise<boolean | void>;
+  /**
+   * Free disk bytes on the CoreSimulator volume (`~/Library/Developer/CoreSimulator/Devices`).
+   * Defaults to `fs.promises.statfs`. Returning `null` fails closed (Layer 3 does not delete).
+   */
+  freeDiskBytes?: () => Promise<number | null>;
   /** Project root used to detect marked leftover simulators belonging to this project. */
   projectRoot?: string | null;
   deviceDataRoot?: string | null;
@@ -345,6 +388,7 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
   let refreshQueued = false;
   let refreshGeneration = 0;
   let cleanupRunning: Promise<AppleDeviceCleanupResult> | null = null;
+  let diskCleanupRunning: Promise<IdleDiskCleanupResult> | null = null;
 
   const activityFile = (udid: string) => path.join(root(), udid, APPLE_DEVICE_ACTIVITY_FILE);
 
@@ -526,15 +570,341 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
     return done();
   };
 
+  let loggedDiskFreeReadFailure = false;
+  const warnDiskFreeReadFailedOnce = (meta: Record<string, unknown>): void => {
+    if (loggedDiskFreeReadFailure) {
+      deps.logger.debug("apple.lane_device_disk_free_read_failed", meta);
+      return;
+    }
+    loggedDiskFreeReadFailure = true;
+    deps.logger.warn("apple.lane_device_disk_free_read_failed", meta);
+  };
+
+  const defaultFreeDiskBytes = async (): Promise<number | null> => {
+    const target = root();
+    const probePath = fs.existsSync(target) ? target : os.homedir();
+    try {
+      const stats = await fs.promises.statfs(probePath);
+      const bytes = Number(stats.bavail) * Number(stats.bsize);
+      return Number.isFinite(bytes) && bytes >= 0 ? bytes : null;
+    } catch (error) {
+      warnDiskFreeReadFailedOnce({
+        path: probePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  };
+
+  const readFreeDiskBytes = async (): Promise<number | null> => {
+    try {
+      const value = deps.freeDiskBytes ? await deps.freeDiskBytes() : await defaultFreeDiskBytes();
+      return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+    } catch (error) {
+      warnDiskFreeReadFailedOnce({
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  };
+
+  const isDeviceOrLaneBusy = (device: AppleLaneDevice): boolean => {
+    if (deps.isBusyHere(device.udid)) return true;
+    if (deps.isLaneBusy?.(device)) return true;
+    if (isRemoteWorkLaneId(device.laneId)) {
+      const projectRoot = deps.projectRoot?.trim();
+      if (projectRoot) {
+        const copy = findRemoteWorkCopyForLane(projectRoot, device.laneId);
+        if (copy && isRemoteWorkCopyInUse(projectRoot, copy.owner)) return true;
+      }
+    }
+    return false;
+  };
+
+  const defaultDeleteDevice = async (
+    device: AppleLaneDevice,
+    beforeDelete: () => Promise<boolean>,
+  ): Promise<boolean> => {
+    if (deps.laneDevices.deviceDeleteIdle) {
+      return await deps.laneDevices.deviceDeleteIdle({
+        laneId: device.laneId,
+        udid: device.udid,
+        extra: device.extra === true,
+        beforeDelete,
+      });
+    }
+    if (!(await beforeDelete())) return false;
+    if (device.extra) {
+      return await deps.laneDevices.deviceDeleteExtra({ laneId: device.laneId, udid: device.udid });
+    }
+    const current = deps.laneDevices.get(device.laneId);
+    if (!current || current.udid !== device.udid) return false;
+    await deps.laneDevices.deviceDelete({ laneId: device.laneId, udid: device.udid });
+    return true;
+  };
+
   /**
-   * The cleanup pass. One reconcile at a time: a second caller shares the one
-   * in flight. A requested power-off always runs after it, so a Clean up that
-   * lands during a background pass still powers off what it was asked to.
+   * 3-layer idle iOS Simulator disk cleanup, strictly preserving every
+   * simulator that is in use anywhere or not DAEX-owned:
+   *
+   * - Layer 1: unused shutdown DAEX-owned remote-work simulators idle > 48h.
+   * - Layer 2: unused shutdown DAEX-owned lane simulators beyond the 4 most
+   *   recently used AND idle > 7 days.
+   * - Layer 3: personal Mac low-disk backstop (< 20 GiB free on CoreSimulator
+   *   volume) deletes eligible unused shutdown DAEX-owned simulators oldest
+   *   last-activity first until free disk >= 20 GiB or none remain.
+   */
+  const executeIdleDiskCleanup = async (): Promise<IdleDiskCleanupResult> => {
+    const deleted: AppleDeviceCleanupResult["deleted"] = [];
+    const errors: AppleDeviceCleanupResult["errors"] = [];
+    const ownedDevices = deps.laneDevices.list().filter((device) => isAdeOwnedLaneDevice(device.origin));
+    if (!ownedDevices.length) return { deleted, errors, skipped: null };
+
+    let states: Map<string, { state: string; lastBootedAtMs?: number | null }>;
+    try {
+      const { stdout } = await deps.run("xcrun", ["simctl", "list", "devices", "--json"], { timeoutMs: 30_000 });
+      states = parseSimctlDevices(stdout);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      deps.logger.warn("apple.lane_device_disk_cleanup_list_failed", { error: message });
+      errors.push({
+        udid: null,
+        message: `Could not read the simulator list: ${message}`,
+      });
+      return { deleted, errors, skipped: null };
+    }
+
+    const currentNow = now();
+    const deviceFiles = files();
+    const computeLastActivityMs = (
+      device: AppleLaneDevice,
+      listedLastBootedAtMs?: number | null,
+    ): number => {
+      const parsedCreatedAt = Date.parse(device.createdAt);
+      const createdAtMs = Number.isFinite(parsedCreatedAt) && parsedCreatedAt > 0 ? parsedCreatedAt : 0;
+      const observed = Math.max(
+        deviceFiles.lastActivityMs(device.udid),
+        listedLastBootedAtMs ?? 0,
+        deviceFiles.lastInstallChangeMs(device.udid),
+        createdAtMs,
+      );
+      return observed > 0 ? observed : startedAt;
+    };
+
+    type ShutdownCandidate = {
+      device: AppleLaneDevice;
+      lastActivityMs: number;
+      idleAgeMs: number;
+      remoteWork: boolean;
+    };
+
+    const shutdownCandidates: ShutdownCandidate[] = [];
+    for (const device of ownedDevices) {
+      const listed = states.get(device.udid);
+      // Strict guard: never delete Booted, Booting, Shutting Down, or unknown devices.
+      if (!listed || listed.state !== "Shutdown") continue;
+      const lastActivityMs = computeLastActivityMs(device, listed.lastBootedAtMs);
+      shutdownCandidates.push({
+        device,
+        lastActivityMs,
+        idleAgeMs: Math.max(0, currentNow - lastActivityMs),
+        remoteWork: isRemoteWorkLaneId(device.laneId),
+      });
+    }
+    if (!shutdownCandidates.length) return { deleted, errors, skipped: null };
+
+    let abortedReason: IdleDiskCleanupResult["skipped"] = null;
+    const readFreshProcessGuard = async (): Promise<string | null> => {
+      const stdout = await deps.run("ps", ["-axo", "pid=,ppid=,command="], { timeoutMs: 10_000 })
+        .then((result) => result.stdout)
+        .catch(() => null);
+      if (stdout === null) {
+        abortedReason = "process-list-unavailable";
+        deps.logger.debug("apple.lane_device_idle_disk_skipped", { reason: abortedReason });
+        return null;
+      }
+      if (simulatorAppRunning(stdout)) {
+        abortedReason = "simulator-app-open";
+        deps.logger.debug("apple.lane_device_idle_disk_skipped", { reason: abortedReason });
+        return null;
+      }
+      if (testRunWithUnknownDevice(stdout)) {
+        abortedReason = "test-run-active";
+        deps.logger.debug("apple.lane_device_idle_disk_skipped", { reason: abortedReason });
+        return null;
+      }
+      return stdout;
+    };
+
+    const isStillIdleForLayer = (
+      freshLastActivityMs: number,
+      candidate: ShutdownCandidate,
+      layer: "remote-work-idle" | "lane-idle-overflow" | "low-disk",
+    ): boolean => {
+      // Any new activity/boot/install recorded after the pass snapshot skips deletion.
+      if (freshLastActivityMs > candidate.lastActivityMs) return false;
+      const freshIdleAgeMs = Math.max(0, now() - freshLastActivityMs);
+      if (layer === "remote-work-idle") return freshIdleAgeMs > REMOTE_WORK_SIM_IDLE_DELETE_MS;
+      if (layer === "lane-idle-overflow") return freshIdleAgeMs > LANE_SIM_IDLE_DELETE_MS;
+      return freshIdleAgeMs >= LOW_DISK_RECENT_ACTIVITY_GUARD_MS;
+    };
+
+    const deletedUdids = new Set<string>();
+    const tryDeleteCandidate = async (
+      candidate: ShutdownCandidate,
+      layer: "remote-work-idle" | "lane-idle-overflow" | "low-disk",
+      reason: string,
+      freeBytesBefore?: number | null,
+    ): Promise<"deleted" | "skipped" | "aborted" | "error"> => {
+      if (!isAdeOwnedLaneDevice(candidate.device.origin)) return "skipped";
+      if (isDeviceOrLaneBusy(candidate.device)) return "skipped";
+      const verifyFreshBeforeDelete = async (): Promise<boolean> => {
+        if (!isAdeOwnedLaneDevice(candidate.device.origin)) return false;
+        if (isDeviceOrLaneBusy(candidate.device)) return false;
+        // Re-read fresh `ps` right before deleting each individual simulator.
+        const psOutput = await readFreshProcessGuard();
+        if (psOutput === null) return false;
+        if (externalToolUsesDevice(psOutput, candidate.device)) return false;
+        // Re-check disk activity timestamps before spawning `simctl list`.
+        if (!isStillIdleForLayer(computeLastActivityMs(candidate.device, null), candidate, layer)) {
+          return false;
+        }
+        // Re-read fresh `simctl` state for this UDID right before deleting.
+        const { stdout } = await deps.run("xcrun", ["simctl", "list", "devices", "--json"], { timeoutMs: 30_000 });
+        const freshStates = parseSimctlDevices(stdout);
+        const freshListed = freshStates.get(candidate.device.udid);
+        if (!freshListed || freshListed.state !== "Shutdown") return false;
+        const freshLastActivityMs = computeLastActivityMs(candidate.device, freshListed.lastBootedAtMs);
+        if (!isStillIdleForLayer(freshLastActivityMs, candidate, layer)) return false;
+        // Final in-process busy re-check after async `ps` and `simctl` awaits.
+        if (isDeviceOrLaneBusy(candidate.device)) return false;
+        return true;
+      };
+      try {
+        const deletedOk = deps.deleteDevice
+          ? (await deps.deleteDevice(candidate.device, verifyFreshBeforeDelete)) !== false
+          : await defaultDeleteDevice(candidate.device, verifyFreshBeforeDelete);
+        if (abortedReason) return "aborted";
+        if (!deletedOk) return "skipped";
+        deletedUdids.add(candidate.device.udid);
+        deleted.push({ udid: candidate.device.udid, name: candidate.device.name, reason });
+        deps.logger.info("apple.lane_device_idle_disk_deleted", {
+          laneId: candidate.device.laneId,
+          udid: candidate.device.udid,
+          name: candidate.device.name,
+          extra: candidate.device.extra === true,
+          layer,
+          reason,
+          idleHours: Math.round((candidate.idleAgeMs / (60 * 60_000)) * 10) / 10,
+          ...(typeof freeBytesBefore === "number" ? { freeBytesBefore } : {}),
+        });
+        return "deleted";
+      } catch (error) {
+        if (abortedReason) return "aborted";
+        const message = error instanceof Error ? error.message : String(error);
+        errors.push({ udid: candidate.device.udid, message });
+        deps.logger.warn("apple.lane_device_idle_disk_delete_failed", {
+          laneId: candidate.device.laneId,
+          udid: candidate.device.udid,
+          layer,
+          error: message,
+        });
+        return "error";
+      }
+    };
+
+    const byOldestFirst = (a: ShutdownCandidate, b: ShutdownCandidate): number =>
+      (a.lastActivityMs - b.lastActivityMs) || a.device.udid.localeCompare(b.device.udid);
+    const byNewestFirst = (a: ShutdownCandidate, b: ShutdownCandidate): number =>
+      (b.lastActivityMs - a.lastActivityMs) || a.device.udid.localeCompare(b.device.udid);
+
+    const abortedResult = (): IdleDiskCleanupResult => ({
+      deleted,
+      errors,
+      skipped: abortedReason,
+    });
+
+    // Layer 1: Remote-work copies idle > 48h.
+    const layer1Candidates = shutdownCandidates
+      .filter((entry) => entry.remoteWork && entry.idleAgeMs > REMOTE_WORK_SIM_IDLE_DELETE_MS)
+      .sort(byOldestFirst);
+    for (const candidate of layer1Candidates) {
+      const outcome = await tryDeleteCandidate(candidate, "remote-work-idle", "remote-work simulator idle > 48h");
+      if (outcome === "aborted") return abortedResult();
+    }
+
+    // Layer 2: Lane simulators — keep 4 most recently used shutdown sims; delete beyond top 4 AND idle > 7d.
+    const laneShutdown = shutdownCandidates
+      .filter((entry) => !entry.remoteWork && !deletedUdids.has(entry.device.udid))
+      .sort(byNewestFirst);
+    const layer2Candidates = laneShutdown
+      .slice(MAX_IDLE_SHUTDOWN_LANE_SIMS)
+      .filter((entry) => entry.idleAgeMs > LANE_SIM_IDLE_DELETE_MS)
+      .sort(byOldestFirst);
+    for (const candidate of layer2Candidates) {
+      const outcome = await tryDeleteCandidate(
+        candidate,
+        "lane-idle-overflow",
+        "lane simulator idle > 7d (beyond 4 most recent)",
+      );
+      if (outcome === "aborted") return abortedResult();
+    }
+
+    // Layer 3: Personal Mac low-disk backstop (< 20 GiB free on CoreSimulator volume).
+    const layer3Candidates = shutdownCandidates
+      .filter((entry) => !deletedUdids.has(entry.device.udid))
+      .sort(byOldestFirst);
+    if (layer3Candidates.length > 0) {
+      let freeBytes = await readFreeDiskBytes();
+      if (freeBytes !== null && freeBytes < LOW_DISK_FREE_BYTES) {
+        for (const candidate of layer3Candidates) {
+          if (freeBytes === null || freeBytes >= LOW_DISK_FREE_BYTES) break;
+          const outcome = await tryDeleteCandidate(
+            candidate,
+            "low-disk",
+            "low disk space (< 20 GiB free)",
+            freeBytes,
+          );
+          if (outcome === "aborted") return abortedResult();
+          if (outcome === "deleted") {
+            freeBytes = await readFreeDiskBytes();
+          }
+        }
+      }
+    }
+
+    return abortedResult();
+  };
+
+  const runIdleDiskCleanup = async (): Promise<IdleDiskCleanupResult> => {
+    const pass = diskCleanupRunning ?? executeIdleDiskCleanup().finally(() => {
+      diskCleanupRunning = null;
+    });
+    diskCleanupRunning = pass;
+    return await pass;
+  };
+
+  /**
+   * The cleanup pass. One reconcile + idle disk cleanup at a time: a second
+   * caller shares the one in flight. A requested power-off always runs after
+   * it, so a Clean up that lands during a background pass still powers off
+   * what it was asked to.
    */
   const runCleanup = async (
     options: { powerOffIdle?: boolean; onlyUdids?: ReadonlySet<string> | null } = {},
   ): Promise<AppleDeviceCleanupResult> => {
-    const pass = cleanupRunning ?? deps.laneDevices.reconcile().finally(() => {
+    const executePass = async (): Promise<AppleDeviceCleanupResult> => {
+      const reconciled = await deps.laneDevices.reconcile();
+      const diskCleanup = await runIdleDiskCleanup();
+      return {
+        deleted: [...reconciled.deleted, ...diskCleanup.deleted],
+        poweredOff: [...reconciled.poweredOff],
+        forgottenRows: [...reconciled.forgottenRows],
+        released: [...reconciled.released],
+        errors: [...reconciled.errors, ...diskCleanup.errors],
+      };
+    };
+    const pass = cleanupRunning ?? executePass().finally(() => {
       cleanupRunning = null;
     });
     cleanupRunning = pass;
@@ -678,6 +1048,7 @@ export function createLaneDeviceMaintenance(deps: LaneDeviceMaintenanceDeps) {
     recordBootedBy,
     readBootedBy,
     runIdlePass,
+    runIdleDiskCleanup,
     runCleanup,
     powerOffForMemory,
     files,

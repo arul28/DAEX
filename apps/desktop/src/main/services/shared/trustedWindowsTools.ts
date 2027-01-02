@@ -16,6 +16,7 @@ export type TrustedWindowsTool =
   | "schtasks"
   | "tar"
   | "taskkill"
+  | "tasklist"
   | "icacls"
   | "whoami";
 
@@ -34,6 +35,7 @@ const TRUSTED_TOOL_RELATIVE_PATHS: Record<TrustedWindowsTool, string> = {
   // than as bare "tar" keeps a PATH-planted tar.exe out of the extraction path.
   tar: "tar.exe",
   taskkill: "taskkill.exe",
+  tasklist: "tasklist.exe",
   icacls: "icacls.exe",
   whoami: "whoami.exe",
 };

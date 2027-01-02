@@ -854,6 +854,31 @@ describe("iosDeviceHub device sessions", () => {
     expect(released.released).toBe(true);
     expect(harness.hub.getDeviceSession()).toBeNull();
   });
+
+  it("hints `daex apple stop` or shuts down an active apple launch session when closeDevice finds no open-device session", async () => {
+    const harness = createHarness({
+      device: { state: "Booted" },
+      appSessionOwner: "chat-a",
+      appSessionDeviceUdid: UDID,
+    });
+    const withoutShutdown = await harness.hub.closeDevice({ chatSessionId: "chat-a" });
+    expect(withoutShutdown).toMatchObject({
+      released: false,
+      shutdown: false,
+      previousDeviceSession: null,
+      hint: expect.stringContaining("daex apple stop"),
+    });
+    expect(harness.runArgs()).not.toContainEqual(["simctl", "shutdown", UDID]);
+
+    // Another chat cannot shut down chat-a's launch session without --force.
+    await expect(harness.hub.closeDevice({ chatSessionId: "chat-b", shutdownDevice: true }))
+      .rejects.toMatchObject({ code: IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE });
+
+    // Owner passing shutdownDevice: true shuts down the simulator cleanly.
+    const withShutdown = await harness.hub.closeDevice({ chatSessionId: "chat-a", shutdownDevice: true });
+    expect(withShutdown).toMatchObject({ released: true, shutdown: true, previousDeviceSession: null });
+    expect(harness.runArgs()).toContainEqual(["simctl", "shutdown", UDID]);
+  });
 });
 
 describe("captureProofBundle containment", () => {

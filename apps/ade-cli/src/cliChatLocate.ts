@@ -50,7 +50,7 @@ import type { DeeplinkOwnershipHint } from "./commands/deeplinks";
 const CHAT_ID_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "read", "transcript", "messages", "show", "status", "wait", "watch",
   "send", "message", "tell", "steer", "interrupt", "stop", "respond", "answer",
-  "pending", "pending-inputs", "resume", "resume-now", "subagents", "list-subagents", "events", "notify",
+  "pending", "pending-inputs", "resume", "resume-now", "subagents", "list-subagents", "children", "events", "notify",
 ]);
 
 /** How long one machine gets to answer "do you have it?". */
@@ -79,6 +79,11 @@ export type ChatLocateReport = {
    */
   /** `free`: a size that uses no credits (Small). */
   restingCloud?: Array<{ machine: string; machineKey?: string; instanceId: string; free?: boolean }>;
+  /**
+   * When `saved_chat_machine` confirmed this chat is saved on an asleep Cloud
+   * computer: its transcript can be read for free with `daex cloud chats read`.
+   */
+  savedCloudChat?: { machine: string; machineKey?: string; instanceId?: string; free?: boolean } | null;
   /** Machines that were asked and did not answer (older ADE, timeout, error). */
   unreachable: Array<{ machine: string; error: string }>;
   /** Why other machines were not asked at all (signed out, no brain). */
@@ -470,12 +475,26 @@ export async function restingCloudChatLocation(options: GlobalOptions, report: C
   }
 }
 
-function restingCloudSentence(resting: ReadonlyArray<{ machine: string; instanceId: string; free?: boolean }>): string | null {
+function restingCloudSentence(
+  resting: ReadonlyArray<{ machine: string; instanceId: string; free?: boolean }>,
+  sessionId?: string | null,
+  savedCloudChat?: { machine: string; instanceId?: string; free?: boolean } | null,
+): string | null {
+  if (savedCloudChat) {
+    const readCmd = sessionId ? `\`daex cloud chats read ${sessionId} --text\`` : "`daex cloud chats read <id> --text`";
+    const wakeNote = savedCloudChat.instanceId
+      ? ` To send new work, wake it with \`daex cloud wake ${savedCloudChat.instanceId}\`${savedCloudChat.free ? "" : " (uses credits)"}.`
+      : "";
+    return `saved on asleep ${BRAND.CLOUD_NAME} computer ${savedCloudChat.machine}. `
+      + `Read its saved transcript for free without waking it: ${readCmd}.${wakeNote}`;
+  }
   if (!resting.length) return null;
+  const readCmd = sessionId ? `\`daex cloud chats read ${sessionId} --text\`` : "`daex cloud chats read <id> --text`";
   const wakes = resting.map((entry) => `\`daex cloud wake ${entry.instanceId}\` (${entry.machine})`).join(", ");
   const cost = resting.every((entry) => entry.free) ? "" : resting.length === 1 ? " (a wake uses credits)" : " (a wake can use credits)";
   return `asleep on ${BRAND.CLOUD_NAME}, not asked: ${resting.map((entry) => entry.machine).join(", ")}. `
-    + `If the chat is there, wake its computer with ${wakes}${cost}, then run this again`;
+    + `To read a saved transcript without waking it (free), try ${readCmd}; `
+    + `to run live commands there, wake its computer with ${wakes}${cost}, then run this again`;
 }
 
 /** What the lookup could not cover, for a "not found" message. */
@@ -485,7 +504,7 @@ export function describeUnasked(report: ChatLocateReport): string | null {
   const resting = report.restingCloud ?? [];
   const plainOffline = report.offline.filter((name) => !resting.some((entry) => entry.machine === name));
   if (plainOffline.length) parts.push(`offline, not asked: ${plainOffline.join(", ")}`);
-  const restingLine = restingCloudSentence(resting);
+  const restingLine = restingCloudSentence(resting, report.sessionId, report.savedCloudChat);
   if (restingLine) parts.push(restingLine);
   if (report.unreachable.length) {
     parts.push(`no answer from: ${report.unreachable.map((entry) => `${entry.machine} (${entry.error})`).join(", ")}`);
@@ -619,7 +638,7 @@ export function formatChatLocate(value: unknown): string {
   const unasked = [
     asString(record.note),
     plainOffline.length ? `offline, not asked: ${plainOffline.join(", ")}` : null,
-    restingCloudSentence(resting),
+    restingCloudSentence(resting, asString(record.sessionId)),
     Array.isArray(record.unreachable) && record.unreachable.length
       ? `no answer from: ${record.unreachable.filter(isRecord).map((entry) => entry.machine).join(", ")}`
       : null,
