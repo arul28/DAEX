@@ -1,4 +1,5 @@
-import type { CloudAccountState, CloudAgentAlwaysAllowRule } from "../../../shared/adeCloud";
+import type { CloudAccountState, CloudAgentAlwaysAllowRule, CloudAlwaysAllow } from "../../../shared/adeCloud";
+import { cloudNoAfterSave } from "../../../../../account-directory/src/cloud/contract";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
 import type { PermissionLevel } from "../../../shared/permissionLadder";
 import type { SessionWorkGroup } from "../../../shared/workGroups";
@@ -11,13 +12,14 @@ export const MAC_OFFER = {
   startSeconds: { min: 20, max: 60 }, summary: "A macOS computer.", keeps: "Only its drive is kept.", providers: [],
 };
 
+let accounts = 0;
 export function setup(options: {
   level?: PermissionLevel | null;
   automation?: boolean;
   /** An automation that an agent saved runs the chat. */
   untrustedAutomation?: boolean;
   madeBy?: string;
-  answer?: "yes" | "no" | "alternative" | "always_agent" | "always_project" | "always_all";
+  answer?: "yes" | "no" | "never" | "alternative" | "always_agent" | "always_project" | "always_all";
   /** Whether the person clicked the card (`byPerson: true` by default in tests when answering always-allow). */
   byPerson?: boolean;
   /** The account's saved always-allow rules. */
@@ -47,14 +49,20 @@ export function setup(options: {
   boxState?: "asleep" | "running" | "starting" | "stopped";
   boxOs?: "linux" | "mac";
   boxShape?: string;
+  /** A second computer with the same name. */
+  twin?: true;
   /** The computer lost its DAEX sign-in. */
   signedOut?: true;
   /** Attach a real native out-of-chat approval broker (desktop modal + phone push). */
   withExternalApprovals?: boolean;
+  /** The person's saved "no" to agents on Linux computers. */
+  linuxRefusedAt?: number;
   /** Optional hooks invoked before resolving `permissionLevel` / `requestChatInput` (e.g. to advance fake clocks). */
   onPermissionLevel?: () => void;
   onRequestChatInput?: () => void;
   trackedCli?: boolean;
+  /** Holds each card open until the test answers it, like a person who is away. */
+  answerLater?: true;
 } = {}) {
   const ran: string[] = [];
   const cards: string[] = [];
@@ -67,6 +75,18 @@ export function setup(options: {
   const parentWorkGroupsSet: Array<{ chatSessionId: string; group: SessionWorkGroup }> = [];
   const workGroupPlanCalls: Array<{ chatSessionId: string; originUrl: string | null }> = [];
   let rules: CloudAgentAlwaysAllowRule[] = [...(options.alwaysAllow ?? [])];
+  let no: Pick<CloudAlwaysAllow, "linuxRefusedAt" | "linuxLastNoAt"> = { linuxRefusedAt: options.linuxRefusedAt ?? null };
+  const disk = new Map<string, string>();
+  // The account's one question is shared by every action bundle of one account in a brain.
+  const accountScope = `account_${(accounts += 1)}`;
+  /** One locked step, as the credential file does it. */
+  const answers = {
+    getSync: (key: string) => disk.get(key) ?? null,
+    updateKeySync: (key: string, mutator: (current: string | null) => string | null | undefined) => {
+      const next = mutator(disk.get(key) ?? null);
+      if (typeof next === "string") disk.set(key, next);
+    },
+  };
   const box = {
     instanceId: "inst_1",
     name: "lane box",
@@ -82,6 +102,8 @@ export function setup(options: {
   const accountState = options.macOffered
     ? { hours: { state: "none" }, catalog: { ...cloudCatalog({ pro: false, max: false }), mac: MAC_OFFER } }
     : { hours: { state: options.noCredits ? "zero" : "none" } };
+  const open: Array<{ chatSessionId: string; answer(choice: string | null, byPerson?: boolean, size?: string): void }> = [];
+  const told: string[] = [];
   const externalApprovals = options.withExternalApprovals ? createCloudExternalApprovalBroker() : null;
   const externalPushes: string[] = [];
   if (externalApprovals) {
@@ -91,8 +113,10 @@ export function setup(options: {
     });
   }
   const deps = {
+    accountScope: () => accountScope,
+    answers: () => answers,
     machines: {
-      list: async () => ({ state: "ok", machines: [box], account: options.spendUnreadable ? null : accountState }),
+      list: async () => ({ state: "ok", machines: [box, ...(options.twin ? [{ ...box, instanceId: "inst_2" }] : [])], account: options.spendUnreadable ? null : accountState }),
       account: async () => {
         if (options.spendUnreadable) throw new Error("ADE Cloud account read timed out");
         return accountState as unknown as CloudAccountState;
@@ -105,14 +129,16 @@ export function setup(options: {
       recentInstances: () => [],
     },
     alwaysAllow: {
-      read: async () => ({ alwaysAllow: rules }),
+      read: async () => ({ alwaysAllow: rules, ...no }),
       update: async (build) => {
-        const next = build({ alwaysAllow: rules });
+        const next = build({ alwaysAllow: rules, ...no });
         if (next) {
-          rules = next;
+          const saved = cloudNoAfterSave({ alwaysAllow: rules, ...no }, next);
+          no = saved.no;
+          rules = next.alwaysAllow.filter(saved.keeps);
           ran.push("always_allow");
         }
-        return { alwaysAllow: rules };
+        return { alwaysAllow: rules, ...no };
       },
     } satisfies CloudAgentActionDeps["alwaysAllow"],
     laneLaunch: () => ({
@@ -155,11 +181,34 @@ export function setup(options: {
       api: () => null,
     },
     approvals: {
-      requestChatInput: async (card: { title: string; body: string; providerMetadata?: Record<string, unknown>; questions?: Array<{ options?: Array<{ label: string; value?: string; recommended?: boolean }> }> }) => {
+      ...(options.answerLater
+        ? {
+            cloudUse: {
+              rootOf: async (id: string) => id,
+              turnOf: async () => "turn_1",
+              canTell: async () => true,
+              tell: async (id: string, note: string) => { told.push(`${id}: ${note}`); },
+              note: async (id: string, note: string) => { told.push(`${id} (later): ${note}`); },
+              closeStale: async () => undefined,
+            },
+          }
+        : {}),
+      requestChatInput: async (card: { chatSessionId: string; signal?: AbortSignal; title: string; body: string; providerMetadata?: Record<string, unknown>; questions?: Array<{ options?: Array<{ label: string; value?: string; recommended?: boolean }> }> }) => {
         options.onRequestChatInput?.();
         cards.push(card.title);
         cardBodies.push(card.body);
         cardRequests.push(card);
+        if (options.answerLater) {
+          return await new Promise((resolve) => {
+            card.signal?.addEventListener("abort", () => resolve({ decision: "cancel", answers: {} }));
+            open.push({
+              chatSessionId: card.chatSessionId,
+              answer: (choice, byPerson = true, size) => resolve(choice
+                ? { decision: "accept", answers: { decision: [choice], ...(size ? { size: [size] } : {}) }, ...(byPerson ? { byPerson } : {}) }
+                : { decision: "decline", answers: {}, byPerson: true }),
+            });
+          });
+        }
         return {
           decision: "accept",
           answers: { decision: [options.answer ?? "no"] },
@@ -202,6 +251,10 @@ export function setup(options: {
     parentWorkGroupsSet,
     workGroupPlanCalls,
     getRules: () => rules,
+    getRefusedAt: () => no.linuxRefusedAt,
+    cloudUseHost: bundle.cloudUseHost,
+    open,
+    told,
     externalApprovals,
     externalPushes,
   };

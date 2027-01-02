@@ -5874,7 +5874,7 @@ declare global {
         onCloudSignInChanged?: (cb: () => void) => () => void;
         /** The account's always-allow rules (account vault; no pin). */
         getAgentLimits?: () => Promise<CloudAlwaysAllow | null>;
-        setAgentLimits?: (limits: Pick<CloudAlwaysAllow, "alwaysAllow">) => Promise<CloudAlwaysAllow | null>;
+        setAgentLimits?: (limits: Omit<CloudAlwaysAllow, "fallback">, base?: Omit<CloudAlwaysAllow, "fallback">) => Promise<CloudAlwaysAllow | null>;
         /** The account's plan (no pin): extra hours for paid accounts, and Stripe's pages in the browser. */
         setExtraHours?: (enabled: boolean) => Promise<CloudAccountState | null>;
         /**

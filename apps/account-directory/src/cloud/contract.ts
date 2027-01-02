@@ -5824,7 +5824,49 @@ export type CloudAgentAlwaysAllowRule = {
  * still apply. The route and the `limits` field keep the names installed
  * apps use.
  */
-export type CloudAlwaysAllowValue = { alwaysAllow: CloudAgentAlwaysAllowRule[] };
+export type CloudAlwaysAllowValue = {
+  alwaysAllow: CloudAgentAlwaysAllowRule[];
+  /**
+   * When the person said agents may not use DAEX Cloud's Linux computers
+   * (epoch ms), or null. While it is set, no Linux rule counts. Left out of an
+   * answer: the server predates the field. Left out of a write: it stays as it is.
+   */
+  linuxRefusedAt?: number | null;
+  /**
+   * The stamp of the person's last "no", kept after a later yes or "ask me",
+   * or null. It is only ever compared for "the same or not". A write that adds
+   * a Linux rule names the one its list came with; another one is out of date.
+   */
+  linuxLastNoAt?: number | null;
+};
+
+/** The stamp of the person's last "no" to agents on Linux computers. Null: never. */
+export function cloudLastNoAt(value: Pick<CloudAlwaysAllowValue, "linuxRefusedAt" | "linuxLastNoAt"> | null | undefined): number | null {
+  return value?.linuxRefusedAt ?? value?.linuxLastNoAt ?? null;
+}
+
+/**
+ * What a save leaves of the "no", and which rules may stay. Under a "no" no
+ * Linux rule does. After one, a save adds a Linux rule only when it names that
+ * "no" (`linuxLastNoAt`): a list from before it, or from an app that doesn't
+ * know the field, brings none back, and the rest of its save counts.
+ */
+export function cloudNoAfterSave(before: CloudAlwaysAllowValue, change: Partial<CloudAlwaysAllowValue>): {
+  no: { linuxRefusedAt: number | null; linuxLastNoAt: number | null };
+  keeps: (rule: Pick<CloudAgentAlwaysAllowRule, "id" | "os">) => boolean;
+} {
+  const last = cloudLastNoAt(before);
+  const held = before.linuxRefusedAt ?? null;
+  const next = change.linuxRefusedAt === undefined ? held : change.linuxRefusedAt;
+  // A new "no" never reuses a stamp.
+  const linuxRefusedAt = next === null || next === held ? next : Math.max(next, (last ?? -1) + 1);
+  const had = new Set(held === null ? before.alwaysAllow.map((rule) => rule.id) : []);
+  const mayAdd = last === null || change.linuxLastNoAt === last;
+  return {
+    no: { linuxRefusedAt, linuxLastNoAt: linuxRefusedAt ?? last },
+    keeps: (rule) => rule.os !== "linux" || (linuxRefusedAt === null && (mayAdd || had.has(rule.id))),
+  };
+}
 /** `revision`: what a write names in `ifRevision` (null: none stored yet). */
 export type CloudAlwaysAllowState = { limits: CloudAlwaysAllowValue; revision: string | null; stored: boolean };
 /** Every other stored field stays. `ifRevision` from the last GET (left out: last writer wins). */

@@ -573,6 +573,8 @@ describe("PersonalChatScope", () => {
     await expect(scope.call("send", {
       sessionId: "chat-1",
       text: "continue",
+      // Nor may an agent say that a person typed it: a `@cloud:` tag would start a paid computer.
+      sentByUser: true,
       metadata: {
         requestId: "req-1",
         usageLimitResume: "manual",
@@ -590,6 +592,7 @@ describe("PersonalChatScope", () => {
     await expect(scope.call("steer", {
       sessionId: "chat-1",
       text: "redirect",
+      sentByUser: true,
       metadata: { usageLimitResume: "manual" },
     })).resolves.toMatchObject({ action: "steer" });
     // Nothing survived, so the message carries no metadata at all rather than

@@ -1188,6 +1188,8 @@ export type GlobalOptions = {
   cloudOs?: "linux" | "mac" | null;
   /** `--no-wait` with `--machine cloud`: answer once the launch started, not once its agent runs. */
   cloudNoWait?: boolean;
+  /** `--why` with `--machine cloud`: what the computer is for, in the agent's words, on the card the person may see. */
+  cloudWhy?: string | null;
   /**
    * Set by `cliMachineTargeting` when a `--machine` shell start or Apple call
    * runs in this chat's work copy there (no `--lane`): how a sync readies it
@@ -2233,7 +2235,9 @@ const NEW_CLOUD_HELP = `    --machine cloud        Start it in a new lane on its
                            large | xlarge, or --type standard | full with
                            --memory <GB>, or --os mac. --lane-name names the lane.
                            --no-wait answers once it started, so several can start at
-                           once. From an agent's chat it reports back when it is done.
+                           once. --why "<reason>" is shown when you are asked if agents
+                           can use ${BRAND.CLOUD_NAME}. From an agent's chat it reports back when
+                           it is done.
                            --mode cli runs a tracked CLI session there. On ${BRAND.CLOUD_NAME}
                            a Claude or ChatGPT/Codex subscription runs only as a CLI
                            session; a chat needs an API key or another model.
@@ -2258,7 +2262,11 @@ const CHAT_CLOUD_HELP =`    $ daex chat create --machine cloud --size medium --p
                                                     names the lane and its computer (default: from the prompt).
                                                     --os mac starts a ${BRAND.CLOUD_NAME} Mac instead (one size, no
                                                     --size; only where daex cloud status offers a Mac). With no
-                                                    --os it is Linux. Asks you first. Started from a chat, it
+                                                    --os it is Linux. An agent's start asks you if agents can
+                                                    use ${BRAND.CLOUD_NAME}, with its --why "<reason>", until you
+                                                    save a yes or a no ("Only this time" is not saved);
+                                                    a Mac asks each time, unless you always allow it.
+                                                    Started from a chat, it
                                                     reports back to that chat. --no-wait answers once it
                                                     started, not once its agent runs. Ctrl-C stops only the waiting; the
                                                     same --launch-id <id> again follows it or goes on from a
@@ -2270,7 +2278,7 @@ const CHAT_CLOUD_HELP =`    $ daex chat create --machine cloud --size medium --p
 `;
 
 const LANES_CLOUD_HELP = `  daex lanes create --machine cloud [--size small|medium|large|xlarge | --type standard|full --memory <GB> | --os mac] [--launch-id <id>] --name <name> [...]
-                   (the lane alone, with no chat, on its own new ${BRAND.CLOUD_NAME} computer; asks you first.
+                   (the lane alone, with no chat, on its own new ${BRAND.CLOUD_NAME} computer; asks like chat create.
                    --os mac: a ${BRAND.CLOUD_NAME} Mac, one size; no --os is Linux. --no-wait answers once it started.
                    No --size: the size you saved for new lanes (when its setup needs more memory it moves up
                    by itself, Small to Medium to a standard 16 GB, and later ones of the repo may start there). The same --launch-id again follows it or
@@ -6324,8 +6332,8 @@ ${ASC_HELP}`,
     $ daex cloud update <machine>                 Move to its channel's image now and restart; files stay
                                                     (each computer also updates itself when idle or asleep)
     $ daex cloud delete <machine>                 Gone for good, files and all
-    $ daex cloud always-allowed                   Who may start a cloud computer without asking: what you saved on
-                                                    approval cards. Remove one in Settings › ${BRAND.CLOUD_NAME}
+    $ daex cloud always-allowed                   Whether agents can use ${BRAND.CLOUD_NAME}, and who may start a
+                                                    Mac or the iPhone without asking. Change it in Settings › ${BRAND.CLOUD_NAME}
     $ daex chat create --machine cloud --size medium --provider <p> --model <id> --prompt "…"
                                                     A new lane on its own new computer (--size, or --type
                                                     with --memory); the chat starts there
@@ -8717,12 +8725,12 @@ const SECRETS_VALUE_FLAGS: ReadonlySet<string> = new Set([
 const CHAT_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--text", "--prompt", "--note", "--message",
   "--prompt-file", "--text-file",
-  "--question", "--objective", "--goal", "--set", "--title", "--reason", "--steer",
+  "--question", "--objective", "--goal", "--set", "--title", "--reason", "--why", "--steer",
   "--answer", "--option", "--response",
   "--workflow", "--branch", "--run-id", "--sha",
 ]);
 const LANES_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  "--name", "--description", "--desc", "--branch-name", "--linear-issue-json", "--reason",
+  "--name", "--description", "--desc", "--branch-name", "--linear-issue-json", "--reason", "--why",
 ]);
 const INTEGRATIONS_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--provider", "--reason", "--why", "--message", "--session", "--session-id", "--timeout",
@@ -30370,6 +30378,7 @@ const VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set([
   "--query",
   "--question",
   "--reason",
+  "--why",
   "--reasoning",
   "--recovery-action",
   "--recent-limit",

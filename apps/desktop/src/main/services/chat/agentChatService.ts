@@ -422,7 +422,9 @@ import {
 } from "../../../shared/crossMachineMoveLock";
 import { chatIdleStateUnknownHere } from "../../../shared/chatWait";
 import { isUserOnlyConsentCard, USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
-import { recordCloudMentionPreApprovals } from "../adeCloud/cloudRunnerMentionApproval";
+import { isCloudUseQuestionCard } from "../../../shared/cloudLaneApprovalCard";
+import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
+import { expectTypedCloudTags, forgetTypedCloudTags, recordCloudMentionPreApprovals, recordTypedCloudTags } from "../adeCloud/cloudRunnerMentionApproval";
 import { CONNECT_METHOD_QUESTION_ID, connectMethod, connectProviderSpec, isSelfRunConnectMethod, readIntegrationConnectRequestCard } from "../../../shared/integrationConnect";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
 import { personalHostPathContext, validatePersonalAttachmentRoots } from "./personalHostPaths";
@@ -6324,6 +6326,11 @@ function isDevicePickCard(request: PendingInputRequest | null | undefined): bool
   return request?.blocking === false && readApplePlanCard(request)?.where != null;
 }
 
+/** A card that stays open past its turn and a restart: a device card, or "Can agents use DAEX Cloud?". */
+function isStandingCard(request: PendingInputRequest | null | undefined): boolean {
+  return isDevicePickCard(request) || isCloudUseQuestionCard(request);
+}
+
 function hasLiveSteeringInput(managed: ManagedChatSession | null | undefined): boolean {
   if (!managed?.runtime || managed.runtime.kind !== "codex") return false;
   for (const pending of managed.runtime.approvals.values()) {
@@ -7867,8 +7874,8 @@ type ManagedChatSession = {
   ctoReactionFeedback?: CtoReactionFeedbackQueue;
   /** A hand-back note a scout has not read yet, whose turn starts once it is idle (`startHandBackWake`). */
   handBackWakeNote?: string | null;
-  /** Queued messages that already ended a dismissal before delivery. */
-  readQueuedSteers: Set<string>;
+  /** Queued messages whose words were already read before delivery, by id. */
+  readQueuedSteers: Map<string, string>;
   /** The person's answer to a card the agent moved on from, whose turn starts once it is idle (`startAnswerWake`). */
   answerWakeNote?: string | null;
   /** CTO only: debounced silent reaction wake timer, reset on each reaction and cancelled on net no-op or new person message. */
@@ -14298,6 +14305,20 @@ export type DevicePickHost = {
   personChose(args: ChatSetDeviceSourceArgs): void;
   /** An agent chose a place for a tool: throws when the person's pick is another one. */
   refuseAgainstPick(args: ChatSetDeviceSourceArgs, currentMachine?: () => string | null): Promise<void>;
+};
+
+/** Answers "Can agents use DAEX Cloud?" where the chat service can't: after a restart, and when the person writes. */
+export type CloudUseHost = {
+  /** The signed-in account's id, or "". */
+  account(): string;
+  /** The person tagged a Linux cloud computer in this chat. */
+  onCloudTag(sessionId: string): void;
+  /** The person wrote in this chat. Never in the way of the message itself. */
+  onPersonMessage(sessionId: string, text: string): void;
+  /** A restart left this card open: it closes once the account has a newer answer. */
+  onRestoredCard(sessionId: string, request: PendingInputRequest, isOpen: () => boolean): void;
+  /** The person answered a card whose asker a restart ended. "elsewhere": the account has a newer answer. Throws to keep the card open. */
+  answerAfterRestart(sessionId: string, request: PendingInputRequest, answers: Record<string, string[]> | "no" | "closed", byPerson: boolean): Promise<void | "elsewhere">;
 };
 
 /** What a caller hands `requestChatInput` to raise a blocking pending-input card in a chat. */
@@ -30064,7 +30085,7 @@ export function createAgentChatService(args: {
         })(),
         ...((): { openDeviceCards?: PendingInputRequest[] } => {
           const cards = Array.isArray(record.openDeviceCards)
-            ? record.openDeviceCards.map(readPendingInputRequest).filter((request): request is PendingInputRequest => isDevicePickCard(request))
+            ? record.openDeviceCards.map(readPendingInputRequest).filter((request): request is PendingInputRequest => isStandingCard(request))
             : [];
           return cards.length ? { openDeviceCards: cards } : {};
         })(),
@@ -34958,13 +34979,11 @@ export function createAgentChatService(args: {
     ) {
       noteRealHumanMessage(managed.session.id);
       if (!isDroppedSteerDeliveryState(decoratedEvent.deliveryState)) {
-        recordCloudMentionPreApprovals({
-          chatSessionId: managed.session.id,
-          laneId: managed.session.laneId ?? null,
-          projectRoot,
-          text: decoratedEvent.displayText ?? decoratedEvent.text,
+        noteCloudTags(recordTypedCloudTags, managed.session.id, managed.session.laneId ?? null, decoratedEvent.displayText ?? decoratedEvent.text, {
           metadata: decoratedEvent.metadata,
         });
+      } else {
+        forgetTypedCloudTags({ chatSessionId: managed.session.id, text: decoratedEvent.displayText ?? decoratedEvent.text });
       }
     }
     if (!options.historicalReceipt && decoratedEvent.type === "user_message" && isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
@@ -35250,12 +35269,15 @@ export function createAgentChatService(args: {
         // delivery, or a retry, is the same words again, and the person may
         // have picked since.
         const { steerId, deliveryState, text } = storedEvent;
-        const read = steerId && managed.readQueuedSteers.has(steerId);
+        const read = steerId ? managed.readQueuedSteers.get(steerId) : undefined;
         if (steerId && deliveryState === "queued") {
-          managed.readQueuedSteers.add(steerId);
+          managed.readQueuedSteers.set(steerId, text);
           if (managed.readQueuedSteers.size > 50) managed.readQueuedSteers.delete(managed.readQueuedSteers.keys().next().value!);
         }
-        if (!read && text?.trim()) notePersonMessage(managed.session.id);
+        if (read === undefined) noteDevicePickMessage(managed.session.id, text);
+        if ((deliveryState === "queued" ? read !== text : read === undefined) && text?.trim() && isNewWritingOfPerson(storedEvent.metadata)) {
+          cloudUseHost?.onPersonMessage(managed.session.id, text);
+        }
       }
     }
     const storedEnvelope: AgentChatEventEnvelope = {
@@ -41355,9 +41377,9 @@ export function createAgentChatService(args: {
     }
   };
 
-  /** A device card stays open whatever ends the turn, as long as the chat itself lives. */
+  /** A standing card stays open whatever ends the turn, as long as the chat itself lives. */
   const keepsOpen = (managed: ManagedChatSession, request: PendingInputRequest): boolean =>
-    isDevicePickCard(request) && !managed.deleted && !managed.closed;
+    isStandingCard(request) && !managed.deleted && !managed.closed;
 
   /**
    * Cancels one card in `managed.localPendingInputs`: drops it, answers its
@@ -41380,10 +41402,10 @@ export function createAgentChatService(args: {
   }
 
   /** The chat ends, or goes on in another place: its device cards close. A brain that is only stopping leaves them open. */
-  const closeDeviceCards = (managed: ManagedChatSession, kind?: DevicePickKind, options: { staleOnly?: boolean; replaced?: boolean } = {}): void => {
+  const closeDeviceCards = (managed: ManagedChatSession, kind?: DevicePickKind | "cloud", options: { staleOnly?: boolean; replaced?: boolean } = {}): void => {
     if (serviceDisposed) return;
     for (const [itemId, request] of [...managed.openDeviceCards]) {
-      if (kind && readApplePlanCard(request)?.where?.kind !== kind) continue;
+      if (kind && (kind === "cloud" ? !isCloudUseQuestionCard(request) : readApplePlanCard(request)?.where?.kind !== kind)) continue;
       if (managed.localPendingInputs.has(itemId)) {
         if (!options.staleOnly) cancelLocalPendingInput(managed, itemId, options);
       } else {
@@ -42866,7 +42888,7 @@ export function createAgentChatService(args: {
       openDeviceCards: new Map(persisted?.openDeviceCards?.map((request) => [request.itemId ?? request.requestId, request])),
       devicePickLines: persisted?.devicePickLines,
       // What still waits in the queue was read when it was written.
-      readQueuedSteers: new Set([...(persisted?.pendingSteers ?? []), ...(persisted?.usageLimitHeldSteers ?? [])].map((steer) => steer.steerId)),
+      readQueuedSteers: new Map([...(persisted?.pendingSteers ?? []), ...(persisted?.usageLimitHeldSteers ?? [])].map((steer) => [steer.steerId, steer.text])),
       manuallyNamed: persisted?.manuallyNamed === true || row.manuallyNamed === true,
       summaryInFlight: false,
       preferredExecutionLaneId: persisted?.preferredExecutionLaneId ?? null,
@@ -43052,6 +43074,7 @@ export function createAgentChatService(args: {
       }
     }
     managedSessions.set(sessionId, managed);
+    if (managed.openDeviceCards.size) watchRestoredCloudCards(managed);
     restoreSavedQueueAtLoad(managed, persisted, transcriptHydration.transcriptEvents);
     if (fastModeClampedOnLoad) persistChatState(managed);
     // Deferred until the scheduler has read its durable rows back: before that,
@@ -50466,7 +50489,7 @@ export function createAgentChatService(args: {
         const feedback = plan && !approvesPlan && response.decision !== "cancel" ? response.responseText?.trim() : "";
         if (feedback) {
           queueMicrotask(() => {
-            void messageSession({ sessionId: managed.session.id, text: feedback, kind: "queue" }, { sentByUser: true })
+            void messageSession({ sessionId: managed.session.id, text: feedback, kind: "queue" }, response.byPerson === true ? { sentByUser: true } : undefined)
               .catch((error) => {
                 logger.warn("agent_chat.acp_plan_feedback_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
               });
@@ -68122,7 +68145,7 @@ export function createAgentChatService(args: {
       recentConversationEntries: [],
       localPendingInputs: new Map(),
       openDeviceCards: new Map(),
-      readQueuedSteers: new Set(),
+      readQueuedSteers: new Map(),
       asyncQuestions: new Map(),
       httpMcpServers: {},
       ctoToolPacks: new Set<CtoToolPack>(),
@@ -70785,8 +70808,8 @@ export function createAgentChatService(args: {
   ): request is PendingInputRequest => Boolean(
     request
     && typeof request === "object"
-    // A device question lets the child go on, but the person must still answer it.
-    && (request.blocking !== false || isDevicePickCard(request))
+    // A standing question lets the child go on, but the person must still answer it.
+    && (request.blocking !== false || isStandingCard(request))
     && (pendingInputIsAnswerable(request) || request.kind === "approval" || request.kind === "plan_approval"),
   );
 
@@ -74160,7 +74183,7 @@ export function createAgentChatService(args: {
       recentConversationEntries: [],
       localPendingInputs: new Map(),
       openDeviceCards: new Map(),
-      readQueuedSteers: new Set(),
+      readQueuedSteers: new Map(),
       asyncQuestions: new Map(),
       httpMcpServers: {},
       ctoToolPacks: new Set<CtoToolPack>(),
@@ -90768,8 +90791,10 @@ export function createAgentChatService(args: {
     return { steerId, queued: false };
   };
 
-  const steer = async (args: AgentChatSteerArgs): Promise<AgentChatSteerResult> =>
-    await steerWithOptions(args);
+  const steer = async (args: AgentChatSteerArgs): Promise<AgentChatSteerResult> => {
+    expectCloudTags(args, args.sentByUser);
+    return await steerWithOptions(args);
+  };
 
   const steerUserMessage = async (
     args: AgentChatSteerArgs,
@@ -90777,6 +90802,7 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatSteerResult> => {
     // @-mention expansion happens inside steerWithOptions (the single steer
     // funnel), not here: this wrapper only owns the turn-marker bookkeeping.
+    if (!releasingHeldSteer) expectCloudTags(args, args.sentByUser);
     // Read once the shown turn's start settles (`steerWithOptions` waits for
     // it too), so `waitsForProviderDispatch` sees the turn that will take it.
     const queueClearsAtStart = queueClearsOf(args.sessionId);
@@ -91259,7 +91285,7 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatMessageSessionResult> => messageWhenDriveAnswers({ ...args, clientSendId }, () => clientSends.run(
     args.sessionId,
     clientSendId,
-    () => messageSessionOnce({ ...args, clientSendId }, options),
+    () => (expectCloudTags({ ...args, clientSendId }, options?.sentByUser), messageSessionOnce)({ ...args, clientSendId }, options),
     () => ({
       sessionId: args.sessionId,
       kind: normalizeMessageSessionKind(args.kind),
@@ -91714,7 +91740,10 @@ export function createAgentChatService(args: {
   ): void => {
     if (options.tombstonePersistedSteer) forgetPersistedSteer(managed, steerId);
     claimSteerSettlement(managed, steerId);
-    if (options.removedSteer) settleCancelledSteerRow(managed, options.removedSteer);
+    if (options.removedSteer) {
+      forgetTypedCloudTags({ chatSessionId: managed.session.id, text: options.removedSteer.displayText ?? options.removedSteer.text });
+      settleCancelledSteerRow(managed, options.removedSteer);
+    }
     else takeAcceptedSteerRow(managed, steerId);
     emitChatEvent(managed, {
       type: "system_notice",
@@ -102300,17 +102329,20 @@ export function createAgentChatService(args: {
     // A device card outlived the brain that asked. The answer is a pick, not a
     // message: it is saved like any other, and the agent is told.
     const deviceCard = managed.openDeviceCards.get(itemId);
-    if (deviceCard && devicePickHost) {
+    const cardHost = isCloudUseQuestionCard(deviceCard) ? cloudUseHost : devicePickHost;
+    if (deviceCard && cardHost) {
       if (answer?.byPerson === false) throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
       // Taken first: the same card answered on a second device finds it gone.
       managed.openDeviceCards.delete(itemId);
       answeringDeviceCardIds.add(itemId);
       const normalizedAnswers = accepted ? normalizePendingInputAnswers(deviceCard, answer?.answers, answer?.responseText) : {};
+      let outcome: void | "elsewhere";
       try {
-        await devicePickHost.answerAfterRestart(
+        outcome = await cardHost.answerAfterRestart(
           sessionId,
           deviceCard,
           accepted ? normalizedAnswers : decision === "decline" ? "no" : "closed",
+          answer?.byPerson === true,
         );
       } catch (error) {
         managed.openDeviceCards.set(itemId, deviceCard);
@@ -102319,7 +102351,10 @@ export function createAgentChatService(args: {
         answeringDeviceCardIds.delete(itemId);
       }
       emitPendingInputResolved(managed, {
-        itemId, decision, turnId: deviceCard.turnId ?? null, answers: normalizedAnswers, questions: deviceCard.questions,
+        itemId,
+        turnId: deviceCard.turnId ?? null,
+        questions: deviceCard.questions,
+        ...(outcome === "elsewhere" ? { decision: "cancel" as const, replaced: true } : { decision, answers: normalizedAnswers }),
       });
       persistChatState(managed);
       return;
@@ -102341,7 +102376,7 @@ export function createAgentChatService(args: {
         latestWork: pendingInputIsLatestWork(history.events, itemId),
       }))
       .catch(() => ({ request: null, resolvedAs: null, timedOut: false, latestWork: false }));
-    if (answer?.byPerson === false && (isDevicePickCard(request) || isUserOnlyConsentCard(request?.providerMetadata ?? null))) {
+    if (answer?.byPerson === false && (isStandingCard(request) || isUserOnlyConsentCard(request?.providerMetadata ?? null))) {
       throw new Error(USER_ONLY_CONSENT_CARD_REFUSAL);
     }
     if (resolvedAs === "accepted" || answeringDeviceCardIds.has(itemId)) {
@@ -102380,7 +102415,7 @@ export function createAgentChatService(args: {
       settleDeadPendingInput(managed, itemId, decision, `${BRAND.NAME} restarted before your message was sent to Copilot. Send it again to choose how to continue.`);
       return;
     }
-    if (isDevicePickCard(request)) {
+    if (isStandingCard(request)) {
       // Orphaned or unhosted device card (no openDeviceCards entry or no pick host):
       // close cleanly with a receipt so it cannot stay permanently stuck open.
       managed.openDeviceCards.delete(itemId);
@@ -113606,7 +113641,7 @@ export function createAgentChatService(args: {
         ...(args.deliver ? { deliver: args.deliver } : {}),
         ...(args.decide ? { decide: args.decide } : {}),
       });
-      if (isDevicePickCard(request)) managed.openDeviceCards.set(itemId, request);
+      if (isStandingCard(request)) managed.openDeviceCards.set(itemId, request);
       emitPendingInputRequest(managed, request, ui);
       args.signal?.addEventListener("abort", onAbort, { once: true });
       if (args.timeoutMs && args.timeoutMs > 0) {
@@ -115570,6 +115605,17 @@ ${schedule.prompt}`
 
   /** The brain's keeper of device picks (`services/devicePicks`), set once it is built. */
   let devicePickHost: DevicePickHost | null = null;
+  /** The brain's keeper of "Can agents use DAEX Cloud?" (`services/adeCloud/cloudUseQuestion.ts`), set once it is built. */
+  let cloudUseHost: CloudUseHost | null = null;
+
+  /** The cloud questions a restart left open in this chat: an answer given somewhere else closes them. */
+  const watchRestoredCloudCards = (managed: ManagedChatSession): void => {
+    const sessionId = managed.session.id;
+    for (const [itemId, request] of managed.openDeviceCards) {
+      if (!isCloudUseQuestionCard(request) || managed.localPendingInputs.has(itemId)) continue;
+      cloudUseHost?.onRestoredCard(sessionId, request, () => managedSessions.get(sessionId) === managed && managed.openDeviceCards.has(itemId));
+    }
+  };
 
   const devicePickCall = (args: { sessionId?: string; kind?: DevicePickKind } | null | undefined): { sessionId: string; kind: DevicePickKind; host: DevicePickHost } => {
     const sessionId = args?.sessionId?.trim();
@@ -115579,8 +115625,35 @@ ${schedule.prompt}`
     return { sessionId, kind: args.kind, host: devicePickHost };
   };
 
-  const notePersonMessage = (sessionId: string): void => {
+  /** A `@cloud:` tag the person sent is their yes to that computer. */
+  const noteCloudTags = (
+    keep: typeof recordCloudMentionPreApprovals,
+    chatSessionId: string,
+    laneId: string | null,
+    text: string,
+    message: { metadata?: AgentChatEventMetadata | null; messageId?: string | null } = {},
+  ): void => {
+    if (!text.includes("@cloud:")) return;
+    const tags = keep({ chatSessionId, laneId, projectRoot, account: cloudUseHost?.account() || null, text, ...message });
+    if (tags.some((tag) => tag.os === "linux")) cloudUseHost?.onCloudTag(chatSessionId);
+  };
+  /** A message the host says a person typed (`sentByUser`): its tags count once it reaches the chat. */
+  const expectCloudTags = (
+    args: { sessionId: string; text: string; displayText?: string | null; clientSendId?: string | null; metadata?: AgentChatEventMetadata | null },
+    typed: boolean | undefined,
+  ): void => {
+    if (typed === true && !isPlainPromptMessage(args.metadata)) expectTypedCloudTags({ chatSessionId: args.sessionId, text: args.displayText ?? args.text, sendId: args.clientSendId });
+  };
+  /** A person's text for a CLI session, as the host verified it. */
+  const noteCliPersonText = ({ sessionId, text, messageId }: { sessionId: string; text: string; messageId?: string | null }): void => {
+    noteCloudTags(recordCloudMentionPreApprovals, sessionId, sessionService.get(sessionId)?.laneId ?? null, text, { messageId });
+    cloudUseHost?.onPersonMessage(sessionId, text);
+  };
+
+  /** A new turn from the person: it may end a dismissed device card. */
+  const noteDevicePickMessage = (sessionId: string, text: string): void => {
     const host = devicePickHost;
+    if (!text?.trim()) return;
     if (!host) return;
     queueMicrotask(() => {
       try {
@@ -115635,7 +115708,7 @@ ${schedule.prompt}`
    * waits on it any more (a restart ended its asker), so a fresh one never
    * sits beside it. A card with a live asker is left alone.
    */
-  const closeStaleDeviceCards = (sessionId: string, kind: DevicePickKind): void =>
+  const closeStaleDeviceCards = (sessionId: string, kind: DevicePickKind | "cloud"): void =>
     closeDeviceCards(ensureManagedSession(sessionId), kind, { staleOnly: true, replaced: true });
 
   /** The chat's open device cards, also the ones a restart left with nobody behind them. */
@@ -116396,8 +116469,10 @@ ${schedule.prompt}`
     // sets one (`withHostMessageAuthor`). Internal sends keep what they carry.
     // A lane share move's chat makes its first send a plain prompt
     // (`withLaneShareMoveFirstSend`), after the caller's author is removed.
-    sendMessage: ((sendArgs: AgentChatSendArgs, options?: SendMessageOptions) =>
-      sendWhenDriveAnswers(withHostMessageAuthor(sendArgs, options?.author), options)) as typeof sendMessage,
+    sendMessage: ((sendArgs: AgentChatSendArgs, options?: SendMessageOptions) => {
+      expectCloudTags(sendArgs, sendArgs.sentByUser === true && options?.author?.kind !== "guest");
+      return sendWhenDriveAnswers(withHostMessageAuthor(sendArgs, options?.author), options);
+    }) as typeof sendMessage,
     waitForStorage,
     getClaudePluginUi,
     actOnClaudePluginUi: claudePluginUi.act,
@@ -116431,6 +116506,9 @@ ${schedule.prompt}`
       if (result.outcome === "delivered" || result.outcome === "held") {
         // Held input counts when accepted, before the host submits it later.
         noteCliPersonInput(args.sessionId);
+        if (options?.trustedOrigin || parseSessionInputOrigin(args.inputOrigin)) {
+          noteCliPersonText({ sessionId: args.sessionId, text: args.text, messageId: args.clientMessageId });
+        }
       }
       return result;
     },
@@ -116447,16 +116525,10 @@ ${schedule.prompt}`
       if (!text?.includes("@") || !isTrackedAgentCliSession(sessionId)) return text;
       return (await chatMentionService.applyChatMentionExpansion({ sessionId, text })).text;
     },
-    /** Commit `@cloud:` pre-approvals only after a host-verified human CLI message is accepted. */
-    recordCliPersonCloudMentions: ({ sessionId, text }: { sessionId: string; text: string }) => {
-      if (!text?.includes("@cloud:") || !isTrackedAgentCliSession(sessionId)) return;
-      recordCloudMentionPreApprovals({
-        chatSessionId: sessionId,
-        laneId: sessionService.get(sessionId)?.laneId ?? null,
-        projectRoot,
-        text,
-      });
-    },
+    /** After a CLI session took a person's text, or opened with it. Only for a caller the host verified. */
+    noteCliPersonText,
+    /** A new chat's first message that a person typed; the same, before it is sent. */
+    expectPersonCloudTags: (args: { sessionId: string; text: string; clientSendId?: string }) => expectCloudTags(args, true),
     // Args only: a check never comes from outside this service.
     createScheduledWork: (args: AgentChatCreateScheduledWorkArgs) => createScheduledWork(args),
     listInterruptedChats,
@@ -116769,6 +116841,10 @@ ${schedule.prompt}`
     },
     setDevicePickHost(host: DevicePickHost | null): void {
       devicePickHost = host;
+    },
+    setCloudUseHost(host: CloudUseHost | null): void {
+      cloudUseHost = host;
+      for (const managed of managedSessions.values()) watchRestoredCloudCards(managed);
     },
     getChatDevicePick,
     setChatDevicePick,

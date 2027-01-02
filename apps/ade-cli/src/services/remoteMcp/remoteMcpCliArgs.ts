@@ -50,6 +50,7 @@ const SUBCOMMAND_OPTION_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--type",
   "--memory",
   "--os",
+  "--why",
   "--provider",
   "--model",
   "--from",

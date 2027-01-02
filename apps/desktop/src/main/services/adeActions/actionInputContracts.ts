@@ -345,7 +345,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     set_limits: {
       description: "Save the always-allow rules, the whole list. Only the person's own click in DAEX adds one (on an approval card); anyone may take one away.",
-      input: "object { alwaysAllow: array (the rules to keep, as cloud.limits returns them) }",
+      input: "object { alwaysAllow: array (the rules to keep, as cloud.limits returns them), linuxRefusedAt?: number | null (the person's \"no\" to agents on Linux computers; only the person changes it), linuxLastNoAt?: number | null (as cloud.limits returned it; after a \"no\", a new Linux rule is saved only with it), base?: object (the list this change was made from, as cloud.limits returned it; the save is refused when it changed since) }",
       example: "daex actions run cloud.set_limits --input-json '{\"alwaysAllow\":[]}'",
     },
     health: {
@@ -380,7 +380,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     runner_ensure: {
       description: "Ensure a live borrowed DAEX Cloud runner (a Linux tier or catalog shape, or Mac) for the calling local chat so tools (App Control, screen, shell, Android, iOS) run in the cloud while the chat stays local. Reuses and wakes an existing matching runner for this chat, or boots a new one (using warm per-repo snapshots when available). Always ask/confirm in the chat before starting unless the user explicitly requested DAEX Cloud or tagged @DAEX Cloud.",
-      input: "object { os?: \"linux\" | \"mac\", size?: Linux tier or shape id (e.g. \"medium\", \"vm-8x32\"), projectOrigin?: string, name?: string }",
+      input: "object { os?: \"linux\" | \"mac\", size?: Linux tier or shape id (e.g. \"medium\", \"vm-8x32\"), projectOrigin?: string, name?: string, why?: string (the reason on the card), command?: string (what it is for, so a yes for one time covers no other) }",
       example: "daex app-control launch --machine cloud --os linux --size medium -- npm run dev",
     },
     runner_stop: {

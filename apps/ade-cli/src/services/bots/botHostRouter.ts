@@ -374,6 +374,13 @@ function noteSender(sessionId: string, args: Record<string, unknown>, caller: Lo
   noteSessionInputOrigin(sessionId, caller.thisDesktop ? args.inputOrigin : null);
 }
 
+/** The person's own client sent this text: a `@cloud:` tag in it is their yes. */
+function expectTyped(chat: AgentChatService, sessionId: string, args: Record<string, unknown>, caller: LocalCaller): void {
+  const text = typeof args.displayText === "string" ? args.displayText : args.text;
+  if (!caller.userClient || typeof text !== "string") return;
+  chat.expectPersonCloudTags?.({ sessionId, text, ...(typeof args.clientSendId === "string" ? { clientSendId: args.clientSendId } : {}) });
+}
+
 export function createBotHostRouter(deps: BotHostRouterDeps) {
   const { registry, logger } = deps;
   const now = deps.now ?? Date.now;
@@ -965,10 +972,12 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         return await chat.getSlashCommands({ sessionId, laneId: await host.laneId() } as never);
       case "send":
         noteSender(sessionId, args, caller);
+        expectTyped(chat, sessionId, args, caller);
         // A turn may have started since the caller last looked: the message then joins it, as `chat.send` does.
         return await chat.sendMessage({ ...fromCaller(untrustedArgs(args), caller), sessionId } as never, { routeActiveToSteer: true });
       case "steer":
         noteSender(sessionId, args, caller);
+        expectTyped(chat, sessionId, args, caller);
         return await chat.steer({ ...fromCaller(untrustedArgs(args), caller), sessionId } as never);
       case "interrupt":
         return await chat.interrupt({ sessionId } as never);
@@ -1239,8 +1248,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
    * own client) says so: with no `sentBy` it would read as the person's own
    * words. A `sentBy` the caller already set (it only lowers trust) stays.
    */
-  const fromCaller = (args: Record<string, unknown>, caller: LocalCaller): Record<string, unknown> => {
-    if (caller.userClient) return args;
+  const fromCaller = ({ sentByUser, ...args }: Record<string, unknown>, caller: LocalCaller): Record<string, unknown> => {
+    if (caller.userClient) return { ...args, ...(sentByUser === true ? { sentByUser } : {}) };
     const metadata = isRecord(args.metadata) ? args.metadata : {};
     if (isRecord(metadata.sentBy)) return args;
     return { ...args, metadata: { ...metadata, sentBy: { kind: "cto" } } };
