@@ -388,16 +388,26 @@ enum PrVerifyCheckSection: Equatable {
   /// A check whose review left no summary: a clean one may post none, and one
   /// that failed keeps the last. An older summary must not speak for it.
   case check(PrCheck)
+
+  var runId: String? {
+    switch self {
+    case .summary(let summary): summary.marker.runId
+    case .check(let check): prVerifyRunId(of: check)
+    }
+  }
 }
 
-/// `headSha`: the pull request's newest commit, where it is known. The checks are
-/// that commit's, so a review of an earlier one is left to the Overview.
+/// `headSha`: the commit the checks are for, nil where that is not known. A review
+/// of an earlier one is left to the Overview.
 func prVerifyCheckSection(checks: [PrCheck], summaries: [PrVerifyPayload], headSha: String?) -> PrVerifyCheckSection? {
   let head = headSha?.lowercased() ?? ""
   let current = summaries.filter { head.isEmpty || $0.marker.sha == head }
-  let newest = checks.filter { prVerifyRunId(of: $0) != nil }.max { ($0.startedAt ?? "") < ($1.startedAt ?? "") }
-  // The App may post a review without the right to write checks.
-  guard let newest else { return current.first.map(PrVerifyCheckSection.summary) }
+  // A queued check has not started: it is the newest.
+  func started(_ check: PrCheck) -> String { check.startedAt ?? (check.status == "completed" ? "" : "~") }
+  let newest = checks.filter { prVerifyRunId(of: $0) != nil }.max { started($0) < started($1) }
+  // The App may post a review without the right to write checks. Then only the
+  // commit says that the review is a current one.
+  guard let newest else { return head.isEmpty ? nil : current.first.map(PrVerifyCheckSection.summary) }
   let runId = prVerifyRunId(of: newest)
   return current.first { $0.marker.runId == runId }.map(PrVerifyCheckSection.summary) ?? .check(newest)
 }

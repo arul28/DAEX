@@ -91,6 +91,14 @@ final class PrDetailData: ObservableObject {
   /// The reviews of DAEX Verify, newest first, read by `derive()`.
   var verifySummaries: [PrVerifyPayload] { digest.verifySummaries }
 
+  /// The checks were read again alone and are another commit's than the status.
+  @Published var checksAreNewerThanStatus = false
+  /// The commit the checks are for, or nil when the status read with them may
+  /// name an earlier one.
+  var checksHeadSha: String? {
+    checksAreNewerThanStatus || unavailableDetailParts.contains("status") ? nil : snapshot?.status?.headSha
+  }
+
   /// The page opened on a copy of an earlier full load.
   private(set) var seededFromWarmCache = false
   /// Merged PRs on archived lanes are left out of the bounded snapshot

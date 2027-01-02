@@ -171,11 +171,14 @@ final class PrVerifyTests: XCTestCase {
     let newer = check("DAEX Verify", "run_43")
     XCTAssertEqual(section([check("DAEX Verify", "run_42")], [summary]), .summary(summary))
     XCTAssertEqual(section([newer], [summary]), .check(newer))
-    XCTAssertEqual(section([], [summary]), .summary(summary))
+    XCTAssertNil(section([], [summary]), "nothing says it is about the current commit")
     XCTAssertNil(section([check("lint", "run_42")], []))
     let first = check("DAEX Verify", "run_42", at: "2027-01-02T10:00:00Z")
     let second = check("DAEX Verify", "run_43", at: "2027-01-02T11:00:00Z")
     XCTAssertEqual(section([first, second], [summary]), .check(second))
+    var queued = check("DAEX Verify", "run_43")
+    queued.status = "queued"
+    XCTAssertEqual(section([queued, first], [summary]), .check(queued))
     // A push after the review: its "Clean" is not about the new commit.
     XCTAssertEqual(section([], [summary], head: sha), .summary(summary))
     XCTAssertNil(section([], [summary], head: String(repeating: "a", count: 40)))

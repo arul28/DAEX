@@ -147,7 +147,7 @@ struct PrChecksSections: View {
       var running: [PrCheck] = []
       var finished: [PrCheck] = []
       // Verify's own check has its section above these.
-      for check in checks where verify != .check(check) {
+      for check in checks where verify == nil || prVerifyRunId(of: check) != verify?.runId {
         switch prCheckConclusionKind(check) {
         case .failure: failing.append(check)
         case .pending: running.append(check)
@@ -159,8 +159,10 @@ struct PrChecksSections: View {
     let failing = groups.failing
     let running = groups.running
     let finished = groups.finished
-    let finishedTitle = stats.skipped > 0 ? "Passed · skipped" : "Passed"
-    let finishedDetail = stats.skipped > 0 ? "\(stats.pass) · \(stats.skipped)" : "\(stats.pass)"
+    let passed = finished.filter { prCheckConclusionKind($0) == .success }.count
+    let skipped = finished.count - passed
+    let finishedTitle = skipped > 0 ? "Passed · skipped" : "Passed"
+    let finishedDetail = skipped > 0 ? "\(passed) · \(skipped)" : "\(passed)"
 
     Group {
       Section {
