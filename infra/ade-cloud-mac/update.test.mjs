@@ -282,6 +282,26 @@ describe("ade-cloud-mac drive layout", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("a dead scratch link that cannot be removed stays tracked in scratch-links", async () => {
+    const { root, link, isLink } = sessionHome();
+    const dd = "drive/src/app/.daex/cache/ios-simulator/DerivedData";
+    const ddAbs = path.join(root, dd);
+    try {
+      link(".daex-scratch/build-data/gone/Build", `${dd}/Build`);
+      const entry = path.join(ddAbs, "Build");
+      writeFileSync(path.join(root, "drive/.daex/scratch-links"), `${entry}\n`);
+      chmodSync(ddAbs, 0o555);
+
+      await layout(root);
+
+      assert.equal(isLink(`${dd}/Build`), true);
+      assert.equal(readFileSync(path.join(root, "drive/.daex/scratch-links"), "utf8"), `${entry}\n`);
+    } finally {
+      chmodSync(ddAbs, 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 // Every Mac below the floor makes its person wait for an update, so a routine release leaves the floor alone.
