@@ -3,9 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pruneSignupIps } from "../src/cloud/abuseSignals";
 import { CLOUD_FREE_MODELS_TERMS_VERSION, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "../src/cloud/contract";
 import { DATACENTER_UNVERIFIED_ZERO_FILL_STREAK, GRAVITY_NO_FILL_PAUSE_STREAK, GRAVITY_ZERO_FILL_DAILY_CALLS, GRAVITY_ZERO_FILL_UNVERIFIED_DAILY_CALLS } from "../src/cloud/freeModelsMeter";
+import { DATACENTER_AD_PRICE_ZERO_FILL } from "../src/cloud/freeNetworks";
+import { rewardReferralIfDue } from "../src/cloud/referrals";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
-import { buildCloudHarness, DAY, INSTANCE, MINUTE, NOW, OWNER, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
+import { buildCloudHarness, DAY, INSTANCE, MINUTE, NOW, OWNER, provide, seedAccount, seedComputer, type Harness, type Row } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
 /**
@@ -719,5 +721,96 @@ describe("Free Models & Gravity Ads hardening", () => {
     const fmFill = await (await askAd("turn-fm-fill", { chatId: "chat-1", instanceId: null })).json() as { ad: Row | null };
     expect(fmFill.ad).toMatchObject({ brand: "Neon" });
     expect(harness.row("select no_fill_streak from cloud_free_model_meters where user_id = ?", OWNER)).toEqual({ no_fill_streak: 0 });
+  });
+
+  it("enforces free_github_hold under open gate, cuts off datacenter zero-fill Small ad windows with fill recovery, and holds 3+ account Free referral rings while paying roommates", async () => {
+    Object.assign(harness.env, { GRAVITY_ADS: "all", PRICING_V3: "all", CLOUD_CHAT_MASTER_KEY: "test-master-key" });
+    setting("gravity_ads", "all");
+    setting("pricing_v3", "all");
+    setting("free_github_gate", "open");
+    setting("template_version", "ade@3");
+
+    // 1. Active `free_github_hold` (`github_used` / `github_too_new`) is enforced under `free_github_gate = 'open'`
+    // even with referral `earned_milli = 200_000`, and a refused manual wake must NOT advance `last_active_at`.
+    harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_used', included_milli = 0, earned_granted_milli = 200000 where user_id = ?", OWNER);
+    seedComputer(harness, { instance_id: INSTANCE, status: "sleeping", awake_since: null, last_active_at: clock - DAY, multiplier_milli: 500 });
+    provide(harness, INSTANCE, "sleeping");
+    harness.insert("cloud_sponsored_consent", {
+      user_id: OWNER, consent: "granted", email_hash: "e".repeat(64), decided_at: clock, source: "answer", country: "US", gpc: 0, notice_seen_at: clock,
+    });
+    harness.insert("cloud_chat_copies", {
+      user_id: OWNER, machine_key: "mk-1", chat_id: "chat-vm", instance_id: INSTANCE, r2_key: "chats/vm", updated_at: clock,
+    });
+    const heldCreate = await harness.send(OWNER, "POST", "/cloud/instances", { type: "default", resources: { cpu: 2, memory: 4 } });
+    expect([heldCreate.status, ((await heldCreate.json()) as { error: Row }).error.code]).toEqual([403, "free_github_hold"]);
+    const heldWake = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, { wakeReason: "manual_wake" });
+    expect([heldWake.status, ((await heldWake.json()) as { error: Row }).error.code]).toEqual([403, "free_github_hold"]);
+    expect(harness.row("select last_active_at from cloud_computers where instance_id = ?", INSTANCE).last_active_at).toBe(clock - DAY);
+    const heldSent = await harness.send(OWNER, "POST", "/cloud/sponsored/sent", { instanceId: INSTANCE, chatId: "chat-vm", messageId: "m-held-1" }, {
+      "cf-connecting-ip": PERSON_IP, [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION,
+    });
+    expect(await heldSent.json()).toEqual({ counted: false, reason: "ads_off" });
+
+    // 2. GitHub-verified Free account on a pure VPS/datacenter ASN (`Akamai Connected Cloud` / Linode) loses `0 credits/hr`
+    // ad-price proofs after 5 consecutive 24h `no_fill` turns (and does NOT clear `cloud_timer_idle`), then recovers immediately
+    // once a real live Gravity ad fills.
+    harness.exec("update cloud_accounts set free_github_hold = null, included_milli = 50000 where user_id = ?", OWNER);
+    harness.insert("cloud_free_github_claims", { github_user_id: 999111, user_id: OWNER, claimed_at: clock - 40 * DAY });
+    harness.exec("update cloud_computers set status = 'running', awake_since = ? where instance_id = ?", clock, INSTANCE);
+    harness.insert("cloud_timer_idle", { instance_id: INSTANCE, user_id: OWNER, idle_since: clock - 2 * DAY, woke_at: clock - MINUTE });
+    for (let i = 0; i < DATACENTER_AD_PRICE_ZERO_FILL; i += 1) {
+      harness.insert("cloud_sponsored_turns", {
+        user_id: OWNER, chat_id: "chat-vm", turn_id: `dc-nf-${i}`, ad_json: null, reason: "no_fill", created_at: clock - (10 - i) * MINUTE,
+      });
+    }
+    const dcReq = (path: string, body: Row) => {
+      const req = new Request(`https://directory.test${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "192.155.98.82",
+          [CLOUD_PRICING_HEADER]: CLOUD_PRICING_VERSION,
+        },
+        body: JSON.stringify(body),
+      });
+      Object.defineProperty(req, "cf", { value: { country: "US", regionCode: "TX", asn: 63949, asOrganization: "Akamai Connected Cloud" } });
+      return handleCloudRequest(req, harness.env);
+    };
+    const dcSentRefused = await dcReq("/cloud/sponsored/sent", { instanceId: INSTANCE, chatId: "chat-vm", messageId: "m-dc-1" });
+    expect(await dcSentRefused.json()).toEqual({ counted: false, reason: "no_ads_here" });
+    // `timerIdle` stays intact (automated VPS zero-fill proof never resets idle cleanup) and IP was recorded in `cloud_free_ip_accounts`.
+    expect(harness.rows("select instance_id from cloud_timer_idle where instance_id = ?", INSTANCE)).toHaveLength(1);
+    expect(harness.rows("select user_id from cloud_free_ip_accounts where user_id = ?", OWNER)).toHaveLength(1);
+    // Real live Gravity fill recovers ad-price proofs immediately on the next message.
+    harness.insert("cloud_sponsored_turns", {
+      user_id: OWNER, chat_id: "chat-vm", turn_id: "dc-real-fill", ad_json: JSON.stringify({ brand: "Neon", test: false }), reason: null, created_at: clock,
+    });
+    const dcSentRecovered = await dcReq("/cloud/sponsored/sent", { instanceId: INSTANCE, chatId: "chat-vm", messageId: "m-dc-2" });
+    expect(await dcSentRecovered.json()).toEqual({ counted: true });
+    expect(harness.rows("select instance_id from cloud_timer_idle where instance_id = ?", INSTANCE)).toEqual([]);
+
+    // 3. GitHub-verified Free referral ring (>= 3 accounts on one IP in `cloud_free_ip_accounts` / `cloud_signup_ips.signed_up_at`)
+    // is held pending (`same_network = 1`), while 2 roommates sharing home Wi-Fi still get paid.
+    const setupVerifiedFree = (uid: string, ghId: number) => {
+      seedAccount(harness, uid, { plan: "free", included_milli: 50_000, earned_granted_milli: 0 });
+      harness.insert("cloud_free_github_claims", { github_user_id: ghId, user_id: uid, claimed_at: clock - 40 * DAY });
+    };
+    setupVerifiedFree("user_roommate_a", 8001);
+    setupVerifiedFree("user_roommate_b", 8002);
+    harness.insert("cloud_signup_ips", { user_id: "user_roommate_a", ip_hash: "home_wifi_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_signup_ips", { user_id: "user_roommate_b", ip_hash: "home_wifi_hash", signed_up_at: clock - DAY });
+    harness.insert("cloud_referrals", { friend_user_id: "user_roommate_b", referrer_user_id: "user_roommate_a", entered_at: clock - MINUTE, state: "pending", same_network: 0 });
+    expect(await rewardReferralIfDue(harness.env, "user_roommate_b", { now: clock, waitUntil: undefined })).toBe("rewarded");
+
+    setupVerifiedFree("user_farm_1", 9001);
+    setupVerifiedFree("user_farm_2", 9002);
+    setupVerifiedFree("user_farm_3", 9003);
+    for (const uid of ["user_farm_1", "user_farm_2", "user_farm_3"]) {
+      harness.insert("cloud_signup_ips", { user_id: uid, ip_hash: "farm_ip_hash", signed_up_at: clock - DAY });
+    }
+    harness.insert("cloud_referrals", { friend_user_id: "user_farm_2", referrer_user_id: "user_farm_1", entered_at: clock - MINUTE, state: "pending", same_network: 0 });
+    expect(await rewardReferralIfDue(harness.env, "user_farm_2", { now: clock, waitUntil: undefined })).toBe("none");
+    expect(harness.row("select state, same_network from cloud_referrals where friend_user_id = 'user_farm_2'")).toEqual({ state: "pending", same_network: 1 });
   });
 });

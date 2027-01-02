@@ -2969,6 +2969,7 @@ export const dashboardSpec = Object.freeze({
                   "zero_fill_cooldown",
                   "zero_fill_sustained_pause",
                   "zero_fill_recovered",
+                  "ad_price_zero_fill_refused",
                   "fallback_spend_warn",
                   "fallback_hard_cap",
                 ]),

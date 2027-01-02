@@ -51,6 +51,8 @@ import {
 } from "./sponsoredConsent";
 import { noteSmallLook, smallFreeFrom, smallLookNetwork, smallStateOf, syncSmallRates } from "./sponsoredSmall";
 import { noAdsHere, noFillCooldownMs, noFillCooldownRemainingMs, noFillStatement, noteCardAsked, noteRealFill, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
+import { adPriceZeroFillReason, noteFreeNetwork } from "./freeNetworks";
+import { isFreeGithubHeld, settleIfFreeGithubHeld } from "./freePlanGithub";
 import { isUnverifiedNetworkFull } from "./unverifiedBackstop";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { fallbackMode, gravitySwitches, inferenceReaches, inferenceSwitch, isTester, pricingV3Mode, pricingV3Reaches, switchReaches, type Switches } from "./sponsoredSwitch";
@@ -62,6 +64,7 @@ import { sendOwnerAlert } from "./blocks";
 import { cardRulesOf, cardsAllowedByDeploy, claimCardSlot, isServerCardKey, markTurnEnded, namedByTurn, releaseCardSlot, serverKeySql, slotRetryInMs, timedTurnOf, type CardSlot } from "./sponsoredCards";
 import { LAUNCH_CLAIM_MS, freeYesHolds, freeYesNow, honorFreeGpc, outsideInferenceCountries, readFreeConsent, readFreeModelChat, yesNamesOtherProviders } from "./freeModelsConsent";
 import {
+  accountRules,
   loadAccount,
   logCloud,
   ownedComputer,
@@ -1357,6 +1360,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     if (!atSend && !isPrefetch) await (v3 ? noteUnverified(env, account, targets, asn, now, waitUntil) : noteFreeModelsOwnNetwork(env, userId, asn, now, waitUntil));
     return none("unverified");
   }
+  if (!isPrefetch) await noteFreeNetwork(env, request, account, now);
+  if (!isPrefetch) await settleIfFreeGithubHeld(env, account, { now, waitUntil });
+  const freeGithubHeld = isFreeGithubHeld(account);
+  const zeroFillAdPrice = v3 && !freeGithubHeld && !isPrefetch && accountRules(account) === "free"
+    ? await adPriceZeroFillReason(env, request, account, now)
+    : null;
   if (v3) {
     // The ask at the send, a background prefetch, and a timed card never deliver the notice (the notice is a
     // visible reply's, routed card's, or sidebar card's to deliver).
@@ -1367,7 +1376,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
       if (network === "cloud") await noteCloudNetworkProof(env, account, asn, now, waitUntil);
       // The notice's delivery is the reply's proof with no request (once per account: claimed atomically first).
       if (deliversNotice) {
-        if (await markNoticeShown(env, userId, now)) {
+        if (await markNoticeShown(env, userId, now) && !freeGithubHeld && !zeroFillAdPrice) {
           await countAdProof(env, account, { chatId, turnId: `${NOTICE_KEY_PREFIX}${turnId}`, kind: "reply", freeModel: free != null, ...targets }, now).catch((error: unknown) => {
             reportCloudFailure("cloud.ad_price.proof_failed", { message: error instanceof Error ? error.message : "unknown" });
           });
@@ -1503,7 +1512,10 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // shows no card (nothing else was written): the app asks again in a minute. One whose row stands goes on.
     if (timedFromCloudNetwork) await noteCloudNetworkProof(env, account, timedFromCloudNetwork.asn, now, waitUntil);
     // With Pricing v3 off a Free Models turn only resets the meter. No ad-price proof is minted.
-    const proof = !v3 || await writeCardProof(env, userId, chatId, key, () => countAdProof(env, account, { chatId, turnId: key, kind: "reply", freeModel: free != null, ...named, liveComputer: "kept", ownTurn: true }, now));
+    // On a held Free account or a Free account in zero-fill ad-price refusal, defer minting a timed
+    // ad-price proof until Gravity actually serves a real ad so zero-fill loops cannot keep renewing 0 credits/hr.
+    const deferTimedAdProof = freeGithubHeld || zeroFillAdPrice != null;
+    const proof = !v3 || deferTimedAdProof || await writeCardProof(env, userId, chatId, key, () => countAdProof(env, account, { chatId, turnId: key, kind: "reply", freeModel: free != null, ...named, liveComputer: "kept", ownTurn: true }, now));
     if (!proof) {
       await releaseCardSlot(env, userId, chatId, key);
       return none("unavailable", { retryInMs: CARD_RETRY_MS, proved: false });
@@ -1514,6 +1526,9 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     const deferTimedMeterReset = free != null && live && noAdsHere(await getFreeMeter());
     if (free && !deferTimedMeterReset) await twice(() => startMeterOverOnce(env, userId, chatId, key, now), "cloud.sponsored.card_event_failed");
     const answer = await askGravity(env, request, { ...ask, kind: "card" }, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };
+    if (v3 && deferTimedAdProof && !freeGithubHeld && answer.ad != null) {
+      await writeCardProof(env, userId, chatId, key, () => countAdProof(env, account, { chatId, turnId: key, kind: "reply", freeModel: free != null, ...named, liveComputer: "kept", ownTurn: true }, now));
+    }
     if (deferTimedMeterReset) {
       if (answer.ad != null || answer.reason === "unavailable") {
         await twice(() => startMeterOverOnce(env, userId, chatId, key, now), "cloud.sponsored.card_event_failed");
@@ -1551,9 +1566,19 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
    * (`turnRequestTargets`), its window from now. A free-model chat on the person's own machine counts only
    * for the owner's report.
    */
-  const backCard = async (kept: { at: number; prefetched?: boolean; prefetchTargets?: PrefetchTargets; deferredSendTargets?: boolean } | null): Promise<void> => {
+  const backCard = async (kept: { at: number; prefetched?: boolean; prefetchTargets?: PrefetchTargets; deferredSendTargets?: boolean } | null, filledAd = false): Promise<void> => {
     // Background prefetch NEVER writes a proof or send mark: billing proofs stay strictly gated on on-screen display.
     if (backed || isPrefetch) return;
+    if (v3 && freeGithubHeld) {
+      backed = true;
+      if (!atSend) await markTurnEnded(env, userId, chatId, turnId);
+      return;
+    }
+    if (v3 && zeroFillAdPrice != null && !filledAd) {
+      // Do not mark `backed = true` when deferring on a live Gravity ask: if a real ad fills, recovery writes the proof immediately.
+      if (kept && !atSend) await markTurnEnded(env, userId, chatId, turnId);
+      return;
+    }
     backed = true;
     if (!v3) {
       if (!atSend) await markTurnEnded(env, userId, chatId, turnId);
@@ -1617,7 +1642,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   };
   /** This ask read the answer of the turn's request made at `at`: its card request, and at the reply's end the meter's. */
   const keptCard = async (at: number, prefetched?: boolean, prefetchTargets?: PrefetchTargets, deferredSendTargets?: boolean, filledAd = false): Promise<void> => {
-    await backCard({ at, prefetched, prefetchTargets, deferredSendTargets });
+    await backCard({ at, prefetched, prefetchTargets, deferredSendTargets }, filledAd);
     if (!atSend) await meterStartsOver(filledAd);
   };
   let stored = await readTurn(env, userId, chatId, storedTurnId, placementId, format, now);
@@ -1873,13 +1898,16 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
       }
       // After the send's no card, that request stands behind this ask.
       if (!tookOver && sendAt != null) await keptCard(sendAt, undefined, undefined, sendDeferredTargets);
+      if (v3 && zeroFillAdPrice != null && !atSend && !isPrefetch) await markTurnEnded(env, userId, chatId, turnId);
       await saveTurn(env, userId, chatId, storedTurnId, claimedAt, { ad: null, reason: "no_fill" });
       return none("no_fill");
     }
     // A DAEX Free Models chat keeps a counted refusal as the turn's answer, so a repeat of the turn reads it and
     // starts the meter over no second time. Any other first claim goes, so a later ask may try.
-    if (free && limited && !isPrefetch) await saveTurn(env, userId, chatId, storedTurnId, claimedAt, { ad: null, reason: "limit" });
-    else await releaseTurn(env, userId, chatId, storedTurnId, claimedAt);
+    if (free && limited && !isPrefetch) {
+      if (v3 && zeroFillAdPrice != null && !atSend) await markTurnEnded(env, userId, chatId, turnId);
+      await saveTurn(env, userId, chatId, storedTurnId, claimedAt, { ad: null, reason: "limit" });
+    } else await releaseTurn(env, userId, chatId, storedTurnId, claimedAt);
     return none("limit");
   }
   if (ask.stillYes && !(await ask.stillYes())) {
@@ -1910,20 +1938,27 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // A second one was the turn's last: no card is kept. A first claim goes, so a later ask may try
     // (a request of its own again, under the day's limit).
     if (retry) {
+      if (v3 && zeroFillAdPrice != null && !atSend && !isPrefetch) await markTurnEnded(env, userId, chatId, turnId);
       await saveTurn(env, userId, chatId, storedTurnId, claimedAt, { ad: null, reason: "no_fill" });
       return none("no_fill");
     }
     // A DAEX Free Models chat keeps it as no card (the send's: the reply's end may ask once more), so asking
     // this turn again never starts the meter over again. Any other first claim goes, so a later ask may try.
     if (free && !isPrefetch) {
+      if (v3 && zeroFillAdPrice != null && !atSend) await markTurnEnded(env, userId, chatId, turnId);
       if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, { ad: null, reason: "no_fill" }, { fromSend: atSend, deferredSendTargets: atSend && !free.verifiedChat }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
       return none("no_fill");
     }
     await releaseTurn(env, userId, chatId, storedTurnId, claimedAt);
     return none("unavailable");
   }
-  // A real ad arrived: reset the meter now if it was deferred while `noAdsHere` held.
-  if (answer.ad) await meterStartsOver(true);
+  // A real ad arrived: write any deferred zero-fill ad-price proof and reset the meter now.
+  if (answer.ad) {
+    if (zeroFillAdPrice != null && !freeGithubHeld) await backCard(null, true);
+    await meterStartsOver(true);
+  } else if (v3 && zeroFillAdPrice != null && !atSend && !isPrefetch) {
+    await markTurnEnded(env, userId, chatId, turnId);
+  }
   // A background prefetch that got no card releases its claim (or restores `send_no_fill` on a quiet retry):
   // never poison `prefetch:latest` for 24h or consume the visible open's retry on a no-fill warm-up.
   if (isPrefetch && !answer.ad) {

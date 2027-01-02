@@ -24,7 +24,7 @@ type Operation = "hosted_create" | "cloud_create" | "free_model_turn";
  */
 const HOURLY_CAP: Record<Operation, number> = { cloud_create: 10, hosted_create: 15, free_model_turn: 1_500 };
 /** More Free accounts than this on one network in a week make it crowded. */
-const CROWDED_NETWORK_ACCOUNTS = 3;
+export const CROWDED_NETWORK_ACCOUNTS = 3;
 /** Max unverified accounts in 24h on a residential/shared IP vs a VPS/datacenter ASN. */
 const UNVERIFIED_DAILY_ACCOUNTS = 20;
 /**

@@ -110,6 +110,8 @@ export type AdContext = {
   adsReach: boolean;
   /** Free's Small rule may charge it (`freeRuleCharges`). */
   freeRule: boolean;
+  /** Free account currently on a GitHub hold (never gets ad-price windows, even from prior `fm_proof_at`). */
+  freeHeld?: boolean;
   /**
    * A counted proof holds the price with ads: no no on record. Which requests
    * count one (a yes with the notice seen, or no answer yet where ads start
@@ -204,6 +206,7 @@ const outsideHolds = (target: DecisionTarget | null, now: number): boolean =>
  * an older app, its look), or nulls with none.
  */
 function adWindow(target: DecisionTarget | null, ctx: AdContext, smallLook: boolean): { proof: number | null; until: number | null } {
+  if (ctx.freeHeld) return { proof: null, until: null };
   const ads = ctx.adsOn && ctx.adsReach;
   const proof = Math.max(ads ? target?.proof_at ?? -Infinity : -Infinity, target?.fm_proof_at ?? -Infinity);
   const until = Math.max(Number.isFinite(proof) ? proof + ctx.windowMs : -Infinity, smallLook && ads ? ctx.smallLookUntil ?? -Infinity : -Infinity);
@@ -318,15 +321,19 @@ export async function markNoticeShown(env: GravityEnv, userId: string, now: numb
 type ContextConsent = Pick<ConsentRow, "consent" | "notice_seen_at" | "looked_at">;
 
 function contextOf(switches: PricingSwitches, account: FreeRuleAccount, tester: boolean, consent: ContextConsent | null): AdContext {
+  const freeRule = freeRuleCharges(account);
+  const heldFree = freeRule && account.free_github_hold != null
+    && (account.free_github_hold === "github_used" || (account.free_card_unlocked_at == null && account.stripe_subscription_id == null));
   return {
     v3: reaches(switches.mode, tester),
     adsReach: reaches(switches.adsMode, tester),
-    freeRule: freeRuleCharges(account),
-    adsOn: consent?.consent !== "declined",
+    freeRule,
+    freeHeld: heldFree,
+    adsOn: !heldFree && consent?.consent !== "declined",
     discountPct: switches.discountPct,
     windowMs: switches.windowMs,
     windowChangedAt: switches.windowChangedAt,
-    smallLookUntil: freeRuleCharges(account) ? smallLookUntil(consent) : null,
+    smallLookUntil: freeRule && !heldFree ? smallLookUntil(consent) : null,
   };
 }
 
@@ -564,7 +571,7 @@ async function contextsFor(env: GravityEnv, switches: PricingSwitches, userIds: 
   if (userIds.length === 0) return new Map();
   const json = JSON.stringify(userIds);
   const [accounts, consents, testers] = await Promise.all([
-    env.DB.prepare("select user_id, plan, paid_plan, comp_plan, test_plan from cloud_accounts where user_id in (select value from json_each(?))").bind(json).all<FreeRuleAccount & { user_id: string }>(),
+    env.DB.prepare("select user_id, plan, paid_plan, comp_plan, test_plan, free_github_hold, free_card_unlocked_at, stripe_subscription_id from cloud_accounts where user_id in (select value from json_each(?))").bind(json).all<FreeRuleAccount & { user_id: string }>(),
     env.DB.prepare("select user_id, consent, notice_seen_at, looked_at from cloud_sponsored_consent where user_id in (select value from json_each(?))").bind(json).all<{ user_id: string; consent: ConsentRow["consent"]; notice_seen_at: number | null; looked_at: number | null }>(),
     testersAmong(env, userIds),
   ]);
@@ -1220,8 +1227,25 @@ function settleProof(env: GravityEnv, userId: string, proof: { kind: "reply" | "
       const guard = there(row);
       return env.DB.prepare(raiseTargetSql(column, `select ?, ?, ?, ? where ${guard.sql}`)).bind(key, userId, row.targetAt, now, ...guard.binds);
     })),
-    // A person's message is use, on a computer a timer woke too (`timerIdle.ts`).
-    ...(proof.kind === "sent" && all.instanceId ? [usedStatement(env, all.instanceId, { sql: `user_id = ? and (${anyThere.sql})`, binds: [userId, ...anyThere.binds] })] : []),
+    // A person's message/start proof is genuine human use: clear timer-idle clock, advance
+    // `last_active_at`, and reset timed-wake/zero-work wake guards so an interactive human session
+    // recovers immediately after any earlier timed-wake cap.
+    ...(proof.kind === "sent" && all.instanceId ? [
+      usedStatement(env, all.instanceId, { sql: `user_id = ? and (${anyThere.sql})`, binds: [userId, ...anyThere.binds] }),
+      env.DB.prepare(`
+        update cloud_computers set last_active_at = max(coalesce(last_active_at, 0), ?)
+        where instance_id = ? and user_id = ? and deleted_at is null and (${anyThere.sql})
+      `).bind(now, all.instanceId, userId, ...anyThere.binds),
+      env.DB.prepare(`
+        insert into cloud_wake_guards (instance_id, guard_active_at, zero_work_wake_streak, wake_guard_until, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start, timed_wake_last_at, updated_at)
+        select ?, ?, 0, null, 0, null, null, null, ? where ${anyThere.sql}
+        on conflict (instance_id) do update set
+          guard_active_at = max(coalesce(cloud_wake_guards.guard_active_at, 0), excluded.guard_active_at),
+          zero_work_wake_streak = 0, wake_guard_until = null,
+          timed_wake_streak = 0, timed_wake_streak_active_at = null, timed_wake_window_start = null, timed_wake_last_at = null,
+          updated_at = excluded.updated_at
+      `).bind(all.instanceId, now, now, ...anyThere.binds),
+    ] : []),
     // The first one starts the hours an unanswered notice's proofs count for (`UNANSWERED_PROOF_MS`).
     ...(proof.freeModel ? [] : [env.DB.prepare(`update cloud_accounts set ad_first_proof_at = ? where user_id = ? and ad_first_proof_at is null and (${anyThere.sql})`).bind(now, userId, ...anyThere.binds)]),
   ]);
@@ -1857,7 +1881,7 @@ export async function wakeRateMilli(env: GravityEnv, account: AccountRow, comput
  * `out_of_hours` refusal, which have no request. Only the settings read at `off`.
  */
 export async function freeSmallWayOut(env: GravityEnv, account: AccountRow): Promise<"ads_on" | "ads_off" | null> {
-  if (!freeRuleCharges(account)) return null;
+  if (!freeRuleCharges(account) || (account.free_github_hold != null && (account.free_github_hold === "github_used" || (account.free_card_unlocked_at == null && account.stripe_subscription_id == null)))) return null;
   const settings = await readCloudSettings(env);
   if ((await pricingV3Mode(env, settings)) === "off") return null;
   const { ctx, consent } = await adContextFor(env, account, await pricingSwitches(env, settings));
