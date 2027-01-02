@@ -16,7 +16,7 @@ import { VerifyFirstVisit } from "./VerifyFirstVisit";
 import { VerifyMark } from "./VerifyMark";
 import { RunOnPrButton, VerifyCreditsPill, VerifyPill, VerifyRepoAvatar, VerifyRunRow, useNow } from "./verifyParts";
 import type { VerifyPlaces } from "./verifyPlaces";
-import { snapshotWords, verdictOf } from "./verifyWords";
+import { NOT_REACHED, snapshotWords, verdictOf } from "./verifyWords";
 
 const RUNS_SHOWN = 6;
 type Show = "all" | "live" | "bugs";
@@ -206,7 +206,7 @@ export function RebuildButton({ summary, places }: { summary: VerifyRepoSummary;
     }
   };
   return (
-    <button type="button" className="kit-btn" data-size="sm" disabled={busy || !pin} title={pin ? undefined : "Its computer is offline"} onClick={() => void rebuild()}>
+    <button type="button" className="kit-btn" data-size="sm" disabled={busy || !pin} title={pin ? undefined : NOT_REACHED} onClick={() => void rebuild()}>
       {busy ? <CircleNotch size={12} className="animate-spin" aria-hidden /> : <ArrowsClockwise size={12} aria-hidden />}{busy ? "Testing…" : "Rebuild & test"}
     </button>
   );

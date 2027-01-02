@@ -402,6 +402,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     /* Judge */
     const earlier = priorFindings.filter((finding) => !rechecks.some((entry) => entry.findingId === finding.id));
     let kept: VerifyFinding[] = [];
+    let renewed: ReadonlyMap<string, VerifyFinding> = new Map();
     if (fresh.length || earlier.length) {
       board.set("judge", "running");
       const verdicts: ReturnType<typeof judgeVerdictsIn> = new Map();
@@ -421,20 +422,21 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         io.signal.throwIfAborted();
         io.log("verify.judge_failed", { runId: run.id, error: String(error) });
       }
-      kept = judgedFindings(fresh, verdicts);
+      ({ kept, renewed } = judgedFindings(fresh, verdicts, earlier));
       for (const finding of earlier) {
         const verdict = verdicts.get(finding.id);
-        rechecks.push({ findingId: finding.id, status: verdict?.keep ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
+        rechecks.push({ findingId: finding.id, status: verdict?.keep || renewed.has(finding.id) ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
       }
       const left = fresh.filter(unanswered).length + earlier.filter(unanswered).length;
       board.set("judge", finished && !left ? "done" : "failed", !verdicts.size ? "The judge did not answer. Only proven bugs are kept"
-        : `${plural(kept.length, "bug")} kept${left ? `, no answer about ${left}` : finished ? "" : ", stopped before its end"}`);
+        : `${plural(kept.length + renewed.size, "bug")} kept${left ? `, no answer about ${left}` : finished ? "" : ", stopped before its end"}`);
     } else {
       board.set("judge", "skipped", "Nothing to judge");
     }
     const open = priorFindings.filter((finding) => stateOf(finding) !== "fixed");
+    // Against the earlier reports as they were: next to a renewed one, the judge has told this one apart.
     const news = kept.filter((finding) => !open.some((bug) => isSameBug(bug, finding)));
-    return { findings: verifyFindingsThatFit([...news, ...open]), rechecks, steps: board.steps };
+    return { findings: verifyFindingsThatFit([...news, ...open.map((finding) => renewed.get(finding.id) ?? finding)]), rechecks, steps: board.steps };
   } finally {
     over.abort();
     for (const side of await Promise.all(beside)) await side?.close().catch(() => undefined);

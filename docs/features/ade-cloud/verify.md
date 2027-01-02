@@ -2,7 +2,7 @@
 
 Reviews of GitHub pull requests that prove the bugs they report. A review runs
 on the person's own computer with the model they picked, and `daex[bot]` posts
-what it found. The iPhone screens are not built yet.
+what it found. On the iPhone, its comments show as cards in a pull request.
 
 ## Where the code is
 
@@ -46,7 +46,10 @@ what it found. The iPhone screens are not built yet.
   and not once in two runs without it. Only a result line of its own on standard
   output counts, from a script that ended with exit code 0. Anything less is `VERIFIED_STATIC`, and
   that needs the judge's yes. The judge drops a proven bug only as
-  `INTENDED_BEHAVIOR`, `UNREALISTIC_CALLER` or `BROKEN_HARNESS`.
+  `INTENDED_BEHAVIOR`, `UNREALISTIC_CALLER` or `BROKEN_HARNESS`. A proven
+  `DUPLICATE` goes only when the bug it names is proven and stays. Of reports
+  that name each other, the best one stays. An earlier bug that is reported
+  again takes the new report and keeps its id, its thread and its feedback.
 - **An earlier bug is fixed only when its script says so** with its dependencies
   installed. When they don't install, it stays open. When the script can no longer
   tell, such as when its code is gone, the judge reads it, and only its `FIXED`
@@ -96,7 +99,8 @@ what it found. The iPhone screens are not built yet.
   `verifyRunId`. The host leaves them out of every list. Only the newest ten
   lanes are kept.
 - **The page reads only while someone looks at it.** `useVerifyHome` runs on
-  `/verify`: once when it opens, and again while a review is live. GitHub is asked
+  `/verify`: when it opens, every few seconds while a review is live, and every
+  30 seconds otherwise, since GitHub starts reviews too. GitHub is asked
   for the list of repositories at most every five minutes. The PRs tab asks the
   account, never GitHub, 1.5 s after its list is drawn, and keeps the answer ten
   minutes. Home and a cold start read nothing.

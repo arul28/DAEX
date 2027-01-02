@@ -184,9 +184,11 @@ async function verifyHome(env: VerifyEnv, userId: string, now: number, listAvail
         where f.user_id = ? and f.resolved_at is null and coalesce(f.feedback, '') <> 'intended_behavior' and r.status = 'completed' and r.pr_closed = 0
           and not exists (select 1 from cloud_verify_runs n where n.user_id = r.user_id and n.repo_key = r.repo_key and n.pr_number = r.pr_number and n.status = 'completed' and n.created_at > r.created_at)
         group by f.repo_key`).bind(userId),
-      env.DB.prepare(`select (select count(*) from cloud_verify_runs where user_id = ?1 and created_at >= ?2) as runs,
-        count(distinct finding_id) as found, count(distinct case when tier = 'PROVEN' then finding_id end) as proven, count(distinct case when resolved_at is not null then finding_id end) as fixed
-        from cloud_verify_findings where user_id = ?1 and created_at >= ?2`).bind(userId, month),
+      // A review that did not finish is none, and what the person called intended is no bug.
+      env.DB.prepare(`select (select count(*) from cloud_verify_runs where user_id = ?1 and created_at >= ?2 and status = 'completed') as runs,
+        count(distinct f.finding_id) as found, count(distinct case when f.tier = 'PROVEN' then f.finding_id end) as proven, count(distinct case when f.resolved_at is not null then f.finding_id end) as fixed
+        from cloud_verify_findings f join cloud_verify_runs r on r.run_id = f.run_id
+        where r.user_id = ?1 and r.created_at >= ?2 and r.status = 'completed' and f.created_at >= ?2 and coalesce(f.feedback, '') <> 'intended_behavior'`).bind(userId, month),
       env.DB.prepare(`select run_id, sum(tier = 'PROVEN') as proven, sum(tier <> 'PROVEN') as seen from cloud_verify_findings
         where user_id = ?1 and coalesce(feedback, '') <> 'intended_behavior' and (run_id in (select run_id from cloud_verify_runs where user_id = ?1 order by created_at desc, run_id limit ?2)
           or run_id in (select run_id from (select run_id, row_number() over (partition by repo_key order by created_at desc, run_id) as place from cloud_verify_runs where user_id = ?1) where place = 1)) group by run_id`).bind(userId, RECENT_RUNS),
@@ -545,8 +547,15 @@ async function postRun(env: VerifyEnv, config: VerifyRepoConfig, row: RunRow, se
   const { results: fixed } = await env.DB.prepare(`select distinct finding_id from cloud_verify_findings where user_id = ?1 and repo_key = ?2 and pr_number = ?3 and resolved_at is not null
       and finding_id not in (select finding_id from cloud_verify_findings where user_id = ?1 and repo_key = ?2 and pr_number = ?3 and resolved_at is null)`)
     .bind(userId, row.repo_key, row.pr_number).all<Pick<FindingRow, "finding_id">>();
+  const run = runOf(row);
+  // The settings hide what was only read, so the comment says that such a bug is fixed only while its thread, from before, is open on GitHub. That thread is closed.
+  const { results: read } = proofPolicy === "proven_only" && run.rechecks.length
+    ? await env.DB.prepare("select finding_id from cloud_verify_findings where user_id = ? and repo_key = ? and pr_number = ? group by finding_id having sum(tier = 'PROVEN') = 0").bind(userId, row.repo_key, row.pr_number).all<Pick<FindingRow, "finding_id">>()
+    : { results: [] };
+  const hidden = new Set((read ?? []).map((entry) => entry.finding_id));
+  const hiddenFixed = run.rechecks.filter((entry) => entry.status === "fixed" && hidden.has(entry.findingId)).map((entry) => entry.findingId);
   const ask: VerifyPublishRequest = {
-    run: runOf(row), findings: await findingsOf(env, userId, runId), fixedEarlier: (fixed ?? []).map((entry) => entry.finding_id), runLink: buildDeeplink({ kind: "verify", verify: { kind: "run", runId } }),
+    run: { ...run, rechecks: run.rechecks.filter((entry) => !hidden.has(entry.findingId)) }, findings: await findingsOf(env, userId, runId), fixedEarlier: [...new Set([...(fixed ?? []).map((entry) => entry.finding_id), ...hiddenFixed])], runLink: buildDeeplink({ kind: "verify", verify: { kind: "run", runId } }),
     config: { proofPolicy, checkRunMode, commentOnCleanPr, singleUpdatingSummary, autoResolveFixedThreads },
   };
   let answer: VerifyPublishResult;

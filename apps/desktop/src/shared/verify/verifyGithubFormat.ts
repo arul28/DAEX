@@ -53,11 +53,12 @@ const entity = (char: string): string => `&#${char.charCodeAt(0)};`;
  * `#123` that links, or code fence that what follows could end. What would act becomes an entity, which
  * no backslash in front of it turns back. None of its backticks is left, so GitHub can't pair them
  * another way than here (one in a web address opens no code span): a code span is written as `<code>`.
+ * In one, only what could act is an entity: agents read these comments as they are written.
  */
 function safeProse(text: string): string {
   // A lone \r ends a line for GitHub too, and two of them a paragraph, code span or not.
   return text.replace(/\r\n?/g, "\n").split(/(?<![`\\])`([^`\n]+)`(?!`)/).map((part, at) => (at % 2
-    ? `<code>${part.replace(/[^\w\s,()/-]|_/g, (char) => (char.charCodeAt(0) < 128 ? entity(char) : char))}</code>`
+    ? `<code>${part.replace(/[^\w\s,()/.;="'{}?+%-]|_|(?<=www)\./gi, (char) => (char.charCodeAt(0) < 128 ? entity(char) : char))}</code>`
     : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/([@#]|(?<![a-z0-9])GH-)(?=[A-Za-z0-9])/gi, "$1\u200b")
       .replace(/(:)(?=\/\/)|((?<![a-z0-9])www)(?=\.)/gi, "$&\u200b").replace(/[[`]|~{3,}/g, (run) => [...run].map(entity).join("")))).join("");
 }
@@ -93,10 +94,14 @@ function proofBlocks(finding: VerifyFinding): string[] {
     }),
     ...(script ? [details("Script that shows it", script.content.length > COMMENT_SCRIPT_MAX
       ? "The script is long. Open the run in DAEX to read it."
-      : `${fenced(script.content)}\n\nRun it with:\n\n${fenced(script.command)}`)] : []),
+      // The iPhone reads the command right after these words, so where the script goes comes last.
+      : `${fenced(script.content)}\n\nRun it with:\n\n${fenced(script.command)}\n\nFirst save the script as ${oneLine(`\`${script.fileName}\``)}.`)] : []),
     ...(finding.headOutput ? [details("Output with this pull request", fenced(clip(finding.headOutput, COMMENT_OUTPUT_MAX)))] : []),
   ];
 }
+const mediaOnly = (finding: VerifyFinding): VerifyFinding => ({ ...finding, reproScript: undefined, headOutput: undefined });
+
+const runLinkLine = (runLink: string): string => `[Open Verify Run in DAEX](${runLink})`;
 
 const findingMarker = (finding: VerifyFinding, run: Pick<VerifyRun, "id" | "headSha">): string =>
   formatVerifyMarker({ kind: "finding", runId: run.id, sha: run.headSha, findingId: finding.id, tier: finding.tier, severity: finding.severity });
@@ -108,7 +113,7 @@ export function buildVerifyInlineComment(finding: VerifyFinding, runLink: string
     safeProse(finding.explanation),
     tierLine(finding),
     ...proofBlocks(finding),
-    `[Open in DAEX](${runLink})`,
+    runLinkLine(runLink),
   ].filter(Boolean).join("\n\n");
 }
 
@@ -134,6 +139,16 @@ export function verifyIsIncomplete({ steps }: Pick<VerifyRun, "steps">, proofPol
 const SUMMARY_HEAD = "| Severity | Bug | Where | Proof |";
 const SUMMARY_ROWS = 25;
 const SUMMARY_DETAILS = 10;
+/** GitHub takes 65,536 characters, and an entity makes six out of one. Scripts are left out before a bug is. */
+const SUMMARY_MAX = 60_000;
+/** Room for 25 titles of entities only: an iPhone shows a shorter table as a plain comment. Only very long paths can fill it. */
+const SUMMARY_ROWS_MAX = 45_000;
+/** The first of `texts` that fit in `room`, each with the line breaks between them. */
+function thatFit(texts: readonly string[], room: number): string[] {
+  let left = room;
+  const end = texts.findIndex((text) => (left -= text.length + 2) < 0);
+  return texts.slice(0, end < 0 ? texts.length : end);
+}
 const bugs = (count: number): string => `${count} ${count === 1 ? "bug" : "bugs"}`;
 
 export type VerifySummaryOptions = {
@@ -152,22 +167,33 @@ export function buildVerifySummaryComment(
   const verdict = run.status === "failed" ? "The review did not finish, so this is not a clean result."
     : !findings.length && incomplete ? "Found no bugs, but not everything was checked, so this is not a clean result."
     : findings.length ? `Found ${bugs(findings.length)}${proven ? `, ${proven} proven by running the code` : ""}.` : "Found no bugs.";
-  const rows = findings.slice(0, SUMMARY_ROWS).map((finding) =>
-    `| ${SEVERITY_NAMES[finding.severity]} | ${cell(finding.title)} | ${where(run, finding)} | ${finding.tier === "PROVEN" ? "Proven" : "Confirmed by reading"} |`);
-  const written = outOfDiffFindings.slice(0, SUMMARY_DETAILS).map((finding) => [
+  const rows = thatFit(findings.slice(0, SUMMARY_ROWS).map((finding) =>
+    `| ${SEVERITY_NAMES[finding.severity]} | ${cell(finding.title)} | ${where(run, finding)} | ${finding.tier === "PROVEN" ? "Proven" : "Confirmed by reading"} |`), SUMMARY_ROWS_MAX);
+  // Half a thousand characters are for the lines around these.
+  const written = thatFit(outOfDiffFindings.slice(0, SUMMARY_DETAILS).map((finding) => [
     `#### ${oneLine(finding.title)}`, where(run, finding), safeProse(clip(finding.explanation, 1_200)), tierLine(finding),
-    ...proofBlocks({ ...finding, reproScript: undefined, headOutput: undefined }),
-  ].filter(Boolean).join("\n\n"));
-  return [
+    ...proofBlocks(mediaOnly(finding)),
+  ].filter(Boolean).join("\n\n")), SUMMARY_MAX - rows.join("\n").length - runLink.length - 500);
+  const parts = [
     formatVerifyMarker({ kind: "summary", runId: run.id, sha: run.headSha }),
     "### DAEX Verify",
     `${verdict}${fixed} Reviewed \`${run.headSha.slice(0, 7)}\`.`,
     ...(rows.length ? [[SUMMARY_HEAD, "| --- | --- | --- | --- |", ...rows].join("\n")] : []),
-    ...(findings.length > SUMMARY_ROWS ? [`${findings.length - SUMMARY_ROWS} more are in DAEX.`] : []),
+    ...(findings.length > rows.length ? [`${findings.length - rows.length} more are in DAEX.`] : []),
     ...(written.length ? ["### Not on a changed line", ...written] : []),
-    ...(outOfDiffFindings.length > SUMMARY_DETAILS ? [`${outOfDiffFindings.length - SUMMARY_DETAILS} more of these are in DAEX.`] : []),
-    `[Open Verify Run in DAEX](${runLink})`,
-  ].join("\n\n");
+    ...(outOfDiffFindings.length > written.length ? [`${outOfDiffFindings.length - written.length} more of these are in DAEX.`] : []),
+  ];
+  // No line comment shows these scripts. They come after every bug: a script can hold text that looks like
+  // the next bug, and whoever reads this comment again takes the first one that does.
+  let room = SUMMARY_MAX - [...parts, runLinkLine(runLink)].join("\n\n").length;
+  for (const finding of outOfDiffFindings.slice(0, written.length)) {
+    const proof = proofBlocks({ ...finding, proofMedia: undefined });
+    const block = proof.length ? [`**How to see ${oneLine(`\`${finding.file}:${finding.line}\``)}**`, ...proof].join("\n\n") : "";
+    if (!block || block.length + 2 > room) continue;
+    parts.push(block);
+    room -= block.length + 2;
+  }
+  return [...parts, runLinkLine(runLink)].join("\n\n");
 }
 
 /* ---- The publish plan ---- */
@@ -230,7 +256,8 @@ export function planVerifyGithubPublish(
   const inline = open.filter((finding) => finding.inDiff && !threaded.has(finding.id)).slice(0, room);
   const inlineIds = new Set(inline.map((finding) => finding.id));
   const unshown = open.filter((finding) => !inlineIds.has(finding.id) && !threaded.has(finding.id));
-  const fixedCount = priorThreads.filter((thread) => !thread.isResolved && fixed.has(thread.findingId)).length;
+  // A bug outside the change has no thread, so what this review saw fixed counts too.
+  const fixedCount = new Set([...priorThreads.filter((thread) => !thread.isResolved).map((thread) => thread.findingId), ...run.rechecks.filter((entry) => entry.status === "fixed").map((entry) => entry.findingId)].filter((id) => fixed.has(id))).size;
   const body = buildVerifySummaryComment(run, open, unshown, runLink, { fixedCount, incomplete });
   // Posting the same review again always writes over its own comment.
   const overwrites = priorSummary && (config.singleUpdatingSummary || priorSummary.runId === run.id);

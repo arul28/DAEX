@@ -13,7 +13,7 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { Group, ListField, useDraft, type VerifySettingsProps } from "./VerifyRepoConfig";
 import { CodeWords } from "./VerifyFindingCard";
 import { VerifyPill, onRadioKeys } from "./verifyParts";
-import { snapshotWords } from "./verifyWords";
+import { NOT_REACHED, snapshotWords } from "./verifyWords";
 
 const MODES: Array<{ id: VerifyEnvironmentMode; title: string; text: string; icon: typeof Code }> = [
   { id: "code_only", title: "Code", text: "Reads the change and runs small scripts. Ready now.", icon: Code },
@@ -99,7 +99,7 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
   });
   const badPort = portOf(port.value) === undefined;
   const health = snapshotWords(summary.snapshot, Date.now());
-  const offline = pin ? undefined : "Its computer is offline";
+  const offline = pin ? undefined : NOT_REACHED;
   return (
     <>
       <Group
@@ -195,7 +195,7 @@ function SecretsGroup({ pin, picked, onChange }: { pin: OpenProjectBinding | nul
             );
           })}
         </div>
-      ) : <div className="kit-panel vf-rules-none"><Key size={20} weight="duotone" aria-hidden /><span>{!pin ? "Its computer is offline, so its secrets can't be listed." : !known ? "Loading…" : read.failed ? "Its computer didn't list its secrets." : "This project has no secrets."}</span></div>}
+      ) : <div className="kit-panel vf-rules-none"><Key size={20} weight="duotone" aria-hidden /><span>{!pin ? `${NOT_REACHED}, so its secrets can't be listed.` : !known ? "Loading…" : read.failed ? "Its computer didn't list its secrets." : "This project has no secrets."}</span></div>}
     </Group>
   );
 }

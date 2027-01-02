@@ -240,6 +240,29 @@ it("keeps findings, their threads and what the person said about them over the n
   expect((await claim("mac-1", NOW + 3)).assignment!.priorFindings.map((entry) => entry.id)).toEqual(["f3"]);
 });
 
+it("counts only finished reviews and real bugs, and says a hidden bug is fixed to nobody", async () => {
+  await turnOn({ proofPolicy: "proven_only" });
+  const done = pendingVerifySteps().map((step) => ({ ...step, status: "done" }));
+  const first = (await read<{ runId: string }>(deliver())).runId;
+  await claim();
+  await call("POST", `/cloud/verify/runs/${first}/update`, { status: "completed", steps: done, findings: [finding(), finding({ id: "f2" }), finding({ id: "read", tier: "VERIFIED_STATIC" })] });
+  const stats = async () => (await read<VerifyHome>(call("GET", "/cloud/verify/home"))).stats;
+  expect(await stats()).toMatchObject({ runsThisMonth: 1, bugsFound: 3, bugsProven: 2 });
+  await call("POST", `/cloud/verify/runs/${first}/findings/f2/feedback`, { feedback: "intended_behavior" });
+  expect(await stats()).toMatchObject({ bugsFound: 2, bugsProven: 1 });
+  await call("POST", `/cloud/verify/runs/${first}/findings/f2/feedback`, { feedback: null });
+  expect(await stats()).toMatchObject({ bugsFound: 3, bugsProven: 2 });
+
+  const second = (await read<{ runId: string }>(deliver({ headSha: sha("b") }, "s", NOW + 1))).runId;
+  await claim("mac-1", NOW + 1);
+  await call("POST", `/cloud/verify/runs/${second}/update`, { findings: [], rechecks: ["f1", "f2", "read"].map((findingId) => ({ findingId, status: "fixed" })) }, { at: NOW + 1 });
+  expect((await call("POST", `/cloud/verify/runs/${second}/publish`, undefined, { at: NOW + 1 })).status).toBe(200);
+  // What was only read was never posted here. Its thread, from before the setting changed, is still to be closed.
+  expect(published.at(-1)).toMatchObject({ run: { rechecks: [{ findingId: "f1" }, { findingId: "f2" }] }, fixedEarlier: ["read"] });
+  await call("POST", `/cloud/verify/runs/${second}/update`, { status: "failed", error: "Stopped.", findings: [finding({ id: "unfinished" })] }, { at: NOW + 1 });
+  expect(await stats()).toMatchObject({ runsThisMonth: 1, bugsFound: 3, bugsProven: 2 });
+});
+
 it("posts a review once at a time", async () => {
   await turnOn();
   const { runId } = await read<{ runId: string }>(deliver());

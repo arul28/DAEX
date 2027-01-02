@@ -235,6 +235,7 @@ export type VerifyPublishOutcome = {
   checkRunId: number | null;
   /** The GitHub App has no "Checks: write" on this repository yet. The review is posted all the same. */
   checksPermissionMissing: boolean;
+  /** The summary this review wrote, new or over an older one. Null when it left that one alone. */
   summaryCommentId: number | null;
   inlineCount: number;
   resolvedThreadCount: number;

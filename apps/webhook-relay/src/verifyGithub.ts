@@ -179,7 +179,7 @@ async function publish(env: RelayEnv, { run, findings, fixedEarlier, config, run
     if (review.status === 422) planned = plan(0);
     else if (review.status >= 300) throw new PublishRefused(`GitHub did not take the review (${review.status}).`);
   }
-  let commentId = priorSummary?.commentId ?? null;
+  let summaryCommentId: number | null = null;
   if (planned.summary) {
     const { body, updateCommentId } = planned.summary;
     const post = () => api<{ id?: number }>("POST", `${path}/issues/${run.prNumber}/comments`, { body });
@@ -187,7 +187,7 @@ async function publish(env: RelayEnv, { run, findings, fixedEarlier, config, run
     // Somebody deleted the comment in the meantime.
     const written = !edited || edited.status === 404 ? await post() : edited;
     if (written.status >= 300) throw new PublishRefused(`GitHub did not take the summary (${written.status}).`);
-    commentId = written.body?.id ?? commentId;
+    summaryCommentId = written.body?.id ?? updateCommentId;
   }
   let resolved = 0;
   for (const threadId of planned.resolveThreadIds) {
@@ -204,7 +204,7 @@ async function publish(env: RelayEnv, { run, findings, fixedEarlier, config, run
   }) : threads;
   return {
     outcome: {
-      publishedAt: Date.now(), checkRunId, checksPermissionMissing: checkRunId === null, summaryCommentId: commentId,
+      publishedAt: Date.now(), checkRunId, checksPermissionMissing: checkRunId === null, summaryCommentId,
       inlineCount: planned.inlineComments.length, resolvedThreadCount: resolved,
     },
     threads: open.map(({ findingId, threadId }) => ({ findingId, threadId })),

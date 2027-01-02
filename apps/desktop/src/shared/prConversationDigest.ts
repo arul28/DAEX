@@ -85,17 +85,30 @@ export function sectionIndexFor(pushStarts: readonly number[], at: string): numb
   return index;
 }
 
+const NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', nbsp: " " };
+const isCharacter = (code: number): boolean => code > 0 && !(code >= 0xd800 && code <= 0xdfff);
+/**
+ * A comment's entities as the characters they stand for, for a line of plain text. Markdown is taken
+ * out before this, never after: an entity is there so that its character is text. The `#` of an
+ * entity has to stay until then.
+ */
+export const plainEntities = (text: string): string => text
+  .replace(/&(?:#(\d{1,6})|(amp|lt|gt|quot|nbsp));/gi, (_, code: string | undefined, name: string | undefined) =>
+    (code === undefined ? NAMED_ENTITIES[name!.toLowerCase()]! : isCharacter(Number(code)) ? String.fromCodePoint(Number(code)) : ""))
+  .replace(/\u200b/g, "");
+
 /** One-line, markup-free preview for a digest row. */
 export function digestPreview(body: string | null | undefined, max = 140): string {
   if (!body) return "";
-  const text = body
+  const text = plainEntities(body
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<details>[\s\S]*?<\/details>/gi, " ")
+    .replace(/<\/?code>/gi, "")
     .replace(/<[^>]+>/g, " ")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/[`*_>#~|]/g, "")
+    .replace(/[`*_>~|]|(?<!&)#/g, ""))
     .replace(/\s+/g, " ")
     .trim();
   // Keep the first sentence when it is short enough to stand alone.

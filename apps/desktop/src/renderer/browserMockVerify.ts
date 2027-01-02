@@ -188,7 +188,14 @@ export function applyBrowserMockVerify(ade: any): void {
     }
     const finding = findings.get(found.id)?.find((entry) => entry.id === call.findingId);
     if (call.call !== "verifyFeedback" || !finding || !saved) return missing();
+    // The counts follow, as the account's do: what is intended is no bug.
+    const wasOpen = finding.feedback !== "intended_behavior";
     finding.feedback = call.feedback;
+    const change = Number(finding.feedback !== "intended_behavior") - Number(wasOpen);
+    if (found.bugs) found.bugs[finding.tier === "PROVEN" ? "proven" : "read"] += change;
+    saved.openFindings += change;
+    home.stats.bugsFound += change;
+    if (finding.tier === "PROVEN") home.stats.bugsProven += change;
     const rules = saved.config.memoryRules.filter((rule) => rule.sourceFindingId !== finding.id);
     saved.config = {
       ...saved.config,

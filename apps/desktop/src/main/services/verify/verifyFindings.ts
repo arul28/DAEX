@@ -174,23 +174,59 @@ export function scientistAnswerIn(text: string): ScientistAnswer | null {
 /** The only reasons that drop a bug which a script proved. "Unlikely" is not one: it happened four runs in a row. */
 const DROPS_A_PROVEN_BUG: ReadonlySet<string> = new Set(["INTENDED_BEHAVIOR", "UNREALISTIC_CALLER", "BROKEN_HARNESS"]);
 
-export type JudgeVerdict = { id: string; keep: boolean; reason: string; severity: VerifySeverity | null };
+/** `of`: for DUPLICATE, the report that says the same bug. */
+export type JudgeVerdict = { id: string; keep: boolean; reason: string; severity: VerifySeverity | null; of: string | null };
 
 export const judgeVerdictsIn = (text: string): Map<string, JudgeVerdict> =>
   new Map(jsonObjectsIn(text).flatMap((raw) => (typeof raw.id === "string" && typeof raw.keep === "boolean"
-    ? [[raw.id, { id: raw.id, keep: raw.keep, reason: textOf(raw.reason, 60).toUpperCase().replace(/[\s-]+/g, "_"), severity: severityOf(raw.severity) }] as const] : [])));
+    ? [[raw.id, { id: raw.id, keep: raw.keep, reason: textOf(raw.reason, 60).toUpperCase().replace(/[\s-]+/g, "_"), severity: severityOf(raw.severity), of: textOf(raw.of, 80) || null }] as const] : [])));
+
+const isCopy = (verdict: JudgeVerdict | undefined): boolean => verdict?.keep === false && verdict.reason === "DUPLICATE";
+
+/** The report that speaks for this one: itself, or for a copy where the names it gives end. Reports that name each other in a ring have their best one. */
+function spokenForBy(finding: VerifyFinding, findings: readonly VerifyFinding[], verdicts: ReadonlyMap<string, JudgeVerdict>): string | null {
+  if (!isCopy(verdicts.get(finding.id))) return finding.id;
+  const passed = [finding.id];
+  for (;;) {
+    const next = verdicts.get(passed.at(-1)!)?.of;
+    if (!next) return null;
+    if (passed.includes(next)) {
+      const ring = findings.filter((entry) => passed.indexOf(entry.id) >= passed.indexOf(next));
+      return (ring.find((entry) => entry.tier === "PROVEN") ?? ring[0])?.id ?? null;
+    }
+    if (!isCopy(verdicts.get(next)) || !findings.some((entry) => entry.id === next)) return next;
+    passed.push(next);
+  }
+}
 
 /**
  * The findings the judge lets through. A proven one stays unless the judge names one of the three
  * reasons above, and stays when there is no judge. One that was only read needs the judge's yes.
+ * A copy goes only when the report that speaks for it stays, and a proven copy only when that one is
+ * proven too, so the bug itself is always shown.
+ *
+ * `renewed`: bugs of `earlier` that were reported again. Each takes the new report, which is not in
+ * `kept` then, and keeps its id, and with it its thread and what the person said.
  */
-export function judgedFindings(findings: readonly VerifyFinding[], verdicts: ReadonlyMap<string, JudgeVerdict>): VerifyFinding[] {
-  return findings
-    .filter((finding) => {
-      const verdict = verdicts.get(finding.id);
-      if (finding.tier === "PROVEN") return !verdict || verdict.keep || !DROPS_A_PROVEN_BUG.has(verdict.reason);
-      return verdict?.keep === true;
-    })
+export function judgedFindings(findings: readonly VerifyFinding[], verdicts: ReadonlyMap<string, JudgeVerdict>, earlier: readonly VerifyFinding[] = []): { kept: VerifyFinding[]; renewed: Map<string, VerifyFinding> } {
+  const reports = [...findings, ...earlier];
+  const speaker = (finding: VerifyFinding) => spokenForBy(finding, reports, verdicts);
+  const shown = new Map(earlier.filter((finding) => verdicts.get(finding.id)?.keep).map((finding) => [finding.id, finding]));
+  const copies = new Map(findings.filter((finding) => isCopy(verdicts.get(finding.id))).map((finding) => [finding.id, speaker(finding)]));
+  for (const finding of findings) {
+    const verdict = verdicts.get(finding.id);
+    const stays = copies.has(finding.id) ? copies.get(finding.id) === finding.id
+      : finding.tier === "PROVEN" ? !verdict || verdict.keep || !DROPS_A_PROVEN_BUG.has(verdict.reason) : verdict?.keep === true;
+    if (stays) shown.set(finding.id, finding);
+  }
+  const kept = findings
+    .filter((finding) => shown.has(finding.id) || (copies.has(finding.id) && finding.tier === "PROVEN" && shown.get(copies.get(finding.id) ?? "")?.tier !== "PROVEN"))
     .map((finding) => ({ ...finding, severity: verdicts.get(finding.id)?.severity ?? finding.severity }))
     .sort((a, b) => (a.tier === b.tier ? rank(a.severity) - rank(b.severity) : a.tier === "PROVEN" ? -1 : 1));
+  const renewed = new Map<string, VerifyFinding>();
+  for (const finding of earlier) {
+    const at = kept.findIndex((entry) => (entry.tier === "PROVEN" || finding.tier !== "PROVEN") && speaker(entry) !== null && speaker(entry) === speaker(finding));
+    if (at >= 0) renewed.set(finding.id, { ...kept.splice(at, 1)[0]!, id: finding.id });
+  }
+  return { kept, renewed };
 }

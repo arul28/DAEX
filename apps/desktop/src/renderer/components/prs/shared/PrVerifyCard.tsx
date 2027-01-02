@@ -88,7 +88,7 @@ function Finding({ marker, body, repo }: PrVerifyCardProps) {
             <span className="vf-pill vf-tier" data-tone={marker.tier === "PROVEN" ? "crit" : "warn"} title={TIER_WORDS[marker.tier].hint}>{TIER_WORDS[marker.tier].label}<span className="sr-only">. {TIER_WORDS[marker.tier].hint}</span></span>
             <span className="vf-sev">{SEVERITY_WORDS[marker.severity].label}</span>
           </div>
-          <Markdown repo={repo}>{body.replace(/\s*\[Open in DAEX\]\([^)\n]*\)\s*$/, "")}</Markdown>
+          <Markdown repo={repo}>{body.replace(/\s*\[Open (?:Verify Run )?in DAEX\]\([^)\n]*\)\s*$/, "")}</Markdown>
         </>
       )}
       {detail ? <OpenRun runId={marker.runId} /> : null}
