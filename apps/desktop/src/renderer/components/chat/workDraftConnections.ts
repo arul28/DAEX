@@ -19,7 +19,156 @@ export type WorkDraftPayer = DraftPayer & {
   /** Keep a Home preview fixed through the handoff, even if Settings refreshes. */
   homeDefault?: true | "automaticKey";
   invalid?: true;
+  /** Last-known normalized email for a person-picked machine-local account, for cross-machine rematching. */
+  accountEmail?: string;
 };
+
+function normalizeAccountEmail(value: string | null | undefined): string | null {
+  const trimmed = value?.trim().toLowerCase() ?? "";
+  return trimmed.includes("@") && !/\s/.test(trimmed) ? trimmed : null;
+}
+
+/** True when `connection` is a machine-local `account:<id>` (not own sign-ins like `account:google` or `account:<harness>`). */
+export function isMachineLocalAccountConnection(connection: LaunchConnection | null | undefined): boolean {
+  if (!connection || !connection.id.startsWith("account:")) return false;
+  return connection.id !== "account:google"
+    && connection.id !== "account:github"
+    && connection.id !== `account:${connection.harness}`;
+}
+
+/** Look up the normalized email for an account connection in a machine's picker view. */
+export function findAccountEmailInPicker(
+  picker: ModelPickerConnections | null | undefined,
+  connection: LaunchConnection | null | undefined,
+): string | null {
+  if (!picker || !connection || !connection.id.startsWith("account:")) return null;
+  for (const source of picker.harnesses[connection.harness]?.sources ?? []) {
+    if (source.id !== connection.source) continue;
+    const entry = source.connections.find((row) => row.id === connection.id);
+    if (!entry) continue;
+    return normalizeAccountEmail(entry.label) ?? normalizeAccountEmail(entry.detail);
+  }
+  return null;
+}
+
+/**
+ * Active connection to feed into `useLaunchConnections` for `machineKey`.
+ * Never feed Computer A's machine-local `account:<id>` into Computer B's picker
+ * (which would synthesize a bogus "Removed account" row on Computer B).
+ */
+export function pickerActiveConnectionForMachine(
+  payer: WorkDraftPayer,
+  machineKey: string | null,
+): LaunchConnection | null {
+  const chosen = payer.chosen;
+  const connection = chosen?.connection ?? null;
+  if (!connection) return null;
+  if (
+    isMachineLocalAccountConnection(connection)
+    && chosen?.machineKey
+    && machineKey
+    && chosen.machineKey !== machineKey
+  ) {
+    return null;
+  }
+  return connection;
+}
+
+/**
+ * Reconcile a person-picked machine-local `account:<id>` after a draft switches
+ * destination computers (`chosen.machineKey !== picker.machineKey`).
+ *
+ * - Never touches `key:*` or `api:*` (so moving a local API key to DAEX Cloud
+ *   remains blocked until explicit Cloud billing consent).
+ * - Never touches Home handoff previews (`payer.homeDefault`).
+ * - Waits until the new computer's picker settles (`!loading && !error &&
+ *   machineRead.status !== "pending"`).
+ * - Rematches to a valid, signed-in, unblocked account with the same email on
+ *   the new computer when available; otherwise clears to `EMPTY_PAYER` so the
+ *   new computer's own default or sign-in applies cleanly instead of sticking
+ *   on "Removed account".
+ */
+export type DraftAccountEmailEntry = {
+  machineKey: string | null;
+  connectionId: string;
+  email: string;
+};
+
+export function reconcileDraftPayerForMachine(
+  payer: WorkDraftPayer,
+  picker: ModelPickerConnections | null | undefined,
+  options?: { previousEmail?: string | null; previousEmailEntry?: DraftAccountEmailEntry | null },
+): WorkDraftPayer | null {
+  const chosen = payer.chosen;
+  const connection = chosen?.connection;
+  if (!chosen || chosen.by !== "person" || payer.homeDefault || !connection) return null;
+  if (!isMachineLocalAccountConnection(connection)) return null;
+  if (!picker || !picker.machineKey || !chosen.machineKey || chosen.machineKey === picker.machineKey) return null;
+  if (picker.loading || picker.error || picker.machineRead?.status === "pending") return null;
+
+  const view = picker.harnesses[connection.harness];
+  const source = view?.sources.find((entry) => entry.id === connection.source);
+  const validAccounts = source?.connections.filter((entry) =>
+    entry.kind === "account"
+    && !entry.blocked
+    && !entry.needsSignIn
+    && !entry.disabledForNewChats,
+  ) ?? [];
+
+  const entryEmail = options?.previousEmailEntry
+    && options.previousEmailEntry.connectionId === connection.id
+    && (options.previousEmailEntry.machineKey ?? null) === (chosen.machineKey ?? null)
+    ? options.previousEmailEntry.email
+    : null;
+  const targetEmail = normalizeAccountEmail(payer.accountEmail)
+    ?? normalizeAccountEmail(entryEmail)
+    ?? normalizeAccountEmail(options?.previousEmail);
+  if (targetEmail) {
+    const emailMatch = validAccounts.find((entry) =>
+      normalizeAccountEmail(entry.label) === targetEmail
+      || normalizeAccountEmail(entry.detail) === targetEmail,
+    );
+    if (emailMatch) {
+      return {
+        ...payerForChoice({
+          connection: { harness: connection.harness, source: emailMatch.source, id: emailMatch.id },
+          machineKey: picker.machineKey,
+          by: "person",
+        }),
+        accountEmail: targetEmail,
+      };
+    }
+  }
+
+  const preferredAccount = (() => {
+    const preferredId = view?.preferred?.[connection.source]?.id;
+    return (preferredId ? validAccounts.find((entry) => entry.id === preferredId) : undefined)
+      ?? validAccounts.find((entry) => entry.isDefaultAccount)
+      ?? validAccounts[0]
+      ?? null;
+  })();
+
+  // Never silently downgrade a user's chosen subscription account onto an
+  // automatic or default-pinned paid API key (especially on DAEX Cloud).
+  const isCloud = picker.machineKey === DAEX_CLOUD_WHERE_KEY;
+  const defaultId = view?.defaultSelection?.id;
+  const defaultIsPaidKey = Boolean(defaultId && !defaultId.startsWith("account:"));
+  if (isCloud || defaultIsPaidKey) {
+    if (!preferredAccount) return null;
+    const matchedEmail = normalizeAccountEmail(preferredAccount.label)
+      ?? normalizeAccountEmail(preferredAccount.detail);
+    return {
+      ...payerForChoice({
+        connection: { harness: connection.harness, source: preferredAccount.source, id: preferredAccount.id },
+        machineKey: picker.machineKey,
+        by: "person",
+      }),
+      ...(matchedEmail ? { accountEmail: matchedEmail } : {}),
+    };
+  }
+
+  return EMPTY_PAYER;
+}
 
 export const EMPTY_PAYER: WorkDraftPayer = { brain: {} };
 const INVALID_PAYER: WorkDraftPayer = { brain: {}, invalid: true };
@@ -59,7 +208,11 @@ export function restoredPayer(value: unknown): WorkDraftPayer {
   return choice ? payerForChoice(choice) : INVALID_PAYER;
 }
 
-export function pickedPayer(options: Pick<ModelPickerSelection, "connection" | "grokConnection" | "credentialId" | "presetId"> | undefined, machineKey: string | null): WorkDraftPayer {
+export function pickedPayer(
+  options: Pick<ModelPickerSelection, "connection" | "grokConnection" | "credentialId" | "presetId"> | undefined,
+  machineKey: string | null,
+  picker?: ModelPickerConnections | null,
+): WorkDraftPayer {
   const { connection, grokConnection, credentialId, presetId } = options ?? {};
   if (grokConnection) {
     if (connection || presetId) return INVALID_PAYER;
@@ -87,7 +240,8 @@ export function pickedPayer(options: Pick<ModelPickerSelection, "connection" | "
   if (connection) {
     const payer = restoredPayer({ connection, by: "person", machineKey, ...(presetId ? { presetId } : {}) });
     if (credentialId && credentialId !== (payer.cloudKey ? "default" : payer.brain.credentialId)) return INVALID_PAYER;
-    return payer;
+    const accountEmail = findAccountEmailInPicker(picker, connection);
+    return accountEmail ? { ...payer, accountEmail } : payer;
   }
   if (isConnectionRoute(presetId) || (credentialId && presetId)) return INVALID_PAYER;
   if (presetId) return { brain: { presetId } };

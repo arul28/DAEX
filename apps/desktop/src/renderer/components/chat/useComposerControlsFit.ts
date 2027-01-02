@@ -4,6 +4,8 @@ import { useLayoutEffect, useState } from "react";
  * How much the composer's control row gives up when it runs out of room,
  * one step at a time until it fits:
  *
+ * - `key`: hides the secondary API-key / route label inside the model trigger
+ *   first so Permission, Effort and Machine keep their labels.
  * - `permission`: the permission picker shows only its badge.
  * - `tight`: also the thinking level shows only its meter and the machine
  *   only its icon, so the model keeps its name.
@@ -13,10 +15,17 @@ import { useLayoutEffect, useState } from "react";
  *
  * The CSS for each level is under `[data-composer-fit]` in `index.css`.
  */
-export type ComposerControlsFit = "permission" | "tight" | "logo";
+export type ComposerControlsFit = "key" | "permission" | "tight" | "logo";
 
 /** Under this many pixels a truncated model name reads worse than its logo. */
 const MIN_READABLE_MODEL_LABEL_PX = 48;
+
+/**
+ * Under this many pixels a truncated model name is genuinely squeezed by
+ * sibling controls (rather than gracefully truncating a long model name at a
+ * comfortable width), so siblings should step down to give it room.
+ */
+const MIN_COMFORTABLE_MODEL_LABEL_PX = 120;
 
 /**
  * `scrollWidth` rounds up and `clientWidth` down, so a label that fits can
@@ -28,16 +37,64 @@ function clippedPx(el: HTMLElement): number {
   return Math.max(0, el.scrollWidth - el.clientWidth - ROUNDING_PX);
 }
 
-/** What the row's content would overflow by at the current density. */
-function overflowPx(row: HTMLElement): number {
-  let overflow = clippedPx(row);
+/**
+ * True when the flex row has unused trailing space. By CSS flexbox rules, no
+ * child is shrunk while free space remains, so any truncation inside the model
+ * trigger is its own `max-width` cap and collapsing siblings cannot widen it.
+ */
+function rowHasSlack(row: HTMLElement): boolean {
+  const rowRect = row.getBoundingClientRect();
+  if (rowRect.width <= 0) return false;
+  let maxRight = rowRect.left;
+  for (const child of Array.from(row.children)) {
+    if (!(child instanceof HTMLElement) || child.offsetParent === null) continue;
+    const rect = child.getBoundingClientRect();
+    if (rect.width <= 0) continue;
+    if (rect.right > maxRight) maxRight = rect.right;
+  }
+  if (maxRight <= rowRect.left) return false;
+  return rowRect.left + row.clientWidth - maxRight > ROUNDING_PX;
+}
+
+/**
+ * True when an element has already hit its own CSS `max-width` cap, so
+ * collapsing sibling controls cannot give it more width.
+ */
+function isAtMaxWidth(el: HTMLElement): boolean {
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0) return false;
+  const raw = window.getComputedStyle(el).maxWidth;
+  if (!raw || raw === "none") return false;
+  const maxPx = Number.parseFloat(raw);
+  if (!Number.isFinite(maxPx) || maxPx <= 0) return false;
+  return rect.width >= maxPx - ROUNDING_PX;
+}
+
+function hasVisibleKeyLabel(row: HTMLElement): boolean {
+  const key = row.querySelector<HTMLElement>(".ade-chat-composer-model-key");
+  return Boolean(key && key.offsetParent !== null);
+}
+
+function modelLabelSqueezed(row: HTMLElement): boolean {
+  const label = row.querySelector<HTMLElement>(".ade-chat-composer-model-label");
+  if (!label || label.offsetParent === null) return false;
+  if (clippedPx(label) <= 0) return false;
+  if (rowHasSlack(row)) return false;
+  const trigger = label.closest<HTMLElement>(".ade-chat-composer-model-trigger");
+  if (trigger && isAtMaxWidth(trigger)) return false;
+  return label.clientWidth < MIN_COMFORTABLE_MODEL_LABEL_PX;
+}
+
+/** True when the row overflows or a control is squeezed beyond graceful truncation. */
+function rowNeedsCollapse(row: HTMLElement): boolean {
+  if (clippedPx(row) > 0) return true;
   for (const el of row.querySelectorAll<HTMLElement>(
-    ".ade-chat-composer-model-label, .ade-chat-composer-permission-label, [data-reasoning-effort-picker-trigger]",
+    ".ade-chat-composer-permission-label, [data-reasoning-effort-picker-trigger]",
   )) {
     if (el.offsetParent === null) continue;
-    overflow += clippedPx(el);
+    if (clippedPx(el) > 0) return true;
   }
-  return overflow;
+  return modelLabelSqueezed(row);
 }
 
 function modelLabelUnreadable(row: HTMLElement): boolean {
@@ -71,9 +128,22 @@ export function useComposerControlsFit(): (row: HTMLElement | null) => void {
       frame = 0;
       if (row.clientWidth <= 0) return;
       apply(null);
-      if (overflowPx(row) <= 0) return;
+      if (!rowNeedsCollapse(row)) {
+        if (modelLabelUnreadable(row)) apply("logo");
+        return;
+      }
+      if (hasVisibleKeyLabel(row)) {
+        apply("key");
+        if (!rowNeedsCollapse(row)) {
+          if (modelLabelUnreadable(row)) apply("logo");
+          return;
+        }
+      }
       apply("permission");
-      if (overflowPx(row) <= 0) return;
+      if (!rowNeedsCollapse(row)) {
+        if (modelLabelUnreadable(row)) apply("logo");
+        return;
+      }
       apply("tight");
       if (modelLabelUnreadable(row)) apply("logo");
     };

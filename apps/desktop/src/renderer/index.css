@@ -3892,8 +3892,8 @@ button, [role="button"] {
   line-height: 1;
 }
 
-/* The model name is cut short in a narrow prompt box; a wide box (the rule
-   at 561px below) has room for the whole name. */
+/* The model name is cut short in a very narrow prompt box; wider boxes
+   (the container rules at 381px / 561px / 760px below) expand it gracefully. */
 .ade-chat-composer-model-trigger {
   max-width: min(9.5rem, 34vw);
 }
@@ -3974,26 +3974,39 @@ button, [role="button"] {
 
 /*
  * A crowded control row (measured by `useComposerControlsFit`) gives up width
- * one step at a time: `permission` shows only the permission badge; `tight`
+ * one step at a time: `key` hides the secondary route/key label inside the
+ * model trigger first; `permission` shows only the permission badge; `tight`
  * also shows only the thinking meter and the machine icon, so the model keeps
- * its name; `logo` shows only the model's logo too. The 560px container rule below does the same
- * for a narrow box regardless of content.
+ * its name; `logo` shows only the model's logo too. The 380px container rule
+ * below is the hard fallback for very narrow tiles regardless of content.
  */
-[data-composer-fit] .ade-chat-composer-permission-trigger {
+[data-composer-fit] .ade-chat-composer-model-key {
+  display: none;
+}
+
+:is([data-composer-fit="permission"], [data-composer-fit="tight"], [data-composer-fit="logo"]) .ade-chat-composer-permission-trigger {
   min-width: 1.5rem;
   justify-content: center;
 }
 
-[data-composer-fit] :is(.ade-chat-composer-permission-label, .ade-chat-composer-permission-chevron) {
+:is([data-composer-fit="permission"], [data-composer-fit="tight"], [data-composer-fit="logo"]) :is(.ade-chat-composer-permission-label, .ade-chat-composer-permission-chevron) {
   display: none;
 }
 
 :is([data-composer-fit="tight"], [data-composer-fit="logo"]) :is(
   [data-reasoning-effort-picker-trigger] [data-reasoning-chip],
   [data-reasoning-effort-picker-trigger] > svg:last-child,
-  .ade-chat-composer-machine-label
+  .ade-chat-composer-machine-label,
+  .ade-chat-composer-fast-label
 ) {
   display: none;
+}
+
+:is([data-composer-fit="tight"], [data-composer-fit="logo"]) .ade-chat-composer-fast-toggle {
+  min-width: 1.5rem;
+  gap: 0;
+  padding-inline: 0;
+  justify-content: center;
 }
 
 :is([data-composer-fit="tight"], [data-composer-fit="logo"]) [data-reasoning-effort-picker-trigger] {
@@ -4015,7 +4028,7 @@ button, [role="button"] {
   min-width: min-content;
 }
 
-@container chat-composer (max-width: 560px) {
+@container chat-composer (max-width: 380px) {
   .ade-chat-composer-permission-trigger {
     min-width: 1.5rem;
     justify-content: center;
@@ -4040,7 +4053,8 @@ button, [role="button"] {
 
   /* The model name stays while it reads: `useComposerControlsFit` drops it
      to the logo (`[data-composer-fit="logo"]`) only when it would be cut to a
-     few letters. The machine chip gives its name up first. */
+     few letters. The secondary key badge and machine name give up width first. */
+  .ade-chat-composer-model-key,
   .ade-chat-composer-machine-label {
     display: none;
   }
@@ -4181,14 +4195,38 @@ button, [role="button"] {
   }
 }
 
-@container chat-composer (min-width: 561px) {
+@container chat-composer (min-width: 381px) {
   .ade-chat-composer-fast-toggle {
     min-width: 2.75rem;
     padding-inline: 0.375rem;
   }
 
   .ade-chat-composer-model-trigger {
+    max-width: 14rem;
+  }
+
+  .ade-chat-composer-model-key {
+    max-width: 5.5rem;
+  }
+}
+
+@container chat-composer (min-width: 561px) {
+  .ade-chat-composer-model-trigger {
     max-width: 16rem;
+  }
+
+  .ade-chat-composer-model-key {
+    max-width: 6.5rem;
+  }
+}
+
+@container chat-composer (min-width: 760px) {
+  .ade-chat-composer-model-trigger {
+    max-width: 22rem;
+  }
+
+  .ade-chat-composer-model-key {
+    max-width: 8rem;
   }
 }
 
@@ -5655,3 +5693,31 @@ button, [role="button"] {
   .ade-update-pill::after { animation: none; opacity: 0; }
 }
 html[data-motion="reduced"] .ade-update-pill::after { animation: none; opacity: 0; }
+
+/* ModelPicker underline source tabs: keep the thin horizontal scrollbar
+   invisible at rest (reserving its gutter so hover never reflows) and reveal a
+   subtle thumb only while hovering over the tab strip. */
+.ade-picker-tabs-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.ade-picker-tabs-scroll:hover {
+  scrollbar-color: color-mix(in srgb, var(--color-fg) 26%, transparent) transparent;
+}
+.ade-picker-tabs-scroll::-webkit-scrollbar {
+  height: 4px;
+}
+.ade-picker-tabs-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.ade-picker-tabs-scroll::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 9999px;
+  transition: background-color 0.15s ease;
+}
+.ade-picker-tabs-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--color-fg) 22%, transparent);
+}
+.ade-picker-tabs-scroll:hover::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--color-fg) 38%, transparent);
+}

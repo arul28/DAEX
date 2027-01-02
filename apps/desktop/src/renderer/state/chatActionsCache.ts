@@ -32,7 +32,7 @@ export type SavedChatSummary = {
   /** The goal's text was too long to keep whole: it is shown, never edited. */
   goalCut?: boolean;
 };
-export type SavedChatAccount = { provider: string; primary: string; detail: string };
+export type SavedChatAccount = { provider: string; primary: string; detail: string; starredKey?: string | null };
 type SavedParts = { summary: SavedChatSummary; proof: ComputerUseArtifactView[]; account: SavedChatAccount };
 type Part = keyof SavedParts;
 

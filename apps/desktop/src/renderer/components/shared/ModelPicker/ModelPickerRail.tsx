@@ -27,7 +27,8 @@ export type RailSelection = Exclude<RailEntry["kind"], "provider"> | `provider:$
 export type ModelPickerOpenTarget =
   | { kind: "provider"; rail: ProviderFamily }
   | { kind: "free" }
-  | { kind: "smart" };
+  | { kind: "smart" }
+  | { kind: "tag"; query?: string };
 
 export type ModelPickerRailProps = {
   entries: readonly RailEntry[];

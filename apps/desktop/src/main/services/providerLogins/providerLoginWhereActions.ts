@@ -250,7 +250,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     const { vault, accountUserId, state } = at;
     const row = loginRows(vault).get(current);
     const account = row ? metaFor(vault, row)?.account : null;
-    const label = account?.email ?? account?.id ?? null;
+    const label = account?.email ?? (provider === "grok" ? null : account?.id) ?? null;
     if (!args.replace) {
       return {
         result: "other_account",

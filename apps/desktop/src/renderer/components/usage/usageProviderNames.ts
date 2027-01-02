@@ -10,6 +10,7 @@ const KNOWN_PROVIDER_NAMES: Record<string, string> = {
   droid: "Droid",
   gemini: "Gemini",
   google: "Google",
+  grok: "Grok Build",
   lmstudio: "LM Studio",
   mistral: "Mistral",
   muse: PROVIDER_DISPLAY_NAME.muse,

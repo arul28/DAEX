@@ -466,7 +466,7 @@ function validateSource(source: unknown): string | null {
   }
   if (candidate.kind === "subscription") {
     if (!isHarnessPresetSubscriptionProvider(candidate.provider)) {
-      return "Only a Grok, Kimi, Devin or Muse subscription can run through the proxy.";
+      return "Only a Grok Build, Kimi, Devin or Muse subscription can run through the proxy.";
     }
     return null;
   }

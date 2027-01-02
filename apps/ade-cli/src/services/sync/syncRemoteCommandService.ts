@@ -3610,6 +3610,9 @@ function parseAgentChatUpdateSessionArgs(value: Record<string, unknown>) {
   if (value.subagentTakeoverPromptShown === true) {
     parsed.subagentTakeoverPromptShown = true;
   }
+  if (value.queueIfBusy === true) {
+    parsed.queueIfBusy = true;
+  }
   return parsed;
 }
 
@@ -6473,6 +6476,7 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireService(args.agentChatService, "Agent chat service not available.").switchAccount({
       sessionId: requireString(payload.sessionId, "chat.switchAccount requires sessionId."),
       instanceId: requireString(payload.instanceId, "chat.switchAccount requires instanceId."),
+      ...(payload.queueIfBusy === true ? { queueIfBusy: true } : {}),
     }));
   // The chat's fallback chain (the web client's editor). Owner devices only,
   // like the account switch: it decides which model and login a limit moves to.

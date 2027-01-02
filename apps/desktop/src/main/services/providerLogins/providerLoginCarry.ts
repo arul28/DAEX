@@ -34,6 +34,7 @@ import {
 } from "../shared/providerConfigHomes";
 import { kimiCodeLoginInKeyring, parseProviderConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { parseQwenUserSettings } from "../ai/qwenUserSettings";
+import { grokBuildLogins, grokBuildSession, grokBuildUserId, splitGrokAuth } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import { OPENCODE_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
 import { BRAND } from "../../../shared/brand";
@@ -299,31 +300,40 @@ const ROWS: CarryRow[] = [
   {
     provider: "grok",
     carry: "carried",
-    message: `${BRAND.NAME} copies this computer's Grok login.`,
+    message: `${BRAND.NAME} copies this computer's Grok Build login.`,
     locate: (ctx) => [{ id: "grok/base", files: [file("grokHome", grokConfigHome({ env: ctx.env, homeDir: ctx.homeDir }), "auth.json")] }],
     parse: (bundle, contents) => {
       const data = json(contents, "auth.json");
       if (!data) return { unreadable: true };
-      for (const value of Object.values(data)) {
-        const entry = isRecord(value) ? value : null;
+      // A 1.x login in the same file is the terminal Grok's: it stays on this computer.
+      const { build, rest } = splitGrokAuth(data);
+      const own = Object.keys(rest).length ? new Map([["auth.json", Buffer.from(`${JSON.stringify(build, null, 2)}\n`, "utf8")]]) : contents;
+      // The account first: a file can also hold a saved key.
+      const session = grokBuildSession(data);
+      for (const entry of [...(session ? [session] : []), ...grokBuildLogins(data).map((login) => login.entry)]) {
         const key = str(entry, "key");
-        if (!entry || !key) continue;
+        if (!key) continue;
         const refresh = Object.entries(entry).find(([name, field]) => /refresh/i.test(name) && typeof field === "string" && field.trim());
         const expires = Date.parse(str(entry, "expires_at") ?? "");
         const email = str(entry, "email");
+        // 2.x leaves `email` empty: the user id still tells two accounts apart.
+        const id = email ? null : grokBuildUserId(entry);
         return {
           logins: [{
             slot: "base",
             class: "renewing",
             familySecret: (refresh?.[1] as string | undefined) ?? key,
-            account: email ? { email, id: null } : null,
+            account: email || id ? { email, id } : null,
             expiresAt: Number.isNaN(expires) ? null : expires,
-            files: carriedFiles(bundle, contents),
+            files: carriedFiles(bundle, own),
           }],
           skipped: [],
         };
       }
-      return { unreadable: true };
+      // Only a Grok 1.x login, which Grok Build refuses, is not signed in.
+      return grokBuildLogins(data).length
+        ? { unreadable: true }
+        : { logins: [], skipped: [{ slot: "base", state: "not_signed_in" }] };
     },
   },
   {

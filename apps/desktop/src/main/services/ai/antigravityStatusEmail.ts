@@ -7,6 +7,7 @@ import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { notifyProviderLoginsChanged } from "../providerLogins/providerLoginHooks";
 import { runReapedCommand } from "../shared/runReapedCommand";
+import { pathsEqual } from "../shared/pathCompare";
 import { withTimeout } from "../shared/withTimeout";
 import { probeMacosLoginKeychainUnlockState } from "./providerCredentialSources";
 import { noteProviderIdentityChanged } from "./providerLoginChanged";
@@ -173,7 +174,7 @@ export function antigravityAccountLabel(
 ): { accountEmail: string | null; accountEmailPending: boolean } {
   if (!authenticated || isKeyMethod(method)) return { accountEmail: null, accountEmailPending: false };
   const file = readAntigravityTokenFileEmail(homeDir);
-  const last = homeDir === os.homedir() ? cached(currentLogin()) : null;
+  const last = pathsEqual(homeDir, os.homedir()) ? cached(currentLogin()) : null;
   const completed = last && Date.now() - last.at < last.ttlMs;
   const accountEmail = (completed ? last.email : null) ?? file.email;
   const accountEmailPending = !accountEmail && !completed && peekAntigravityKeyringPresent() === true;
