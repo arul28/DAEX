@@ -1,5 +1,5 @@
 import { cloudClaudeAccountName, isClaudeSetupToken } from "../../../shared/cloudClaude";
-import { CLAUDE_SETUP_ID, isPlanAccountId, providerPlanSaved } from "../../../shared/providerPlans";
+import { CLAUDE_SETUP_ID, isCodexPlanId, isPlanAccountId, PLAN_PROVIDERS, providerPlanRow, providerPlanSaved } from "../../../shared/providerPlans";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";
@@ -635,9 +635,10 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!answer || answer.unknown || account().getStatus().userId !== owner) return null;
-    return answer.signIns.filter(row => row.id === CLAUDE_SETUP_ID || row.id === "claude" || row.id === "codex" || row.id === "antigravity" || row.id === "grok")
-      .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse, enabled, accounts }) =>
-        ({ enabled, accounts, id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
+    const plans = new Set(PLAN_PROVIDERS.map(provider => providerPlanRow(answer.signIns, provider)));
+    return answer.signIns.filter(row => plans.has(row) || row.id === "claude" || row.id === "codex" || row.id === "antigravity" || row.id === "grok")
+      .map(({ id, saved, savedAt, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse, enabled, name, needsSignIn, accounts }) =>
+        ({ enabled, savedAt, name, needsSignIn, accounts, id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
   });
   // The models a chat on ADE Cloud can run, for the composer's picker while
   // ADE Cloud is the destination: no computer of the person's own needs to be
@@ -649,10 +650,11 @@ export function registerCloudIpc(args: {
   for (const [channel, action, toArgs] of cloudSignInHandlers) {
     ipcMain.handle(channel, async (event, arg?: Record<string, unknown>): Promise<CloudSignInStatus | null> => {
       if (!isTrustedAdeRendererSenderOrWarn(event, logger, channel)) return null;
-      const claudeId = arg?.id === CLAUDE_SETUP_ID || isPlanAccountId(arg?.id) ? arg.id : null;
-      if (claudeId && (channel === IPC.cloudSignInSaveKey || channel === IPC.cloudSignInRemove)) {
+      // A plan is saved on the account server, not in this computer's brain. A ChatGPT sign-in is made with a code (`accountCalls.ts`), never saved here.
+      const planId = arg?.id === CLAUDE_SETUP_ID || isCodexPlanId(arg?.id) || isPlanAccountId(arg?.id) ? String(arg?.id) as CloudSignInStatus["saved"][number]["id"] : null;
+      if (planId && (channel === IPC.cloudSignInSaveKey || channel === IPC.cloudSignInRemove)) {
         const remove = channel === IPC.cloudSignInRemove;
-        if (!remove && !isClaudeSetupToken(arg?.key)) return null;
+        if (!remove && (isCodexPlanId(planId) || !isClaudeSetupToken(arg?.key))) return null;
         const owner = account().getStatus().userId;
         if (!owner) return null;
         // A retry asks for the bearer again. After an account change it gets none, so the
@@ -661,12 +663,12 @@ export function registerCloudIpc(args: {
           const token = account().getStatus().userId === owner ? await getAccountToken(options) : null;
           return account().getStatus().userId === owner ? token : null;
         });
-        const result = remove ? await api.removeAccountSignIn(claudeId)
-          : await api.saveAccountSignIn(claudeId, String(arg?.key), cloudClaudeAccountName(arg?.name) ?? undefined);
+        const result = remove ? await api.removeAccountSignIn(planId)
+          : await api.saveAccountSignIn(planId, String(arg?.key), cloudClaudeAccountName(arg?.name) ?? undefined);
         if (account().getStatus().userId !== owner) return null;
         sendToAllWindows(IPC.cloudSignInChanged);
-        const savedAs = providerPlanSaved(result.signIns, claudeId);
-        return { unknown: result.unknown, saved: savedAs === undefined ? [] : [{ id: claudeId, saved: savedAs, savedAt: null }] };
+        const savedAs = providerPlanSaved(result.signIns, planId);
+        return { unknown: result.unknown, saved: savedAs === undefined ? [] : [{ id: planId, saved: savedAs, savedAt: null }] };
       }
       return await cloudSignIn(action, toArgs(arg));
     });

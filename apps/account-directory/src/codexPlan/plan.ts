@@ -1,6 +1,6 @@
 import { sha256Hex } from "../../../worker-common/src/crypto";
 import {
-  CODEX_PLAN_ID, MAX_PLAN_ACCOUNTS, planAccountProvider, providerPlanSwitchOn,
+  CODEX_PLAN_ID, MAX_PLAN_ACCOUNTS, providerPlanSwitchOn,
   type PlanAccount, type CodexPlanSignIn, type CodexPlanSignInStatus, type CodexPlanToken,
 } from "../../../desktop/src/shared/providerPlans";
 import { openJson, sealJson, userKeys, type UserKeys } from "../cloud/seal";
@@ -71,7 +71,6 @@ const SIGN_IN_RETENTION_MS = 24 * 60 * 60_000;
 const START_AGAIN = "Start the sign-in again to get a new code.";
 
 export const codexPlansOn = (env: Pick<CloudEnv, "CLOUD_CODEX_SUBSCRIPTION">): boolean => providerPlanSwitchOn(env.CLOUD_CODEX_SUBSCRIPTION);
-export const isCodexPlanId = (id: unknown): id is string => id === CODEX_PLAN_ID || planAccountProvider(id) === "codex";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const loginAad = (userId: string, accountId: string) => `ade.codex-plan.v1:${userId}:${accountId}`;
@@ -219,6 +218,10 @@ async function saveLogin(
         env.DB.prepare("update codex_plan_sign_ins set state = 'done', code_sealed = null, saved_account_id = ? where id = ?").bind(accountId, signIn.id),
       ]);
       logCloud("codex_plan.signed_in", { userId, added: accountId !== CODEX_PLAN_ID });
+      // Another ChatGPT account took this place: nothing uses the old sign-in any more.
+      const replaced = rows.find((row) => row.account_id === accountId && row.identity_hash !== identity);
+      const old = replaced && await openLogin(keys, replaced);
+      if (old) await revokeLogin(old);
       return { ok: true, accountId };
     } catch (error) {
       if (attempt === 2) reportCloudFailure("codex_plan.save_failed", { userId, message: error instanceof Error ? error.message : "unknown" });

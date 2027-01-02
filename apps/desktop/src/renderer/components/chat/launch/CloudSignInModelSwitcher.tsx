@@ -1,4 +1,5 @@
-import { useProviderPlan } from "../../../lib/providerPlanSwitch";
+import { isPlanProvider } from "../../../../shared/providerPlans";
+import { useProviderPlans } from "../../../lib/providerPlanSwitch";
 import { useMemo, useState } from "react";
 import { ArrowsLeftRight } from "@phosphor-icons/react";
 import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
@@ -40,10 +41,10 @@ export function CloudSignInModelSwitcher({
   /** The server took the switch: the caller shows it in this step's place. */
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
-  const { enabled: claudePlanInChat } = useProviderPlan("claude");
+  const plans = useProviderPlans();
   const keys = useCloudKeyStatus(cli ? null : launchId);
-  const codexAllowedInChat = keys.codex === "saved" || keys.codex === "manual";
-  const claudeAllowedInChat = claudePlanInChat || keys.claude === "saved" || keys.claude === "manual";
+  const codexAllowedInChat = plans.codex.enabled || keys.codex === "saved" || keys.codex === "manual";
+  const claudeAllowedInChat = plans.claude.enabled || keys.claude === "saved" || keys.claude === "manual";
   const { catalog, error: catalogError, retry } = useCloudModelCatalog(true);
   const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog && {
     ...catalog,
@@ -86,7 +87,7 @@ export function CloudSignInModelSwitcher({
       const switchCall = window.ade?.cloud?.launchSwitchModel;
       const freeCall = window.ade?.cloud?.launchFreeModel;
       const provider = providerForModel(trimmed);
-      const useKey = !cli && ((provider === "claude" && !claudePlanInChat) || provider === "codex");
+      const useKey = !cli && isPlanProvider(provider) && !plans[provider].enabled;
       const expectedCloudKeyVersion = useKey ? keys.versions?.[provider] : undefined;
       if (useKey) {
         if (!expectedCloudKeyVersion) {

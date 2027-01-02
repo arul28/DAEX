@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { isPlanProvider, PLAN_PROVIDERS, providerPlanRow, type PlanAccount, type PlanProvider, type ProviderPlanRow } from "../../shared/providerPlans";
+import { isPlanProvider, PLAN_PROVIDERS, planAccountProvider, providerPlanMainId, providerPlanRow, type PlanAccount, type PlanProvider, type ProviderPlanRow } from "../../shared/providerPlans";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../state/accountScopedStorage";
 import { isWebClientMode } from "./webClientMode";
 
@@ -57,6 +57,17 @@ export async function refreshProviderPlans(): Promise<void> {
     ? await window.ade.cloudLaunches?.signIns?.().then((answer) => (answer && !answer.unknown ? answer.signIns : null))
     : await window.ade.cloud?.providerKeys?.();
   if (mine === read && isAccountReadCurrent(stamp)) noteProviderPlans(rows);
+}
+
+/**
+ * The saved account that signs in this account of a Cloud computer: the main
+ * one for the computer's own account, or the added one with the same id. Null
+ * for an account someone made on that computer.
+ */
+export function planAccountIdFor(provider: string | null | undefined, instanceId: string | null | undefined): string | null {
+  if (!isPlanProvider(provider)) return null;
+  if (!instanceId || instanceId === provider) return providerPlanMainId(provider);
+  return planAccountProvider(instanceId) === provider ? instanceId : null;
 }
 
 /** For code outside a component. */

@@ -7,6 +7,7 @@ import { isOpenCodeHouseProvider } from "../../../../shared/opencodeProviders";
 import { freeModelEntry, freeModelSourceLabel } from "../../../../shared/freeModels";
 import { matchesConsoleSource, openCodeConsoleModelSource, type ApiConnection } from "../../../../shared/apiConnections";
 import { BRAND } from "../../../../shared/brand";
+import type { PlanProvider } from "../../../../shared/providerPlans";
 import {
   CONNECTION_HARNESSES,
   isConnectionEnabled,
@@ -189,8 +190,8 @@ export type PickerConnectionInputs = {
   /** A live remote reports null until its current handshake finishes. */
   supportsConnectionRoutes?: boolean | null;
   mode: "chat" | "cli";
-  /** Claude subscriptions run in Chat on DAEX Cloud (`useProviderPlan`). Absent: CLI only. */
-  claudePlanInChat?: boolean;
+  /** The providers whose subscription runs in Chat on DAEX Cloud (`useProviderPlans`). One left out: CLI only. */
+  plansInChat?: readonly PlanProvider[];
   preferences: ConnectionPreferences;
   connections: readonly ApiConnection[];
   /** Backing scopes for `nativeKeyRef` links from the account list. */
@@ -266,8 +267,8 @@ function tailText(tail: string): string {
   return suffix !== "••••" && /^\S{4}$/u.test(suffix) ? `••••${suffix}` : "••••";
 }
 
-function accountBlock(harness: ConnectionHarness, cloud: boolean, mode: "chat" | "cli", claudePlanInChat = false): PickerBlock | null {
-  if (!cloud || (harness === "claude" && claudePlanInChat)) return null;
+function accountBlock(harness: ConnectionHarness, cloud: boolean, mode: "chat" | "cli", plansInChat: readonly PlanProvider[] = []): PickerBlock | null {
+  if (!cloud || plansInChat.some((provider) => provider === harness)) return null;
   if (mode === "chat" && (harness === "claude" || harness === "codex")) {
     const plan = NATIVE_SOURCES[harness].account!.plan;
     return { kind: "mode", reason: `${plan} are CLI-only on ${BRAND.CLOUD_NAME}. Chat needs an API key.` };
@@ -399,7 +400,7 @@ export function buildPickerConnections(input: PickerConnectionInputs): ModelPick
 
     if (native.account) {
       const { id: source, label: sourceLabel } = native.account;
-      const targetBlock = waiting ?? accountBlock(harness, cloud, mode, input.claudePlanInChat);
+      const targetBlock = waiting ?? accountBlock(harness, cloud, mode, input.plansInChat);
       sources.push({
         id: source,
         label: sourceLabel,

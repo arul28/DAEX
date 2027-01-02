@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { CodexPlanToken } from "../../../shared/providerPlans";
 import { codexCredentialsStore } from "../ai/codexKeyringAuth";
+import { pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
 import { refreshProviderPlan, type SavedPlans } from "./providerPlanSwitch";
 
@@ -69,8 +70,10 @@ export function setCloudCodexPlans(plans: CloudCodexPlans | null): void {
 export async function readyCodexPlan(home: string): Promise<void> {
   const plans = active;
   if (!plans) return;
-  const ready = refreshProviderPlan("codex").then(() => plans.renewDue()).catch(() => undefined);
-  if (!plans.usable(home)) await ready;
+  const usable = plans.usable(home);
+  // With no sign-in here, the person may have saved one a moment ago.
+  const ready = refreshProviderPlan("codex", undefined, usable ? undefined : 3_000).then(() => plans.renewDue()).catch(() => undefined);
+  if (!usable) await ready;
 }
 
 /** ChatGPT refused this home's login. True when DAEX put a new one in its place. */
@@ -78,11 +81,13 @@ export async function replaceRejectedCodexPlan(home: string): Promise<boolean> {
   return await active?.replaceRejected(home) ?? false;
 }
 
-export function createCloudCodexPlans({ fetchToken, now = Date.now, onError }: {
+export function createCloudCodexPlans({ fetchToken, now = Date.now, onError, onSignedOut }: {
   /** Null when this computer is signed out of DAEX. */
   fetchToken: (accountId: string, rejectedSha256?: string) => Promise<CodexPlanToken | null>;
   now?: () => number;
   onError?: (error: unknown) => void;
+  /** ChatGPT or the person ended a sign-in, so its home is signed out now. */
+  onSignedOut?: () => void;
 }) {
   let wanted: readonly CodexPlanHome[] = [];
   const retryAt = new Map<string, number>();
@@ -108,7 +113,11 @@ export function createCloudCodexPlans({ fetchToken, now = Date.now, onError }: {
       token = await fetchToken(account.id, rejected && held ? createHash("sha256").update(held.accessToken).digest("hex") : undefined);
     } catch (error) {
       // 404, 409 and 410: disconnected, ended by ChatGPT, or switched off. Anything else can pass.
-      if ([404, 409, 410].includes((error as { status?: number }).status ?? 0)) return uninstall(account.home);
+      if ([404, 409, 410].includes((error as { status?: number }).status ?? 0)) {
+        if (!uninstall(account.home)) return false;
+        onSignedOut?.();
+        return true;
+      }
       retryAt.set(account.home, now() + RETRY_MS);
       onError?.(error);
       return false;
@@ -146,8 +155,9 @@ export function createCloudCodexPlans({ fetchToken, now = Date.now, onError }: {
     }),
     /** ChatGPT refused the token in this home. True when a different one is in place now. */
     replaceRejected: (home: string): Promise<boolean> => inTurn(async () => {
-      const account = wanted.find((entry) => entry.home === home);
-      return account && readAuth(home).kind === "ours" ? install(account, true) : false;
+      const account = wanted.find((entry) => pathsEqual(entry.home, home));
+      if (!account || readAuth(home).kind !== "ours") return false;
+      return await install(account, true) && readAuth(home).kind === "ours";
     }),
     /** Renews the tokens that are due. Reads only local files when none is. */
     renewDue: (): Promise<boolean> => inTurn(async () => (await Promise.all(wanted.map((account) => install(account)))).some(Boolean)),

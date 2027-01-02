@@ -38307,6 +38307,7 @@ async function runServe(
         ? await (await accountCloudApi())?.codexPlanToken(accountId, cloudInstanceId, rejectedSha256) ?? null
         : null),
       onError: (error) => headlessProjectLogger.warn("cloud_codex_plan.token_unread", { error: error instanceof Error ? error.message : String(error) }),
+      onSignedOut: () => void getMachineProviderInstanceStore().refreshAccounts("codex"),
     });
     setCloudCodexPlans(codexPlans);
     setProviderPlanReader(async () => await (await accountCloudApi())?.accountSignIns(), async (provider, saved) => {

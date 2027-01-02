@@ -1,8 +1,8 @@
-import { CloudClaudeConnection } from "../CloudClaudeConnection";
+import { CloudPlanConnection } from "../CloudPlanConnection";
 import { ONLY_CLOUD, ProviderApiKeySheet } from "../../settings/providers/keys/ProviderApiKeySheet";
 import { useCloudKeyStatus } from "../useCloudChatRecovery";
 import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
-import { useProviderPlan } from "../../../lib/providerPlanSwitch";
+import { planAccountIdFor, useProviderPlan } from "../../../lib/providerPlanSwitch";
 import { captureError } from "../../../../shared/sentry/capture";
 import { readRecord } from "../../../../shared/guards";
 import type { AuthTerminalProvider, PendingInputRequest } from "../../../../shared/types";
@@ -236,7 +236,7 @@ function CloudSignInStepBody({
 }) {
   const terminal = signIn.kind === "terminal" || signIn.provider === "claude" || signIn.provider === "codex";
   const terminalProvider: AuthTerminalProvider = signIn.provider === "codex" ? "codex" : "claude";
-  const { enabled: claudePlanInChat } = useProviderPlan("claude");
+  const { enabled: planInChat } = useProviderPlan(terminalProvider);
   const [signedIn, setSignedIn] = useState(false);
   const [mountedAt] = useState(() => Date.now());
   const [codeActive, setCodeActive] = useState(false);
@@ -318,7 +318,7 @@ function CloudSignInStepBody({
   if (terminal) {
     return (
       <CloudClaudeSignIn
-        offerSetupToken
+        offerCloudSignIn
         provider={terminalProvider}
         instanceId={instanceId}
         accountId={signIn.providerInstanceId}
@@ -331,8 +331,8 @@ function CloudSignInStepBody({
         description={words.charge ?? undefined}
         onSignedIn={() => { setSignedIn(true); onChanged?.(); }}
       >
-        {claudePlanInChat && terminalProvider === "claude" && !cli && launchId && currentModelId && (!signIn.providerInstanceId || signIn.providerInstanceId === "claude") &&
-          <CloudLaunchKeyOption launchId={launchId} modelId={currentModelId} onSwitched={onSwitched} />}
+        {planInChat && !cli && launchId && currentModelId && (!signIn.providerInstanceId || signIn.providerInstanceId === terminalProvider) &&
+          <CloudLaunchKeyOption provider={terminalProvider} launchId={launchId} modelId={currentModelId} onSwitched={onSwitched} />}
         {launchId && <CloudSignInModelSwitcher cli={cli} launchId={launchId} currentModelId={currentModelId} onSwitched={onSwitched} />}
       </CloudClaudeSignIn>
     );
@@ -642,16 +642,16 @@ function FreeModelWayOut({
 }
 
 /** Saving a key only changes future defaults. This launch needs its own confirmation. */
-function CloudLaunchKeyOption({ className, launchId, modelId, onSwitched }: {
+function CloudLaunchKeyOption({ provider, className, launchId, modelId, onSwitched }: {
+  provider: AuthTerminalProvider;
   className?: string;
   launchId: string;
   modelId: string;
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
-  const provider = "claude";
   const keys = useCloudKeyStatus(launchId);
   const status = keys[provider];
-  const vendor = "Anthropic";
+  const vendor = provider === "codex" ? "OpenAI" : "Anthropic";
   const label = vendor;
   const usable = status === "saved" || status === "manual";
   const [editing, setEditing] = useState<string | null>(null);
@@ -679,7 +679,7 @@ function CloudLaunchKeyOption({ className, launchId, modelId, onSwitched }: {
       }
       onSwitched({ modelId, label: `${label} API key`, declined: false });
     } catch (cause) {
-      captureError(cause, { level: "warning", handled: true, fingerprint: ["cloud-launch", "claude-key-switch"] });
+      captureError(cause, { level: "warning", handled: true, fingerprint: ["cloud-launch", "key-switch", provider] });
       if (isAccountReadCurrent(stamp)) setError(extractError(cause));
     } finally {
       setBusy(false);
@@ -703,7 +703,7 @@ function CloudLaunchKeyOption({ className, launchId, modelId, onSwitched }: {
       {status === "rejected" && <p role="status">{vendor} rejected the key. Test or replace it in Providers.</p>}
       {error && <p role="alert">{error}</p>}
       {editing && editing === keys.readKey && (
-        <ProviderApiKeySheet provider="anthropic" defaultWhere={ONLY_CLOUD} open
+        <ProviderApiKeySheet provider={provider === "codex" ? "openai" : "anthropic"} defaultWhere={ONLY_CLOUD} open
           onClose={() => { setEditing(null); keys.refresh(); }} />
       )}
     </div>
@@ -735,10 +735,10 @@ export function claudeCloudSignInTarget(request?: PendingInputRequest | null) {
   };
 }
 
-export function CloudClaudeSignIn({ offerSetupToken = false, provider = "claude", instanceId, machineKey: launchKey, accountId, launchId, allowApiKey = Boolean(launchId), expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
+export function CloudClaudeSignIn({ launchId, offerCloudSignIn = Boolean(launchId), provider = "claude", instanceId, machineKey: launchKey, accountId, allowApiKey = Boolean(launchId), expectedEmail, description, children, onSignedIn, onKeySaved, testId, className, metaClassName }: {
   provider?: AuthTerminalProvider;
-  /** The launch waits for this sign-in, so a saved setup token can start it, in Chat or the CLI. */
-  offerSetupToken?: boolean;
+  /** The launch waits for this sign-in, so one saved for every Cloud computer can start it, in Chat or the CLI. */
+  offerCloudSignIn?: boolean;
   testId?: string;
   className?: string;
   metaClassName?: string;
@@ -777,8 +777,8 @@ export function CloudClaudeSignIn({ offerSetupToken = false, provider = "claude"
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState(false);
   const waitingForComputer = connecting;
-  const { enabled: claudePlanInChat } = useProviderPlan("claude");
-  const showChoice = claudePlanInChat && offerSetupToken && provider === "claude" && (!accountId || accountId === "claude") && !expectedEmail;
+  const plan = useProviderPlan(provider);
+  const showChoice = plan.enabled && offerCloudSignIn && !expectedEmail && planAccountIdFor(provider, accountId) !== null;
   useEffect(() => {
     if (!target && !machineKey && instanceId) void refreshCloudMachines();
   }, [target, machineKey, instanceId]);
@@ -806,7 +806,7 @@ export function CloudClaudeSignIn({ offerSetupToken = false, provider = "claude"
     <div className={className}>
       <ProviderCardFrame brandId={provider} heading={`Sign in to ${label}`} provider={provider} signInCard
         testId={testId ?? `${provider}-cloud-sign-in`} tools={<span className="ade-psc-place"><span>on {computerName}</span></span>}>
-        {showChoice && <CloudClaudeConnection computer={computerName} signIn={() => void connect()}
+        {showChoice && <CloudPlanConnection provider={provider} account={accountId} computer={computerName} signIn={() => void connect()}
           busy={waitingForComputer || (!machineKey && !target && !instanceId)} onSaved={onKeySaved} />}
         {(!showChoice || description) && <p className={cn("ade-icc-reason", metaClassName)}>{description || `${label} signs in once on each cloud computer.`}</p>}
         <div className="flex flex-wrap items-center gap-2">

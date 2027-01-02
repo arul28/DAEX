@@ -58,6 +58,11 @@ export function newPlanAccountId(provider: PlanProvider): PlanAccountId {
   return `${provider}-cloud-${letters.join("")}`;
 }
 
+/** A Codex account in the sign-in route: the main one or an added one. */
+export function isCodexPlanId(id: unknown): id is string {
+  return id === CODEX_PLAN_ID || planAccountProvider(id) === "codex";
+}
+
 /** One provider's row in `GET /cloud/sign-ins`. A list without it (an older server) reads as off. */
 export type ProviderPlanRow = {
   id: string; enabled?: boolean; saved?: boolean; savedAt?: number | null; name?: string; needsSignIn?: boolean;

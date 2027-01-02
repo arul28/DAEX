@@ -1,5 +1,6 @@
-import { CloudClaudeConnection, CloudClaudeSharingNote } from "../../chat/CloudClaudeConnection";
-import { useProviderPlan } from "../../../lib/providerPlanSwitch";
+import { CloudPlanConnections, CloudPlanSharingNote } from "../../chat/CloudPlanConnection";
+import { isPlanProvider, PLAN_PROVIDERS } from "../../../../shared/providerPlans";
+import { useProviderPlans } from "../../../lib/providerPlanSwitch";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { CaretRight, GithubLogo, Key } from "@phosphor-icons/react";
@@ -142,12 +143,13 @@ export function CloudSignIns() {
       tile: adeCloudTile({ provider: descriptor.id, account, cloud, saved, now }),
     }));
   }, [account, cloud, descriptors, saved]);
+  const plans = useProviderPlans();
   const ready = rows.filter((row) => row.tile.state === "connected");
-  const perComputer = rows.filter((row) => isPerComputerTile(row.tile));
+  // A plan that can be saved for every Cloud computer has its own line above the list.
+  const perComputer = rows.filter((row) => isPerComputerTile(row.tile) && !(isPlanProvider(row.descriptor.id) && plans[row.descriptor.id].enabled));
   const rest = rows.filter((row) => row.tile.state !== "connected" && !isPerComputerTile(row.tile));
   const on = cloudSignInsOn(account);
-  const cloudClaude = useProviderPlan("claude");
-  const claudeEverywhere = cloudClaude.enabled && cloudClaude.saved;
+  const everywhere = PLAN_PROVIDERS.filter((provider) => plans[provider].enabled && plans[provider].saved);
   const githubSummary = useMemo(() => {
     const vaultStatus = account.state === "ok" ? account.status : null;
     const ghCli = vaultStatus?.gitHub?.ghCli
@@ -206,7 +208,7 @@ export function CloudSignIns() {
       </button>
     </li>
   );
-  const readyCount = ready.length + (githubSummary.ready ? 1 : 0);
+  const readyCount = ready.length + everywhere.length + (githubSummary.ready ? 1 : 0);
   return (
     <section id="cloud-sign-ins" className="kit-card adecd-card" aria-label={`Sign-ins on ${BRAND.CLOUD_NAME}`}>
       <header className="kit-card-head">
@@ -218,7 +220,7 @@ export function CloudSignIns() {
         </button>
       </header>
       <div className="kit-card-body adecd-signins">
-        <CloudClaudeConnection />
+        <CloudPlanConnections />
         {failed ? (
           <>
             <ul className="kit-panel adecd-signin-list">{githubRow}</ul>
@@ -243,12 +245,12 @@ export function CloudSignIns() {
         ) : !on ? (
           <>
             <ul className="kit-panel adecd-signin-list">{githubRow}</ul>
-            <p className="adecd-empty">Your AI provider sign-ins aren't shared with {BRAND.CLOUD_NAME}. Each cloud computer asks you to sign in on it{claudeEverywhere ? ", except for Claude" : ""}.</p>
+            <p className="adecd-empty">Your AI provider sign-ins aren't shared with {BRAND.CLOUD_NAME}. Each cloud computer asks you to sign in on it{everywhere.length ? `, except for ${everywhere.map((provider) => (provider === "codex" ? "Codex" : "Claude")).join(" and ")}` : ""}.</p>
           </>
         ) : (
           <>
             <p className="adecd-lead">
-              {ready.length || claudeEverywhere
+              {ready.length || everywhere.length
                 ? "Shared sign-ins reach your cloud computers in about a minute."
                 : `You haven’t shared any AI provider sign-ins with ${BRAND.CLOUD_NAME} yet.`}
             </p>
@@ -282,7 +284,7 @@ export function CloudSignIns() {
                     <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(descriptor, 22)}</span>
                     <span className="adecd-signin-text">
                       <b>{descriptor.label}</b>
-                      <span className="adecd-signin-wrap">{claudeEverywhere ? "Setup token saved for all Cloud computers" : tile.chipLabel}</span>
+                      <span className="adecd-signin-wrap">{tile.chipLabel}</span>
                     </span>
                   </li>
                 )
@@ -306,7 +308,7 @@ export function CloudSignIns() {
         <div className="adecd-signin-switch">
           <div>
             <b>Share my sign-ins with {BRAND.CLOUD_NAME}</b>
-            <small>{on ? "Cloud computers use the AI provider accounts you're signed in to on your computers. GitHub is managed in Settings › Integrations › GitHub." : "Off: you sign in to AI providers on each cloud computer yourself. GitHub is managed in Settings › Integrations › GitHub."}{on ? null : <CloudClaudeSharingNote />}</small>
+            <small>{on ? "Cloud computers use the AI provider accounts you're signed in to on your computers. GitHub is managed in Settings › Integrations › GitHub." : "Off: you sign in to AI providers on each cloud computer yourself. GitHub is managed in Settings › Integrations › GitHub."}{on ? null : <CloudPlanSharingNote />}</small>
           </div>
           <SettingsToggle
             checked={pending ?? on}

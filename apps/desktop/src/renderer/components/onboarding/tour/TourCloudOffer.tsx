@@ -1,4 +1,4 @@
-import { CloudClaudeConnection } from "../../chat/CloudClaudeConnection";
+import { CloudPlanConnections } from "../../chat/CloudPlanConnection";
 import { LockSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
 import { CloudLogo } from "../../remoteTargets/cloudBrand";
@@ -48,7 +48,7 @@ export function TourCloudOffer() {
           </span>
         ) : null}
       </div>
-      {!locked && <CloudClaudeConnection onboarding />}
+      {!locked && <CloudPlanConnections onboarding />}
     </>
   );
 }

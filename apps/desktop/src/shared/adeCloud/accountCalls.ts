@@ -56,6 +56,7 @@ import {
 } from "../../../../account-directory/src/cloud/contract";
 import { parseCloudAlwaysAllowRulesStrict } from "../adeCloud";
 import { BRAND } from "../brand";
+import { isCodexPlanId, type CodexPlanSignIn, type CodexPlanSignInStatus } from "../providerPlans";
 import { isBotId } from "../types/bots";
 
 import { apiDefaultMissingRevision, type ApiConnectionOperation, type ApiConnectionResult } from "../apiConnections";
@@ -65,6 +66,9 @@ export type AdeCloudAccountCall =
   | { call: "apiConnections"; operation: ApiConnectionOperation; expectedUserId?: string }
   | { call: "account" }
   | { call: "signIns" }
+  /** Signs a ChatGPT account in for every DAEX Cloud computer (`providerPlans.ts`): a code for ChatGPT's page, then its answer. */
+  | { call: "codexSignInStart"; accountId: string }
+  | { call: "codexSignInStatus"; accountId: string; signInId: string }
   | { call: "automations"; origin?: string | null }
   | { call: "automationRuns"; ruleId: string }
   | { call: "cto"; origin: string }
@@ -125,6 +129,8 @@ export type AdeCloudAccountResults = {
   account: CloudAccountState;
   apiConnections: ApiConnectionResult;
   signIns: CloudAccountSignInsWithCarried;
+  codexSignInStart: CodexPlanSignIn;
+  codexSignInStatus: CodexPlanSignInStatus;
   automations: CloudAutomationSummary[];
   automationRuns: CloudAutomationRun[];
   cto: CloudCtoCopySummary | null;
@@ -201,6 +207,11 @@ function id(value: unknown, what: string): string {
   const parsed = text(value, 128);
   if (!parsed || !ID.test(parsed)) throw new InvalidCall(`${BRAND.NAME} couldn't read the ${what} for this request.`);
   return parsed;
+}
+
+function codexPlanId(value: unknown): string {
+  if (!isCodexPlanId(value)) throw new InvalidCall(`${BRAND.NAME} couldn't read the ChatGPT account for this request.`);
+  return value;
 }
 
 function upstreamIssueOf(call: Record<string, unknown>): { repo: string; number: number } {
@@ -304,6 +315,10 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
     }
     case "signIns":
       return await api.accountSignIns();
+    case "codexSignInStart":
+      return await api.startCodexSignIn(codexPlanId(call.accountId));
+    case "codexSignInStatus":
+      return await api.readCodexSignIn(codexPlanId(call.accountId), id(call.signInId, "sign-in"));
     case "automations":
       return await api.listAutomations(text(call.origin, ORIGIN_MAX));
     case "automationRuns":

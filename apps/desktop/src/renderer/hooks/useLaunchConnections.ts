@@ -28,7 +28,8 @@ import {
   onAccountMachinesRead,
 } from "../lib/account";
 import { isAdeAvailable } from "../lib/adeAvailability";
-import { useProviderPlan } from "../lib/providerPlanSwitch";
+import { PLAN_PROVIDERS } from "../../shared/providerPlans";
+import { useProviderPlans } from "../lib/providerPlanSwitch";
 import type { CloudKeyStatus } from "../lib/readCloudKeys";
 import { useStreamerMode } from "../lib/streamerMode";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
@@ -196,7 +197,7 @@ export function useLaunchConnections({
     preferences, connections, nativeKeys: nativeKeySources, loading, loaded, error, refresh: refreshPreferences,
   } = useConnectionPreferences();
   const owner = useAccountScope();
-  const { enabled: claudePlanInChat, accounts: cloudClaudeAccounts } = useProviderPlan("claude");
+  const plans = useProviderPlans();
   const hasConsoleKey = connections.some(row => row.openCodeConsole);
   // Mentions can open without the picker, even on a local computer. Only
   // prefetch for saved Console keys. The picker also loads the missing plans.
@@ -375,12 +376,15 @@ export function useLaunchConnections({
     };
     for (const provider of ACCOUNT_PROVIDERS) {
       const rows = machine?.accounts[provider];
-      // A new DAEX Cloud computer has one sign-in for each provider, the account's own, and the Claude accounts added to it.
+      // A new DAEX Cloud computer has one sign-in for each provider, the account's own, and the accounts added to it (`providerPlans.ts`).
       if (cloud && !readsMachine) {
+        const plan = plans[provider];
+        const name = plan.enabled && plan.name ? (streamerMode ? "Account 1" : plan.name) : null;
         accounts[provider] = [
-          { id: provider, label: provider === "claude" ? "Claude" : "ChatGPT", isDefault: true },
-          ...(provider === "claude" && claudePlanInChat
-            ? cloudClaudeAccounts.map((row, index) => ({ id: row.id, label: streamerMode ? `Account ${index + 2}` : row.name })) : []),
+          { id: provider, label: name ?? (provider === "claude" ? "Claude" : "ChatGPT"), isDefault: true },
+          ...(plan.enabled ? plan.accounts.map((row, index) => ({
+            id: row.id, label: streamerMode ? `Account ${index + 2}` : row.name, ...(row.needsSignIn ? { signedIn: false } : {}),
+          })) : []),
         ];
       }
       // A copy of another account's login is not one more choice.
@@ -405,7 +409,7 @@ export function useLaunchConnections({
     const choices = buildPickerConnections({
       machineKey, keptSeparate, ...(needsKeptSeparate ? { retryKeptSeparate } : {}),
       mode, preferences, connections, nativeKeySources, accounts, nativeKeys, active: activeRef.current, existingChat,
-      waiting, supportsConnectionRoutes, claudePlanInChat,
+      waiting, supportsConnectionRoutes, plansInChat: PLAN_PROVIDERS.filter((provider) => plans[provider].enabled),
       ...(waiting || (loading && !loaded) ? { loading: true } : {}),
       ...(error ? { error } : {}),
     });
@@ -426,7 +430,7 @@ export function useLaunchConnections({
     return choices;
     // The two keys stand for `cloudKeys` and `active`, which are new objects on each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeKey, claudePlanInChat, cloud, cloudClaudeAccounts, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, hasConsoleKey, keptSeparate, listing, listingError, load, loaded, loading, machine, machineKey, mode, nativeKeySources, needsKeptSeparate, preferences, readKey, readsMachine, retryConsoleCatalog, retryKeptSeparate, streamerMode, supportsConnectionRoutes, waiting]);
+  }, [activeKey, cloud, plans, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, hasConsoleKey, keptSeparate, listing, listingError, load, loaded, loading, machine, machineKey, mode, nativeKeySources, needsKeptSeparate, preferences, readKey, readsMachine, retryConsoleCatalog, retryKeptSeparate, streamerMode, supportsConnectionRoutes, waiting]);
 
   const refresh = useCallback(() => {
     refreshPreferences();

@@ -172,10 +172,12 @@ export function AccountCard({
   );
   const item = (action: RowMenuAction, text: string, danger = false) => menuButton(action, text, () => onAction(action, instance), danger);
   // The computer's own login, signed in to someone's email: it can be taken out of DAEX here without signing it out.
-  const removesLogin = isBaseProviderInstance(instance) && Boolean(instance.account?.email?.trim())
+  // A login saved for every Cloud computer is disconnected where it was saved, never from one computer.
+  const ownLogin = !instance.cloudToken;
+  const removesLogin = ownLogin && isBaseProviderInstance(instance) && Boolean(instance.account?.email?.trim())
     && providerInstanceHasAccount(instance);
-  const signsOut = !instance.isDefault && providerInstanceHasAccount(instance);
-  const removes = !instance.isDefault && !isBaseProviderInstance(instance);
+  const signsOut = ownLogin && !instance.isDefault && providerInstanceHasAccount(instance);
+  const removes = ownLogin && !instance.isDefault && !isBaseProviderInstance(instance);
   const menuRuleStyle: React.CSSProperties = { height: 1, margin: "4px 0", background: COLORS.borderMuted };
   const bottomMenuSection = signsOut || removes || removesLogin ? (
     <>

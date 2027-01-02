@@ -31,7 +31,8 @@ import {
 } from "../../../desktop/src/shared/cloudSignIns";
 import { isProviderLoginProvider } from "../../../desktop/src/shared/types/providerLogins";
 import { PROVIDER_LOGINS_CLOUD_SETTING, readCloudSetting, type ProviderLoginsCloudSetting } from "../../../desktop/src/shared/providerLoginsCloudSetting";
-import { codexPlansOn, isCodexPlanId, listCodexPlans, readCodexSignIn, removeCodexPlan, serveCodexToken, startCodexSignIn } from "../codexPlan/plan";
+import { isCodexPlanId } from "../../../desktop/src/shared/providerPlans";
+import { codexPlansOn, listCodexPlans, readCodexSignIn, removeCodexPlan, serveCodexToken, startCodexSignIn } from "../codexPlan/plan";
 import { requestMachineKey } from "../machineGrants";
 import { reportOperationalFailure } from "../operationalFailures";
 import { CLOUD_INSTANCE_HEADER } from "./contract";
