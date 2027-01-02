@@ -210,7 +210,7 @@ export function announceProviderKeys(): void {
 
 const pause = (ms: number) => new Promise<void>((resolve) => { window.setTimeout(resolve, ms); });
 
-function signedOutOfAccount(error: unknown): boolean {
+export function signedOutOfAccount(error: unknown): boolean {
   return /^Sign in to your account\b/i.test(parseCodedErrorMessage(error).message);
 }
 

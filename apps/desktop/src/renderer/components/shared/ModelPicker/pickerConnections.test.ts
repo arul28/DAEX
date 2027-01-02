@@ -156,6 +156,42 @@ describe("picker connections", () => {
       .toMatchObject([{ id: `api:${HOME}`, blocked: { kind: "machine" } }]);
   });
 
+  it("leaves out an agent's own key the account doesn't have, unless a choice still names it", () => {
+    const absent = { nativeKeys: { anthropic: { status: "absent" as const } } };
+    const claude = (over: Partial<PickerConnectionInputs> = {}) => build({ ...absent, ...over }).harnesses.claude!;
+    expect(claude().sources.map((entry) => entry.id)).toEqual(["claude"]);
+    expect(claude().addKey).toEqual({ provider: "anthropic", label: "Anthropic API" });
+    expect(claude({ machineKey: CLOUD }).sources.map((entry) => entry.id)).toEqual(["claude"]);
+    // An unread key is not a missing one.
+    expect(claude({ nativeKeys: {} }).sources.map((entry) => entry.id)).toEqual(["claude", "anthropic"]);
+    // Saved on the account, scoped off this computer: keep the tab and Allow.
+    const elsewhere = claude({ nativeKeys: { anthropic: { status: "elsewhere" } } });
+    expect(elsewhere.addKey).toBeUndefined();
+    expect(elsewhere.sources.find((entry) => entry.id === "anthropic")?.connections[0]?.blocked)
+      .toMatchObject({ kind: "machine", actionLabel: "Allow on this computer" });
+
+    const id = "key:anthropic:default" as const;
+    const preferences = applyConnectionChange(emptyConnectionPreferences(), {
+      machineKey: "mac", harness: "claude", kind: "default", selection: { source: "anthropic", id }, forNewChats: false,
+    });
+    const active = { harness: "claude" as const, source: "anthropic", id, keyVersion: "k1" };
+    for (const kept of [claude({ preferences }), claude({ active, existingChat: true })]) {
+      expect(kept.sources.find((entry) => entry.id === "anthropic")?.connections).toMatchObject([{ id, blocked: { kind: "missing" } }]);
+    }
+    // A saved OpenAI connection on the same tab is gone. Keep the tab so the choice is explained.
+    const savedApi = applyConnectionChange(emptyConnectionPreferences(), {
+      machineKey: "mac", harness: "codex", kind: "default",
+      selection: { source: "openai", id: `api:${WORK}` }, forNewChats: false,
+    });
+    const gone = build({
+      nativeKeys: { openai: { status: "absent" } },
+      preferences: savedApi,
+      connections: [],
+    }).harnesses.codex!;
+    expect(gone.sources.find((entry) => entry.id === "openai")?.connections)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: `api:${WORK}`, label: "Removed key" })]));
+  });
+
   it("routes a linked key as its own connection and never opens another payer when the link is stale", () => {
     const nativeKeyRef = { provider: "openrouter" as const, credentialId: "default", revision: "a".repeat(64) };
     const link = openRouter(WORK, { nativeKeyRef, keyTail: "••••" });
