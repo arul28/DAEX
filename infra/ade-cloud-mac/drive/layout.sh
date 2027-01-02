@@ -35,21 +35,26 @@ daex_drive_cache_of() {
 # A build folder on the drive can hold links to build data on the last
 # session's disk (buildDataOverflow.ts names each one in scratch-links before
 # it makes it). Xcode can't write through a link to nothing: those go. One that
-# still resolves is this session's own.
+# still resolves is this session's own. A link that can't be removed stays named,
+# and a list that can't be written whole (a full drive) leaves the old one.
 daex_drop_dead_links() {
-  local list="$HOME/drive/.daex/scratch-links" at
+  local list="$HOME/drive/.daex/scratch-links" at ok=1
   [ -f "$list" ] || return 0
   : > "$list.new" || return 0
-  while IFS= read -r at; do
+  while IFS= read -r at || [ -n "$at" ]; do
     [ -L "$at" ] || continue
-    case "$(readlink "$at")" in "$HOME/.daex-scratch/"*) ;; *) continue ;; esac
+    case "$(readlink "$at" 2>/dev/null)" in "$HOME/.daex-scratch/"*) ;; *) continue ;; esac
     if [ -e "$at" ]; then
-      printf '%s\n' "$at" >> "$list.new"
-    else
-      rm -f "$at"
+      printf '%s\n' "$at" >> "$list.new" || ok=0
+    elif ! rm -f "$at" || [ -L "$at" ]; then
+      printf '%s\n' "$at" >> "$list.new" || ok=0
     fi
   done < "$list"
-  mv -f "$list.new" "$list"
+  if [ "$ok" = 1 ]; then
+    mv -f "$list.new" "$list" || rm -f "$list.new"
+  else
+    rm -f "$list.new"
+  fi
 }
 
 daex_layout() {

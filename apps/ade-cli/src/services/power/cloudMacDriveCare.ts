@@ -737,9 +737,21 @@ export function createCloudMacDriveCare(options: {
   const dropDeadOverflowLinks = (): void => {
     const root = overflowRootPath(home);
     if (!buildDataOverflowOn(home)) return;
-    for (const name of fs.readdirSync(root)) {
-      const at = path.join(root, name);
-      if (isDeadLink(at)) fs.unlinkSync(at);
+    try {
+      for (const name of fs.readdirSync(root)) {
+        const at = path.join(root, name);
+        try {
+          if (isDeadLink(at)) fs.unlinkSync(at);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+            options.logger?.warn("cloud.mac_drive_care_overflow_link_drop_failed", { path: at, error: error instanceof Error ? error.message : String(error) });
+          }
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
+        options.logger?.warn("cloud.mac_drive_care_overflow_link_drop_failed", { path: root, error: error instanceof Error ? error.message : String(error) });
+      }
     }
   };
 
@@ -829,8 +841,16 @@ export function createCloudMacDriveCare(options: {
     }
     if (buildDataOverflowOn(home)) {
       report.overflow = true;
-      // What this run removed from a build folder on the drive is built again on the Mac's own disk.
-      for (const folder of buildFoldersOnDrive()) overflowMissingBuildData(folder, options.logger, home);
+      // What this run removed from a build folder on the drive is built again on the Mac's own disk,
+      // only while no Xcode process is running against those build folders. Left for that, the next run comes soon.
+      for (const folder of buildFoldersOnDrive()) {
+        const by = await familyRuns("xcode");
+        if (by) {
+          if (!heldByTool(report)) report.items.push({ id: "xcode_overflow", label: "Moving new Xcode build data to the Mac's own disk", skipped: "in_use", by });
+          break;
+        }
+        overflowMissingBuildData(folder, options.logger, home);
+      }
     }
     report.freeAfter = readSpace(drive)?.freeBytes ?? report.freeBefore;
     writeReport(report);

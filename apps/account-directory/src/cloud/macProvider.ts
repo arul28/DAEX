@@ -132,7 +132,10 @@ function macQueueSecondsLeft(row: ComputerRow, now: number): number {
  * takes (NoMac's calls end at 20 s), under the tick's minute, so one whose Worker was cut is tried at the next tick.
  */
 export const MAC_START_CLAIM_MS = 45_000;
-/** The token of a start DAEX holds: no start under way, so the next retry may take it at once. */
+/**
+ * The token of a start DAEX holds, `held:<the claim it came from>` (an older Worker wrote only `held`): no start under
+ * way, so the next retry may take it at once. It never starts with a number, which is how every reader tells it from a claim.
+ */
 export const MAC_START_HELD = "held";
 /** The tick extends a session whose time limit is this close. */
 const MAC_EXTEND_WITHIN_MS = 20 * 60_000;
@@ -395,7 +398,14 @@ export function macObservedStatements(env: CloudEnv, row: ComputerRow, session: 
         mac_drive_used_bytes = coalesce(?, mac_drive_used_bytes)
       where instance_id = ? and coalesce(mac_session_id, '') = ? and ${lands.sql}
     `).bind(state, state, now, ended ? 1 : 0, row.mac_session_id ?? "", ended ? failed : null, ended ? 1 : 0, ended ? 1 : 0, now, ended ? 1 : 0, driveUsed, row.instance_id, row.mac_session_id ?? "", ...lands.binds));
-    if (saving) statements.push(macWaitStatement(env, row.instance_id, { reason: MAC_WAIT_DRIVE_SAVING, savingUntil: saving.until }, now, startsSession(row.instance_id, session!.id, state)));
+    if (state === "queued" || state === "starting") {
+      const same = startsSession(row.instance_id, session!.id, state);
+      statements.push(saving
+        ? macWaitStatement(env, row.instance_id, { reason: MAC_WAIT_DRIVE_SAVING, savingUntil: saving.until }, now, same)
+        : macWaitOverStatement(env, row.instance_id, now, same));
+      row.mac_state_at = now;
+      row.mac_wait = saving ? { since: now, reason: MAC_WAIT_DRIVE_SAVING, savingUntil: saving.until, expiresAt: null } : null;
+    }
   } else if (state === "queued" || state === "starting") {
     // The wait came, moved or ended in the same state. A row read without its wait (`mac_wait` undefined) writes it again.
     const wait = macWaitOf(row);
@@ -439,9 +449,9 @@ export function macObservedStatements(env: CloudEnv, row: ComputerRow, session: 
   return statements;
 }
 
-/** The row still starts this session, in this state: what a wait of it is written under. */
+/** The row still starts this session, in this state, and hasn't been asked to stop: what a wait of it is written under. */
 const startsSession = (instanceId: string, sessionId: string, state: CloudMacStateName): StatusGuard => ({
-  sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_session_id = ? and mac_state = ?)",
+  sql: `exists (select 1 from cloud_computers where instance_id = ? and mac_session_id = ? and mac_state = ? and ${MAC_STOP_NOT_ASKED_SQL})`,
   binds: [instanceId, sessionId, state],
 });
 
@@ -623,18 +633,21 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
 async function holdStart(env: CloudEnv, row: ComputerRow, now: number, why: string, reason = "start_held"): Promise<string> {
   const wait = why === "drive_saving" || why === "label_busy" ? MAC_WAIT_DRIVE_SAVING : why;
   const since = row.mac_state === "queued" ? row.mac_state_at ?? now : now;
-  const landed: StatusGuard = { sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_start_token = ? and mac_state = 'queued')", binds: [row.instance_id, MAC_START_HELD] };
+  // Per-call held token (starts with "held:", so `cast(mac_start_token as integer)` stays 0 for retries):
+  // a superseded start whose Statement 0 affected 0 rows never passes `landed` against a newer start's hold.
+  const heldToken = `${MAC_START_HELD}:${row.mac_start_token ?? crypto.randomUUID()}`;
+  const landed: StatusGuard = { sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_start_token = ? and mac_state = 'queued')", binds: [row.instance_id, heldToken] };
   // One batch: a stop between the hold and its status would leave the Mac starting with nothing that starts it.
   const starting = { ...row };
   const [held] = await env.DB.batch([
     env.DB.prepare(`update cloud_computers set mac_state = 'queued', mac_state_at = case when mac_state = 'queued' then coalesce(mac_state_at, ?) else ? end,
-      mac_session_id = null, mac_start_failed = null, mac_start_token = ? where instance_id = ? and mac_start_token is ?`).bind(now, now, MAC_START_HELD, row.instance_id, row.mac_start_token ?? null),
+      mac_session_id = null, mac_start_failed = null, mac_start_token = ? where instance_id = ? and mac_start_token is ?`).bind(now, now, heldToken, row.instance_id, row.mac_start_token ?? null),
     macWaitStatement(env, row.instance_id, { reason: wait, holdMs: MAC_OWN_QUEUE_MS }, now, landed),
     ...statusChangeStatements(env, starting, "starting", now, reason, landed),
   ]);
   if ((held?.meta?.changes ?? 0) !== 1) return "stopped";
   Object.assign(row, starting, {
-    mac_start_token: MAC_START_HELD, mac_start_failed: null, mac_state: "queued", mac_state_at: since, mac_session_id: null,
+    mac_start_token: heldToken, mac_start_failed: null, mac_state: "queued", mac_state_at: since, mac_session_id: null,
     mac_wait: { since, reason: wait, savingUntil: null, expiresAt: since + MAC_OWN_QUEUE_MS },
   });
   logCloud("cloud.mac_start_held", { instanceId: row.instance_id, code: why });

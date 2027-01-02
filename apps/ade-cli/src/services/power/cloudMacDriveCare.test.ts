@@ -233,6 +233,22 @@ describe("cloud Mac drive care", () => {
     expect(fs.existsSync(path.join(drive, ".cache", "npm", "_cacache"))).toBe(true);
   });
 
+  it("overflowMissingBuildData is skipped while xcodebuild is running", async () => {
+    // No other Xcode data on the drive: the links are all that is left for the running build.
+    fs.rmSync(path.join(drive, ".cache", "DerivedData"), { recursive: true });
+    const lane = path.join(drive, "src", "app", ".daex", "cache", "ios-simulator", "DerivedData");
+    put(path.join(lane, "SourcePackages", "checkouts", "Pkg", "Package.swift"));
+    freeShare(0.05);
+    psReads = ["/usr/bin/xcodebuild -scheme App build"];
+
+    const report = await care().check([]);
+
+    expect(report?.overflow).toBe(true);
+    expect(fs.lstatSync(path.join(lane, "Build"), { throwIfNoEntry: false })).toBeUndefined();
+    // Counted as held, so the next run comes in 10 minutes, not an hour.
+    expect(report?.items.filter((item) => "skipped" in item)).toEqual([expect.objectContaining({ id: "xcode_overflow", skipped: "in_use", by: "xcodebuild" })]);
+  });
+
   // `.ade` is a link to `.daex` in most repositories: one folder, not two.
   it("under 20% free, DAEX's own old build folders go, and the one used last stays through a linked data folder", async () => {
     fs.rmSync(path.join(drive, ".cache", "DerivedData"), { recursive: true });
