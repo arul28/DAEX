@@ -3,7 +3,8 @@ const sentry = vi.hoisted(() => vi.fn());
 vi.mock("@sentry/cloudflare", async (original) => ({ ...(await original<typeof import("@sentry/cloudflare")>()), captureMessage: sentry }));
 import { sendCloudEmail } from "../src/cloud/email";
 import { warnHours } from "../src/cloud/hoursWarnings";
-import { lowPriorityHold, noteQuotaSpent, noteResendSent } from "../src/cloud/resendBudget";
+import { lowPriorityHold, nonCriticalEmailHold, noteQuotaSpent, noteResendSent } from "../src/cloud/resendBudget";
+import { handleResendWebhookRequest } from "../src/resendWebhook";
 import { loadAccount, rollPeriodIfDue, type CloudEnv } from "../src/cloud/store";
 import { handleOwnerLifecycleRequest, isHeldOut, runLifecycleEmails } from "../src/lifecycleEmail/engine";
 import { handleClerkEmailCreated } from "../src/newDeviceEmail";
@@ -310,4 +311,131 @@ it("an owner alert that didn't go out is sent at the next check, not a day later
     await harness.tick();
     expect(alerts()).toBe(expected);
   }
+});
+
+async function signSvix(secret: string, id: string, timestamp: string, body: string): Promise<string> {
+  const raw = Uint8Array.from(atob(secret.replace(/^whsec_/, "")), (ch) => ch.charCodeAt(0));
+  const key = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${id}.${timestamp}.${body}`));
+  let bin = "";
+  for (const byte of new Uint8Array(sig)) bin += String.fromCharCode(byte);
+  return `v1,${btoa(bin)}`;
+}
+
+it("tracks Resend Pro monthly quota, alerts once at 80% and 95%, and reserves the final headroom for owner/security/billing/credits emails", async () => {
+  const t = setup();
+  Object.assign(t.env, { CLOUD_ALERT_EMAIL: "owner@person.test", RESEND_MONTHLY_QUOTA: "1000" });
+
+  // 80% threshold: triggers one-time Sentry warning + one-time owner alert email.
+  answers.push(
+    () => Response.json({ id: "e1" }, { headers: { "x-resend-monthly-quota": "800" } }),
+    () => Response.json({ id: "owner_80" }, { headers: { "x-resend-monthly-quota": "801" } }),
+  );
+  expect(await t.critical()).toBe("sent");
+  expect(reports()).toEqual(["cloud.email_monthly_quota_near"]);
+  expect(asked.map((e) => e.to)).toEqual(["critical", "owner"]);
+
+  // 90% threshold: low-priority welcome/lifecycle wait, while critical/non-critical transactional still send.
+  answers.push(() => Response.json({ id: "e2" }, { headers: { "x-resend-monthly-quota": "900" } }));
+  expect(await t.critical()).toBe("sent");
+  expect(await lowPriorityHold(t.env.DB, AFTERNOON, t.env)).toEqual({ reason: "monthly_soft_cap", used: 900, cap: 900 });
+  expect(await nonCriticalEmailHold(t.env, "idle_warning", AFTERNOON)).toBeNull();
+
+  // 95% threshold: triggers one-time 95% alert.
+  answers.push(
+    () => Response.json({ id: "e3" }, { headers: { "x-resend-monthly-quota": "950" } }),
+    () => Response.json({ id: "owner_95" }, { headers: { "x-resend-monthly-quota": "951" } }),
+  );
+  expect(await t.critical()).toBe("sent");
+  expect(reports()).toEqual(["cloud.email_monthly_quota_near", "cloud.email_monthly_quota_near"]);
+
+  // 98% threshold (980 of 1000): non-critical user emails hold, while owner alerts and billing/credits still pass.
+  answers.push(() => Response.json({ id: "e4" }, { headers: { "x-resend-monthly-quota": "980" } }));
+  expect(await t.critical()).toBe("sent");
+  expect(await nonCriticalEmailHold(t.env, "idle_warning", AFTERNOON)).toEqual({ reason: "owner_headroom_reserved", used: 980, cap: 980 });
+  expect(await nonCriticalEmailHold(t.env, "owner", AFTERNOON)).toBeNull();
+  expect(await nonCriticalEmailHold(t.env, "billing", AFTERNOON)).toBeNull();
+  expect(await nonCriticalEmailHold(t.env, "credits_zero", AFTERNOON)).toBeNull();
+  expect(await nonCriticalEmailHold(t.env, "new_device", AFTERNOON)).toBeNull();
+
+  const askedBefore = asked.length;
+  expect(await t.critical("idle_warning")).toBe("failed");
+  expect(asked).toHaveLength(askedBefore); // Held without hitting Resend.
+  expect(await sendCloudEmail(t.env, { owner: true, subject: "Abuse alert", text: "Burst detected." })).toBe("sent");
+  expect(asked).toHaveLength(askedBefore + 1);
+});
+
+it("does not clear daily spent status on a post-quota HTTP 200 unless the daily count actually resets", async () => {
+  const { env } = setup();
+  await noteResendSent(env, new Headers({ "x-resend-daily-quota": "200" }), AFTERNOON);
+  await noteQuotaSpent(env, { resendError: "daily_quota_exceeded", resendMessage: null }, AFTERNOON + 1_000, "idle_warning");
+  // Post-quota HTTP 200 glitch at same count (200) must NOT clear `spent`.
+  await noteResendSent(env, new Headers({ "x-resend-daily-quota": "200" }), AFTERNOON + 2_000);
+  expect(await lowPriorityHold(env.DB, AFTERNOON + 3_000)).toEqual({ reason: "daily_quota_spent" });
+  expect(await nonCriticalEmailHold(env, "idle_warning", AFTERNOON + 3_000)).toEqual({ reason: "daily_quota_spent" });
+  // Real reset (count drops to 1) clears `spent`.
+  await noteResendSent(env, new Headers({ "x-resend-daily-quota": "1" }), AFTERNOON + 4_000);
+  expect(await lowPriorityHold(env.DB, AFTERNOON + 5_000)).toBeNull();
+});
+
+it("verifies Resend webhooks, reports async failures to Sentry, and suppresses permanently bounced or complained addresses without storing raw email", async () => {
+  const t = setup();
+  const secret = `whsec_${btoa("resend-webhook-test-secret-012345")}`;
+  const webhookEnv = { DB: t.env.DB, CLOUD_CHAT_MASTER_KEY: t.env.CLOUD_CHAT_MASTER_KEY, RESEND_WEBHOOK_SIGNING_SECRET: secret };
+  const postWebhook = async (payload: unknown, overrideSecret = secret, overrideSig?: string) => {
+    const body = JSON.stringify(payload);
+    const id = "msg_1";
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = overrideSig ?? (overrideSecret ? await signSvix(overrideSecret, id, ts, body) : "v1,unused");
+    return handleResendWebhookRequest(new Request("https://account.ade-app.dev/webhooks/resend", {
+      method: "POST",
+      headers: { "svix-id": id, "svix-timestamp": ts, "svix-signature": sig, "content-type": "application/json" },
+      body,
+    }), { ...webhookEnv, RESEND_WEBHOOK_SIGNING_SECRET: overrideSecret ? secret : undefined });
+  };
+
+  // Fails closed when secret is unset, and rejects invalid signature.
+  expect((await postWebhook({ type: "email.failed" }, "")).status).toBe(503);
+  expect((await postWebhook({ type: "email.failed" }, secret, "v1,invalid")).status).toBe(401);
+
+  // email.failed reports to Sentry with email addresses scrubbed.
+  const failedRes = await postWebhook({
+    type: "email.failed",
+    data: { email_id: "em_fail_1", to: ["victim@person.test"], tags: [{ name: "kind", value: "credits_zero" }], failed: { reason: "quota failed for victim@person.test" } },
+  });
+  expect(failedRes.status).toBe(200);
+  expect(reports()).toEqual(["resend.email_delivery_failed"]);
+  expect(JSON.stringify(sentry.mock.calls)).not.toContain("victim@person.test");
+
+  // Transient bounce does NOT suppress.
+  expect((await postWebhook({
+    type: "email.bounced",
+    data: { email_id: "em_soft", to: ["soft@person.test"], bounce: { type: "Transient" } },
+  })).status).toBe(200);
+  expect(t.rows("select * from email_suppressions")).toEqual([]);
+
+  // Permanent bounce stores ONLY hashed address (no raw email PII) and suppresses welcome + idle emails.
+  expect((await postWebhook({
+    type: "email.bounced",
+    data: { email_id: "em_hard", to: ["bounced@person.test"], bounce: { type: "Permanent", subType: "General" } },
+  })).status).toBe(200);
+  const stored = t.rows("select email_hash, reason, bounce_type from email_suppressions");
+  expect(stored).toHaveLength(1);
+  expect(stored[0]).toMatchObject({ reason: "bounced", bounce_type: "Permanent" });
+  expect(JSON.stringify(stored)).not.toContain("bounced@person.test");
+
+  t.welcomeDue("bounced");
+  await t.welcomeAt(AFTERNOON);
+  expect(t.welcomeRows()).toEqual([{ user_id: "bounced", attempts: 1, claimed_at: AFTERNOON, outcome: "skipped_suppressed" }]);
+  expect(await sendCloudEmail(t.env, { userId: "bounced", kind: "idle_warning", subject: "s", text: "t" })).toBe("skipped");
+  expect(asked).toHaveLength(0);
+
+  // Spam complaint suppresses welcome emails too and reports to Sentry.
+  expect((await postWebhook({
+    type: "email.complained",
+    data: { email_id: "em_spam", to: ["complained@person.test"] },
+  })).status).toBe(200);
+  t.welcomeDue("complained");
+  await t.welcomeAt(AFTERNOON + 10 * MINUTE);
+  expect(t.welcomeRows().find((r) => r.user_id === "complained")?.outcome).toBe("skipped_suppressed");
 });

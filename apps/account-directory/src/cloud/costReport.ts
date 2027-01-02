@@ -1100,7 +1100,18 @@ export async function runDailyCostReport(env: CloudEnv, day: string, opts: Daily
   if (!dryRun) {
     await sendCloudEmail(env, {
       owner: true,
+      badge: { label: alarms.length ? `${alarms.length} ALARM${alarms.length === 1 ? "" : "S"}` : "DAILY REPORT", tone: alarms.length ? "red" : "green" },
       subject: alarms.length ? `DAEX Cloud daily report: ${alarms.length} alarm${alarms.length === 1 ? "" : "s"}` : "DAEX Cloud daily report",
+      preheader: `${day}: cost ${usd(dayCost)}, net ${fmtNullableSignedUsd(ownerDay.netUsd)}${alarms.length ? `, ${alarms.length} alarm${alarms.length === 1 ? "" : "s"}` : ""}.`,
+      rows: [
+        { title: "Day (UTC)", detail: day },
+        { title: "Cloud cost (day / MTD)", detail: `${usd(dayCost)} / ${usd(monthCost)}` },
+        { title: "Real income vs spend", detail: `${fmtNullableUsd(ownerDay.incomeTotalUsd)} vs ${fmtNullableUsd(ownerDay.spendTotalUsd)}` },
+        { title: "Net (day)", detail: fmtNullableSignedUsd(ownerDay.netUsd) },
+        { title: "Active accounts", detail: String(rows.length) },
+      ],
+      ...(alarms.length ? { callout: { title: "Alarms", items: alarms, tone: "amber" as const } } : {}),
+      compactText: true,
       text: emailText,
     });
   }

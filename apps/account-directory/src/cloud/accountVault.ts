@@ -7,7 +7,7 @@ import {
   type CloudAgentAlwaysAllowRule,
   type CloudAgentAlwaysAllowScope,
 } from "./contract";
-import { sendCloudEmail } from "./email";
+import { OPEN_WEB_APP_URL, sendCloudEmail } from "./email";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 import { ACCOUNT_TOKEN_STALE_CODE, MACHINE_KEY_HEADER, requestMachineKey } from "../machineGrants";
 
@@ -556,5 +556,14 @@ export async function notifyAccount(env: RelayEnv, userId: string, note: { title
       reportCloudFailure("cloud.notify_failed", { error: error instanceof Error ? error.name : "unknown" });
     }
   }
-  if (note.email) await sendCloudEmail(env, { userId, subject: note.title, text: note.body });
+  if (note.email) {
+    await sendCloudEmail(env, {
+      userId,
+      kind: "automation_notice",
+      badge: { label: "AUTOMATION", tone: "amber" },
+      subject: note.title,
+      text: note.body,
+      action: { label: "Open DAEX", url: OPEN_WEB_APP_URL },
+    });
+  }
 }

@@ -20,7 +20,9 @@ import {
   type CloudIdleCleanupEntry,
   type CloudIgnoredFiles,
 } from "./contract";
-import { sendCloudEmail } from "./email";
+import { OPEN_CLOUD_SETTINGS_URL, OPEN_WEB_APP_URL, openScoutUrl, sendCloudEmail, type CloudEmail } from "./email";
+import { nonCriticalEmailHold } from "./resendBudget";
+import type { EmailRow } from "../emailFrame";
 import { computerJobBusy, computersInJobs, deleteClaimCutoff, isDeleting, notDeletingSql, notInJobSql, notUpdatingSql, unclaimComputerDelete } from "./jobs";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { borrowerPhrase, borrowingChatTitle } from "./runnerComputers";
@@ -474,48 +476,74 @@ const daysText = (ms: number): string => {
   return `${days} ${days === 1 ? "day" : "days"}`;
 };
 
+type IdleEmailDraft = Pick<CloudEmail, "subject" | "text" | "badge" | "preheader" | "rows" | "callout" | "action" | "secondary" | "note">;
+
 /** The warning email (the first and each follow-up): when, what is saved, which ignored files go, how to keep it. */
-export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "since" | "deletesAt" | "rule">, now: number): { subject: string; text: string } {
+export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "since" | "deletesAt" | "rule">, now: number): IdleEmailDraft {
   const label = labelOf(computer);
   const sooner = idleSoonerSentence(state.rule);
   const timers = timersDontCount(computer, state.rule);
+  const unusedFor = daysText(now - state.since);
+  const deleteDate = `${formatCloudDate(state.deletesAt)} (UTC)`;
+  const baseRows: EmailRow[] = [
+    { title: "Unused for", detail: unusedFor },
+    { title: "Scheduled deletion", detail: deleteDate },
+    ...(state.rule.bigDiskGb != null ? [{ title: "Disk size", detail: `${state.rule.bigDiskGb} GB` }] : []),
+  ];
+  const badge = { label: "IDLE CLEANUP", tone: "amber" as const };
   if (computer.bot_id) {
     // A bot's computer holds no lane: its memory, skills and routines are in the account, and a message brings it back.
     return {
       subject: `${label} will be ${idleCleanupWhen(state.deletesAt, now)}`,
+      preheader: `Unused for ${unusedFor} — scheduled for deletion on ${deleteDate}.`,
+      badge,
+      rows: baseRows,
       text: [
-        `${label} hasn't been used for ${daysText(now - state.since)}, so ${BRAND.CLOUD_NAME} will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
         ...(sooner ? [sooner] : []),
-        `Its memory, skills and routines stay in your ${BRAND.NAME} account.`,
+        `Its memory, skills and routines stay safe in your ${BRAND.NAME} account.`,
         ...(timers ? ["On the Free plan, routines that run on a schedule don't count as using it."] : []),
-        `To keep it, open ${BRAND.NAME} and choose Keep it in Settings › ${BRAND.CLOUD_NAME}, or send your ${BRAND.BOT_NOUN} a message.`,
+        `To keep this computer, click below or send your ${BRAND.BOT_NOUN} a message.`,
       ].join("\n"),
+      action: { label: `Open ${BRAND.BOT_NOUN} in ${BRAND.NAME}`, url: openScoutUrl(computer.bot_id) },
+      secondary: { label: `Manage in ${BRAND.CLOUD_NAME} settings`, url: OPEN_CLOUD_SETTINGS_URL },
     };
   }
   if (computer.runner_chat_id) {
     return {
       subject: `${label} will be ${idleCleanupWhen(state.deletesAt, now)}`,
+      preheader: `Unused for ${unusedFor} — scheduled for deletion on ${deleteDate}.`,
+      badge,
+      rows: baseRows,
       text: [
-        `${label} hasn't been used for ${daysText(now - state.since)}, so ${BRAND.CLOUD_NAME} will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
         ...(sooner ? [sooner] : []),
         computer.runner_lane_id ? "Files that have not synced back to the lane will be lost. Check the shared workspace before deletion." : "Your chat and its code stay untouched.",
-        `To keep it, open ${BRAND.NAME} and choose Keep it in the chat header or Settings › ${BRAND.CLOUD_NAME}.`,
+        `To keep this computer, choose Keep it in the chat header or Settings › ${BRAND.CLOUD_NAME}.`,
       ].join("\n"),
+      action: { label: `Keep it in ${BRAND.CLOUD_NAME}`, url: OPEN_CLOUD_SETTINGS_URL },
+      secondary: { label: `Open ${BRAND.NAME} in browser`, url: OPEN_WEB_APP_URL },
     };
   }
+  const detailRows: EmailRow[] = [
+    ...(computer.lane_name ? [{ title: "Lane", detail: computer.lane_name }] : []),
+    ...baseRows,
+  ];
   return {
     subject: `${label} will be ${idleCleanupWhen(state.deletesAt, now)}`,
+    preheader: `Unused for ${unusedFor} — open DAEX to keep it before ${deleteDate}.`,
+    badge,
+    rows: detailRows,
     text: [
-      `${label} hasn't been used for ${daysText(now - state.since)}, so DAEX Cloud will delete it on ${formatCloudDate(state.deletesAt)} (UTC).`,
       ...(sooner ? [sooner] : []),
       ...(state.rule.plan === "free"
-        ? [`DAEX saves unpushed work at rest when it can (never committing or pushing for you), and on the Free plan deletes the computer on ${formatCloudDate(state.deletesAt)} (UTC) even if a save couldn't finish.`]
+        ? [`DAEX saves unpushed work at rest when it can (never committing or pushing for you), and on the Free plan deletes the computer on ${deleteDate} even if a save couldn't finish.`]
         : [idleCleanupSaveSentence(computer.lane_branch)]),
       ...(state.rule.bigDiskGb != null ? [CLOUD_IDLE_OUTSIDE_LANE_SENTENCE] : []),
       ignoredFilesSentence(ignoredFilesOf(computer)),
       ...(timers ? ["On the Free plan, messages and automations that run on a schedule don't count as using it."] : []),
-      "To keep it, open DAEX and choose Keep it in Settings › DAEX Cloud, or send a message in the lane.",
+      "To keep this computer, click below or send a message in the lane.",
     ].join("\n"),
+    action: { label: "Keep it in DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+    secondary: { label: "Open DAEX in browser", url: OPEN_WEB_APP_URL },
   };
 }
 
@@ -524,7 +552,7 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
  * notice's words (`idleHeldWords`). "Delete anyway" and "Keep it" are in ADE,
  * never a link here: a link that deletes work is too easy to press.
  */
-export function idleHeldEmail(computer: ComputerRow, reason: string, retryAt: number, now: number, rule: Pick<IdleRule, "days" | "usualDays">): { subject: string; text: string } {
+export function idleHeldEmail(computer: ComputerRow, reason: string, retryAt: number, now: number, rule: Pick<IdleRule, "days" | "usualDays">): IdleEmailDraft {
   const words = idleHeldWords({
     laneName: computer.lane_name,
     name: computer.name,
@@ -538,15 +566,14 @@ export function idleHeldEmail(computer: ComputerRow, reason: string, retryAt: nu
   }, now);
   return {
     subject: words.title.replace(/\.$/, ""),
+    preheader: words.action,
+    badge: { label: "ACTION NEEDED", tone: "amber" },
     text: [
-      words.title,
       words.action,
-      "",
-      "Why:",
-      ...words.why.map((line) => `- ${line}`),
-      "",
       `To delete it anyway or keep it, open ${BRAND.NAME} on your computer: Settings › ${BRAND.CLOUD_NAME}.`,
     ].join("\n"),
+    callout: { title: "Why it was kept", items: words.why, tone: "amber" },
+    action: { label: `Open ${BRAND.CLOUD_NAME} settings`, url: OPEN_CLOUD_SETTINGS_URL },
   };
 }
 
@@ -556,52 +583,89 @@ function idleDeletedEmail(
   laneKept: boolean,
   idleMs: number,
   saveStatus: "verified" | "backup_unverified" | "incomplete" = "verified",
-): { subject: string; text: string } {
+): IdleEmailDraft {
   const label = labelOf(computer);
+  const unusedFor = daysText(idleMs);
+  const badge = { label: "IDLE CLEANUP", tone: "neutral" as const };
   if (computer.bot_id) {
     return {
-      subject: `${label} was deleted after ${daysText(idleMs)} unused`,
+      subject: `${label} was deleted after ${unusedFor} unused`,
+      preheader: `Memory, skills, and routines are still saved in your ${BRAND.NAME} account.`,
+      badge,
+      rows: [
+        { title: "Unused for", detail: unusedFor },
+        { title: "Saved in account", detail: "Memory, skills & routines" },
+      ],
       text: [
-        `${BRAND.CLOUD_NAME} deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use.`,
+        `${BRAND.CLOUD_NAME} deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${unusedFor} without use.`,
         `Its memory, skills and routines stay in your ${BRAND.NAME} account. Your next message to it makes it a new computer.`,
       ].join("\n"),
+      action: { label: `Open ${BRAND.BOT_NOUN} in ${BRAND.NAME}`, url: openScoutUrl(computer.bot_id) },
     };
   }
   if (computer.runner_chat_id) {
     return {
-      subject: `${label} was deleted after ${daysText(idleMs)} unused`,
+      subject: `${label} was deleted after ${unusedFor} unused`,
+      preheader: "Your chat stays untouched — run with --machine cloud anytime for a fresh runner.",
+      badge,
+      rows: [{ title: "Unused for", detail: unusedFor }],
       text: [
-        `${BRAND.CLOUD_NAME} deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use.`,
+        `${BRAND.CLOUD_NAME} deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${unusedFor} without use.`,
         computer.runner_lane_id
           ? "Your lane keeps the files it received. Run a tool with --machine cloud to start a new shared runner."
           : "Your chat and its code stay untouched. Run a tool with --machine cloud again whenever you need a fresh runner.",
       ].join("\n"),
+      action: { label: `Open ${BRAND.NAME}`, url: OPEN_WEB_APP_URL },
     };
   }
+  const commonRows: EmailRow[] = [
+    ...(computer.lane_name ? [{ title: "Lane", detail: computer.lane_name }] : []),
+    ...(branch ? [{ title: "Branch", detail: branch }] : []),
+    { title: "Unused for", detail: unusedFor },
+    {
+      title: "Work backup",
+      detail: saveStatus === "verified" ? "Saved (lane & chats kept)" : saveStatus === "backup_unverified" ? "Last saved backup kept" : "Save incomplete — earlier backups kept",
+    },
+  ];
   if (saveStatus === "backup_unverified") {
     return {
-      subject: `${label} was deleted after ${daysText(idleMs)} unused`,
+      subject: `${label} was deleted after ${unusedFor} unused`,
+      preheader: "Deleted after sitting unused on Free — last saved backup was kept.",
+      badge,
+      rows: commonRows,
       text: [
-        `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use on the Free plan. DAEX kept the lane's last saved backup (nothing was pushed), though it couldn't verify every change after the last sleep.${branch ? ` The lane uses branch ${branch}.` : ""}`,
+        `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${unusedFor} without use on the Free plan. DAEX kept the lane's last saved backup (nothing was pushed), though it couldn't verify every change after the last sleep.${branch ? ` The lane uses branch ${branch}.` : ""}`,
         laneKept ? "The lane stays, and your next message makes a new computer from the branch with that saved backup." : "",
       ].filter(Boolean).join("\n"),
+      action: { label: "Open DAEX", url: OPEN_WEB_APP_URL },
+      secondary: { label: "Manage DAEX Cloud settings", url: OPEN_CLOUD_SETTINGS_URL },
     };
   }
   if (saveStatus === "incomplete") {
     return {
-      subject: `${label} was deleted after ${daysText(idleMs)} unused`,
+      subject: `${label} was deleted after ${unusedFor} unused`,
+      preheader: "Deleted after sitting unused on Free — earlier lane backups remain available.",
+      badge,
+      rows: commonRows,
       text: [
-        `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use on the Free plan. DAEX couldn't confirm a complete save before deletion, so recent unpushed changes or chats on that computer may not have been kept; any earlier saved lane backups stay available in DAEX.${branch ? ` The lane uses branch ${branch}.` : ""}`,
+        `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${unusedFor} without use on the Free plan. DAEX couldn't confirm a complete save before deletion, so recent unpushed changes or chats on that computer may not have been kept; any earlier saved lane backups stay available in DAEX.${branch ? ` The lane uses branch ${branch}.` : ""}`,
         laneKept ? "The lane stays, and your next message makes a fresh computer from the branch." : "",
       ].filter(Boolean).join("\n"),
+      action: { label: "Open DAEX", url: OPEN_WEB_APP_URL },
+      secondary: { label: "Manage DAEX Cloud settings", url: OPEN_CLOUD_SETTINGS_URL },
     };
   }
   return {
-    subject: `${label} was deleted after ${daysText(idleMs)} unused`,
+    subject: `${label} was deleted after ${unusedFor} unused`,
+    preheader: "DAEX saved its work first — your lane and chats are still waiting.",
+    badge,
+    rows: commonRows,
     text: [
-      `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${daysText(idleMs)} without use. DAEX saved its work first (nothing was pushed).${branch ? ` The lane uses branch ${branch}.` : ""} A new computer for the lane gets that work back, and you can download it in DAEX.`,
+      `DAEX Cloud deleted ${label.charAt(0).toLowerCase()}${label.slice(1)} after ${unusedFor} without use. DAEX saved its work first (nothing was pushed).${branch ? ` The lane uses branch ${branch}.` : ""} A new computer for the lane gets that work back, and you can download it in DAEX.`,
       laneKept ? "The lane and its chats stay. Your next message to the lane makes a new computer from the branch." : "",
     ].filter(Boolean).join("\n"),
+    action: { label: "Open DAEX", url: OPEN_WEB_APP_URL },
+    secondary: { label: "Manage DAEX Cloud settings", url: OPEN_CLOUD_SETTINGS_URL },
   };
 }
 
@@ -615,11 +679,17 @@ async function sendStepEmail(
   account: Pick<AccountRow, "user_id" | "plan" | "stripe_status" | "paid_plan" | "comp_plan">,
   computer: ComputerRow,
   kind: "warning" | "follow_up" | "held" | "deleted",
-  email: { subject: string; text: string },
+  email: IdleEmailDraft,
   now: number,
   idempotencyKey?: string,
   idleRetry = false,
 ): Promise<"sent" | "skipped" | "failed"> {
+  // Never hammer Resend with idle-cleanup retries while a daily/monthly quota is spent or reserved for owner alerts.
+  const hold = await nonCriticalEmailHold(env, `idle_${kind}`, now);
+  if (hold) {
+    logCloud("cloud.idle_cleanup_email_held", { instanceId: computer.instance_id, emailKind: kind, ...hold });
+    return "failed";
+  }
   const failure = { event: "cloud.idle_cleanup_email_failed", meta: { instanceId: computer.instance_id, emailKind: kind } };
   const result = await sendCloudEmail(env, { userId: computer.user_id, ...email, kind: `idle_${kind}`, failure, ...(idempotencyKey ? { idempotencyKey, idleRetry } : {}) }).catch((error: unknown) => {
     logCloud("cloud.idle_cleanup_email_threw", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
