@@ -5,11 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   fetchFactorySessionCredits,
   pollCopilotQuota,
-  pollGrokQuota,
   pollKimiQuota,
   pollOpenCodeQuota,
   readCopilotTokenFromHosts,
-  readGrokBearer,
   readKimiAccessToken,
   resetQuotaIdentityCacheForTests,
 } from "./extraProviderQuota";
@@ -44,26 +42,6 @@ function jwt(expSeconds: number, extra: Record<string, unknown> = {}): string {
 }
 
 describe("extra provider credential readers", () => {
-  it("reads a Grok bearer and rejects management keys, cookies, and expired sessions", () => {
-    const auth = {
-      "https://auth.x.ai::super": {
-        key: "good-token",
-        email: "ada@example.com",
-        expires_at: "2026-09-28T00:00:00.000Z",
-      },
-      "https://accounts.x.ai/sign-in": { key: "xai-management" },
-    };
-    expect(readGrokBearer(auth, NOW)).toEqual({ token: "good-token", email: "ada@example.com" });
-    expect(readGrokBearer({
-      key: "session=abc",
-      expires_at: "2026-09-28T00:00:00.000Z",
-    }, NOW)).toBeNull();
-    expect(readGrokBearer({
-      key: "expired",
-      expires_at: "2026-09-01T00:00:00.000Z",
-    }, NOW, "pasted-bearer")).toEqual({ token: "pasted-bearer", email: null });
-  });
-
   it("reads the Copilot token from the GitHub host", () => {
     expect(readCopilotTokenFromHosts(JSON.stringify({
       "github.com": { oauth_token: "gho_example" },
@@ -357,56 +335,6 @@ describe("extra provider quota polls", () => {
       resetsAt: "2026-10-01",
       accountId: "copilot:ada-lovelace",
     });
-  });
-
-  it("polls Grok from auth.json", async () => {
-    const grokFetch = fetchMock({
-      config: {
-        creditUsagePercent: 15,
-        subscriptionTier: "SuperGrok",
-        currentPeriod: { start: "2026-09-01T00:00:00.000Z", end: "2026-10-01T00:00:00.000Z" },
-      },
-    });
-    const grokIo = {
-      nowMs: NOW,
-      env,
-      homeDir: home,
-      platform: "darwin" as const,
-      fetchImpl: grokFetch,
-      readText: async () => JSON.stringify({
-        "https://auth.x.ai::s": {
-          key: "grok-bearer",
-          email: "ada@example.com",
-          expires_at: "2026-09-28T00:00:00.000Z",
-        },
-      }),
-    };
-    // A sign-in this computer does not use sends no request, and keeps a
-    // current reading of its own account only.
-    const heldBack = async (accountEmail: string | undefined, resetsAt: string) => (await pollGrokQuota({
-      reason: "automatic",
-      localOnly: true,
-      previousSnapshot: {
-        windows: [{ provider: "grok", resetsAt }],
-        providerStatus: { grok: { state: "ok", ...(accountEmail ? { accountEmail } : {}) } },
-      } as unknown as UsageSnapshot,
-    }, grokIo)).disposition;
-    const nextReset = new Date(NOW + 60_000).toISOString();
-    expect(await heldBack("Ada@example.com", nextReset)).toBe("preserve_previous");
-    expect(await heldBack("bob@example.com", nextReset)).toBe("not_signed_in");
-    expect(await heldBack(undefined, nextReset)).toBe("not_signed_in");
-    expect(await heldBack("ada@example.com", "")).toBe("not_signed_in");
-    expect(grokFetch).not.toHaveBeenCalled();
-    const grok = await pollGrokQuota({ reason: "automatic" }, grokIo);
-    expect(grok.windows[0]).toMatchObject({
-      provider: "grok",
-      percentUsed: 15,
-      accountId: "grok:ada@example.com",
-    });
-    expect(grok.accountEmail).toBe("ada@example.com");
-    expect(grok.accountPlan).toBe("SuperGrok");
-    const grokInit = grokFetch.mock.calls[0]?.[1];
-    expect(JSON.stringify(grokInit?.headers)).toContain("Bearer grok-bearer");
   });
 
   it("never uses native Console credentials or ambient keys for quota, even on explicit refresh", async () => {

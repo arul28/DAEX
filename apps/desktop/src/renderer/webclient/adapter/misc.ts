@@ -1979,17 +1979,23 @@ function createUsageStubs(call: MiscCall, infra: AdapterInfra): Partial<Window["
     // A usage surface is on screen: the host's adaptive poller reads the
     // providers that are only read while someone watches (Antigravity). Best
     // effort — an older host without the command answers null, never an error.
-    // Because the web adapter has no usage push stream, schedule one bounded
-    // follow-up read to pick up the background poll once it finishes.
+    // Because the web adapter has no usage push stream, schedule two bounded
+    // follow-up reads to pick up the background poll once it finishes: most are
+    // done in 8 s, a Grok Build or Antigravity cold start can take 12 s or more.
     noteDemand: async () => {
       if (!infra.commands.hasAction("usage.noteQuotaDemand")) return null;
       try {
         const snapshot = await call<UsageSnapshot | null>("usage.noteQuotaDemand", {}, null, false);
         if (listeners.size > 0 && !demandFollowUpTimer) {
-          demandFollowUpTimer = setTimeout(() => {
-            demandFollowUpTimer = null;
-            if (!isPageHidden() && listeners.size > 0) void notify();
-          }, 8_000);
+          const followUp = (delayMs: number, then?: () => void): void => {
+            demandFollowUpTimer = setTimeout(() => {
+              demandFollowUpTimer = null;
+              if (isPageHidden() || listeners.size === 0) return;
+              void notify();
+              then?.();
+            }, delayMs);
+          };
+          followUp(8_000, () => followUp(12_000));
         }
         return snapshot;
       } catch (error) {

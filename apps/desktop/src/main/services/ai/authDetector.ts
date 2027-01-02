@@ -41,6 +41,7 @@ import { expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { isOfflineFetchError } from "../../../shared/sentry/expectedFailure";
 import { forwardLogToSentry } from "../../../shared/sentry/logBridge";
 import { resolveMuseExecutable } from "./museExecutable";
+import { grokBuildLogins } from "../shared/grokAuthFile";
 import { savedLoginUsability } from "./providerCredentialSources";
 import { BRAND } from "../../../shared/brand";
 
@@ -347,16 +348,12 @@ async function kimiTokenFileUsable(file: string): Promise<boolean> {
 }
 
 /**
- * Whether Grok's `auth.json` holds a login it can still use: one entry per
- * auth server, each a session `key` with an ISO `expires_at` and, on some
- * versions, a refresh field. Expired with nothing to renew it is not a login.
+ * Whether Grok's `auth.json` holds a login Grok Build can still use
+ * (`grokBuildLogins`): a `key` with, for an account, an ISO `expires_at` and a
+ * refresh field. Expired with nothing to renew it is not a login.
  */
 async function grokAuthFileUsable(file: string): Promise<boolean> {
-  const data = await readJsonRecord(file);
-  if (!data) return false;
-  return Object.values(data).some((value) => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const entry = value as Record<string, unknown>;
+  return grokBuildLogins(await readJsonRecord(file)).some(({ entry }) => {
     const refreshToken = Object.entries(entry).find(([name, field]) => /refresh/i.test(name) && typeof field === "string")?.[1];
     return savedLoginUsability({ accessToken: entry.key, refreshToken, expiresAt: entry.expires_at }) === "usable";
   });

@@ -100,7 +100,7 @@ export const TAKEOVER_HOW: Partial<Record<ProviderLoginProvider, "renew" | "cli"
 
 export const PROVIDER_NAMES: Partial<Record<ProviderLoginProvider, string>> = {
   codex: "Codex",
-  grok: "Grok",
+  grok: "Grok Build",
   kimi: "Kimi",
   pi: "Pi",
   droid: "Droid",
