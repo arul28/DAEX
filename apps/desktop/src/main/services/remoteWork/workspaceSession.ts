@@ -10,7 +10,7 @@ import {
   type WorkspacePeer,
   type WorkspacePolicy,
 } from "../../../shared/types/workspaceSync";
-import { resolveGitMetadataDirectory } from "../projects/worktreeParent";
+import { resolveGitMetadataDirectoryAsync } from "../projects/worktreeParent";
 import { writeTextAtomic } from "../shared/utils";
 import { applyWorkspaceChanges, readWorkspaceChunk } from "./workspaceApply";
 import { parseWorkspacePath, validateWorkspaceEntry } from "./workspaceApplyPath";
@@ -25,10 +25,25 @@ type LocalOptions = { root: string; stateDir: string; policy?: WorkspacePolicy; 
 // `REBASE_HEAD` alone without either directory is stale and must not pause sync.
 const gitOperations = ["index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"];
 
-function checkGitState(root: string, machineLabel?: string) {
-  const dir = resolveGitMetadataDirectory(root);
+async function pathExistsAsync(target: string): Promise<boolean> {
+  try {
+    await fs.promises.access(target, fs.constants.F_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function checkGitState(root: string, machineLabel?: string): Promise<void> {
+  const dir = await resolveGitMetadataDirectoryAsync(root);
   if (!dir) return;
-  const marker = gitOperations.find((name) => fs.existsSync(path.join(dir, name)));
+  let marker: string | undefined;
+  for (const name of gitOperations) {
+    if (await pathExistsAsync(path.join(dir, name))) {
+      marker = name;
+      break;
+    }
+  }
   if (marker) {
     const machine = (machineLabel ?? "").trim() || os.hostname() || "this machine";
     throw Object.assign(
@@ -42,9 +57,9 @@ export function createLocalWorkspacePeer(options: LocalOptions): WorkspacePeer {
   const index = createWorkspaceIndex(options);
   return {
     async scan(since, scanOptions) {
-      checkGitState(options.root, options.machineLabel);
+      await checkGitState(options.root, options.machineLabel);
       const delta = await index.scan(since, scanOptions);
-      checkGitState(options.root, options.machineLabel);
+      await checkGitState(options.root, options.machineLabel);
       return delta;
     },
     close: index.close,
@@ -55,7 +70,7 @@ export function createLocalWorkspacePeer(options: LocalOptions): WorkspacePeer {
     apply: async (changes, read) => {
       let result: { applied: string[]; stale: string[] } | undefined;
       try {
-        checkGitState(options.root, options.machineLabel);
+        await checkGitState(options.root, options.machineLabel);
         result = await applyWorkspaceChanges({ ...options, changes, read });
         return result;
       } finally {
