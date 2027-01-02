@@ -189,8 +189,8 @@ function automationKeyState(provider: NativeKeyProvider, status: KeyStatus, plan
   if (plan === "missing" || plan === "ended") {
     return { ...base, action: { kind: "connect", label: `Connect ${SUBSCRIPTION[provider]}` }, needsPerson: true, pickerText: null, stepText: connectPlanText(provider, plan) };
   }
-  // The plan works here. A saved key is only offered under the step.
-  if (!needsKey) return { ...base, action: usable ? action : null, needsPerson: false, pickerText: null, stepText: !usable ? null : plan ? `Uses your ${SUBSCRIPTION[provider]} subscription` : `Uses the ${SUBSCRIPTION[provider]} sign-in on ${place}` };
+  // The plan runs here or, on a computer of the person's own, that computer's setup (a plan, or its own key or endpoint). A saved key is only offered under the step.
+  if (!needsKey) return { ...base, action: usable ? action : null, needsPerson: false, pickerText: null, stepText: !usable ? null : plan ? `Uses your ${SUBSCRIPTION[provider]} subscription` : `Uses the ${AGENT[provider]} setup on ${place}` };
   const next = status === "elsewhere" ? `Your API key isn’t set up for ${place}.`
     : status === "rejected" ? `${KEY_VENDOR[provider]} rejected your API key.`
       : status === "unknown" ? "Couldn’t check for an API key." : "Use an API key instead.";
