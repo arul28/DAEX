@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { installedMarketplaceSkillRoots, marketplaceInstallRoot } from "../marketplace/marketplaceInstall";
 
 import { parseYaml } from "../../../../desktop/src/main/services/shared/lazyPackages";
 import { isPathEscapeError, readFileWithinRootSecure } from "../../../../desktop/src/main/services/shared/utils";
@@ -296,13 +297,23 @@ function buildCatalog(
     env,
     includeDeepSourceFallbacks: true,
   });
+  const marketplaceRoot = marketplaceInstallRoot(env);
+  if (includeUser) {
+    try {
+      const installed = installedMarketplaceSkillRoots(marketplaceRoot, cwd);
+      const bundledIndex = allRoots.findIndex((candidate) => candidate.source === "bundled");
+      allRoots.splice(bundledIndex < 0 ? allRoots.length : bundledIndex, 0,
+        ...installed.map((root) => ({ root, source: "user" as const })));
+    } catch (error) {
+      onError?.(marketplaceRoot, error);
+    }
+  }
   // Personal skills stay hidden even when a project folder links to them
   // (`.agents/skills -> ~/.agents/skills`): compare real paths, not names.
   const personalRoots = includeUser
     ? []
-    : allRoots
-      .filter((candidate) => candidate.source === "user")
-      .map((candidate) => realpathOrNull(candidate.root))
+    : [marketplaceRoot, ...allRoots.filter((candidate) => candidate.source === "user").map((candidate) => candidate.root)]
+      .map(realpathOrNull)
       .filter((root): root is string => root !== null);
   const isPersonal = (target: string): boolean => {
     if (personalRoots.length === 0) return false;
@@ -414,7 +425,7 @@ type CatalogOptions = {
 
 function catalogFor({ cwd, includeUser, env, onError }: CatalogOptions): CatalogSkill[] {
   const resolvedCwd = path.resolve(cwd);
-  const cacheKey = `${resolvedCwd}\0${includeUser ? "user" : "no-user"}`;
+  const cacheKey = `${resolvedCwd}\0${includeUser ? "user" : "no-user"}\0${marketplaceInstallRoot(env)}`;
   const now = Date.now();
   const cached = catalogMemo.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.skills;
