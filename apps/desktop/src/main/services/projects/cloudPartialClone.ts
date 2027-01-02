@@ -12,19 +12,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CLOUD_SNAPSHOT_ENV, SNAPSHOT_LOCKFILE_NAMES } from "../../../../../account-directory/src/cloud/contract";
-import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { supportsPartialClone } from "../../../shared/codeHost";
 import type { LaneEnvInitConfig } from "../../../shared/types/config";
 import { resolveSetupScriptConfig } from "../lanes/setupScriptConfig";
 import { gitCommandError, resolveGitExecutable, runGit } from "../git/git";
 import { GIT_HEADLESS_PROMPT_ENV, GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
-import { pathKey, pathsEqual } from "../shared/pathCompare";
 import { terminateProcessTree } from "../shared/processExecution";
 import type { Logger } from "../logging/logger";
 import { redactGitOutput } from "../../utils/redaction";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
-import { cloneEntryPreservingSymlinks } from "../lanes/hotSpareFs";
+import { snapshotDependencies } from "./snapshotDependencies";
 
 /** A cloud lane's clone: blobless; `cloneArgsFor` output holding it means the clone is partial. */
 export const PARTIAL_CLONE_FILTER = "--filter=blob:none";
@@ -901,8 +899,9 @@ export async function syncSnapshotCheckout(
   const follows = await git(["config", "--local", "--get", `branch.${defaultBranch}.merge`]);
   if (follows.stdout.trim() !== `refs/heads/${defaultBranch}`) await git(["branch", `--set-upstream-to=origin/${defaultBranch}`, defaultBranch]);
 
-  const lockfileFingerprint = computeRepoLockfileFingerprint(rootPath);
   const baseLock = snapshotLockfileHash?.trim() || null;
+  const lockfileFingerprint = await snapshotDependencies(rootPath, rootPath, baseLock, "refresh", logger)
+    ? baseLock : computeRepoLockfileFingerprint(rootPath);
   const lockfileChanged = Boolean(baseLock ? lockfileFingerprint !== baseLock : lockfileFingerprint !== null);
 
   logger.info("project_scaffold.snapshot_delta_synced", {
@@ -924,267 +923,4 @@ export async function syncSnapshotCheckout(
     lockfileChanged,
     leanPrimary: lean,
   };
-}
-
-/**
- * Worktrees whose warm `node_modules` came from the computer's snapshot, and
- * the setup input fingerprint that was active when it was seeded (null for the
- * normal lane path, which checks the snapshot's lockfile fingerprint instead).
- */
-const seededSnapshotWorktrees = new Map<string, string | null>();
-
-/** True if `seedWorktreeNodeModulesFromSnapshot` / `cloneWorktreeNodeModulesFromSnapshot` seeded `worktreePath` (for this input fingerprint, when one is given). */
-export function wasWorktreeSeededFromSnapshot(worktreePath: string, fingerprint?: string): boolean {
-  const key = pathKey(path.resolve(worktreePath));
-  if (!seededSnapshotWorktrees.has(key)) return false;
-  return fingerprint === undefined || seededSnapshotWorktrees.get(key) === fingerprint;
-}
-
-/**
- * Moves a warm snapshot's harvested `<primaryRoot>/node_modules` into the lane
- * worktree in O(1) when the worktree doesn't have its own `node_modules` yet.
- * Returns true if `node_modules` was seeded into `worktreePath`.
- */
-export function seedWorktreeNodeModulesFromSnapshot(
-  primaryRoot: string,
-  worktreePath: string,
-  logger?: Pick<Logger, "info" | "warn">,
-  options: { fingerprint?: string } = {},
-): boolean {
-  const source = path.join(primaryRoot, "node_modules");
-  const dest = path.join(worktreePath, "node_modules");
-  if (pathsEqual(source, dest)) return false;
-  try {
-    if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) return false;
-    if (fs.existsSync(dest)) return false;
-    fs.renameSync(source, dest);
-    seededSnapshotWorktrees.set(pathKey(path.resolve(worktreePath)), options.fingerprint ?? null);
-    logger?.info("lane_env_init.snapshot_node_modules_seeded", { primaryRoot, worktreePath });
-    return true;
-  } catch (error) {
-    logger?.warn("lane_env_init.snapshot_node_modules_seed_failed", {
-      primaryRoot,
-      worktreePath,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return false;
-  }
-}
-
-/** Whether `rootPath/node_modules` exists as a non-empty real directory (never a link out of the worktree). */
-export function worktreeNodeModulesPresent(rootPath: string): boolean {
-  const dir = path.join(rootPath, "node_modules");
-  try {
-    const stat = fs.lstatSync(dir);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-    return fs.readdirSync(dir).length > 0;
-  } catch {
-    return false;
-  }
-}
-
-export type WarmDependencyCloneResult =
-  | "seeded"
-  | "exists"
-  | "no-snapshot"
-  | "missing-source"
-  | "lockfile-mismatch"
-  | "clone-unsupported"
-  | "failed";
-
-/**
- * A file with bytes that can be used to probe whether this destination
- * filesystem can reflink-clone from the source tree. Never writes to the
- * source; only the copy in the destination is temporary and removed at once.
- */
-function cowProbeSourceFile(rootPath: string): string | null {
-  const candidates = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "package.json"];
-  for (const name of candidates) {
-    const file = path.join(rootPath, name);
-    try {
-      const stat = fs.statSync(file);
-      if (stat.isFile() && stat.size > 0) return file;
-    } catch {
-      continue;
-    }
-  }
-  try {
-    const root = path.join(rootPath, "node_modules");
-    for (const name of fs.readdirSync(root)) {
-      if (name.startsWith(".")) continue;
-      const entry = path.join(root, name);
-      const stat = fs.lstatSync(entry);
-      if (stat.isFile() && stat.size > 0) return entry;
-      if (stat.isDirectory()) {
-        for (const child of fs.readdirSync(entry)) {
-          const nested = path.join(entry, child);
-          const inner = fs.lstatSync(nested);
-          if (inner.isFile() && inner.size > 0) return nested;
-        }
-      }
-    }
-  } catch {
-    // No file to probe with: caller treats as unsupported.
-  }
-  return null;
-}
-
-/**
- * Whether a copy-on-write clone of a file from `sourceRoot` into `destRoot`
- * can be made here. A disk without reflink support (ext4 without reflink,
- * NTFS, cross-volume copies) answers false instead of silently falling back to
- * a full tree copy: the caller then runs the normal install from warm package
- * caches.
- */
-function copyOnWriteAvailable(sourceRoot: string, destRoot: string): boolean {
-  const probeSource = cowProbeSourceFile(sourceRoot);
-  if (!probeSource) return false;
-  const probeDest = path.join(destRoot, `.ade-cow-probe-${crypto.randomUUID()}`);
-  try {
-    fs.mkdirSync(destRoot, { recursive: true });
-    fs.copyFileSync(probeSource, probeDest, fs.constants.COPYFILE_FICLONE_FORCE);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    fs.rmSync(probeDest, { force: true });
-  }
-}
-
-/**
- * Seeds a managed copy's `node_modules` from the cloud snapshot's harvested
- * primary `node_modules` using isolated copy-on-write clones. The source tree
- * is never moved and no mutable directory is shared: a file edited in the
- * copy only changes the copy. Only runs when the snapshot's lockfile
- * fingerprint and both checkouts' lockfiles agree; when the disk cannot clone
- * or the fingerprint differs, nothing is copied and the normal dependency
- * install runs from package caches.
- */
-export async function cloneWorktreeNodeModulesFromSnapshot(
-  primaryRoot: string,
-  worktreePath: string,
-  options: {
-    logger?: Pick<Logger, "info" | "warn">;
-    fingerprint?: string;
-    snapshotLockfileFingerprint?: string | null;
-  } = {},
-): Promise<WarmDependencyCloneResult> {
-  const source = path.join(primaryRoot, "node_modules");
-  const dest = path.join(worktreePath, "node_modules");
-  if (pathsEqual(source, dest)) return "exists";
-  const snapshotLock = options.snapshotLockfileFingerprint !== undefined
-    ? options.snapshotLockfileFingerprint
-    : readCloudSnapshotEnv()?.lockfileFingerprint ?? null;
-  if (!snapshotLock) return "no-snapshot";
-  try {
-    if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) return "missing-source";
-  } catch {
-    return "missing-source";
-  }
-  if (fs.existsSync(dest)) return "exists";
-  const sourceLock = computeRepoLockfileFingerprint(primaryRoot);
-  const destLock = computeRepoLockfileFingerprint(worktreePath);
-  if (!sourceLock || !destLock || sourceLock !== snapshotLock || destLock !== snapshotLock) {
-    options.logger?.info("lane_env_init.snapshot_node_modules_lockfile_mismatch", {
-      primaryRoot,
-      worktreePath,
-      expected: Boolean(snapshotLock),
-    });
-    return "lockfile-mismatch";
-  }
-  if (!copyOnWriteAvailable(source, worktreePath)) {
-    options.logger?.info("lane_env_init.snapshot_node_modules_clone_unsupported", { primaryRoot, worktreePath });
-    return "clone-unsupported";
-  }
-  const staging = path.join(worktreePath, `.ade-node_modules-${crypto.randomUUID()}`);
-  const removeStaging = (): void => {
-    if (isAtOwnPlace(worktreePath, staging)) fs.rmSync(staging, { recursive: true, force: true });
-  };
-  try {
-    await cloneEntryPreservingSymlinks(source, staging, { concurrency: 8 });
-    if (fs.existsSync(dest)) {
-      removeStaging();
-      return "exists";
-    }
-    fs.renameSync(staging, dest);
-    seededSnapshotWorktrees.set(pathKey(path.resolve(worktreePath)), options.fingerprint ?? null);
-    options.logger?.info("lane_env_init.snapshot_node_modules_cloned", { primaryRoot, worktreePath });
-    return "seeded";
-  } catch (error) {
-    removeStaging();
-    options.logger?.warn("lane_env_init.snapshot_node_modules_clone_failed", {
-      primaryRoot,
-      worktreePath,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return "failed";
-  }
-}
-
-/**
- * Whether it is safe to skip a root JS package-manager install when root `node_modules`
- * was seeded from a warm snapshot with a byte-identical lockfile.
- *
- * Returns `false` for workspace monorepos (`pnpm-workspace.yaml` or `package.json#workspaces`)
- * and repos declaring root `postinstall`/`prepare` lifecycle scripts, because the snapshot
- * harvests only root `node_modules` (not nested workspace `packages/*\/node_modules` or
- * generated lifecycle artifacts). Those repos still benefit from seeded root `node_modules`
- * and warm `/home/node/.npm/_cacache`.
- */
-export function canSkipJsInstallForWarmSnapshot(worktreePath: string): boolean {
-  if (fs.existsSync(path.join(worktreePath, "pnpm-workspace.yaml"))) return false;
-  try {
-    const pkgPath = path.join(worktreePath, "package.json");
-    if (!fs.existsSync(pkgPath)) return true;
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
-      workspaces?: unknown;
-      scripts?: Record<string, unknown>;
-    };
-    if (pkg.workspaces != null) return false;
-    const scripts = pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : null;
-    if (scripts) {
-      for (const key of ["preinstall", "install", "postinstall", "prepare"] as const) {
-        const val = scripts[key];
-        if (typeof val === "string" && val.trim().length > 0) return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const PURE_JS_INSTALL_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
-const PURE_JS_INSTALL_SUBCOMMANDS = new Set(["install", "i", "ci"]);
-const SAFE_JS_INSTALL_FLAGS = new Set([
-  "--prefer-offline",
-  "--offline",
-  "--frozen-lockfile",
-  "--no-audit",
-  "--no-fund",
-  "--ignore-scripts",
-  "--silent",
-  "--quiet",
-  "-s",
-  "-q",
-]);
-
-/**
- * True when `command` is a plain JS package-manager install (`npm ci`, `npm install`,
- * `pnpm install`, `yarn`, `yarn install`, `bun install`, with optional safe flags)
- * that can be skipped when `node_modules` was just seeded from a warm snapshot whose
- * lockfile fingerprint still matches byte-for-byte.
- */
-export function isPureJsInstallCommand(command: readonly string[]): boolean {
-  if (command.length === 0) return false;
-  const bin = path.basename(command[0]!.trim()).toLowerCase().replace(/\.(?:cmd|exe|bat)$/, "");
-  if (!PURE_JS_INSTALL_MANAGERS.has(bin)) return false;
-  const rest = command.slice(1).map((arg) => arg.trim()).filter(Boolean);
-  if (rest.length === 0) return bin === "yarn";
-  const first = rest[0]!;
-  if (first.startsWith("-")) {
-    return bin === "yarn" && rest.every((arg) => SAFE_JS_INSTALL_FLAGS.has(arg));
-  }
-  if (!PURE_JS_INSTALL_SUBCOMMANDS.has(first)) return false;
-  return rest.slice(1).every((arg) => SAFE_JS_INSTALL_FLAGS.has(arg));
 }

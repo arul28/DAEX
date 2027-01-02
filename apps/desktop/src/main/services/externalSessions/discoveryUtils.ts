@@ -10,7 +10,6 @@ import type {
   ExternalSessionSummary,
 } from "../../../shared/types/externalSessions";
 import type { TerminalResumeLaunchConfig } from "../../../shared/types/sessions";
-import { cursorProjectSlug } from "../../../shared/cursorProjectSlug";
 import { isHelperPrompt } from "../shared/helperPrompts";
 import { isHelperRunFolder } from "../shared/helperRunFolders";
 import { isPathInside as sharedIsPathInside, stripExtendedLengthPrefix } from "../shared/pathCompare";
@@ -269,8 +268,8 @@ export function createFileRecordCache<T>(maxEntries = 4_000): FileRecordCache<T>
 }
 
 /**
- * A handle on another tool's sqlite store — Codex's thread DB, a Cursor chat
- * store, Antigravity's summary/conversation DBs. Always read-only: the owning
+ * A handle on another tool's sqlite store — Codex's thread DB or
+ * Antigravity's summary/conversation DBs. Always read-only: the owning
  * process may be writing right now, and closing a read-write handle would
  * checkpoint and rewrite its WAL underneath it. Null, with a warning, when the
  * file does not open or this runtime has no `node:sqlite`.
@@ -568,7 +567,7 @@ const EXTERNAL_SESSION_NOISE_TAGS = [
   "command-args",
   "ide_opened_file",
   "ide_selection",
-  // Cursor: slash-command bodies, attached-image notes, the environment block,
+  // Imported slash-command bodies, attached-image notes, the environment block,
   // and the mode reminder ("Ask mode is active…") sent beside a query.
   "cursor_commands",
   "image_files",
@@ -676,12 +675,12 @@ const SESSION_GUIDANCE_BLOCK = new RegExp(String.raw`${PRODUCT_NAME_PATTERN} ses
  * generic tag strip alone would surface `/model` plumbing and caveat text.
  */
 export function cleanExternalSessionUserText(raw: string): string | null {
-  // Cursor puts the send time beside the query
+  // Older exports put the send time beside the query
   // (`<timestamp>…</timestamp> <user_query>…</user_query>`); left in place it
   // counts as text outside the query and the raw markup became the title.
   let text = stripKnownNoiseTags(stripTerminalControlSequences(raw))
     .replace(/<timestamp>[\s\S]*?<\/timestamp>/giu, " ");
-  // Cursor marks each attached image as `[Image]` before its `<image_files>` note.
+  // Older exports mark each attached image as `[Image]` before its `<image_files>` note.
   text = text.replace(/\[Image\]/gu, " ");
   const hasKnownAdePreamble = KNOWN_PRODUCT_PREAMBLE.test(text);
 
@@ -1054,180 +1053,6 @@ export function recordWithFile(args: {
     ...(args.sizeBytes != null ? { sizeBytes: args.sizeBytes } : {}),
     ...(args.configHome ? { configHome: args.configHome } : {}),
   };
-}
-
-export function resolveExistingPath(candidate: string): string | null {
-  try {
-    return fs.existsSync(candidate) ? fs.realpathSync(candidate) : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Windows drive roots that exist right now (`C:\`, `D:\`, …).
- *
- * A Cursor slug is anchored at a drive letter, and the process's own drive is
- * not necessarily that drive, so the inversion cannot assume `path.resolve("/")`.
- */
-function windowsDriveRoots(): string[] {
-  const roots: string[] = [];
-  for (let code = "A".charCodeAt(0); code <= "Z".charCodeAt(0); code += 1) {
-    const root = `${String.fromCharCode(code)}:${path.win32.sep}`;
-    if (safeStat(root)?.isDirectory()) roots.push(root);
-  }
-  return roots;
-}
-
-/**
- * Roots to start walking from, paired with the slug parts still to consume.
- *
- * On Windows the first part is the drive letter itself — Cursor's rule turns
- * `C:\Users\me\repo` into `C-Users-me-repo`, so the leading `C` is a segment,
- * not a directory named `C`. Anchoring at the process's current drive root and
- * then looking for a child literally named `C` is why this never resolved.
- */
-function cursorSlugAnchors(parts: string[]): Array<{ root: string; index: number }> {
-  if (!parts.length) return [];
-  if (process.platform !== "win32") {
-    return [{ root: path.parse(path.resolve("/")).root, index: 0 }];
-  }
-  const anchors: Array<{ root: string; index: number }> = [];
-  const first = parts[0] ?? "";
-  if (/^[A-Za-z]$/u.test(first)) {
-    const driveRoot = `${first.toUpperCase()}:${path.win32.sep}`;
-    if (safeStat(driveRoot)?.isDirectory()) anchors.push({ root: driveRoot, index: 1 });
-  }
-  // A slug produced on another OS (an imported transcript, a synced profile)
-  // has no drive segment, so fall back to trying every drive that exists.
-  for (const root of windowsDriveRoots()) {
-    anchors.push({ root, index: 0 });
-  }
-  return anchors;
-}
-
-/**
- * Subdirectory listings indexed by Cursor slug, scoped to one discovery call.
- *
- * Indexing each real subdirectory once by `cursorProjectSlug(name)` turns
- * segment matching into O(1) map lookups instead of enumerating exponential
- * separator permutations (`-`, `.`, `_`, ` `) per deleted lane folder.
- */
-export type SlugDirCache = Map<string, Map<string, string[]> | null>;
-
-export function createSlugDirCache(): SlugDirCache {
-  return new Map();
-}
-
-const foldsCase = process.platform === "darwin" || process.platform === "win32";
-
-/** The folders in `dir` that this slug can name: Cursor writes `a+b` and `a_b` alike. One that has the slug as its name comes first. */
-function subdirectoriesMatchingSlug(cache: SlugDirCache, dir: string, joinedSlug: string): string[] {
-  let bySlug = cache.get(dir);
-  if (bySlug === undefined) {
-    try {
-      bySlug = new Map();
-      for (const dirent of fs.readdirSync(dir, { withFileTypes: true })) {
-        // A symlink may point at a directory; `stat` followed it, so check it.
-        const isDir = dirent.isDirectory()
-          || (dirent.isSymbolicLink() && safeStat(path.join(dir, dirent.name))?.isDirectory() === true);
-        if (!isDir) continue;
-        const slug = cursorProjectSlug(dirent.name);
-        if (!slug) continue;
-        const key = foldsCase ? slug.toLowerCase() : slug;
-        const existing = bySlug.get(key);
-        if (existing) existing.push(dirent.name);
-        else bySlug.set(key, [dirent.name]);
-      }
-    } catch {
-      bySlug = null;
-    }
-    cache.set(dir, bySlug);
-  }
-  const key = foldsCase ? joinedSlug.toLowerCase() : joinedSlug;
-  const matches = bySlug?.get(key) ?? [];
-  const isExact = (name: string) => (foldsCase ? name.toLowerCase() : name) === key;
-  return [...matches.filter(isExact), ...matches.filter((name) => !isExact(name))].map((name) => path.join(dir, name));
-}
-
-/**
- * Longest names first. A folder that leads nowhere gives way to the next one.
- * Each step reads a real folder whose path matches the slug so far, so the
- * search stays as small as the tree under it.
- */
-function cwdFromSlugParts(parts: string[], dir: string, index: number, cache: SlugDirCache): string | null {
-  if (index >= parts.length) return dir;
-  for (let nextIndex = parts.length; nextIndex > index; nextIndex -= 1) {
-    for (const child of subdirectoriesMatchingSlug(cache, dir, parts.slice(index, nextIndex).join("-"))) {
-      const found = cwdFromSlugParts(parts, child, nextIndex, cache);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-function greedyCursorSlugCwdCandidate(slug: string, cache: SlugDirCache): string | null {
-  const parts = slug.split("-").filter((part) => part.length > 0);
-  if (!parts.length) return null;
-  for (const anchor of cursorSlugAnchors(parts)) {
-    const resolved = cwdFromSlugParts(parts, anchor.root, anchor.index, cache);
-    if (resolved) return resolved;
-  }
-  return null;
-}
-
-export function cursorSlugCwdCandidates(slug: string, cache: SlugDirCache = createSlugDirCache()): string[] {
-  const candidates: string[] = [];
-  const add = (candidate: string) => {
-    if (!candidates.includes(candidate)) candidates.push(candidate);
-  };
-
-  const greedy = greedyCursorSlugCwdCandidate(slug, cache);
-  if (greedy) add(greedy);
-
-  // Home-relative guess. On macOS a home-anchored slug starts `Users-<name>-`;
-  // on Windows the same path starts `C-Users-<name>-`, because the drive letter
-  // survives as its own segment and Cursor's rule has no platform branch. Slug
-  // the real home directory and strip that prefix instead of hardcoding
-  // `/Users`, so `C:\Users\me`, `/home/me` and a relocated profile all work.
-  const homeSlug = cursorProjectSlug(resolveHomeDir());
-  if (homeSlug && (slug === homeSlug || slug.startsWith(`${homeSlug}-`))) {
-    const rest = slug.slice(homeSlug.length).replace(/^-+/u, "");
-    if (rest) {
-      // Either data folder name (`.daex/worktrees`, or `.ade/worktrees` until it moves).
-      for (const dataFolder of ADE_DIR_NAMES) {
-        const worktreeMarker = `-${dataFolder.slice(1)}-worktrees-`;
-        const markerIdx = rest.indexOf(worktreeMarker);
-        if (markerIdx < 0) continue;
-        const projectPart = rest.slice(0, markerIdx);
-        const lanePart = rest.slice(markerIdx + worktreeMarker.length);
-        add(path.join(resolveHomeDir(), ...projectPart.split("-"), dataFolder, "worktrees", lanePart));
-      }
-      add(path.join(resolveHomeDir(), ...rest.split("-")));
-    }
-  }
-
-  // Last resort: treat every `-` as a path separator. On Windows the leading
-  // segment is a drive letter, so this has to become `C:\a\b` — never `\C\a\b`.
-  const slugParts = slug.split("-").filter((part) => part.length > 0);
-  if (slugParts.length) {
-    if (process.platform === "win32") {
-      if (/^[A-Za-z]$/u.test(slugParts[0] ?? "")) {
-        add(path.join(`${(slugParts[0] ?? "").toUpperCase()}:${path.win32.sep}`, ...slugParts.slice(1)));
-      }
-    } else {
-      add(`/${slugParts.join("/")}`);
-    }
-  }
-  return candidates;
-}
-
-export function resolveCursorCwdFromSlug(slug: string, cache: SlugDirCache = createSlugDirCache()): string | null {
-  for (const candidate of cursorSlugCwdCandidates(slug, cache)) {
-    const resolved = resolveExistingPath(candidate);
-    if (resolved) return resolved;
-  }
-  return null;
 }
 
 /**

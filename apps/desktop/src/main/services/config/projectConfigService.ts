@@ -330,7 +330,7 @@ function coerceAiChatConfig(value: unknown): AiConfig["chat"] {
   if (!isRecord(value)) return undefined;
   const chat: NonNullable<AiConfig["chat"]> = {};
   const chatProvider = asString(value.defaultProvider)?.trim();
-  if (chatProvider === "codex" || chatProvider === "claude" || chatProvider === "cursor" || chatProvider === "opencode" || chatProvider === "last_used") {
+  if (chatProvider === "codex" || chatProvider === "claude" || chatProvider === "opencode" || chatProvider === "last_used") {
     chat.defaultProvider = chatProvider;
   }
   const approvalPolicy = asString(value.defaultApprovalPolicy)?.trim();
@@ -798,9 +798,6 @@ function coerceAutomationPermissionConfig(value: unknown): AutomationPermissionC
           : {}),
         ...(asString(value.providers.codex)?.trim()
           ? { codex: asString(value.providers.codex)!.trim() as NonNullable<AutomationPermissionConfig["providers"]>["codex"] }
-          : {}),
-        ...(asString(value.providers.cursor)?.trim()
-          ? { cursor: asString(value.providers.cursor)!.trim() as NonNullable<AutomationPermissionConfig["providers"]>["cursor"] }
           : {}),
         ...(asString(value.providers.opencode)?.trim()
           ? { opencode: asString(value.providers.opencode)!.trim() as NonNullable<AutomationPermissionConfig["providers"]>["opencode"] }
@@ -1608,7 +1605,7 @@ function coerceAiConfig(value: unknown): AiConfig | undefined {
     if (providersRaw) {
       const providers: NonNullable<NonNullable<AiConfig["permissions"]>["providers"]> = {};
       const providerMode = (
-        key: "claude" | "codex" | "cursor" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot",
+        key: "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot",
       ) => {
         const mode = asString(providersRaw[key])?.trim();
         // "auto" belongs here: it is a member of `AgentChatPermissionMode` and
@@ -1623,7 +1620,6 @@ function coerceAiConfig(value: unknown): AiConfig | undefined {
       };
       providerMode("claude");
       providerMode("codex");
-      providerMode("cursor");
       providerMode("droid");
       providerMode("opencode");
       providerMode("pi");

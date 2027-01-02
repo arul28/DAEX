@@ -24,7 +24,7 @@
 import { laneRunnerReleaseStatements } from "./laneRunnerStatements";
 import { RELEASED_RETRY_MS, dropAskStatements } from "./deleteAskRows";
 import { readInstance } from "./deleteSave";
-import { sendCloudEmail } from "./email";
+import { OPEN_CLOUD_SETTINGS_URL, sendCloudEmail } from "./email";
 import { deleteClaimCutoff } from "./jobs";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import { deleteComputerAsAsked } from "./routes";
@@ -107,8 +107,14 @@ async function notDeleted(env: CloudEnv, provider: CloudProvider, computer: Comp
   logCloud("cloud.delete_not_finished", { instanceId: computer.instance_id });
   const sent = await sendCloudEmail(env, {
     userId: computer.user_id,
+    badge: { label: "ACTION NEEDED", tone: "amber" },
     subject: `${name} was not deleted`,
+    rows: [
+      { title: "Computer", detail: name },
+      { title: "Status", detail: "Still present — work & chats intact" },
+    ],
     text: `DAEX couldn't finish deleting ${name} in DAEX Cloud, so nothing was deleted. Its work and its chats are still there. If you still want it gone, delete it again and keep DAEX open until it's done.`,
+    action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
     kind: "delete_not_finished",
     idempotencyKey: `delete-not-finished/${computer.instance_id}/${at}`,
     failure: { event: "cloud.delete_not_finished_email_failed", meta: { instanceId: computer.instance_id } },

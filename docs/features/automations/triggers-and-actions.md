@@ -33,7 +33,6 @@ rule can run. Rule structure and execution surfaces are in
   - `session.ended_without_pr` fires only when the lane has no open/draft PR; an unreadable projection counts as "has a PR".
 - **Webhook:** `webhook` (custom URL) and `github-webhook` (GitHub-signed, local server). See below.
 - **Linear** (context only): `linear.issue_created|updated|assigned|status_changed|labeled`. Filters: `project`, `team`, `assignee`, `labels`, `stateTransition`, `changedFields`. For `issue_labeled`, `labels` match only the labels just added; a pure label add suppresses the generic `issue_updated`.
-- **Cursor:** `cursor.cloud_finished`, `cursor.cloud_error` (Cursor Cloud status, polled only while such a rule exists).
 
 ### Webhook
 

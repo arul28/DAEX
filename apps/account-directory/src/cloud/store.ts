@@ -2,7 +2,7 @@ import { runnerNotFencedSql } from "./runnerMoveFence";
 import * as Sentry from "@sentry/cloudflare";
 import { buildCreditMilliAtSql, phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
-import { cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
+import { cloudflareTransientKind, cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
 import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_REPO_SNAPSHOT_METADATA, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, snapshotInfoFor, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
@@ -1080,42 +1080,94 @@ export async function withBotLinks<
       .flatMap((row) => [row.lane_id, row.request_id])
       .filter((id): id is string => typeof id === "string" && id.length > 0),
   )];
-  const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
-    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))")
-      .bind(idsJson).all<{ instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null }>(),
-    env.DB.prepare(`
-      select r.instance_id, r.chat_id, r.lane_id, r.generation, r.project_origin,
-        not ${runnerNotFencedSql("c")} as busy
-      from cloud_chat_runners r join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
-      where r.instance_id in (select value from json_each(?))
-    `)
-      .bind(idsJson).all<{ instance_id: string; chat_id: string; lane_id: string | null; generation: number | null; busy: number; project_origin: string | null }>()
-      .catch((error: unknown) => {
+  const waitingMacs = rows.filter((row) => row.mac_state === "queued" || row.mac_state === "starting");
+  const botStmt = env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))").bind(idsJson);
+  const runnerStmt = env.DB.prepare(`
+    select r.instance_id, r.chat_id, r.lane_id, r.generation, r.project_origin,
+      not ${runnerNotFencedSql("c")} as busy
+    from cloud_chat_runners r join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
+    where r.instance_id in (select value from json_each(?))
+  `).bind(idsJson);
+  const signedOutStmt = env.DB.prepare(`select c.instance_id, ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c where c.instance_id in (select value from json_each(?))`).bind(idsJson);
+  const upstreamStmt = upstreamCandidateIds.length > 0
+    ? env.DB.prepare("select user_id, launch_id from cloud_upstream_tasks where launch_id in (select value from json_each(?))").bind(JSON.stringify(upstreamCandidateIds))
+    : null;
+  const macWaitStmt = waitingMacs.length > 0
+    ? env.DB.prepare(`
+        select computer_id, wait_since, queue_reason, drive_saving_until, queue_expires_at from cloud_macs
+        where queue_reason is not null and computer_id in (select value from json_each(?))
+      `).bind(JSON.stringify(waitingMacs.map((row) => row.instance_id)))
+    : null;
+
+  type BotLinkRow = { instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null };
+  type RunnerLinkRow = { instance_id: string; chat_id: string; lane_id: string | null; generation: number | null; busy: number; project_origin: string | null };
+  type SignedOutRow = { instance_id: string; signed_out_at: number | null };
+  type UpstreamRow = { user_id: string; launch_id: string };
+  type MacWaitQueryRow = { computer_id: string; wait_since: number; queue_reason: string; drive_saving_until: number | null; queue_expires_at: number | null };
+
+  let botRows: BotLinkRow[];
+  let runnerRows: RunnerLinkRow[];
+  let signedOutById: Map<string, number | null>;
+  let upstreamRows: UpstreamRow[];
+  try {
+    // Batch all side-table hydration queries into 1 single D1 RTT (instead of 4-5 separate RPCs).
+    const stmts: D1PreparedStatement[] = [botStmt, runnerStmt, signedOutStmt];
+    if (upstreamStmt) stmts.push(upstreamStmt);
+    if (macWaitStmt) stmts.push(macWaitStmt);
+    const batch = await env.DB.batch(stmts);
+    let idx = 0;
+    botRows = (batch[idx++]?.results ?? []) as BotLinkRow[];
+    runnerRows = (batch[idx++]?.results ?? []) as RunnerLinkRow[];
+    const signedRows = (batch[idx++]?.results ?? []) as SignedOutRow[];
+    signedOutById = new Map(signedRows.map((row) => [row.instance_id, row.signed_out_at]));
+    upstreamRows = upstreamStmt ? ((batch[idx++]?.results ?? []) as UpstreamRow[]) : [];
+    if (macWaitStmt) {
+      const waitRows = (batch[idx++]?.results ?? []) as MacWaitQueryRow[];
+      const waitById = new Map(waitRows.map((wait) => [wait.computer_id, wait]));
+      for (const row of waitingMacs) {
+        const wait = waitById.get(row.instance_id);
+        row.mac_wait = wait ? { since: wait.wait_since, reason: wait.queue_reason, savingUntil: wait.drive_saving_until, expiresAt: wait.queue_expires_at } : null;
+      }
+    }
+  } catch (batchError) {
+    // Never fan out 4-5× into an overloaded/resetting D1 database; fail fast on transient Cloudflare errors.
+    // For deterministic secondary-table or schema errors (e.g. partial-migration tests or `readSignedOutAt`),
+    // report any unclassified batch error before falling back to isolated per-table reads.
+    if (cloudflareTransientKind(batchError)) {
+      throw batchError;
+    }
+    const batchMessage = batchError instanceof Error ? batchError.message : String(batchError);
+    if (!/no such (?:table|column):/i.test(batchMessage)) {
+      reportCloudFailure("cloud.bot_links_batch_failed", { message: batchMessage });
+    }
+    // Partial-migration test harness fallback: tolerate missing optional tables individually.
+    const [botRes, runnerRes, signedOutMap, upstreamRes] = await Promise.all([
+      botStmt.all<BotLinkRow>(),
+      runnerStmt.all<RunnerLinkRow>().catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        if (/no such table:\s*cloud_chat_runners/i.test(message)) {
-          return { results: [] as Array<{ instance_id: string; chat_id: string; lane_id: string | null; generation: number | null; busy: number; project_origin: string | null }> };
-        }
+        if (/no such table:\s*cloud_chat_runners/i.test(message)) return { results: [] as RunnerLinkRow[] };
         reportCloudFailure("cloud.runner_links_read_failed", { message });
         throw error;
       }),
-    readSignedOutAt(env, idsJson),
-    upstreamCandidateIds.length > 0
-      ? env.DB.prepare("select user_id, launch_id from cloud_upstream_tasks where launch_id in (select value from json_each(?))")
-          .bind(JSON.stringify(upstreamCandidateIds)).all<{ user_id: string; launch_id: string }>()
-          .catch((error: unknown) => {
+      readSignedOutAt(env, idsJson),
+      upstreamStmt
+        ? upstreamStmt.all<UpstreamRow>().catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error);
-            if (/no such table:\s*cloud_upstream_tasks/i.test(message)) {
-              return { results: [] as Array<{ user_id: string; launch_id: string }> };
-            }
+            if (/no such table:\s*cloud_upstream_tasks/i.test(message)) return { results: [] as UpstreamRow[] };
             reportCloudFailure("cloud.upstream_links_read_failed", { message });
             throw error;
           })
-      : Promise.resolve({ results: [] as Array<{ user_id: string; launch_id: string }> }),
-    withMacWaits(env, rows),
-  ]);
-  const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
-  const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
-  const upstreamByKey = new Set((upstreamRes.results ?? []).map((task) => `${task.user_id}:${task.launch_id}`));
+        : Promise.resolve({ results: [] as UpstreamRow[] }),
+      withMacWaits(env, rows),
+    ]);
+    botRows = botRes.results ?? [];
+    runnerRows = runnerRes.results ?? [];
+    signedOutById = signedOutMap;
+    upstreamRows = upstreamRes.results ?? [];
+  }
+  const botById = new Map(botRows.map((link) => [link.instance_id, link]));
+  const runnerById = new Map(runnerRows.map((link) => [link.instance_id, link]));
+  const upstreamByKey = new Set(upstreamRows.map((task) => `${task.user_id}:${task.launch_id}`));
   for (const row of rows) {
     const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
@@ -1531,9 +1583,31 @@ function powerAction(previous: string, next: string): "wake" | "sleep" | "stop" 
   return null;
 }
 
-export function powerLogStatement(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "user_id">, action: string, reason: string, now: number): D1PreparedStatement {
-  return env.DB.prepare("insert into cloud_power_log (instance_id, user_id, action, reason, created_at) values (?, ?, ?, ?, ?)")
-    .bind(computer.instance_id, computer.user_id, action, reason, now);
+/** Sanitize optional wake attribution fields (`surface:reason:action`) for `cloud_power_log.wake_detail`. */
+export function sanitizeWakeDetail(input: { surface?: unknown; reason?: unknown; action?: unknown }): string | null {
+  const clean = (value: unknown, max: number): string =>
+    typeof value === "string" ? value.trim().replace(/[^a-zA-Z0-9._-]/g, "").slice(0, max) : "";
+  const surface = clean(input.surface, 20);
+  const reason = clean(input.reason, 32);
+  const action = clean(input.action, 64);
+  if (!surface && !reason && !action) return null;
+  return [surface || "unknown", reason || "unspecified", ...(action ? [action] : [])].join(":").slice(0, 120);
+}
+
+/** Backoff schedule for repeated zero-work wake→idle cycles (15m, 30m, 60m). */
+const ZERO_WORK_WAKE_GUARD_THRESHOLD = 3;
+const ZERO_WORK_WAKE_GUARD_BASE_MS = 15 * 60_000;
+
+export function powerLogStatement(
+  env: CloudEnv,
+  computer: Pick<ComputerRow, "instance_id" | "user_id">,
+  action: string,
+  reason: string,
+  now: number,
+  wakeDetail: string | null = null,
+): D1PreparedStatement {
+  return env.DB.prepare("insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail) values (?, ?, ?, ?, ?, ?)")
+    .bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail);
 }
 
 /**
@@ -1558,11 +1632,20 @@ export const SAVED_DELETE_CLAIM_STALE_MS = 20 * 60_000;
  * path that starts a resting computer takes it first: a person's wake, an
  * event wake, a resize, a free's and a move's wake (`frees.ts`, `moves.ts`).
  */
+/** Short grace push applied to `idle_deletes_at` by `takeFromDeletes` so an in-flight wake cannot be raced by idle cleanup before the provider start lands, without restarting `last_awake_at` or leaving `idle_claimed_at` set. */
+const TAKE_FROM_DELETES_HOLD_MS = 2 * 60_000;
+
 export async function takeFromDeletes(env: CloudEnv, instanceId: string, now: number): Promise<boolean> {
+  // Clearing `idle_claimed_at` aborts any in-flight `claimSave` before `claimDelete`, and pushing an already-set
+  // `idle_deletes_at` forward by 2 minutes prevents a concurrent idle tick from claiming a Free hard-delete while
+  // the provider start is in flight — without mutating `last_awake_at` if the start fails.
+  const holdUntil = now + TAKE_FROM_DELETES_HOLD_MS;
   const taken = await env.DB.prepare(`
-    update cloud_computers set backup_rest_at = null, backup_report_state = null, backup_report_id = null
+    update cloud_computers set backup_rest_at = null, backup_report_state = null, backup_report_id = null,
+      idle_claimed_at = null,
+      idle_deletes_at = case when idle_deletes_at is not null then max(idle_deletes_at, ?) else null end
     where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null and (idle_deleting_at is null or idle_deleting_at < ?)
-  `).bind(instanceId, now - SAVED_DELETE_CLAIM_STALE_MS).run();
+  `).bind(holdUntil, instanceId, now - SAVED_DELETE_CLAIM_STALE_MS).run();
   return (taken.meta?.changes ?? 0) === 1;
 }
 
@@ -1583,7 +1666,15 @@ export function nameMachineAfterComputerStatement(env: CloudEnv, computer: Pick<
  * The writes of a status change, read from `computer` as it was read. `onlyIf`: a condition every write also
  * needs, checked in the same batch (a Mac's webhook start counts only where its own guarded move landed).
  */
-export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, status: string, now: number, reason: string, onlyIf?: StatusGuard): D1PreparedStatement[] {
+export function statusChangeStatements(
+  env: CloudEnv,
+  computer: ComputerRow,
+  status: string,
+  now: number,
+  reason: string,
+  onlyIf?: StatusGuard,
+  wakeDetail: string | null = null,
+): D1PreparedStatement[] {
   if (computer.status === status) return [];
   const statements: D1PreparedStatement[] = [];
   const previous = computer.status;
@@ -1608,6 +1699,46 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
     computer.free_wake_started_at = null;
     computer.free_wake_until = null;
     if (!freeWakeNotUse) computer.last_awake_at = now;
+    // Track repeated zero-work wake→idle/hung/unseen cycles (both Linux and Mac) in `cloud_wake_guards` against
+    // `guard_active_at` (genuine server-observed activity, never `POST /disk-usage` from older brains).
+    if (!freeWakeNotUse && (reason === "idle_request" || reason === "hung_backstop" || reason === "no_check_in")) {
+      const didWorkExpr = "g.guard_active_at is not null and (g.zero_work_wake_active_at is null or g.guard_active_at > g.zero_work_wake_active_at)";
+      statements.push(env.DB.prepare(`
+        insert into cloud_wake_guards (instance_id, zero_work_wake_streak, zero_work_wake_active_at, active_work_at, pending_wake_detail, wake_guard_until, updated_at)
+        select c.instance_id,
+          case when ${didWorkExpr} then 0 else coalesce(g.zero_work_wake_streak, 0) + 1 end,
+          null,
+          null,
+          null,
+          case when ${didWorkExpr} then null
+            when coalesce(g.zero_work_wake_streak, 0) + 1 >= ${ZERO_WORK_WAKE_GUARD_THRESHOLD} then ? + (${ZERO_WORK_WAKE_GUARD_BASE_MS} * case
+              when coalesce(g.zero_work_wake_streak, 0) + 1 = ${ZERO_WORK_WAKE_GUARD_THRESHOLD} then 1
+              when coalesce(g.zero_work_wake_streak, 0) + 1 = ${ZERO_WORK_WAKE_GUARD_THRESHOLD + 1} then 2
+              else 4 end)
+            else g.wake_guard_until end,
+          ?
+        from cloud_computers c left join cloud_wake_guards g on g.instance_id = c.instance_id
+        where c.instance_id = ? and ${guard.sql}
+        on conflict (instance_id) do update set
+          zero_work_wake_streak = excluded.zero_work_wake_streak,
+          zero_work_wake_active_at = null,
+          active_work_at = null,
+          pending_wake_detail = null,
+          wake_guard_until = excluded.wake_guard_until,
+          updated_at = excluded.updated_at
+      `).bind(now, now, computer.instance_id, ...guard.binds));
+    } else {
+      statements.push(env.DB.prepare(`
+        update cloud_wake_guards set zero_work_wake_active_at = null, active_work_at = null, pending_wake_detail = null, updated_at = ?
+        where instance_id = ? and (zero_work_wake_active_at is not null or active_work_at is not null or pending_wake_detail is not null) and exists (select 1 from cloud_computers where ${guard.sql})
+      `).bind(now, computer.instance_id, ...guard.binds));
+    }
+  } else if (!isRestingStatus(previous) && isRestingStatus(status)) {
+    // Failed start (`starting`/`waking` -> `stopped`/`sleeping`): clear any wake-start baseline and pending wake detail.
+    statements.push(env.DB.prepare(`
+      update cloud_wake_guards set zero_work_wake_active_at = null, active_work_at = null, pending_wake_detail = null, updated_at = ?
+      where instance_id = ? and (zero_work_wake_active_at is not null or active_work_at is not null or pending_wake_detail is not null) and exists (select 1 from cloud_computers where ${guard.sql})
+    `).bind(now, computer.instance_id, ...guard.binds));
   } else if (!wasMetered && nextMetered) {
     computer.awake_since = now;
     computer.last_awake_at = now;
@@ -1623,8 +1754,28 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
   computer.cold_storage = 0;
   const action = powerAction(previous, status);
   if (action) {
-    statements.push(env.DB.prepare(`insert into cloud_power_log (instance_id, user_id, action, reason, created_at) select ?, ?, ?, ?, ? where ${guard.sql}`)
-      .bind(computer.instance_id, computer.user_id, action, reason, now, ...guard.binds));
+    const isWakeAction = action === "wake" || action === "start" || action === "starting";
+    if (isWakeAction) {
+      statements.push(env.DB.prepare(`
+        insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail)
+        select ?, ?, ?, ?, ?, coalesce(?, (select pending_wake_detail from cloud_wake_guards where instance_id = ?))
+        where ${guard.sql}
+      `).bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail, computer.instance_id, ...guard.binds));
+    } else {
+      statements.push(env.DB.prepare(`insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail) select ?, ?, ?, ?, ?, ? where ${guard.sql}`)
+        .bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail, ...guard.binds));
+    }
+  }
+  const leavingRest = isRestingStatus(previous) && !isRestingStatus(status);
+  const loggedWakeAction = Boolean(action && (action === "wake" || action === "start" || action === "starting"));
+  if (leavingRest) {
+    // Snapshot `guard_active_at` at wake start (including `stopped -> starting` for Macs and `sleeping -> waking` for Linux)
+    // so genuine work reported during boot advances `guard_active_at > zero_work_wake_active_at` and is never counted as zero-work.
+    // Only clear `pending_wake_detail` if a wake power-log action actually consumed it (`sleeping -> waking` has `action = null`).
+    statements.push(wakeGuardBaselineStatement(env, computer.instance_id, now, guard, false, loggedWakeAction));
+  } else if (!wasMetered && nextMetered) {
+    // Preserve an earlier wake-start baseline if already snapshotted; otherwise initialize from `guard_active_at`.
+    statements.push(wakeGuardBaselineStatement(env, computer.instance_id, now, guard, true, loggedWakeAction));
   }
   // Last: the writes above read this row through the guard.
   statements.push(env.DB.prepare(`
@@ -1637,6 +1788,34 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
     computer.instance_id, previous, ...alsoBinds,
   ));
   return statements;
+}
+
+/**
+ * Snapshots `guard_active_at` onto `cloud_wake_guards.zero_work_wake_active_at`
+ * when a computer wakes (or enters a wake-triggered update), and clears any
+ * consumed `pending_wake_detail`. When `preserveExisting` is true, an earlier
+ * wake-start baseline (e.g. from `starting`/`waking`) is kept intact.
+ */
+export function wakeGuardBaselineStatement(
+  env: CloudDb,
+  instanceId: string,
+  now: number,
+  guard?: StatusGuard,
+  preserveExisting = false,
+  clearPendingDetail = true,
+): D1PreparedStatement {
+  const baselineExpr = preserveExisting ? "coalesce(g.zero_work_wake_active_at, g.guard_active_at)" : "g.guard_active_at";
+  const where = guard ? `where c.instance_id = ? and ${guard.sql}` : "where c.instance_id = ?";
+  return env.DB.prepare(`
+    insert into cloud_wake_guards (instance_id, zero_work_wake_active_at, pending_wake_detail, updated_at)
+    select c.instance_id, ${baselineExpr}, ${clearPendingDetail ? "null" : "g.pending_wake_detail"}, ?
+    from cloud_computers c left join cloud_wake_guards g on g.instance_id = c.instance_id
+    ${where}
+    on conflict (instance_id) do update set
+      zero_work_wake_active_at = excluded.zero_work_wake_active_at,
+      pending_wake_detail = ${clearPendingDetail ? "null" : "cloud_wake_guards.pending_wake_detail"},
+      updated_at = excluded.updated_at
+  `).bind(now, instanceId, ...(guard?.binds ?? []));
 }
 
 /**
@@ -1899,6 +2078,7 @@ export function closedComputerStatements(
     env.DB.prepare("delete from cloud_computer_activity where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_update_meta where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_sign_ins where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_wake_guards where instance_id = ?").bind(computer.instance_id),
     usedStatement(env, computer.instance_id),
   ];
 }

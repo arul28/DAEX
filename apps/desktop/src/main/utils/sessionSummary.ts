@@ -155,7 +155,7 @@ export function isTerminalChromeLine(raw: string): boolean {
   if (/^(?:press\s+)?ctrl\s*\+\s*[cd]\s+(?:again\s+)?to\s+(?:exit|quit)\b/i.test(line)) return true;
   if (/^(?:⎿\s*)?Tip:/u.test(line)) return true;
   if (/^Resume this session with:/i.test(line)) return true;
-  if (/^(?:claude\s+--resume|codex\s+resume|cursor-agent\s+--resume|droid\s+--resume|opencode\s+--(?:continue|session)|pi\s+--(?:continue|session))\b/i.test(line)) return true;
+  if (/^(?:claude\s+--resume|codex\s+resume|droid\s+--resume|opencode\s+--(?:continue|session)|pi\s+--(?:continue|session))\b/i.test(line)) return true;
   if (/^\[?esc\]?\s+close\b/i.test(line)) return true;
   // Muse Code 1.4.7 TUI chrome: the composer rule, the busy spinner line, the
   // exit hint, and the startup banner.

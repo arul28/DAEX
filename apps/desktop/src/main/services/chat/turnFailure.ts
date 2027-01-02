@@ -54,8 +54,8 @@ const CODEX_ERROR_KINDS: Readonly<Record<string, TurnFailureKind>> = {
 export const TURN_FAILURE_KINDS = [
   "permission", "rate_limit", "budget", "network", "busy", "cli_missing",
   "timeout", "server_overloaded", "context_too_long", "model_unavailable", "process_exited",
-  // The provider is signed in but the plan does not include this (Kimi Code,
-  // Cursor Cloud Agents). Read before the category: these refusals also say
+  // The provider is signed in but the plan does not include this (Kimi Code).
+  // Read before the category: these refusals also say
   // "authentication required" and carry a 403.
   "plan",
   // A resume of a conversation the provider no longer has (Claude's "No
@@ -165,6 +165,7 @@ export function turnFailureKind(
     if (fromFreeModels) return fromFreeModels;
   }
   const refusal = classifyProviderAccountRefusal(words);
+  if (refusal === "model" && (!category || category === "unknown")) return "model_unavailable";
   const fromCategory = category ? TURN_ERROR_KIND[category] : "other";
   // A plan refusal reads as a sign-in to the classifier (a 403, "authentication
   // required"), but signing in again does not fix it. A rate limit that also

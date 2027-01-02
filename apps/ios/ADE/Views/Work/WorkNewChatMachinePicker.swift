@@ -266,7 +266,7 @@ enum WorkNewChatModelCheck: Equatable {
 /// A model needs an account on the machine that runs the chat. Reads the
 /// machine's account inventory (`machineKey` is its fleet key).
 @MainActor
-func workNewChatModelCheck(machineKey: String?, provider: String, mode: WorkCursorAvailabilityMode) -> WorkNewChatModelCheck {
+func workNewChatModelCheck(machineKey: String?, provider: String, mode: WorkLaunchAvailabilityMode) -> WorkNewChatModelCheck {
   guard let machine = AccountService.shared.machine(forFleetKey: machineKey),
         let available = workNewChatProvidersWithAccounts(machine.inventory),
         !available.contains(providerFamilyKey(provider))

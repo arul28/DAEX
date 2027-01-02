@@ -333,7 +333,7 @@ ade mcp servers remove stripe             # a card asks the person; on yes the s
 ade apps list --text                      # connected third-party apps (Composio), labels, Where scopes & 3-tier permissions
 ade apps connect gmail --reason "…"       # ask the person in chat to connect an app via Composio managed OAuth
 ade apps approvals --text                 # open 3-tier approval requests for connected apps
-ade apps mcp                              # secret-free stdio MCP bridge injected into all 13 providers when apps are active
+ade apps mcp                              # secret-free stdio MCP bridge injected into all 12 providers when apps are active
 ade contacts search "Alex" --text         # macOS Contacts search (This Mac native app)
 ade notes list --text                     # macOS Notes list / create / delete (approval-gated writes & deletes)
 ade reminders list --text                 # macOS Reminders list / create / complete / delete
@@ -346,7 +346,7 @@ ade report-issue --text                           # print a redacted diagnostic 
 ade report-issue --send                           # also send the same redacted report to the ADE team privately and print its reference id
 ade report-issue --send --open                    # then open a public GitHub issue that holds only that reference, the version and the OS
 ade triage                                        # build a redacted context.md + repair playbook and hand them to the first agent ADE has downloaded
-ade triage --provider codex                       # pick the agent (claude | codex | cursor-agent | opencode | droid | muse)
+ade triage --provider codex                       # pick the agent (claude | codex | opencode | droid | muse)
 ade triage --agent --json                         # launch nothing: print contextPath, playbookPath, playbookSource, suggestedPrompt, detected agents
 ade reset --all --dry-run --text                  # list everything a hard reset would remove, changing nothing
 ade reset --all                                   # remove everything ADE put on this computer (asks you to type RESET first)
@@ -526,7 +526,7 @@ status/context
 EOF
 ade chat message session-id --kind auto --text "status/context"
 ade chat steer session-id --text "active-turn context"
-ade chat steer session-id --text "active-turn context" --dispatch interrupt   # atomic active-turn delivery: inline | interrupt; omit to stage for the next turn (Claude and Cursor take both; a Cursor cloud run declines inline and stages)
+ade chat steer session-id --text "active-turn context" --dispatch interrupt   # Interrupt this turn. Omit --dispatch to stage the message for the next turn.
 ade chat note --quiet-report "Waiting for CI"             # managed Work chat only, routine progress with an existing watch or scheduled wake
 ade chat note "testing desktop auth fallback"               # update Work status (aim for 6 words or fewer; truncated past 72 characters); add --session <id> to target explicitly
 ade chat ask "Which account should I use?"                 # flag this chat Needs you (no card in the chat); add --session <id> to target explicitly
@@ -563,7 +563,7 @@ ade chat keep-reporting [session-id]                             # dismiss the t
 ade chat handoff session-id --model openai/gpt-5.6-sol --note "focus on tests"   # brief handoff; add --target-lane <lane-id> to hand off into another lane
 ade chat handoff session-id --to "Mac mini" --model <model> --prompt "next step"   # move the chat to another machine (--to names the destination; --machine is its alias); --fork, --include-changes, --clone, --when-turn-ends
 ade chat handoff session-id --options --json                     # where the chat can go, and the blockers with fixes; also --cancel, --retry
-ade chat fork session-id --model openai/gpt-5.6-sol              # fork provider history natively (claude/codex/opencode/droid/copilot/muse/pi/kimi); cursor has no fork surface so ADE replays the transcript into a fresh agent; add --target-lane <lane-id> to replay it into another lane
+ade chat fork session-id --model openai/gpt-5.6-sol              # fork provider history natively (claude/codex/opencode/droid/copilot/muse/pi/kimi); other providers replay the transcript into a fresh agent; add --target-lane <lane-id> to replay it into another lane
 ade chat fork session-id --model openai/gpt-5.6-sol --through-turn turn-id   # keep only the turns through a finished turn (Codex, Copilot and Pi cut natively; others replay the kept turns); chat handoff takes it too
 ade chat side session-id "why Redis?"                             # ask the chat's read-only side chat (opens it when there is none); it sends to the main chat only when asked
 ade chat side session-id --end                                    # end (delete) the chat's side chat
@@ -675,7 +675,7 @@ ade --role cto actions list --domain attention --text # discover account-wide Ac
 ade --role cto actions run attention.getSnapshot --input-json '{"since":0}' --json
 ade actions run git.stageFile --arg laneId=lane-id --arg path=src/index.ts
 ade actions run pty.resumeSession --arg sessionId=session-id
-ade actions run external-sessions.list --input-json '{"scope":"project","limit":20}' --text   # claude/codex/cursor/droid/opencode/pi/qwen/kimi/grok/copilot sessions on this machine; discovery that cannot run — `opencode` is not installed, say — fails the call when that provider is the only one asked for, rather than reporting an empty list; in a multi-provider scan it is skipped and logged
+ade actions run external-sessions.list --input-json '{"scope":"project","limit":20}' --text   # claude/codex/droid/opencode/pi/qwen/kimi/grok/copilot sessions on this machine; discovery that cannot run — `opencode` is not installed, say — fails the call when that provider is the only one asked for, rather than reporting an empty list; in a multi-provider scan it is skipped and logged
 ade actions run external-sessions.import --input-json '{"provider":"codex","sessionId":"thread-id","laneId":"lane-1","target":"cli","mode":"resume"}' --text
 ade actions run external-sessions.list --input-json '{"recover":true,"limit":50}' --text   # Claude, Codex and Antigravity sessions DAEX started in this project that no chat holds any more; reads only. Add "providers":["claude"],"parentSessionId":"<session-id>" for that session's subagents
 ade actions run external-sessions.import --input-json '{"recover":true,"provider":"claude","sessionId":"<session-id>","laneId":"lane-1","target":"chat","mode":"fork"}' --text   # bring one back as a chat; safe to repeat, and `fork` never changes the original log. A subagent of a chat in the same lane is filed under it (`recovery.spawnKind` is `subagent`) and reports its next turns there, never its old ones; under a terminal or a chat in another lane it is a `peer`. Run it from your own terminal (or as the CTO) for a session of a removed lane, and for `ade chat set-parent <child> --parent <chat>`, which links a child that ran on another provider: an agent in a chat sees only its own lane's sessions and cannot link other chats
@@ -692,18 +692,6 @@ ade --role cto actions run cto_memory.updateOpenWork --input-json '{"op":"add","
 ade actions run chat.setScheduledWorkItemPaused --input-json '{"sessionId":"chat-123","scheduleId":"cron-abc","paused":true}' --text
 ade actions run chat.runScheduledWorkNow --input-json '{"sessionId":"chat-123","scheduleId":"cron-abc"}' --text
 ade --role cto actions run computer_use_artifacts.ingestSceneSnapshot --input-json '{"path":".../.ade/artifacts/computer-use/scene.png"}' --json
-ade cursor cloud agents list --text
-ade cursor cloud agents list --archived --limit 100 --text
-ade cursor cloud agents create --repo https://github.com/owner/repo --prompt "fix flaky test" --auto-pr
-ade cursor cloud agents resume --agent bc-... --prompt "address the review comments"
-ade cursor cloud agents archive --agent bc-...
-ade cursor cloud agents unarchive --agent bc-...
-ade cursor cloud runs list --agent bc-... --text
-ade cursor cloud artifacts list --agent bc-... --text
-ade cursor cloud artifacts download --agent bc-... --path dist/report.zip --out ./report.zip
-ade cursor cloud repos list --text
-ade cursor cloud models list --text
-ade cursor cloud me --text
 ade --role cto github app-auth login              # device-flow authorize the machine ADE GitHub App (headless/brain)
 ade github app-auth status --text                 # show the GitHub App credential state, login, expiry, and any renewal failure
 ade --role cto github app-auth clear              # remove the stored GitHub App authorization
@@ -809,8 +797,8 @@ When a row fails and the checks do not explain it, `ade doctor --text` points at
 
 `doctor` names the failed check, `report-issue` makes a report, and `triage` hands the repair to a coding agent.
 
-- It runs the doctor checks and the redacted collection, writes them as `context.md` in a fresh temp folder (`ade-triage-<timestamp>-<random>/`) with a repair playbook, and launches the first agent whose ADE-pinned copy is on disk: `claude`, `codex`, `cursor-agent`, `opencode`, `droid`, `muse`, in that order.
-- It never uses the PATH and never starts a download. Each agent runs by absolute path with its leading args (Cursor: bundled Node + `index.js` + `--disable-auto-update`; Muse: `--contributor-mode off`) and self-update env, and inherits stdio. Triage prints both paths on stderr, prints nothing on stdout, and exits with the agent's code.
+- It runs the doctor checks and the redacted collection, writes them as `context.md` in a fresh temp folder (`ade-triage-<timestamp>-<random>/`) with a repair playbook, and launches the first agent whose ADE-pinned copy is on disk: `claude`, `codex`, `opencode`, `droid`, `muse`, in that order.
+- It never uses the PATH and never starts a download. Each agent runs by absolute path with its leading args (Muse: `--contributor-mode off`) and self-update env, and inherits stdio. Triage prints both paths on stderr, prints nothing on stdout, and exits with the agent's code.
 - `--provider <name>` picks one; a provider with no copy prints its pinned state ("DAEX is initializing …", "ADE has not downloaded … for this machine yet.", "Couldn't download …", "… is not available on this machine"). OpenCode starts bare (its positional argument is a folder) and the prompt is printed to paste.
 - The playbook is `docs/triage/PLAYBOOK.md`: safety rules first (read-only diagnosis before changes, never delete under `.ade/` or `$ADE_HOME`, never kill by name or pattern, ask before destructive steps), then a failure class per doctor row with the read-only command to run. It is fetched from `main` each run (3 s timeout), else the local copy, else a built-in one; `playbookSource` (`remote` / `local`) and `playbookOrigin` say which. `ADE_TRIAGE_NO_FETCH=1` skips the fetch; `ADE_TRIAGE_PLAYBOOK=<path>` overrides the local copy.
 - `ade triage --agent` launches nothing: it prints `mode`, `contextPath`, `playbookPath`, `playbookSource`, `playbookOrigin`, `suggestedPrompt`, the detected agents and a `message`, and exits 0. It is for an agent already running (a Work chat triaging its own machine); a machine with no downloaded agent gets the same payload. Branch on `mode`, not the exit code: `agent`, `no-provider`, or `launch` (an agent ran; nothing on stdout, the agent's exit code).

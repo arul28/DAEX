@@ -182,7 +182,6 @@ func cloudLaunchPermissionFields(
   put("musePermissionMode", wire.musePermissionMode)
   put("copilotPermissionMode", wire.copilotPermissionMode)
   put("devinPermissionMode", wire.devinPermissionMode)
-  put("cursorModeId", wire.cursorModeId)
   put("copilotContextTier", wire.copilotContextTier)
   put("copilotAutoTier", wire.copilotAutoTier)
   // Copilot's word is its level's (the brain reads the same ladder from it).

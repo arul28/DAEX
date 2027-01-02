@@ -209,4 +209,428 @@ final class CloudProviderAccessTests: XCTestCase {
     XCTAssertEqual(try plan([write(.brain, claude.json)], rows(mac, other), key: .absent), 1)
     XCTAssertEqual(try plan([write(.bot, record), write(.home, cloud.json)], rows(cloud, claude), key: .absent), 2)
   }
+
+  /// Grok Build key switching uses `connection: { id: "key:xai:default", keyVersion }`
+  /// (never Claude/Codex `cloudApiKey`), pins `keyVersion` on launch/switch/retry,
+  /// and disables automatic xAI billing on explicit Cloud subscription chats.
+  func testGrokBuildCloudKeyRoutesAndConnectionSwitchingPinKeyVersion() throws {
+    func signIns(_ rows: String, unknown: Bool = false) throws -> CloudAccountSignIns {
+      try JSONDecoder().decode(CloudAccountSignIns.self, from: Data(#"{"signIns":[\#(rows)],"unknown":\#(unknown)}"#.utf8))
+    }
+    let v1 = String(repeating: "a", count: 32)
+    let v2 = String(repeating: "b", count: 32)
+    let grokManual = #"{"id":"grok","providers":["grok"],"saved":true,"keyVersion":"\#(v1)","useForCloudChats":false,"eligibleForAutomaticUse":false,"eligibleForExplicitUse":true}"#
+    let grokAuto = #"{"id":"grok","providers":["grok"],"saved":true,"keyVersion":"\#(v1)","useForCloudChats":true,"eligibleForAutomaticUse":true,"eligibleForExplicitUse":true}"#
+    let grokRejected = #"{"id":"grok","providers":["grok"],"saved":true,"keyVersion":"\#(v1)","rejectedAt":"2026-12-29T04:00:00Z","eligibleForAutomaticUse":false,"eligibleForExplicitUse":false}"#
+
+    // 1. CloudAccountSignIns resolves Grok Build key state & version.
+    XCTAssertEqual(try signIns(grokAuto).launchKeyState("grok"), .automatic)
+    XCTAssertEqual(try signIns(grokAuto).launchKeyVersion("grok")?.value, v1)
+    XCTAssertEqual(try signIns(grokManual).launchKeyState("grok"), .explicit)
+    XCTAssertEqual(try signIns(grokManual).launchKeyVersion("grok")?.value, v1)
+    XCTAssertEqual(try signIns(grokRejected).launchKeyState("grok"), .rejected)
+    XCTAssertNil(try signIns(grokRejected).launchKeyVersion("grok"))
+    XCTAssertNil(try signIns(grokAuto, unknown: true).launchKeyVersion("grok"))
+
+    // 2. WorkCloudChatRoute treats Grok Build like Antigravity: plain Chat stays
+    // subscription-ready, catalog "default" never grants consent, picked key is verified.
+    XCTAssertNil(WorkCloudChatRoute.credential(
+      onCloud: true, provider: "grok", cli: false, modelCredential: "default", choseKey: false, choseGoogle: false
+    ))
+    XCTAssertNil(WorkCloudChatRoute.credential(
+      onCloud: true, provider: "grok", cli: false, modelCredential: "default", choseKey: false, choseGoogle: true
+    ))
+    XCTAssertEqual(WorkCloudChatRoute.credential(
+      onCloud: true, provider: "grok", cli: false, modelCredential: nil, choseKey: true, choseGoogle: false
+    ), "default")
+    XCTAssertEqual(WorkCloudChatRoute.resolve(onCloud: true, provider: "grok", credentialId: nil, keyState: .absent), .ready)
+    XCTAssertEqual(WorkCloudChatRoute.resolve(onCloud: true, provider: "grok", credentialId: nil, keyState: .rejected), .ready)
+    XCTAssertEqual(WorkCloudChatRoute.resolve(onCloud: true, provider: "grok", credentialId: "default", keyState: .explicit), .ready)
+    XCTAssertEqual(WorkCloudChatRoute.resolve(onCloud: true, provider: "grok", credentialId: "default", keyState: .rejected), .rejected)
+    XCTAssertEqual(WorkCloudChatRoute.resolve(onCloud: true, provider: "grok", credentialId: "default", keyState: .absent), .missing)
+
+    // 3. WorkPayerModel pins cloudKeyVersion without forcing explicit credentialId
+    // for automatic Cloud xAI keys, and sets disableAutomaticApiKey for explicit subscription.
+    let payers = WorkPayerModel()
+    XCTAssertEqual(payers.credentialId(
+      provider: "grok", modelId: "xai/grok-4-6", cli: false, onCloud: true, modelCredential: nil, keyState: .automatic
+    ), "default")
+    XCTAssertNil(payers.credentialId(
+      provider: "grok", modelId: "xai/grok-4-6", cli: false, onCloud: true, modelCredential: nil, keyState: .explicit
+    ))
+    let autoFields = payers.fields(
+      provider: "grok", modelId: "xai/grok-4-6", presetId: nil, credentialId: "default",
+      cloudKeyVersion: CloudKeyVersion(v1), disableAutomaticApiKey: false
+    )
+    XCTAssertNil(autoFields.credentialId)
+    XCTAssertEqual(autoFields.cloudKeyVersion?.value, v1)
+    XCTAssertFalse(autoFields.disableAutomaticApiKey)
+
+    // 4. NewChatConnectionLaunch admission for Grok Build (automatic key, explicit key,
+    // explicit subscription requiring disableAutomaticApiKey, and Cloud CLI).
+    let autoSignIns = try signIns(grokAuto)
+    let manualSignIns = try signIns(grokManual)
+    func launchIssue(
+      machineKey: String = IntegrationWhereScope.cloudKey, cli: Bool = false,
+      credentialId: String? = nil, cloudKeyVersion: String? = nil,
+      disableAutomaticApiKey: Bool = false, signIns: CloudAccountSignIns? = autoSignIns
+    ) -> String? {
+      NewChatConnectionLaunch(
+        provider: "grok", modelId: "xai/grok-4-6", cli: cli, presetId: nil, instanceId: nil,
+        credentialId: credentialId, cloudKeyVersion: cloudKeyVersion,
+        disableAutomaticApiKey: disableAutomaticApiKey, choice: nil
+      ).issue(
+        machineKey: machineKey, keptSeparate: false, connections: [],
+        preferences: ConnectionPreferences(), loaded: true, cloudSignIns: signIns, signedIn: true
+      )
+    }
+    XCTAssertNil(launchIssue(credentialId: nil, cloudKeyVersion: v1, disableAutomaticApiKey: false, signIns: autoSignIns))
+    XCTAssertNotNil(launchIssue(credentialId: nil, cloudKeyVersion: v2, disableAutomaticApiKey: false, signIns: autoSignIns))
+    XCTAssertNotNil(launchIssue(credentialId: nil, cloudKeyVersion: v1, disableAutomaticApiKey: false, signIns: manualSignIns))
+    XCTAssertNil(launchIssue(credentialId: "default", cloudKeyVersion: v1, disableAutomaticApiKey: false, signIns: manualSignIns))
+    XCTAssertNotNil(launchIssue(credentialId: "default", cloudKeyVersion: v2, disableAutomaticApiKey: false, signIns: manualSignIns))
+    XCTAssertNil(launchIssue(credentialId: nil, cloudKeyVersion: nil, disableAutomaticApiKey: true, signIns: autoSignIns))
+    XCTAssertNotNil(launchIssue(credentialId: nil, cloudKeyVersion: nil, disableAutomaticApiKey: false, signIns: autoSignIns))
+    XCTAssertNil(launchIssue(cli: true, credentialId: nil, cloudKeyVersion: nil, disableAutomaticApiKey: true, signIns: autoSignIns))
+    XCTAssertNotNil(launchIssue(cli: true, credentialId: "default", cloudKeyVersion: v1, disableAutomaticApiKey: false, signIns: autoSignIns))
+    XCTAssertNil(launchIssue(machineKey: "machine:studio", credentialId: nil, cloudKeyVersion: nil, disableAutomaticApiKey: false, signIns: nil))
+    XCTAssertNotNil(launchIssue(machineKey: "machine:studio", credentialId: "default", cloudKeyVersion: v1, disableAutomaticApiKey: false, signIns: nil))
+
+    // 5. Existing-chat Grok key switching uses connection `key:xai:default` + keyVersion,
+    // NEVER Claude/Codex `cloudApiKey`.
+    let xaiSwitch = AgentChatUpdateSessionRequest(
+      sessionId: "chat-grok-1",
+      modelId: "xai/grok-4-6",
+      presetId: .some(nil),
+      connection: ChatSessionConnection(id: "key:xai:default", keyVersion: v1)
+    )
+    XCTAssertNoThrow(try xaiSwitch.validateConnection(isCloud: false, target: nil, currentCloudVersion: nil))
+    XCTAssertNoThrow(try xaiSwitch.validateConnection(isCloud: true, target: nil, currentCloudVersion: CloudKeyVersion(v1)))
+    XCTAssertThrowsError(try xaiSwitch.validateConnection(isCloud: true, target: nil, currentCloudVersion: CloudKeyVersion(v2)))
+    XCTAssertThrowsError(try xaiSwitch.validateConnection(isCloud: true, target: nil, currentCloudVersion: nil))
+
+    let unversionedXai = AgentChatUpdateSessionRequest(
+      sessionId: "chat-grok-1", modelId: "xai/grok-4-6", presetId: .some(nil),
+      connection: ChatSessionConnection(id: "key:xai:default", keyVersion: nil)
+    )
+    XCTAssertThrowsError(try unversionedXai.validateConnection(isCloud: false, target: nil, currentCloudVersion: nil))
+
+    let forbiddenCloudApiKey = AgentChatUpdateSessionRequest(
+      sessionId: "chat-grok-1", modelId: "xai/grok-4-6", presetId: .some(nil),
+      cloudApiKey: "grok", cloudKeyVersion: v1
+    )
+    XCTAssertThrowsError(try forbiddenCloudApiKey.validateConnection(isCloud: true, target: nil, currentCloudVersion: CloudKeyVersion(v1)))
+
+    func session(provider: String, credentialId: String?, keyVersion: String?) throws -> AgentChatSession {
+      let cred = credentialId.map { #""\#($0)""# } ?? "null"
+      let rev = keyVersion.map { #""\#($0)""# } ?? "null"
+      let json = """
+      {"sessionId":"chat-grok-1","laneId":"lane-1","provider":"\(provider)","model":"grok-4.6","modelId":"xai/grok-4-6",
+       "credentialId":\(cred),"connectionKeyVersion":\(rev),"status":"idle","createdAt":"2026-12-29T00:00:00Z"}
+      """
+      return try JSONDecoder().decode(AgentChatSession.self, from: Data(json.utf8))
+    }
+    XCTAssertNoThrow(try xaiSwitch.confirmAppliedConnection(
+      in: try session(provider: "grok", credentialId: "default", keyVersion: v1), registryVersion: nil, target: nil
+    ))
+    XCTAssertThrowsError(try xaiSwitch.confirmAppliedConnection(
+      in: try session(provider: "grok", credentialId: "default", keyVersion: v2), registryVersion: nil, target: nil
+    ))
+    XCTAssertThrowsError(try xaiSwitch.confirmAppliedConnection(
+      in: try session(provider: "grok", credentialId: "default", keyVersion: nil), registryVersion: nil, target: nil
+    ))
+    XCTAssertThrowsError(try xaiSwitch.confirmAppliedConnection(
+      in: try session(provider: "codex", credentialId: "default", keyVersion: v1), registryVersion: nil, target: nil
+    ))
+
+    // 6. Existing-chat Grok account switch back (`account:grok`, keyVersion: nil)
+    // validates both local & Cloud and requires credentialId/connectionKeyVersion cleared.
+    let accountSwitch = AgentChatUpdateSessionRequest(
+      sessionId: "chat-grok-1",
+      modelId: "xai/grok-4-6",
+      presetId: .some(nil),
+      connection: ChatSessionConnection(id: "account:grok", keyVersion: nil)
+    )
+    XCTAssertNoThrow(try accountSwitch.validateConnection(isCloud: false, target: nil, currentCloudVersion: nil))
+    XCTAssertNoThrow(try accountSwitch.validateConnection(isCloud: true, target: nil, currentCloudVersion: CloudKeyVersion(v1)))
+    XCTAssertNoThrow(try accountSwitch.validateConnection(isCloud: true, target: nil, currentCloudVersion: nil))
+
+    let versionedAccount = AgentChatUpdateSessionRequest(
+      sessionId: "chat-grok-1", modelId: "xai/grok-4-6", presetId: .some(nil),
+      connection: ChatSessionConnection(id: "account:grok", keyVersion: v1)
+    )
+    XCTAssertThrowsError(try versionedAccount.validateConnection(isCloud: false, target: nil, currentCloudVersion: nil))
+    XCTAssertThrowsError(try versionedAccount.validateConnection(isCloud: true, target: nil, currentCloudVersion: CloudKeyVersion(v1)))
+
+    XCTAssertNoThrow(try accountSwitch.confirmAppliedConnection(
+      in: try session(provider: "grok", credentialId: nil, keyVersion: nil), registryVersion: nil, target: nil
+    ))
+    XCTAssertThrowsError(try accountSwitch.confirmAppliedConnection(
+      in: try session(provider: "grok", credentialId: "default", keyVersion: v1), registryVersion: nil, target: nil
+    ))
+    XCTAssertThrowsError(try accountSwitch.confirmAppliedConnection(
+      in: try session(provider: "grok", credentialId: nil, keyVersion: v1), registryVersion: nil, target: nil
+    ))
+    XCTAssertThrowsError(try accountSwitch.confirmAppliedConnection(
+      in: try session(provider: "claude", credentialId: nil, keyVersion: nil), registryVersion: nil, target: nil
+    ))
+  }
+
+  /// Cloud Grok drafts freeze the reviewed xAI key version (explicit and automatic)
+  /// and fail closed if the key rotates, is rejected/removed, or toggles off before Send.
+  func testGrokCloudDraftPayerFreezesVersionAndDetectsStaleState() throws {
+    let rawV1 = String(repeating: "a", count: 32)
+    let rawV2 = String(repeating: "b", count: 32)
+    let v1 = try XCTUnwrap(CloudKeyVersion(rawV1))
+    let v2 = try XCTUnwrap(CloudKeyVersion(rawV2))
+    let rotatedSignIns = try JSONDecoder().decode(CloudAccountSignIns.self, from: Data("""
+      {"signIns":[{"id":"grok","providers":["grok"],"saved":true,"keyVersion":"\(rawV2)","useForCloudChats":true,"eligibleForAutomaticUse":true,"eligibleForExplicitUse":true}],"unknown":false}
+      """.utf8))
+
+    // Explicit xAI key pick pins v1 and never re-reads live v2.
+    let explicit = WorkGrokCloudDraftPayer.explicitKey(v1)
+    XCTAssertEqual(WorkGrokCloudDraftPayer.credentialId(selected: explicit, liveState: .explicit), "default")
+    XCTAssertEqual(WorkGrokCloudDraftPayer.pinnedCloudKeyVersion(selected: explicit, liveState: .explicit, liveVersion: v2), v1)
+    let explicitFields = WorkGrokCloudDraftPayer.fields(selected: explicit, liveState: .explicit, liveVersion: v2)
+    XCTAssertEqual(explicitFields.credentialId, "default")
+    XCTAssertEqual(explicitFields.cloudKeyVersion, v1)
+    XCTAssertFalse(explicitFields.disableAutomaticApiKey)
+    XCTAssertNil(WorkGrokCloudDraftPayer.staleProblem(selected: explicit, liveState: .explicit, liveVersion: v1))
+    XCTAssertNotNil(WorkGrokCloudDraftPayer.staleProblem(selected: explicit, liveState: .explicit, liveVersion: v2))
+    XCTAssertNotNil(WorkGrokCloudDraftPayer.staleProblem(selected: explicit, liveState: .rejected, liveVersion: v1))
+    XCTAssertNotNil(WorkGrokCloudDraftPayer.staleProblem(selected: explicit, liveState: .absent, liveVersion: nil))
+
+    // Even if Send runs against rotated live sign-ins, the frozen v1 fails closed in NewChatConnectionLaunch.
+    let rotatedLaunch = NewChatConnectionLaunch(
+      provider: "grok", modelId: "xai/grok-4-6", cli: false, presetId: nil, instanceId: nil,
+      credentialId: explicitFields.credentialId, cloudKeyVersion: explicitFields.cloudKeyVersion?.value,
+      disableAutomaticApiKey: explicitFields.disableAutomaticApiKey, choice: nil
+    )
+    XCTAssertNotNil(rotatedLaunch.issue(
+      machineKey: IntegrationWhereScope.cloudKey, keptSeparate: false, connections: [],
+      preferences: ConnectionPreferences(), loaded: true, cloudSignIns: rotatedSignIns, signedIn: true
+    ))
+
+    // Automatic xAI key freezes v1; rotation or disabling useForCloudChats blocks before Send.
+    let auto = WorkGrokCloudDraftPayer.automaticKey(v1)
+    let autoFields = WorkGrokCloudDraftPayer.fields(selected: auto, liveState: .automatic, liveVersion: v2)
+    XCTAssertNil(autoFields.credentialId)
+    XCTAssertEqual(autoFields.cloudKeyVersion, v1)
+    XCTAssertFalse(autoFields.disableAutomaticApiKey)
+    XCTAssertNil(WorkGrokCloudDraftPayer.staleProblem(selected: auto, liveState: .automatic, liveVersion: v1))
+    XCTAssertNotNil(WorkGrokCloudDraftPayer.staleProblem(selected: auto, liveState: .automatic, liveVersion: v2))
+    XCTAssertNotNil(WorkGrokCloudDraftPayer.staleProblem(selected: auto, liveState: .explicit, liveVersion: v1))
+    XCTAssertNotNil(WorkGrokCloudDraftPayer.staleProblem(selected: auto, liveState: .rejected, liveVersion: v1))
+
+    // Explicit Grok Build sign-in stays on disableAutomaticApiKey even if useForCloudChats turns on.
+    let accountFields = WorkGrokCloudDraftPayer.fields(selected: .account, liveState: .automatic, liveVersion: v2)
+    XCTAssertNil(accountFields.credentialId)
+    XCTAssertNil(accountFields.cloudKeyVersion)
+    XCTAssertTrue(accountFields.disableAutomaticApiKey)
+    XCTAssertNil(WorkGrokCloudDraftPayer.staleProblem(selected: .account, liveState: .automatic, liveVersion: v2))
+
+    // Project-scoped consent reset key (Finding #4): switching projects on DAEX Cloud
+    // changes the scope key so explicit one-chat xAI key consent resets in New Chat and Hub.
+    let projectA = WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: "grok", machineKey: IntegrationWhereScope.cloudKey, isCloud: true, isCli: false, projectId: "proj-a"
+    )
+    let projectB = WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: "grok", machineKey: IntegrationWhereScope.cloudKey, isCloud: true, isCli: false, projectId: "proj-b"
+    )
+    let projectACli = WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: "grok", machineKey: IntegrationWhereScope.cloudKey, isCloud: true, isCli: true, projectId: "proj-a"
+    )
+    let projectALocal = WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: "grok", machineKey: "machine:studio", isCloud: false, isCli: false, projectId: "proj-a"
+    )
+    XCTAssertNotEqual(projectA, projectB)
+    XCTAssertNotEqual(projectA, projectACli)
+    XCTAssertNotEqual(projectA, projectALocal)
+  }
+
+  /// Open-chat Grok Build billing switches validate pinned xAI key versions, fail closed
+  /// on rotation/rejection/offline hosts (no silent wake), and allow switching back to `account:grok`.
+  @MainActor
+  func testOpenChatGrokBillingSwitchValidationAndRecoveryCopy() {
+    let v1 = String(repeating: "a", count: 32)
+    let v2 = String(repeating: "b", count: 32)
+    let onAccount = WorkOpenChatPayer(
+      provider: "grok", modelId: "xai/grok-4.7", presetId: nil, selection: nil,
+      grokCredentialId: nil, grokKeyVersion: nil
+    )
+    let onKeyV1 = WorkOpenChatPayer(
+      provider: "grok", modelId: "xai/grok-4.7", presetId: nil, selection: nil,
+      grokCredentialId: "default", grokKeyVersion: v1
+    )
+    let availableV1 = WorkGrokBillingState(activeKey: false, keyStatus: .available(keyVersion: v1, tail: "…9f2a"), isCloud: false)
+    let availableV2 = WorkGrokBillingState(activeKey: false, keyStatus: .available(keyVersion: v2, tail: "…7c4e"), isCloud: true)
+    let rejectedState = WorkGrokBillingState(activeKey: true, keyStatus: .rejected, isCloud: true)
+
+    let keyConnV1 = ChatSessionConnection(id: "key:xai:default", keyVersion: v1)
+    let accountConn = ChatSessionConnection(id: "account:grok", keyVersion: nil)
+
+    // Account -> xAI API key (pinned v1) on live host applies.
+    XCTAssertEqual(
+      WorkPayerModel.validateGrokBillingSwitch(
+        connection: keyConnV1, modelId: "xai/grok-4.7", openChat: onAccount, state: availableV1, isLiveHost: true
+      ),
+      .apply(.grokConnection(keyConnV1))
+    )
+
+    // Sleeping / offline host fails closed without waking.
+    if case .rejected = WorkPayerModel.validateGrokBillingSwitch(
+      connection: keyConnV1, modelId: "xai/grok-4.7", openChat: onAccount, state: availableV1, isLiveHost: false
+    ) {} else {
+      XCTFail("Expected offline/sleeping host to reject billing switch without wake")
+    }
+
+    // Rotated key (v1 pinned vs v2 live) fails closed.
+    if case .rejected = WorkPayerModel.validateGrokBillingSwitch(
+      connection: keyConnV1, modelId: "xai/grok-4.7", openChat: onAccount, state: availableV2, isLiveHost: true
+    ) {} else {
+      XCTFail("Expected rotated xAI key version to fail closed")
+    }
+
+    // Same model + same pinned key version is a no-op (no spurious updateSession).
+    XCTAssertEqual(
+      WorkPayerModel.validateGrokBillingSwitch(
+        connection: keyConnV1, modelId: "xai/grok-4.7", openChat: onKeyV1, state: availableV1, isLiveHost: true
+      ),
+      .unchanged
+    )
+
+    // Rejected Cloud key -> `account:grok` succeeds on live host so user can switch back to Grok Build sign-in.
+    XCTAssertEqual(
+      WorkPayerModel.validateGrokBillingSwitch(
+        connection: accountConn, modelId: "xai/grok-4.7", openChat: onKeyV1, state: rejectedState, isLiveHost: true
+      ),
+      .apply(.grokConnection(accountConn))
+    )
+
+    // Same model already on `account:grok` is a no-op.
+    XCTAssertEqual(
+      WorkPayerModel.validateGrokBillingSwitch(
+        connection: accountConn, modelId: "xai/grok-4.7", openChat: onAccount, state: availableV1, isLiveHost: true
+      ),
+      .unchanged
+    )
+
+    // Staged Grok billing invalidates rotated/rejected/removed xAI keys immediately
+    // without silently falling back to Grok Build sign-in.
+    XCTAssertEqual(availableV1.resolveStaged(keyConnV1), .key(keyConnV1))
+    XCTAssertEqual(availableV1.resolveStaged(accountConn), .account(accountConn))
+    XCTAssertEqual(availableV1.resolveStaged(nil), .none)
+    if case .staleKey = availableV2.resolveStaged(keyConnV1) {} else {
+      XCTFail("Expected rotated live xAI key to invalidate staged key selection without falling back to account")
+    }
+    if case .staleKey = rejectedState.resolveStaged(keyConnV1) {} else {
+      XCTFail("Expected rejected live xAI key to invalidate staged key selection without falling back to account")
+    }
+    let unavailableState = WorkGrokBillingState(activeKey: false, keyStatus: .unavailable, isCloud: false)
+    if case .staleKey = unavailableState.resolveStaged(keyConnV1) {} else {
+      XCTFail("Expected removed live xAI key to invalidate staged key selection without falling back to account")
+    }
+
+    // Cloud billing hold message for Grok xAI key names Grok Build sign-in recovery.
+    let rejectedHold = WorkCloudBillingHold(
+      sessionId: "chat-1", provider: "grok", failureId: "err-1", reason: .rejectedKey, onKey: true
+    )
+    let missingHold = WorkCloudBillingHold(
+      sessionId: "chat-1", provider: "grok", failureId: "err-2", reason: .missingKey, onKey: true
+    )
+    XCTAssertTrue(rejectedHold.message.contains("Grok Build sign-in"))
+    XCTAssertTrue(missingHold.message.contains("Grok Build sign-in"))
+  }
+
+  /// Recovery picker retry allows re-applying a failed effort after onSelectModel moved a bare Grok chat,
+  /// while rejecting unrelated model/provider/payer changes.
+  func testBareModelRecoveryPickRetryContract() {
+    let before = WorkOpenChatPayer(provider: "grok", modelId: "xai/grok-5-beta", presetId: nil, selection: nil)
+    let afterModel = WorkOpenChatPayer(provider: "grok", modelId: "xai/grok-4.7", presetId: nil, selection: nil)
+    let driftedOther = WorkOpenChatPayer(provider: "grok", modelId: "xai/grok-4-6", presetId: nil, selection: nil)
+    let driftedClaude = WorkOpenChatPayer(provider: "claude", modelId: "claude-sonnet-4-6", presetId: nil, selection: nil)
+
+    XCTAssertTrue(workCanRetryBareModelPick(
+      pickedChat: before, currentChat: before, pickedChange: .model, freshChange: .model,
+      targetModelId: "xai/grok-4.7", targetProvider: "grok"
+    ))
+    XCTAssertTrue(workCanRetryBareModelPick(
+      pickedChat: before, currentChat: afterModel, pickedChange: .model, freshChange: .model,
+      targetModelId: "xai/grok-4.7", targetProvider: "grok"
+    ))
+    XCTAssertFalse(workCanRetryBareModelPick(
+      pickedChat: before, currentChat: driftedOther, pickedChange: .model, freshChange: .model,
+      targetModelId: "xai/grok-4.7", targetProvider: "grok"
+    ))
+    XCTAssertFalse(workCanRetryBareModelPick(
+      pickedChat: before, currentChat: driftedClaude, pickedChange: .model, freshChange: .model,
+      targetModelId: "xai/grok-4.7", targetProvider: "grok"
+    ))
+  }
+
+  /// Archived Cursor chats are read-only (cannot become Leads) and Continue in Grok Build
+  /// prefers the default Grok Build model before falling back to the first available xai/ model.
+  func testRetiredCursorReadOnlyAndGrokTargetContract() {
+    XCTAssertTrue(workIsRetiredCursorChat(provider: "cursor", toolType: nil))
+    XCTAssertTrue(workIsRetiredCursorChat(provider: nil, toolType: "cursor"))
+    XCTAssertTrue(workIsRetiredCursorChat(provider: " Cursor ", toolType: nil))
+    XCTAssertFalse(workIsRetiredCursorChat(provider: "grok", toolType: "grok-chat"))
+    XCTAssertFalse(workCanBeLead(toolType: "cursor"))
+    XCTAssertFalse(workCanBeLead(toolType: "t3-chat"))
+    XCTAssertTrue(workCanBeLead(toolType: "grok-chat"))
+
+    XCTAssertEqual(
+      workRetiredCursorGrokTargetModelId(from: ["claude-sonnet-4-6", "xai/grok-4.7", "xai/grok-4-6"]),
+      "xai/grok-4-6"
+    )
+    XCTAssertEqual(
+      workRetiredCursorGrokTargetModelId(from: ["claude-sonnet-4-6", "xai/grok-4.7"]),
+      "xai/grok-4.7"
+    )
+    XCTAssertNil(workRetiredCursorGrokTargetModelId(from: ["claude-sonnet-4-6", "openai/gpt-5.4"]))
+
+    // Failed or unavailable catalog read must not be misreported as missing Grok Build login.
+    let readError = NSError(domain: "ADE", code: 24, userInfo: [NSLocalizedDescriptionKey: "Disconnected"])
+    XCTAssertEqual(
+      WorkRetiredCursorGrokTargetResolution.resolve(.failure(readError)),
+      .catalogUnavailable
+    )
+    XCTAssertEqual(
+      WorkRetiredCursorGrokTargetResolution.resolve(.success(nil)),
+      .catalogUnavailable
+    )
+    XCTAssertEqual(
+      WorkRetiredCursorGrokTargetResolution.resolve(.success(["claude-sonnet-4-6"])),
+      .connectRequired
+    )
+    XCTAssertEqual(
+      WorkRetiredCursorGrokTargetResolution.resolve(.success(["claude-sonnet-4-6", "xai/grok-4.7", "xai/grok-4-6"])),
+      .target("xai/grok-4-6")
+    )
+  }
+
+  /// AccountProviderApiKeySheet target place matches the answering host (Cloud vs personal computer).
+  func testGrokBuildAccountKeySheetPlaceMatchesTarget() {
+    let sync = SyncService()
+    let fleet = MachineFleet()
+    let cloudComputer = SettingsProviderComputer(
+      id: SettingsProvidersPage.cloudScopeId, name: Brand.cloudName, symbol: ADECloudMachine.symbol, kind: .cloud
+    )
+    let studioComputer = SettingsProviderComputer(
+      id: "machine:studio", name: "Mac Studio", symbol: "macstudio", kind: .projectLink, fleetKey: "machine:studio", colorKey: "acct-studio"
+    )
+    let cloudOnly = settingsAccountKeyHostAndPlace(
+      [cloudComputer], syncService: sync, fleet: fleet, projectLink: nil, cloudOffered: true, fallbackName: "Mac Studio"
+    )
+    XCTAssertTrue(cloudOnly.place.isCloud)
+    XCTAssertEqual(cloudOnly.place.scopeKey, IntegrationWhereScope.cloudKey)
+    XCTAssertEqual(cloudOnly.place.name, Brand.cloudName)
+
+    let personal = settingsAccountKeyHostAndPlace(
+      [studioComputer, cloudComputer], syncService: sync, fleet: fleet, projectLink: studioComputer, cloudOffered: true, fallbackName: "Mac Studio"
+    )
+    XCTAssertFalse(personal.place.isCloud)
+    XCTAssertEqual(personal.place.scopeKey, "acct-studio")
+    XCTAssertEqual(personal.place.name, "Mac Studio")
+  }
 }

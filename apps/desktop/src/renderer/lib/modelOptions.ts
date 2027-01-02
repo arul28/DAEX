@@ -64,11 +64,10 @@ function hasDynamicLocalModelIdsForProvider(
 }
 
 export interface DeriveModelOptions {
-  includeCursor?: boolean;
   includeDroid?: boolean;
 }
 
-/** True when the id resolves to a registry or dynamic Cursor/Droid/OpenCode/local model. */
+/** True when the id resolves to a registry or dynamic Droid/OpenCode/local model. */
 export function isKnownSelectableChatModelId(modelId: string | null | undefined): boolean {
   const id = String(modelId ?? "").trim();
   if (!id.length) return false;
@@ -81,12 +80,9 @@ export function deriveConfiguredModelIds(
 ): ModelId[] {
   if (!status) return [];
 
-  const { includeCursor = true, includeDroid = true } = options ?? {};
+  const { includeDroid = true } = options ?? {};
   const runtimeConnections = (status as { runtimeConnections?: Record<string, AiRuntimeConnectionStatus> } | null | undefined)?.runtimeConnections;
 
-  // Derive available models from detectedAuth. Cursor SDK models are only
-  // merged after the runtime connection is ready; a stored key alone is not
-  // enough because SDK/package/model access can still fail.
   const ids = new Set<ModelId>();
 
   // Build a set of local model IDs that are already represented by an OpenCode
@@ -103,7 +99,7 @@ export function deriveConfiguredModelIds(
 
   for (const auth of status.detectedAuth ?? []) {
     if (auth.type === "cli-subscription") {
-      if (!auth.authenticated || auth.cli === "cursor") continue;
+      if (!auth.authenticated) continue;
       const familyMap: Record<string, string> = { claude: "anthropic", codex: "openai", muse: "muse" };
       const family = auth.cli ? familyMap[auth.cli] : undefined;
       if (family) addKnownModelIds(ids, family, true);
@@ -157,17 +153,6 @@ export function deriveConfiguredModelIds(
   for (const [cli, prefix] of ACP_MODEL_PREFIXES) {
     if (status.availableProviders?.[cli] === true) {
       addAvailableModelIdsByPrefix(ids, status.availableModelIds, prefix);
-    }
-  }
-
-  if (includeCursor) {
-    const cursorAvailable = status.availableProviders?.cursor === true
-      || status.providerConnections?.cursor?.runtimeAvailable === true;
-    if (cursorAvailable && status.availableModelIds?.length) {
-      for (const raw of status.availableModelIds) {
-        const id = String(raw ?? "").trim();
-        if (id.startsWith("cursor/")) ids.add(id as ModelId);
-      }
     }
   }
 

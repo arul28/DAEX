@@ -545,15 +545,17 @@ private struct SettingsNativeApiKeysCard: View {
   @StateObject private var keys = AccountProviderKeysStore()
   @State private var editing: Editing?
 
+  private static let builtInKeyProviders: [NativeApiKeyProvider] = [.anthropic, .openai, .antigravityGemini, .xai]
+
   private var hostToken: String {
     guard let host else { return "none" }
     return "\(ObjectIdentifier(host))|\(host.providerAccountsConnected)"
   }
 
   var body: some View {
-    ADESettingsSection("Built-in agent keys", hint: "Used directly by Claude Code, Codex and Antigravity.") {
+    ADESettingsSection("Built-in agent keys", hint: "Used directly by Claude Code, Codex, Antigravity and Grok Build.") {
       if let host, !keys.unsupported {
-        ForEach(ConnectionHarness.nativeKeyProviders) { provider in
+        ForEach(Self.builtInKeyProviders) { provider in
           // A key that is there but can't be read is never offered as "Add".
           if keys.keys[provider]?.settingsIssue != nil, let problem = keys.keyReadError(for: provider) {
             ProviderKeyReadNotice(store: keys, provider: provider, host: host, message: problem)
@@ -566,7 +568,7 @@ private struct SettingsNativeApiKeysCard: View {
           if keys.loading && !keys.loaded && keys.keys.isEmpty {
             ADESettingsLoadingRow(title: "Loading saved keys…")
           } else {
-            ForEach(ConnectionHarness.nativeKeyProviders) { provider in row(provider, host: host) }
+            ForEach(Self.builtInKeyProviders) { provider in row(provider, host: host) }
           }
         }
       } else {

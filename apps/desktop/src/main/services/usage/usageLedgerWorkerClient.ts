@@ -144,7 +144,7 @@ function isCostSnapshot(value: unknown): value is CostSnapshot {
 }
 
 function isUsageProvider(value: string): value is UsageProvider {
-  return value === "claude" || value === "codex" || value === "cursor";
+  return value === "claude" || value === "codex";
 }
 
 function parseProjectCostsByRoot(value: unknown): Record<string, CostSnapshot[]> {

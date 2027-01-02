@@ -254,10 +254,10 @@ export function FeatureWall({ lead }: { lead?: ReactNode }) {
             title="Providers & accounts"
             body="API keys and supported logins, synced across your machines."
             src="/images/home/wall/providers.webp"
-            alt={`${BRAND.NAME} Providers settings showing Claude Code, Codex CLI, Cursor, Droid, GitHub Copilot, OpenCode and more`}
+            alt={`${BRAND.NAME} Providers settings showing Claude Code, Codex CLI, Grok Build, Droid, GitHub Copilot, OpenCode and more`}
             glow="rgba(167,139,250,0.22)"
             to="/models"
-            linkLabel="All 13 agents"
+            linkLabel="All 12 agents"
           />
 
           {/* The iconic violet center tile */}
@@ -420,7 +420,7 @@ export function FeatureWall({ lead }: { lead?: ReactNode }) {
             <Small icon={Link2} title="Deep links" body="Link to any chat, file or PR." tint="text-violet-300" />
             <Small icon={BellRing} title="Notifications" body="Know when an agent needs you, on any device." tint="text-rose-300" />
 
-            <Small span="2x1" icon={Import} title="Import chats" body="Bring in your past Claude Code, Codex and Cursor sessions." tint="text-violet-300" />
+            <Small span="2x1" icon={Import} title="Import chats" body="Bring in your past Claude Code and Codex sessions." tint="text-violet-300" />
             <Small span="2x1" icon={LayoutDashboard} title="Home widgets" body="Projects, PRs, usage limits, machine health, weather and contributions." tint="text-sky-300" />
 
             <ScreenTile

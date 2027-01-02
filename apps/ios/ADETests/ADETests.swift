@@ -997,7 +997,7 @@ final class ADETests: XCTestCase {
         "codexSandbox": w.codexSandbox, "codexConfigSource": w.codexConfigSource,
         "opencodePermissionMode": w.opencodePermissionMode, "droidPermissionMode": w.droidPermissionMode,
         "musePermissionMode": w.musePermissionMode, "copilotPermissionMode": w.copilotPermissionMode,
-        "devinPermissionMode": w.devinPermissionMode, "cursorModeId": w.cursorModeId,
+        "devinPermissionMode": w.devinPermissionMode,
       ]
       return fields.compactMapValues { $0 }
     }
@@ -1015,8 +1015,6 @@ final class ADETests: XCTestCase {
     let chats: [(provider: String, mode: String, expected: [String: String])] = [
       ("claude", "auto", ["permissionMode": "auto", "claudePermissionMode": "auto", "interactionMode": "default"]),
       ("codex", "edit", ["permissionMode": "edit", "codexApprovalPolicy": "untrusted", "codexSandbox": "workspace-write", "codexConfigSource": "flags"]),
-      ("cursor", "edit", ["permissionMode": "edit", "cursorModeId": "ask"]),
-      ("cursor", "full-auto", ["permissionMode": "full-auto", "cursorModeId": "full-auto"]),
       ("opencode", "default", ["permissionMode": "edit", "opencodePermissionMode": "edit"]),
       ("droid", "auto-high", ["permissionMode": "full-auto", "droidPermissionMode": "auto-high"]),
       ("droid", "agi", ["permissionMode": "full-auto", "droidPermissionMode": "agi"]),
@@ -3358,9 +3356,9 @@ final class ADETests: XCTestCase {
       "timestamp": "2026-03-17T00:01:30.000Z",
       "event": {
         "type": "error",
-        "message": "Cursor SDK stream failed.",
-        "detail": "Cursor request ID: req-cursor-1",
-        "errorInfo": { "category": "network", "provider": "Cursor" },
+        "message": "Copilot SDK stream failed.",
+        "detail": "Copilot request ID: req-copilot-1",
+        "errorInfo": { "category": "network", "provider": "Copilot" },
         "turnId": "turn-error"
       }
     }
@@ -3370,8 +3368,8 @@ final class ADETests: XCTestCase {
     guard case .error(let errorMessage, let errorDetail, let errorTurnId, _, let errorInfo) = errorEnvelope.event else {
       return XCTFail("Expected error event.")
     }
-    XCTAssertEqual(errorMessage, "Cursor SDK stream failed.")
-    XCTAssertEqual(errorDetail, "Cursor request ID: req-cursor-1")
+    XCTAssertEqual(errorMessage, "Copilot SDK stream failed.")
+    XCTAssertEqual(errorDetail, "Copilot request ID: req-copilot-1")
     XCTAssertEqual(errorTurnId, "turn-error")
     guard case .object(let errorInfoObject) = errorInfo else {
       return XCTFail("Expected error info object.")
@@ -5774,14 +5772,14 @@ final class ADETests: XCTestCase {
           {"modelId": "openai/gpt-5.5", "provider": "codex", "reasoningEffort": "high"},
           {"modelId": "anthropic/claude-opus-5", "provider": "claude", "account": {"kind": "account", "instanceId": "claude-2"}, "accountLabel": "work@example.com"},
           {"modelId": "anthropic/claude-haiku-5", "provider": "claude", "account": {"kind": "most_room"}},
-          {"provider": "cursor"},
-          {"modelId": "cursor/composer-2", "provider": "cursor", "account": {"kind": "future_rule"}, "newField": 1}
+          {"provider": "grok"},
+          {"modelId": "xai/grok-4-6", "provider": "grok", "account": {"kind": "future_rule"}, "newField": 1}
         ],
         "end": "stop", "returnWhenReset": true, "updatedAt": "2026-12-01T10:00:00.000Z",
         "triggers": ["overloaded", "not_a_trigger", "access"]
       },
       "fallbackChainState": {"stepIndex": 1, "origin": {"provider": "claude", "model": "claude-sonnet-5", "label": "Claude Sonnet 5"}, "returnAt": "2026-12-01T11:00:00.000Z", "limited": [], "lastMove": null, "pendingMove": null},
-      "supported": true, "allowedStepProviders": ["claude", "codex", "cursor", "opencode", "copilot"],
+      "supported": true, "allowedStepProviders": ["claude", "codex", "grok", "opencode", "copilot"],
       "canFallFromCurrent": true, "limitedNow": {"resetAt": null}, "notes": ["A note."],
       "supportedTriggers": ["usage_limit", "overloaded", "model_unavailable", "budget", "access", "cli_missing"],
       "detectableTriggers": ["usage_limit", "overloaded"],
@@ -5791,7 +5789,7 @@ final class ADETests: XCTestCase {
     let view = try JSONDecoder().decode(AgentChatFallbackChainView.self, from: Data(current.utf8))
     let chain = try XCTUnwrap(view.fallbackChain)
     // The step with no model is dropped; an unknown account rule reads as none.
-    XCTAssertEqual(chain.steps.map(\.modelId), ["openai/gpt-5.5", "anthropic/claude-opus-5", "anthropic/claude-haiku-5", "cursor/composer-2"])
+    XCTAssertEqual(chain.steps.map(\.modelId), ["openai/gpt-5.5", "anthropic/claude-opus-5", "anthropic/claude-haiku-5", "xai/grok-4-6"])
     XCTAssertEqual(chain.steps[0].reasoningEffort, "high")
     XCTAssertEqual(chain.steps[1].account, .account(instanceId: "claude-2"))
     XCTAssertEqual(chain.steps[1].accountLabel, "work@example.com")
@@ -6037,7 +6035,7 @@ final class ADETests: XCTestCase {
       "providers": [
         { "provider": "claude", "totalTokens": 80, "estimation": "exact", "scopeSupported": true, "adeOriginatedTokens": 70, "externalTokens": 10 },
         { "provider": 42 },
-        { "provider": "cursor", "totalTokens": 20, "estimation": "chars", "scopeSupported": false }
+        { "provider": "grok", "totalTokens": 20, "estimation": "chars", "scopeSupported": false }
       ]
     }
     """
@@ -10114,8 +10112,6 @@ final class ADETests: XCTestCase {
     let runningTerminal = makeTerminalSessionSummary(toolType: "codex-chat", runtimeState: "running", status: "running")
     XCTAssertTrue(workChatShouldSteerActiveTurn(session: runningTerminal, summary: nil))
 
-    // Claude can promote a staged row either way, and so can Cursor since
-    // `Run.steer()` arrived in @cursor/sdk 1.0.31. Codex folds a `turn/steer`
     // request into the running turn, so it promotes inline but never
     // interrupts. `atomicDispatchModes` drops `.queue`, which is staging, not a
     // promotion target.
@@ -10130,14 +10126,6 @@ final class ADETests: XCTestCase {
       workChatManualSteerDispatchModes(session: makeTerminalSessionSummary(toolType: "codex-chat"), summary: nil, hostSupportsOpenCodeSteer: true),
       [.inline]
     )
-    XCTAssertEqual(
-      workChatManualSteerDispatchModes(
-        session: makeTerminalSessionSummary(toolType: "cursor"),
-        summary: nil,
-        hostSupportsOpenCodeSteer: true
-      ),
-      [.inline, .interrupt]
-    )
     let openCodeSummary = makeAgentChatSessionSummary(provider: "opencode", status: "active")
     XCTAssertEqual(
       workChatManualSteerDispatchModes(session: nil, summary: openCodeSummary, hostSupportsOpenCodeSteer: true),
@@ -10146,19 +10134,6 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(
       workChatManualSteerDispatchModes(session: nil, summary: openCodeSummary, hostSupportsOpenCodeSteer: false),
       []
-    )
-    var cursorCloudSummary = makeAgentChatSessionSummary(provider: "cursor", status: "active")
-    cursorCloudSummary.cursorCloudAgentId = "cloud-agent-1"
-    // SDK 1.5.2 steers a Cursor Cloud run too, so a cloud chat keeps inline.
-    XCTAssertEqual(
-      workChatManualSteerDispatchModes(session: nil, summary: cursorCloudSummary, hostSupportsOpenCodeSteer: true),
-      [.inline, .interrupt]
-    )
-    // Host pin wins: leftover agent id on a local session must keep inline.
-    cursorCloudSummary.cursorRuntime = "local"
-    XCTAssertEqual(
-      workChatManualSteerDispatchModes(session: nil, summary: cursorCloudSummary, hostSupportsOpenCodeSteer: true),
-      [.inline, .interrupt]
     )
     XCTAssertEqual(workChatManualSteerDispatchModes(session: nil, summary: nil, hostSupportsOpenCodeSteer: true), [])
   }
@@ -10181,19 +10156,6 @@ final class ADETests: XCTestCase {
     // Queue is the absence of an atomic dispatch, not a third wire value.
     XCTAssertNil(workChatAtomicSteerDispatchMode(deliveryMode: .queue, dispatchModes: claudeModes))
 
-    // Cursor honors both atomic modes now, so neither one may be dropped on the
-    // way to the host.
-    let cursorModes = WorkActiveSendCapability.forProvider("cursor").atomicDispatchModes
-    XCTAssertEqual(
-      workChatAtomicSteerDispatchMode(deliveryMode: .interrupt, dispatchModes: cursorModes),
-      "interrupt"
-    )
-    XCTAssertEqual(
-      workChatAtomicSteerDispatchMode(deliveryMode: .inline, dispatchModes: cursorModes),
-      "inline"
-    )
-
-    // Codex is the mirror of Cursor: it has inline and no interrupt.
     let codexModes = WorkActiveSendCapability.forProvider("codex").atomicDispatchModes
     XCTAssertEqual(
       workChatAtomicSteerDispatchMode(deliveryMode: .inline, dispatchModes: codexModes),
@@ -10281,29 +10243,6 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(summary.activeBackgroundTaskCount, 3)
   }
 
-  func testAgentChatSessionSummaryDecodesCursorRuntimeOverLeftoverCloudAgentId() throws {
-    let data = Data(#"""
-    {
-      "sessionId":"chat-1",
-      "laneId":"lane-1",
-      "provider":"cursor",
-      "model":"composer-2",
-      "status":"idle",
-      "startedAt":"2026-09-17T00:00:00.000Z",
-      "lastActivityAt":"2026-09-17T00:00:03.000Z",
-      "cursorCloudAgentId":"cloud-agent-1",
-      "cursorRuntime":"local"
-    }
-    """#.utf8)
-    let summary = try JSONDecoder().decode(AgentChatSessionSummary.self, from: data)
-    XCTAssertEqual(summary.cursorCloudAgentId, "cloud-agent-1")
-    XCTAssertEqual(summary.cursorRuntime, "local")
-    XCTAssertFalse(workChatCursorSessionRunsInCloud(
-      provider: summary.provider,
-      cursorRuntime: summary.cursorRuntime,
-      cursorCloudAgentId: summary.cursorCloudAgentId
-    ))
-  }
 
   func testAgentChatContextUsageCategoryDecodesKindNotName() throws {
     let data = Data(#"""
@@ -11042,15 +10981,15 @@ final class ADETests: XCTestCase {
 
   // MARK: - Work chat transcript anchor restore
 
-  func testAgentChatSessionSummaryDecodesCursorAndControlFields() throws {
+  func testAgentChatSessionSummaryDecodesControlFields() throws {
     let payload: [String: Any] = [
       "sessionId": "chat-1",
       "laneId": "lane-1",
-      "provider": "cursor",
-      "model": "cursor-agent",
-      "modelId": "cursor-agent-1",
+      "provider": "grok",
+      "model": "grok",
+      "modelId": "xai/grok-4-6",
       "sessionProfile": "profile-1",
-      "title": "Cursor chat",
+      "title": "Grok Build chat",
       "goal": "Land Work tab parity",
       "reasoningEffort": "medium",
       "executionMode": "agent",
@@ -11062,16 +11001,6 @@ final class ADETests: XCTestCase {
       "codexConfigSource": "host",
       "opencodePermissionMode": "edit",
       "droidPermissionMode": "auto-low",
-      "cursorModeSnapshot": [
-        "currentModeId": "ask",
-        "availableModeIds": ["agent", "ask", "manual"],
-      ],
-      "cursorModeId": "ask",
-      "cursorConfigValues": [
-        "voice": true,
-        "temperature": 0.5,
-        "notes": "mobile",
-      ],
       "identityKey": "identity-1",
       "surface": "work",
       "automationId": "automation-1",
@@ -11111,15 +11040,8 @@ final class ADETests: XCTestCase {
     let summary = try JSONDecoder().decode(AgentChatSessionSummary.self, from: data)
 
     XCTAssertEqual(summary.sessionId, "chat-1")
-    XCTAssertEqual(summary.provider, "cursor")
+    XCTAssertEqual(summary.provider, "grok")
     XCTAssertEqual(summary.droidPermissionMode, "auto-low")
-    XCTAssertEqual(summary.cursorModeId, "ask")
-    XCTAssertEqual(summary.cursorModeSnapshot, .object([
-      "currentModeId": .string("ask"),
-      "availableModeIds": .array([.string("agent"), .string("ask"), .string("manual")]),
-    ]))
-    XCTAssertEqual(summary.cursorConfigValues?["voice"], .bool(true))
-    XCTAssertEqual(summary.cursorConfigValues?["temperature"], .number(0.5))
     XCTAssertEqual(summary.completion?.artifacts?.first?.reference, "docs/transcript.md")
     XCTAssertTrue(summary.awaitingInput ?? false)
     XCTAssertEqual(summary.pendingInputItemId, "pending-item-1")
@@ -11214,154 +11136,6 @@ final class ADETests: XCTestCase {
     qwen.applyModeUpdate(clearACP)
     XCTAssertNil(qwen.acpConfigSnapshot)
     XCTAssertFalse(workSessionIsPlanning(summary: qwen))
-  }
-
-  func testAgentChatSessionSummaryPreservesExplicitCursorModeClear() throws {
-    let payload: [String: Any] = [
-      "sessionId": "chat-cleared",
-      "laneId": "lane-1",
-      "provider": "cursor",
-      "model": "composer-2",
-      "permissionMode": "default",
-      "cursorModeSnapshot": [
-        "currentModeId": "full-auto",
-        "availableModeIds": ["agent", "ask", "plan", "full-auto"],
-      ],
-      "cursorModeId": NSNull(),
-      "cursorModeIdWasCleared": true,
-      "status": "idle",
-      "startedAt": "2026-03-25T00:00:00.000Z",
-      "lastActivityAt": "2026-03-25T00:00:00.000Z",
-    ]
-
-    let summary = try JSONDecoder().decode(
-      AgentChatSessionSummary.self,
-      from: try JSONSerialization.data(withJSONObject: payload)
-    )
-
-    XCTAssertTrue(summary.cursorModeIdWasCleared == true)
-    XCTAssertEqual(workInitialRuntimeMode(summary), "default")
-    XCTAssertEqual(workInitialCursorModeId(summary), "agent")
-  }
-
-  func testAgentChatMetaModeUpdateAppliesCursorConfigAndExplicitClear() throws {
-    let summaryPayload: [String: Any] = [
-      "sessionId": "chat-1",
-      "laneId": "lane-1",
-      "provider": "cursor",
-      "model": "cursor-agent",
-      "modelId": "cursor-agent-1",
-      "cursorModeId": "ask",
-      "cursorConfigValues": ["voice": true],
-      "status": "running",
-      "startedAt": "2026-03-25T00:00:00.000Z",
-      "lastActivityAt": "2026-03-25T00:00:00.000Z",
-    ]
-    var summary = try JSONDecoder().decode(
-      AgentChatSessionSummary.self,
-      from: try JSONSerialization.data(withJSONObject: summaryPayload)
-    )
-    XCTAssertEqual(summary.cursorModeId, "ask")
-
-    // A config-only update carries new cursorConfigValues and, per the host
-    // emit, the current (non-null) cursorModeId. Both should be applied.
-    let configUpdate = try JSONDecoder().decode(
-      AgentChatSessionMetaModeUpdate.self,
-      from: try JSONSerialization.data(withJSONObject: [
-        "type": "session_meta_updated",
-        "cursorModeId": "ask",
-        "cursorConfigValues": ["voice": false, "temperature": 0.7],
-      ])
-    )
-    XCTAssertTrue(configUpdate.hasAnyField)
-    summary.applyModeUpdate(configUpdate)
-    XCTAssertEqual(summary.cursorModeId, "ask")
-    XCTAssertEqual(summary.cursorConfigValues?["voice"], .bool(false))
-    XCTAssertEqual(summary.cursorConfigValues?["temperature"], .number(0.7))
-
-    // An explicit `cursorModeId: null` is an intentional clear and must drop
-    // the mode rather than being ignored as if the key were absent.
-    let clearUpdate = try JSONDecoder().decode(
-      AgentChatSessionMetaModeUpdate.self,
-      from: try JSONSerialization.data(withJSONObject: [
-        "type": "session_meta_updated",
-        "cursorModeId": NSNull(),
-      ])
-    )
-    XCTAssertTrue(clearUpdate.cursorModeIdWasCleared)
-    XCTAssertTrue(clearUpdate.hasAnyField)
-    summary.applyModeUpdate(clearUpdate)
-    XCTAssertNil(summary.cursorModeId)
-    XCTAssertTrue(summary.cursorModeIdWasCleared == true)
-
-    // A partial update that omits cursorModeId entirely must NOT clear it.
-    summary.cursorModeId = "agent"
-    summary.cursorModeIdWasCleared = false
-    let unrelatedUpdate = try JSONDecoder().decode(
-      AgentChatSessionMetaModeUpdate.self,
-      from: try JSONSerialization.data(withJSONObject: [
-        "type": "session_meta_updated",
-        "permissionMode": "edit",
-      ])
-    )
-    XCTAssertFalse(unrelatedUpdate.cursorModeIdWasCleared)
-    summary.applyModeUpdate(unrelatedUpdate)
-    XCTAssertEqual(summary.cursorModeId, "agent")
-
-    // An explicit `cursorConfigValues: null` is likewise an intentional clear —
-    // decodeIfPresent alone collapses it into "absent", so the decoder records
-    // `cursorConfigValuesWasCleared` and applyModeUpdate drops the stale config.
-    summary.cursorConfigValues = ["voice": .bool(true)]
-    let configClearUpdate = try JSONDecoder().decode(
-      AgentChatSessionMetaModeUpdate.self,
-      from: try JSONSerialization.data(withJSONObject: [
-        "type": "session_meta_updated",
-        "cursorConfigValues": NSNull(),
-      ])
-    )
-    XCTAssertTrue(configClearUpdate.cursorConfigValuesWasCleared)
-    XCTAssertTrue(configClearUpdate.hasAnyField)
-    summary.applyModeUpdate(configClearUpdate)
-    XCTAssertNil(summary.cursorConfigValues)
-
-    // A partial update that omits cursorConfigValues must NOT clear it.
-    summary.cursorConfigValues = ["voice": .bool(true)]
-    XCTAssertFalse(unrelatedUpdate.cursorConfigValuesWasCleared)
-    summary.applyModeUpdate(unrelatedUpdate)
-    XCTAssertEqual(summary.cursorConfigValues?["voice"], .bool(true))
-
-    // The cache fold above is only half the story: the open chat view rebuilds
-    // its LIVE summary from the cache via `mergeModeFields(from:)`. The cache is
-    // authoritative for cursor fields, and the explicit clear marker travels
-    // with the nullable mode so Swift does not mistake null for omission.
-    var cachedAfterClear = summary
-    cachedAfterClear.cursorModeId = nil
-    cachedAfterClear.cursorModeIdWasCleared = true
-    cachedAfterClear.cursorConfigValues = nil
-    var liveSummary = summary
-    liveSummary.cursorModeId = "agent"
-    liveSummary.cursorConfigValues = ["voice": .bool(true)]
-    var mergedCleared = liveSummary
-    mergedCleared.mergeModeFields(from: cachedAfterClear)
-    XCTAssertNil(mergedCleared.cursorModeId, "explicit cache clear must null the live cursor mode")
-    XCTAssertNil(mergedCleared.cursorConfigValues, "explicit cache clear must null the live cursor config")
-
-    // Regression guard (the "stale clear marker wins" bug): after a clear, a
-    // host that RESTORES a non-null mode/config must reset the marker, so the
-    // restored value survives.
-    var cachedRestored = summary
-    cachedRestored.cursorModeId = "plan"
-    cachedRestored.cursorModeIdWasCleared = false
-    cachedRestored.cursorConfigValues = ["voice": .bool(false)]
-    var liveAfterClear = liveSummary
-    liveAfterClear.cursorModeId = nil
-    liveAfterClear.cursorConfigValues = nil
-    liveAfterClear.mergeModeFields(from: cachedRestored)
-    XCTAssertEqual(liveAfterClear.cursorModeId, "plan", "a host-restored mode must not be re-cleared")
-    XCTAssertEqual(
-      liveAfterClear.cursorConfigValues?["voice"], .bool(false),
-      "a host-restored config must not be re-cleared"
-    )
   }
 
   func testAgentChatSessionDecodesCodexFastModeFlag() throws {
@@ -13345,9 +13119,6 @@ final class ADETests: XCTestCase {
       codexConfigSource: nil,
       opencodePermissionMode: opencodePermissionMode,
       droidPermissionMode: nil,
-      cursorModeSnapshot: nil,
-      cursorModeId: nil,
-      cursorConfigValues: nil,
       identityKey: nil,
       surface: nil,
       automationId: nil,
@@ -13793,8 +13564,7 @@ final class ADETests: XCTestCase {
   /// A remembered mode is only restorable when the chat's current provider can
   /// honor it — Codex has no interrupt channel, so an interrupt carried over
   /// from a Claude chat has to fall back to that provider's default rather than
-  /// being sent and rejected by the host. Cursor stopped demonstrating this
-  /// when it gained the inline channel, so the case is stated against Codex.
+  /// being sent and rejected by the host.
   func testRememberedSendModeFallsBackWhenProviderCannotHonorIt() {
     let codex = WorkActiveSendCapability.forProvider("codex")
     XCTAssertEqual(codex.modes, [.inline, .queue])
@@ -14175,32 +13945,6 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(session.isCtoChild)
   }
 
-  func testTerminalSessionSummaryDecodesCursorRuntimeOverLeftoverCloudAgentId() throws {
-    let json = """
-    {
-      "id": "term-cursor-local",
-      "laneId": "lane-1",
-      "laneName": "Feature",
-      "tracked": true,
-      "pinned": false,
-      "title": "Cursor chat",
-      "status": "running",
-      "startedAt": "2026-09-17T00:00:00.000Z",
-      "transcriptPath": "/tmp/transcript.jsonl",
-      "runtimeState": "running",
-      "cursorCloudAgentId": "cloud-agent-1",
-      "cursorRuntime": "local"
-    }
-    """.data(using: .utf8)!
-    let session = try JSONDecoder().decode(TerminalSessionSummary.self, from: json)
-    XCTAssertEqual(session.cursorCloudAgentId, "cloud-agent-1")
-    XCTAssertEqual(session.cursorRuntime, "local")
-    XCTAssertFalse(workChatCursorSessionRunsInCloud(
-      provider: "cursor",
-      cursorRuntime: session.cursorRuntime,
-      cursorCloudAgentId: session.cursorCloudAgentId
-    ))
-  }
 
   /// Absent is the no-op value, and it is by far the common case: an older host
   /// omits the field, and so does every chat with no parent or an ordinary chat

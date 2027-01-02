@@ -6,11 +6,9 @@ function draftCloudTargetOf(picked: {
   ade: boolean;
   adeLaneId: string | null;
   adeSizeId: CloudSizeId | null;
-  cursor: boolean;
   devin: boolean;
 }): WorkDraftCloudTarget | null {
   if (picked.ade) return { provider: "ade", laneId: picked.adeLaneId, sizeId: picked.adeSizeId };
-  if (picked.cursor) return { provider: "cursor" };
   if (picked.devin) return { provider: "devin" };
   return null;
 }
@@ -23,7 +21,7 @@ function sameDraftCloudTarget(a: WorkDraftCloudTarget | null, b: WorkDraftCloudT
 
 /**
  * A cloud picked in the Work draft's Run on menu (ADE Cloud with its lane and
- * size, Cursor Cloud, Devin Cloud) is kept with the draft's machine pick
+ * size,  Devin Cloud) is kept with the draft's machine pick
  * (`draftCloudTarget` beside `draftMachineId` in Work's view state), so leaving
  * the draft and coming back shows the same pick. Only the draft surface that
  * keeps its machine pick (`keeps`) keeps this one.
@@ -34,7 +32,7 @@ function sameDraftCloudTarget(a: WorkDraftCloudTarget | null, b: WorkDraftCloudT
  *
  * Every place the person picks a machine or a cloud calls `markChosen()`
  * before setting its state: a saved pick still waiting to be put back must not
- * replace that choice, and the choice is saved even while Cursor or Devin
+ * replace that choice, and the choice is saved even while Devin
  * Cloud's gate is closed.
  */
 export function useDraftCloudPick({
@@ -43,9 +41,7 @@ export function useDraftCloudPick({
   adePicked,
   adeLaneId,
   adeSizeId,
-  cursorPicked,
   devinPicked,
-  cursorCanLaunch,
   devinCanLaunch,
   apply,
 }: {
@@ -54,11 +50,9 @@ export function useDraftCloudPick({
   adePicked: boolean;
   adeLaneId: string | null;
   adeSizeId: CloudSizeId | null;
-  cursorPicked: boolean;
   devinPicked: boolean;
-  cursorCanLaunch: boolean;
   devinCanLaunch: boolean;
-  /** Puts a saved pick back on the draft. Cursor and Devin come only once they can launch. */
+  /** Puts a saved pick back on the draft. Restore Devin only when it can launch. */
   apply: (saved: WorkDraftCloudTarget) => void;
 }): { markChosen: () => void } {
   const appStoreApi = useAppStoreApi();
@@ -69,7 +63,7 @@ export function useDraftCloudPick({
    * never overwrites the saved pick.
    */
   const restoredKeyRef = useRef<string | null>(null);
-  /** The next save follows a pick by the person, not a gate dropping Cursor or Devin. */
+  /** The next save follows a pick by the person, not a gate dropping Devin. */
   const personPickedRef = useRef(false);
   /**
    * The restore ran in this pass: the save effect after it still sees the
@@ -90,22 +84,21 @@ export function useDraftCloudPick({
   }, [projectKey]);
 
   const current = useMemo(
-    () => draftCloudTargetOf({ ade: adePicked, adeLaneId, adeSizeId, cursor: cursorPicked, devin: devinPicked }),
-    [adeLaneId, adePicked, adeSizeId, cursorPicked, devinPicked],
+    () => draftCloudTargetOf({ ade: adePicked, adeLaneId, adeSizeId, devin: devinPicked }),
+    [adeLaneId, adePicked, adeSizeId, devinPicked],
   );
   currentRef.current = current;
-  /** Cursor or Devin Cloud can't be picked here right now (sign-in, a chat that already started). */
+  /** Devin Cloud can't be picked here right now (sign-in, a chat that already started). */
   const gateClosed = useCallback((target: WorkDraftCloudTarget | null) => (
-    (target?.provider === "cursor" && !cursorCanLaunch)
-    || (target?.provider === "devin" && !devinCanLaunch)
-  ), [cursorCanLaunch, devinCanLaunch]);
+    (target?.provider === "devin" && !devinCanLaunch)
+  ), [ devinCanLaunch]);
 
   useEffect(() => {
     if (!keeps || !projectKey) return;
     if (restoredKeyRef.current === projectKey) return;
     const saved = appStoreApi.getState().getWorkViewState(projectKey).draftCloudTarget;
     // ADE Cloud's pick is put back at once: it takes effect only while access
-    // says so. Cursor and Devin Cloud are put back once they can be picked
+    // says so. Devin Cloud are put back once they can be picked
     // here (sign-in read); until then the saved pick waits, untouched.
     if (gateClosed(saved)) return;
     if (saved) apply(saved);
@@ -123,7 +116,7 @@ export function useDraftCloudPick({
     if (restoredKeyRef.current !== projectKey) return;
     const saved = appStoreApi.getState().getWorkViewState(projectKey).draftCloudTarget;
     if (sameDraftCloudTarget(saved, current)) return;
-    // A Cursor or Devin pick dropped because that cloud can't be picked here
+    // A Devin pick dropped because that cloud can't be picked here
     // right now (sign-in, a chat that already started) was dropped by its
     // gate, not by the person: the saved pick stays for when it can.
     if (!byPerson && !current && gateClosed(saved)) return;

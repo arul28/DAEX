@@ -255,8 +255,8 @@ it("rejects in-flight searches across a project switch and never leaks prior-pro
   inflightQuick.resolve([{ path: "project-a/secret.ts" }]);
   inflightText.resolve([{ path: "project-a/secret.ts", line: 1, column: 1, preview: "secret" }]);
 
-  await expect(quickPromise).rejects.toMatchObject({ code: "project_changed" });
-  await expect(textPromise).rejects.toMatchObject({ code: "project_changed" });
+  await expect(quickPromise).rejects.toMatchObject({ code: "project_changed", adeExpected: "environment" });
+  await expect(textPromise).rejects.toMatchObject({ code: "project_changed", adeExpected: "environment" });
 
   // Searching the same workspaceId and query on project-b hits the host under project-b.
   requestFile.mockResolvedValueOnce([{ path: "project-b/index.ts" }]);

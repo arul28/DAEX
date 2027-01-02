@@ -121,7 +121,6 @@ import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
 import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveModelAlias, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
-import { cursorPermissionFromMisfiledOpenCode } from "../../../shared/cursorModes";
 import { resolveTailscaleCliPath } from "../sync/resolveTailscaleCliPath";
 import {
   normalizeAutomationAgentLimits,
@@ -1846,7 +1845,6 @@ export function createAutomationService({
   budgetCapService,
   adeActionRegistry,
   linearIngressAvailable,
-  cursorCloudIngressAvailable,
   githubPollingAvailable,
   prService,
   onEvent,
@@ -1874,8 +1872,6 @@ export function createAutomationService({
   adeActionRegistry?: AutomationAdeActionRegistry | null;
   /** True when Linear event ingress is connected and able to deliver events. */
   linearIngressAvailable?: () => boolean;
-  /** True when Cursor Cloud webhook ingress is connected and able to deliver events. */
-  cursorCloudIngressAvailable?: () => boolean;
   /** True when direct GitHub polling can resolve a configured repository. */
   githubPollingAvailable?: () => boolean;
   /** Imports a PR's head branch as a lane, for `execution.laneMode: "pr-branch"`. */
@@ -1904,7 +1900,6 @@ export function createAutomationService({
   let adeActionRegistryRef: AutomationAdeActionRegistry | null = adeActionRegistry ?? null;
   let linearIngressAvailableRef = linearIngressAvailable ?? (() => false);
   let linearAgentHooksRef: AutomationLinearAgentHooks | null = null;
-  let cursorCloudIngressAvailableRef = cursorCloudIngressAvailable ?? (() => false);
   let githubPollingAvailableRef = githubPollingAvailable ?? (() => hasConfiguredGitHubOrigin(projectRoot));
   const prServiceRef: AutomationPrLaneService | null = prService ?? null;
   const readWebhookGatewayPublicUrl = (): string | null => {
@@ -2358,13 +2353,12 @@ export function createAutomationService({
    * save, delete and move through this service runs it).
    */
   const TRIGGER_FAMILIES_TTL_MS = 15_000;
-  let triggerFamilies: { atMs: number; github: boolean; linear: boolean; cursor: boolean } | null = null;
-  const enabledTriggerFamilies = (): { github: boolean; linear: boolean; cursor: boolean } => {
+  let triggerFamilies: { atMs: number; github: boolean; linear: boolean; } | null = null;
+  const enabledTriggerFamilies = (): { github: boolean; linear: boolean; } => {
     const nowMs = Date.now();
     if (triggerFamilies && nowMs - triggerFamilies.atMs < TRIGGER_FAMILIES_TTL_MS) return triggerFamilies;
     let github = false;
     let linear = false;
-    let cursor = false;
     for (const rule of listRunnableRules()) {
       if (!rule.enabled) continue;
       for (const trigger of rule.triggers) {
@@ -2372,10 +2366,9 @@ export function createAutomationService({
         // `github.pr_checks_failed` comes from the PR poller, not the repo poller.
         if (type.startsWith("github.") && type !== "github.pr_checks_failed") github = true;
         else if (type.startsWith("linear.")) linear = true;
-        else if (type.startsWith("cursor.")) cursor = true;
       }
     }
-    triggerFamilies = { atMs: nowMs, github, linear, cursor };
+    triggerFamilies = { atMs: nowMs, github, linear };
     return triggerFamilies;
   };
   const notHomeMessage = (rule: AutomationRule): string =>
@@ -2504,7 +2497,6 @@ export function createAutomationService({
       && (ingressStatusRef.githubRelay.status === "polling" || ingressStatusRef.githubRelay.status === "ready");
     const pollingAvailable = capabilityAvailable(githubPollingAvailableRef);
     const linearAvailable = capabilityAvailable(linearIngressAvailableRef);
-    const cursorAvailable = capabilityAvailable(cursorCloudIngressAvailableRef);
     const localWebhookAvailable = ingressStatusRef.localWebhook.listening && ingressStatusRef.localWebhook.healthy;
     const publicGatewayAvailable = ingressStatusRef.webhookGateway.ready;
 
@@ -2556,11 +2548,6 @@ export function createAutomationService({
         ready: linearAvailable,
         via: linearAvailable ? "linear-relay" : null,
         setupError: linearAvailable ? null : "Connect Linear events in Automations settings.",
-      },
-      cursor: {
-        ready: cursorAvailable,
-        via: cursorAvailable ? "cursor-relay" : null,
-        setupError: cursorAvailable ? null : "Cursor Cloud webhook ingress is not configured.",
       },
     };
   };
@@ -2703,29 +2690,16 @@ export function createAutomationService({
       ...(ruleProviders ?? {}),
       ...(actionProviders ?? {}),
     };
-    const actionCursorRaw = actionProviders?.cursor as string | undefined;
-    const ruleCursorRaw = ruleProviders?.cursor as string | undefined;
-    const actionClearedCursor = actionCursorRaw === "inherit";
-    const actionCursor = actionClearedCursor ? undefined : actionProviders?.cursor;
-    const ruleCursor = ruleCursorRaw === "inherit" ? undefined : ruleProviders?.cursor;
     const dryRun = rule.verification.mode === "dry-run";
     // A rule held for review before it publishes keeps its narrower default.
     const defaultMode = <T extends string>(gatedMode: T) =>
       requiresPublishGate(rule) ? gatedMode : AUTOMATION_DEFAULT_PERMISSION_MODE;
-    const cursorMode = dryRun
-      ? "plan"
-      : (actionCursor
-        ?? (actionClearedCursor ? undefined : cursorPermissionFromMisfiledOpenCode(actionProviders?.opencode))
-        ?? ruleCursor
-        ?? cursorPermissionFromMisfiledOpenCode(ruleProviders?.opencode)
-        ?? defaultMode("edit" as const));
     const codexMode = dryRun ? "plan" : (providers.codex ?? defaultMode("default" as const));
     return {
       ...(inProcess ? { inProcess } : {}),
       providers: {
         claude: dryRun ? "plan" : (providers.claude ?? defaultMode("edit" as const)),
         codex: codexMode,
-        cursor: cursorMode,
         opencode: dryRun ? "plan" : (providers.opencode ?? defaultMode("edit" as const)),
         // Only the default widens the sandbox. A rule that picked full-auto
         // without naming a sandbox keeps the one it has always had.
@@ -2743,15 +2717,7 @@ export function createAutomationService({
   ) => {
     if (providerGroup === "claude") return permissionConfig.providers.claude;
     if (providerGroup === "codex") return permissionConfig.providers.codex;
-    if (providerGroup === "cursor") return permissionConfig.providers.cursor;
     return permissionConfig.providers.opencode;
-  };
-
-  const cursorModeIdForPermissionMode = (mode: string | null | undefined): string => {
-    if (mode === "full-auto") return "full-auto";
-    if (mode === "plan") return "plan";
-    if (mode === "read-only") return "ask";
-    return "agent";
   };
 
   const requiresPublishGate = (rule: AutomationRule): boolean =>
@@ -4570,7 +4536,6 @@ export function createAutomationService({
           reasoningEffort,
           permissionMode,
           ...(fastMode ? { fastMode: true } : {}),
-          ...(providerGroup === "cursor" ? { cursorModeId: cursorModeIdForPermissionMode(permissionMode) } : {}),
           ...(providerGroup === "codex" && permissionConfig.providers?.codexSandbox
             ? { codexSandbox: permissionConfig.providers.codexSandbox }
             : {}),
@@ -5343,7 +5308,6 @@ export function createAutomationService({
         reasoningEffort,
         permissionMode,
         ...(fastMode ? { fastMode: true } : {}),
-        ...(providerGroup === "cursor" ? { cursorModeId: cursorModeIdForPermissionMode(permissionMode) } : {}),
         ...(providerGroup === "codex" && !verificationRequired && !dryRun && permissionConfig.providers?.codexSandbox
           ? { codexSandbox: permissionConfig.providers.codexSandbox }
           : {}),
@@ -5493,7 +5457,6 @@ export function createAutomationService({
         reasoningEffort,
         permissionMode,
         ...(fastMode ? { fastMode: true } : {}),
-        ...(providerGroup === "cursor" ? { cursorModeId: cursorModeIdForPermissionMode(permissionMode) } : {}),
         ...(providerGroup === "codex" && !verificationRequired && !dryRun && permissionConfig.providers?.codexSandbox
           ? { codexSandbox: permissionConfig.providers.codexSandbox }
           : {}),
@@ -6850,10 +6813,6 @@ export function createAutomationService({
         .some((rule) => rule.triggers.some((candidate) => triggerMatches(candidate, trigger, undefined, undefined)));
     },
 
-    setCursorCloudIngressAvailable(check: () => boolean) {
-      cursorCloudIngressAvailableRef = check;
-    },
-
     setGithubPollingAvailable(check: () => boolean) {
       githubPollingAvailableRef = check;
     },
@@ -6864,10 +6823,6 @@ export function createAutomationService({
 
     hasEnabledLinearRules(): boolean {
       return enabledTriggerFamilies().linear || eventWaits.has("linear");
-    },
-
-    hasEnabledCursorCloudRules(): boolean {
-      return enabledTriggerFamilies().cursor;
     },
 
     listScheduledCleanups(): AutomationScheduledCleanup[] {

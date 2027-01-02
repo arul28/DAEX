@@ -28,7 +28,6 @@ import type {
   ClaudeRetainedMedia,
 } from "../../../shared/types";
 import {
-  cursorSessionRunsInCloud,
   defaultActiveTurnDispatchMode,
   supportsActiveTurnDispatchMode,
 } from "../../../shared/types/chat";
@@ -737,7 +736,7 @@ export function createSideChatService<
     const active = parent.session.status === "active" || deps.runtimeMidTurn(parent);
     if (active || deps.hasLivePendingInput(parent)) {
       const provider = parent.session.provider;
-      const dispatchMode = !cursorSessionRunsInCloud(parent.session) && supportsActiveTurnDispatchMode(provider, "inline")
+      const dispatchMode = supportsActiveTurnDispatchMode(provider, "inline")
         ? "inline"
         : active ? defaultActiveTurnDispatchMode(provider) : "queue";
       const result = await deps.steer({

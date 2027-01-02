@@ -62,10 +62,10 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
     expect(invalid.chat?.create).not.toHaveProperty("automationRunId");
   });
 
-  it("keeps what the desktop composer sends: harness ids, context-only messages, cursor runtime", () => {
+  it("keeps what the desktop composer sends: harness ids and context-only messages", () => {
     const parsed = parseChatLaunchArgs(rawLaunch({
       create: {
-        provider: "cursor",
+        provider: "codex",
         model: "",
         presetId: " preset-1 ",
         instanceId: " account-2 ",
@@ -84,12 +84,11 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
           { kind: "linear_issue", id: "ADE-2" },
           "junk",
         ],
-        runtime: "local",
         attachments: [{ path: "/tmp/a.png", type: "image" }, { path: "", type: "file" }],
       },
     }));
     expect(parsed.chat?.create).toMatchObject({
-      provider: "cursor",
+      provider: "codex",
       model: "",
       presetId: "preset-1",
       instanceId: "account-2",
@@ -113,7 +112,6 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
       text: "",
       displayText: "Selected visual app context",
       attachments: [{ path: "/tmp/a.png", type: "image" }],
-      runtime: "local",
     });
     expect(contextAttachments?.map((attachment) => attachment.type === "linear_issue" && attachment.issue.identifier))
       .toEqual(["ADE-1"]);

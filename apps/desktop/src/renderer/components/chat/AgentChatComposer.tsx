@@ -26,8 +26,6 @@ import {
   type AgentChatApprovalDecision,
   type AgentChatContextAttachment,
   type AgentChatClaudePermissionMode,
-  type AgentChatCursorConfigOption,
-  type AgentChatCursorModeSnapshot,
   type AgentChatDroidPermissionMode,
   type AgentChatDevinPermissionMode,
   type AgentChatMusePermissionMode,
@@ -202,7 +200,6 @@ import {
   setMessageActionInDraft,
 } from "../../../shared/composerMessageActions";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
-import type { CursorCloudServiceTier } from "../../../shared/types/config";
 import { ContextUsageDial } from "./usage/ContextUsageDial";
 import { resolveContextCompactControl } from "../../../shared/contextCompaction";
 import type { ContextUsageViewModel } from "./usage/contextUsageModel";
@@ -327,7 +324,6 @@ import {
   isRedirectablePendingRequest,
   pendingInputRedirectPlaceholder,
 } from "../../../shared/pendingInputAnswers";
-import { formatCursorModeLabel } from "../../../shared/cursorModes";
 import { ChatProposedPlanCard } from "./ChatProposedPlanCard";
 import { ChatCommandMenu, type ChatCommandMenuItem, type ChatCommandMenuHandle, type ComposerPrSuggestion } from "./ChatCommandMenu";
 import { isMacPlatform, modifierKeyLabel } from "../../lib/platform";
@@ -391,7 +387,7 @@ import {
 } from "../../state/appStore";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
-import type { AccountModelsSource, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import type { AccountModelsSource, GrokBillingControl, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
 import type { ModelPickerConnections } from "../shared/ModelPicker/pickerConnections";
 import { refreshConnectionPreferences } from "../../hooks/useConnectionPreferences";
 import { isConnectionRoute } from "../../../shared/connectionRoute";
@@ -435,7 +431,6 @@ import {
   CLAUDE_MODE_OPTIONS,
   CODEX_PERMISSION_OPTIONS,
   COPILOT_PERMISSION_OPTIONS,
-  cursorPermissionPickerOption,
   DEVIN_CHAT_PERMISSION_OPTIONS,
   DEVIN_CLI_PERMISSION_OPTIONS,
   DROID_PERMISSION_OPTIONS,
@@ -491,29 +486,13 @@ const EMPTY_THREAD_COMMENTS: readonly ChatThreadComment[] = [];
 const ISSUE_CONTEXT_MENU_WIDTH = 180;
 const ISSUE_CONTEXT_MENU_GAP = 8;
 
-
-/**
- * Shown when cloud mode is on but the draft's model is not one Cursor Cloud runs.
- * The send is blocked, never rerouted to the local runtime.
- */
-export const CURSOR_CLOUD_MODEL_BLOCKED_MESSAGE = "Choose a Cursor Cloud model first";
-/**
- * Shown when cloud mode is on and this machine reports NO model Cursor Cloud can
- * run. Asking the user to choose a different model would point at an empty list,
- * so it names the real cause: opening the model picker is what loads the catalog.
- */
-export const CURSOR_CLOUD_MODELS_NOT_LOADED_MESSAGE =
-  "Cursor's model list has not loaded yet. Open the model picker to load it, then try again.";
-export const CURSOR_CLOUD_SEND_EMPTY_CONTENT_MESSAGE = "Add a message or issue context";
-
 export type CloudSendBlock = {
   reason: string;
   notify: boolean;
 };
 
 /**
- * The cloud run the composer's next send can target (Cursor Cloud or Devin
- * Cloud). Null when no cloud target applies.
+ * The cloud run the composer's next send can target (Devin Cloud). Null when no cloud target applies.
  * - `canLaunch`: this chat can still start a cloud run. Only true for fresh
  *   chats with no events and no existing cloud agent — once a chat has turns,
  *   the cloud toggle goes disabled rather than disappearing, so the affordance
@@ -553,16 +532,16 @@ export function resolveCloudSendBlock(input: {
   unsupportedAttachmentReason?: string | null;
 }): CloudSendBlock | null {
   if (!input.hasEligibleModels) {
-    return { reason: CURSOR_CLOUD_MODELS_NOT_LOADED_MESSAGE, notify: true };
+    return { reason: "Cloud models are still loading.", notify: true };
   }
   if (!input.modelReady) {
-    return { reason: CURSOR_CLOUD_MODEL_BLOCKED_MESSAGE, notify: true };
+    return { reason: "Choose an available cloud model.", notify: true };
   }
   if (input.unsupportedAttachmentReason) {
     return { reason: input.unsupportedAttachmentReason, notify: true };
   }
   if (!input.hasContent) {
-    return { reason: CURSOR_CLOUD_SEND_EMPTY_CONTENT_MESSAGE, notify: false };
+    return { reason: "Enter a message.", notify: false };
   }
   return null;
 }
@@ -937,7 +916,6 @@ export type ParallelComposerControlSlot = {
   opencodePermissionMode: AgentChatOpenCodePermissionMode;
   droidPermissionMode: AgentChatDroidPermissionMode;
   musePermissionMode: AgentChatMusePermissionMode;
-  cursorModeSnapshot: AgentChatCursorModeSnapshot | null;
   onInteractionModeChange: (mode: AgentChatInteractionMode) => void;
   onClaudeModeChange: (mode: AgentChatClaudePermissionMode) => void;
   onClaudePermissionModeChange: (mode: AgentChatClaudePermissionMode) => void;
@@ -952,7 +930,6 @@ export type ParallelComposerControlSlot = {
   onOpenCodePermissionModeChange: (mode: AgentChatOpenCodePermissionMode) => void;
   onDroidPermissionModeChange: (mode: AgentChatDroidPermissionMode) => void;
   onMusePermissionModeChange: (mode: AgentChatMusePermissionMode) => void;
-  onCursorModeChange: (modeId: string) => void;
   /** `null` hands the option back to Cursor's default. */
 };
 
@@ -1212,7 +1189,7 @@ function ComposerMachineChip({
       content={{
         label: machineName,
         description: cloud
-          ? "This chat is a live view of a Cursor Cloud agent. Replies run in cloud."
+          ? "This chat runs on the cloud computer that owns its lane."
           : onAdeCloud
             ? `This chat runs on its lane's own ${BRAND.CLOUD_NAME} computer, which is being set up.`
             : "This chat runs on the machine that owns its lane. To move it, open the session menu and choose Hand off… → Another machine.",
@@ -1778,13 +1755,6 @@ function ComposerOverflowMenu({
         : null}
     </div>
   );
-}
-
-
-
-function resolveCursorModeOption(snapshot: AgentChatCursorModeSnapshot | null | undefined): AgentChatCursorConfigOption | null {
-  if (!snapshot?.configOptions?.length) return null;
-  return snapshot.configOptions.find((option) => option.id === snapshot.modeConfigId || option.category === "mode") ?? null;
 }
 
 const NO_OUTGOING_MESSAGES: readonly OutgoingMessage[] = [];
@@ -2675,7 +2645,6 @@ function AgentChatComposerImpl({
   mentionModelIds,
   constrainModelSelection = false,
   skipRuntimeCatalogFilter = false,
-  cursorAvailabilityMode,
   modelUnavailableMessage,
   providerAuthStatus,
   providerRuntimeMissing,
@@ -2698,7 +2667,6 @@ function AgentChatComposerImpl({
   fastModeAllowed = true,
   onFastModeLocked,
   effectiveFastTier = null,
-  cursorCloudServiceTier = null,
   usageViewModel = null,
   compactionPulse = false,
   onCompactContext,
@@ -2722,7 +2690,6 @@ function AgentChatComposerImpl({
   scheduledSendContext = null,
   machineChipAction = null,
   laneMove = null,
-  cursorRuntime = null,
   modelRuntimePin = null,
   catalogScopeKey,
   attachmentPersistenceUnavailableReason = null,
@@ -2766,7 +2733,6 @@ function AgentChatComposerImpl({
   devinPermissionSurface = "chat",
   onDevinPermissionModeChange,
   musePermissionMode,
-  cursorModeSnapshot,
   iosElementContextItems = [],
   appControlContextItems = [],
   builtInBrowserContextItems = [],
@@ -2786,7 +2752,6 @@ function AgentChatComposerImpl({
   onModelChange: applyModelChange,
   onReasoningEffortChange,
   onFastModeChange,
-  onCursorCloudServiceTierChange,
   onDraftChange,
   mentionLabels,
   onMentionLabelChange,
@@ -2820,7 +2785,6 @@ function AgentChatComposerImpl({
   onOpenCodePermissionModeChange,
   onDroidPermissionModeChange,
   onMusePermissionModeChange,
-  onCursorModeChange,
   onRemoveIosElementContext,
   onRemoveAppControlContext,
   onRemoveBuiltInBrowserContext,
@@ -2846,6 +2810,7 @@ function AgentChatComposerImpl({
   cloudCodexKeyStatus = "unknown",
   cloudClaudeKeyDefault = false,
   cloudCodexKeyDefault = false,
+  grokBilling = null,
   sendBlockedReason = null,
   onSendBlocked,
   sendBlockExempt,
@@ -2879,8 +2844,6 @@ function AgentChatComposerImpl({
   cloudLaunch = null,
   cloudSessionLinked = false,
   onSubmitToCloud,
-  cursorCloudPanelAvailable = false,
-  onToggleCursorCloudPanel,
   devinCloudPanelAvailable = false,
   onToggleDevinCloudPanel,
   devinCloudHandoffAvailable = false,
@@ -2947,8 +2910,6 @@ function AgentChatComposerImpl({
   constrainModelSelection?: boolean;
   /** Passed to ModelPicker when the constrained allow-list belongs to a cloud catalog. */
   skipRuntimeCatalogFilter?: boolean;
-  /** Overrides ModelPicker's Cursor mode filter (e.g. `"all"` for DAEX Cloud's `cursor/auto`). */
-  cursorAvailabilityMode?: "chat" | "cli" | "all";
   modelUnavailableMessage?: string;
   providerAuthStatus?: Partial<Record<ProviderFamily, AuthStatus>>;
   /** Passed to the model pickers with `providerAuthStatus` (see ModelPicker). */
@@ -2994,7 +2955,6 @@ function AgentChatComposerImpl({
    * visible; see `ModelListRow`.
    */
   effectiveFastTier?: string | null;
-  cursorCloudServiceTier?: CursorCloudServiceTier | null;
   usageViewModel?: ContextUsageViewModel | null;
   compactionPulse?: boolean;
   /** Sends `/compact` without replacing the unsent draft. */
@@ -3050,8 +3010,6 @@ function AgentChatComposerImpl({
   machineChipAction?: ComposerMachineChipAction | null;
   /** The open chat's lane, which the machine chip can move to another computer. */
   laneMove?: LaneMoveSource | null;
-  /** Cloud chats run on Cursor Cloud, not on this computer or a paired machine. */
-  cursorRuntime?: "local" | "cloud" | null;
   /**
    * Machine whose model catalog this composer should show. Work always passes
    * the prompt-box / chat machine, including when it equals the global project
@@ -3129,7 +3087,6 @@ function AgentChatComposerImpl({
   devinPermissionMode?: AgentChatDevinPermissionMode;
   devinPermissionSurface?: "chat" | "cli";
   onDevinPermissionModeChange?: (mode: AgentChatDevinPermissionMode) => void;
-  cursorModeSnapshot?: AgentChatCursorModeSnapshot | null;
   executionMode?: AgentChatExecutionMode | null;
   computerUseSnapshot?: ComputerUseOwnerSnapshot | null;
   iosElementContextItems?: IosElementContextItem[];
@@ -3160,8 +3117,7 @@ function AgentChatComposerImpl({
   /** The lane this chat runs in. Lane quick slots follow it, not the sidebar. */
   sessionLaneId?: string | null;
   /**
-   * `options` is the picker's own selection shape: fast mode, a Cursor Cloud
-   * service tier, and — when the row came from the harnesses tab or from a
+   * `options` is the picker's own selection shape: fast mode and — when the row came from the harnesses tab or from a
    * stored key's declared models — the brain that row names.
    * False when the pick is refused; `"pending"` while a question about it is
    * open (the pick then applies, or not, on the answer). `onApplied` runs
@@ -3178,7 +3134,6 @@ function AgentChatComposerImpl({
   codexDaybreak?: boolean;
   /** Absent hides the Daybreak switch. */
   onCodexDaybreakChange?: (enabled: boolean) => void;
-  onCursorCloudServiceTierChange?: (tier: CursorCloudServiceTier | null) => void;
   /** `fromBox`: the box rewrote its own text around a chip (a space, a token); the person typed nothing. */
   onDraftChange: (value: string, editIntent?: ComposerDraftEditIntent, fromBox?: boolean) => void;
   /** Persisted display labels keyed by their canonical mention token. */
@@ -3245,7 +3200,6 @@ function AgentChatComposerImpl({
   onDroidPermissionModeChange?: (mode: AgentChatDroidPermissionMode) => void;
   /** Muse's plan rung is an interaction mode plus `denyUnmatched`, so both travel in one change. */
   onMusePermissionModeChange?: (mode: AgentChatMusePermissionMode, interactionMode: AgentChatInteractionMode) => void;
-  onCursorModeChange?: (modeId: string) => void;
   /** `null` hands the option back to Cursor's default. */
   onComputerUsePolicyChange?: (policy: unknown) => void;
   onRemoveIosElementContext?: (id: string) => void;
@@ -3306,6 +3260,7 @@ function AgentChatComposerImpl({
   cloudCodexKeyStatus?: CloudKeyStatus;
   cloudClaudeKeyDefault?: boolean;
   cloudCodexKeyDefault?: boolean;
+  grokBilling?: GrokBillingControl | null;
   /**
    * Send is off for this reason (the target can't take the message now, e.g.
    * its provider is not signed in). The typed text stays; Enter does nothing
@@ -3381,9 +3336,6 @@ function AgentChatComposerImpl({
    */
   cloudSessionLinked?: boolean;
   onSubmitToCloud?: (promptText: string) => Promise<boolean> | boolean;
-  /** Whether the Cursor Cloud all-agents panel can be opened for this lane. */
-  cursorCloudPanelAvailable?: boolean;
-  onToggleCursorCloudPanel?: () => void;
   /** Whether the Devin Cloud sessions panel can be opened for this lane. */
   devinCloudPanelAvailable?: boolean;
   onToggleDevinCloudPanel?: () => void;
@@ -3431,13 +3383,10 @@ function AgentChatComposerImpl({
   const cloudHasEligibleModels = cloudLaunch?.hasEligibleModels ?? true;
   const cloudModeActive = cloudLaunch?.active ?? false;
   const cloudTargetLabel = cloudLaunch ? CLOUD_LANE_LABELS[cloudLaunch.provider] : "the cloud";
-  // Neither Cursor Cloud nor Devin Cloud launch APIs accept file/image attachments yet.
+  // The Devin Cloud launch API does not accept file/image attachments yet.
   const cloudLaunchUnsupportedAttachmentReason = cloudCanLaunch && cloudModeActive && attachments.length > 0
     ? `${cloudTargetLabel} doesn't support file or image attachments on launch. Remove them to send this chat.`
     : null;
-  // Cursor-only controls (the service-tier picker) key off this, so a Devin
-  // cloud chat must not turn it on.
-  const cursorCloudSessionActive = (cloudModeActive || cursorRuntime === "cloud") && cloudLaunch?.provider !== "devin";
   const draftsRef = useRef<ComposerDraftsHandle>(null);
   const draftsButtonEnabled = useRootAppStore((state) => state.draftsButtonEnabled);
   type ScheduleOwner = {
@@ -3718,7 +3667,7 @@ function AgentChatComposerImpl({
       // Menu order decides the fallback, and that is load-bearing: "queue"
       // precedes "interrupt" for every provider that has both, so an unwired
       // inline handler degrades to queue rather than promoting the user into a
-      // cancel they did not pick. A Cursor cloud session lands here. Reordering
+      // cancel they did not pick. Reordering
       // a provider's modes so interrupt comes first would silently change that.
       //
       // One exception, by design: the CTO composer filters "queue" out of
@@ -7762,7 +7711,6 @@ function AgentChatComposerImpl({
     : devinPermissionMode ?? devinModeFromControls({ opencodePermissionMode: opencodePermissionMode ?? "edit" }, devinSurface);
   // A chat has no Normal; it starts as Ask, so the chip says Ask.
   const devinUse = devinSurface === "chat" ? devinChatPermissionMode(devinPicked) : devinPicked;
-  const cmsUse = slot?.cursorModeSnapshot ?? cursorModeSnapshot;
   const fastModeModelId =
     parallelChatMode && parallelConfiguringIndex != null
       ? (parallelModelSlots[parallelConfiguringIndex]?.modelId ?? "")
@@ -7817,19 +7765,17 @@ function AgentChatComposerImpl({
      drop actually lands. Its absence is meaningful rather than unknown: a chat
      with no remote binding is running on this Mac. */
   // A chat on an ADE Cloud lane says "ADE Cloud", not its computer's name, also once its lane has no computer.
-  const adeCloudLane = useComposerAdeCloudLane(composerMachineBinding, Boolean(sessionId) && cursorRuntime !== "cloud");
+  const adeCloudLane = useComposerAdeCloudLane(composerMachineBinding, Boolean(sessionId));
   const copyComputerName = useChatLaunchCopyComputer(sessionId);
   const composerMachineName = sessionId
-    ? cursorRuntime === "cloud"
-      ? cloudTargetLabel
-      : adeCloudLane
+    ? (adeCloudLane
         ? ADE_CLOUD_NAME
         : copyComputerName
         ?? composerMachineLabel
         ?? chatPaneScope?.machineName
         ?? (composerMachineBinding?.kind === "remote"
           ? composerMachineBinding.runtimeName
-          : THIS_MACHINE_NAME)
+          : THIS_MACHINE_NAME))
     : null;
 
   const claudeSelectionMode = cpmUse === "plan" || im === "plan"
@@ -7929,10 +7875,6 @@ function AgentChatComposerImpl({
       if (parallelControlSlot) parallelControlSlot.onOpenCodePermissionModeChange(value);
       else onOpenCodePermissionModeChange?.(value);
     },
-    cursor: (value: string) => {
-      if (parallelControlSlot) parallelControlSlot.onCursorModeChange(value);
-      else onCursorModeChange?.(value);
-    },
     copilot: (mode: NonNullable<typeof copilotPermissionMode>) => onCopilotPermissionModeChange?.(mode),
     devin: (mode: AgentChatDevinPermissionMode) => {
       if (parallelControlSlot) parallelControlSlot.onOpenCodePermissionModeChange(openCodePermissionModeForDevin(mode));
@@ -7947,7 +7889,6 @@ function AgentChatComposerImpl({
     onMusePermissionModeChange,
     onDroidPermissionModeChange,
     onOpenCodePermissionModeChange,
-    onCursorModeChange,
     onCopilotPermissionModeChange,
   ]);
   const nativeControlPanel = useMemo(() => {
@@ -8049,32 +7990,6 @@ function AgentChatComposerImpl({
       );
     }
 
-    const cursorModeOption = resolveCursorModeOption(cmsUse);
-    if (sp === "cursor" && (cmsUse?.availableModeIds?.length || cursorModeOption)) {
-      const modeValue = typeof cursorModeOption?.currentValue === "string"
-        ? cursorModeOption.currentValue
-        : cmsUse?.currentModeId ?? "";
-      const modeChoices = cursorModeOption?.options?.length
-        ? cursorModeOption.options.map((option) => ({ value: option.value, label: option.label }))
-        : (cmsUse?.availableModeIds ?? []).map((modeId) => ({
-            value: modeId,
-            label: formatCursorModeLabel(modeId),
-          }));
-      const cursorModeOptions = modeChoices.map((option) => cursorPermissionPickerOption(option.value, option.label));
-      // Only the mode lives in the prompt box. Cursor's Fast is the model
-      // picker's Fast chip, and its other model options keep Cursor's default.
-      if (!modeChoices.length) return null;
-      return (
-        <PermissionModePicker
-          ariaLabel="Cursor mode"
-          selectedValue={modeValue || cursorModeOptions[0]?.value || ""}
-          options={withoutPlanning(cursorModeOptions)}
-          title={nativeLockTitle} disabled={nativeControlsDisabled || (!onCursorModeChange && !parallelControlSlot)}
-          onSelect={permissionAppliers.cursor}
-        />
-      );
-    }
-
     // Pi's "plan" tier is only its read-only tool set, not a planning mode,
     // so a personal pane keeps it (no `withoutPlanning`).
     if (sp === "pi") {
@@ -8108,14 +8023,12 @@ function AgentChatComposerImpl({
     nativeControlsDisabled,
     nativeLockTitle,
     hideNativeControls,
-    onCursorModeChange,
     onDroidPermissionModeChange,
     copilotPermissionMode,
     onCopilotPermissionModeChange,
     onMusePermissionModeChange,
     onOpenCodePermissionModeChange,
     permissionAppliers,
-    cmsUse,
     dpmUse,
     mpmUse,
     devinUse,
@@ -8155,8 +8068,6 @@ function AgentChatComposerImpl({
     musePermissionMode: mpmUse,
     devinPermissionMode: devinUse,
     devinPermissionSurface: devinSurface,
-    cursorModeSnapshot: cmsUse,
-    cursorModeOption: resolveCursorModeOption(cmsUse),
     codexPreset,
     onModelChange,
     onReasoningEffortChange,
@@ -8169,7 +8080,6 @@ function AgentChatComposerImpl({
     applyCopilotMode: permissionAppliers.copilot,
     applyMuseMode: permissionAppliers.muse,
     applyDevinMode: permissionAppliers.devin,
-    applyCursorMode: permissionAppliers.cursor,
     applyCodexPreset,
   }, {
     anchorElement: () => {
@@ -8617,7 +8527,7 @@ function AgentChatComposerImpl({
   };
 
   const sendFromEnter = () => {
-    // During a Claude or Cursor turn, Enter follows the delivery mode selected
+    // During a Claude turn, Enter follows the delivery mode selected
     // from the split send button. Other providers keep queue-on-Enter.
     if (turnActive && activeTurnSendMenuEnabled) {
       if (activeSteerEnabled) submitActiveTurnDraft();
@@ -9406,8 +9316,7 @@ function AgentChatComposerImpl({
   /**
    * Draft text, or any selected visual/issue context. This is the composer's one
    * content test, so the enable predicates and the submit guards cannot disagree.
-   * File attachments stay separate because local file-only sends are opt-in and
-   * Cursor Cloud validates its own file-delivery path.
+   * File attachments stay separate because local file-only sends are opt-in.
    */
   const threadCommentSendCount = threadCommentsSessionId ? countCommentsForNextSend(threadComments) : 0;
   /** Send, merged with the pending-comments pill when the chat has comments. */
@@ -10367,6 +10276,7 @@ function AgentChatComposerImpl({
             cloudCodexKeyStatus={cloudCodexKeyStatus}
             cloudClaudeKeyDefault={cloudClaudeKeyDefault}
             cloudCodexKeyDefault={cloudCodexKeyDefault}
+            grokBilling={grokBilling ? { ...grokBilling, appliesImmediately: false } : null}
             {...(connections ? { connections } : {})}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
@@ -10374,7 +10284,6 @@ function AgentChatComposerImpl({
             {...(availableModelIds ? { availableModelIds } : {})}
             constrainToAvailableModelIds={constrainModelSelection}
             {...(skipRuntimeCatalogFilter ? { skipRuntimeCatalogFilter: true } : {})}
-            {...(cursorAvailabilityMode ? { cursorAvailabilityMode } : {})}
             {...(providerAuthStatus ? { providerAuthStatus } : {})}
             {...(providerRuntimeMissing ? { providerRuntimeMissing } : {})}
             {...(onOpenAiSettings ? { onOpenSignIn: onOpenAiSettings } : {})}
@@ -10439,6 +10348,7 @@ function AgentChatComposerImpl({
             cloudCodexKeyStatus={cloudCodexKeyStatus}
             cloudClaudeKeyDefault={cloudClaudeKeyDefault}
             cloudCodexKeyDefault={cloudCodexKeyDefault}
+            grokBilling={grokBilling}
             {...(connections ? { connections } : {})}
             // The picker's own box shrinks with the slot; without this it keeps
             // the whole name's width and spills under Copilot's mid-turn
@@ -10455,7 +10365,6 @@ function AgentChatComposerImpl({
             {...(availableModelIds ? { availableModelIds } : {})}
             constrainToAvailableModelIds={constrainModelSelection}
             {...(skipRuntimeCatalogFilter ? { skipRuntimeCatalogFilter: true } : {})}
-            {...(cursorAvailabilityMode ? { cursorAvailabilityMode } : {})}
             {...(providerAuthStatus ? { providerAuthStatus } : {})}
             {...(providerRuntimeMissing ? { providerRuntimeMissing } : {})}
             {...(onOpenAiSettings ? { onOpenSignIn: onOpenAiSettings } : {})}
@@ -10478,11 +10387,7 @@ function AgentChatComposerImpl({
             fastModeUnavailableReason={fastModeUnavailableReason}
             fastModeAllowed={fastModeAllowed}
             {...(!fastModeAllowed && onFastModeLocked ? { onFastModeLocked } : {})}
-            {...(cursorCloudSessionActive ? {
-              serviceTierMode: true,
-              serviceTier: cursorCloudServiceTier,
-              onServiceTierChange: onCursorCloudServiceTierChange,
-            } : onFastModeChange ? { onFastModeChange } : {})}
+            {...((onFastModeChange ? { onFastModeChange } : {}))}
             copilotContextTier={copilotContextTier}
             {...(onCopilotContextTierChange ? { onCopilotContextTierChange } : {})}
           />
@@ -10551,14 +10456,14 @@ function AgentChatComposerImpl({
       {composerMachineName ? (
         <ComposerMachineChip
           machineName={composerMachineName}
-          cloud={cursorRuntime === "cloud"}
+          cloud={false}
           adeCloudLane={adeCloudLane}
-          action={cursorRuntime === "cloud" || adeCloudLane ? null : machineChipAction}
-          laneMove={cursorRuntime === "cloud" ? null : laneMove}
+          action={adeCloudLane ? null : machineChipAction}
+          laneMove={(laneMove)}
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudKeyScope, cloudClaudeKeyStatus, cloudCodexKeyStatus, cloudClaudeKeyDefault, cloudCodexKeyDefault, connections, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, cloudChatMode, cloudKeyScope, cloudClaudeKeyStatus, cloudCodexKeyStatus, cloudClaudeKeyDefault, cloudCodexKeyDefault, connections, grokBilling, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelPickerOpenRequestTarget, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -10638,14 +10543,6 @@ function AgentChatComposerImpl({
             disabled: composerInputLocked,
             onSelect: () => setAddSecretOpen(true),
           },
-          ...(cursorCloudPanelAvailable && onToggleCursorCloudPanel
-            ? [{
-                id: "cursor-cloud-panel",
-                label: "Cursor Cloud agents…",
-                icon: <CloudArrowUp size={14} weight="regular" />,
-                onSelect: onToggleCursorCloudPanel,
-              }]
-            : []),
           ...(devinCloudPanelAvailable && onToggleDevinCloudPanel
             ? [{
                 id: "devin-cloud-panel",
@@ -10731,7 +10628,7 @@ function AgentChatComposerImpl({
         ) : null
       ) : null}
     </>
-  ), [addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, handleProjectSecretUseExisting, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, onHandoffToDevinCloud, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, showAppControlToggle, showIosSimulatorToggle, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
+  ), [addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, handleProjectSecretUseExisting, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, onHandoffToDevinCloud, onParallelChatModeChange, onToggleAppControl, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, showAppControlToggle, showIosSimulatorToggle, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
   // The recording's check mark is the only way to commit speech here.
   // Keep Stop available for a running agent, but never send a partial draft.
   const sendControls = useMemo(() => (turnActive ? (

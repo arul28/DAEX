@@ -80,7 +80,7 @@ export function coarseHomeModelFamily(
   if (id.startsWith("o1") || id.startsWith("o3") || id.startsWith("o4") || fam === "openai" || fam === "codex") {
     return "openai_reasoning";
   }
-  if (fam === "cursor" || id.includes("cursor")) return "cursor";
+  if (id.includes("cursor")) return "cursor";
   if (fam === "gemini" || fam === "google" || id.includes("gemini")) return "gemini";
   if (fam === "grok" || fam === "xai" || id.includes("grok")) return "grok";
   if (fam === "muse" || id.includes("muse")) return "muse";

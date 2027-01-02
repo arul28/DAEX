@@ -29,6 +29,7 @@ import { isRuntimeUpdateInProgressError } from "../../shared/runtimeErrors";
 import { captureError } from "../../shared/sentry/capture";
 import { readThisMachineKey } from "./accountProjectListStore";
 import { publishProjectIcon } from "../lib/projectIconCache";
+import { isExpectedWebChunkNoise } from "../lib/staleChunkReload";
 import { isWebClientMode } from "../lib/webClientMode";
 import { publishAccountProjectList, type AccountProjectListState } from "./useRepositoryCopies";
 
@@ -309,7 +310,9 @@ async function readList(): Promise<void> {
     readRefusedByUpdate = isRuntimeUpdateInProgressError(error);
     if (readRefusedByUpdate) return null;
     // The cached list stays on screen; the next focus reads again.
-    captureError(error, { fingerprint: ["account-projects", "list-read"], level: "warning", handled: true });
+    if (!isExpectedWebChunkNoise(error)) {
+      captureError(error, { fingerprint: ["account-projects", "list-read"], level: "warning", handled: true });
+    }
     return null;
   });
   if (!answer) return;

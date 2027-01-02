@@ -183,7 +183,7 @@ struct WorkSubagentCapability: Equatable {
 
 func workResolveSubagentCapability(provider: String?) -> WorkSubagentCapability {
   switch providerFamilyKey(provider ?? "") {
-  case "codex", "claude", "opencode", "cursor", "droid", "factory", "muse":
+  case "codex", "claude", "opencode", "droid", "factory", "muse":
     return WorkSubagentCapability(canList: true)
   default:
     return .none
@@ -471,8 +471,6 @@ func defaultWorkChatTitle(provider: String) -> String {
     return "Muse chat"
   case "opencode":
     return "OpenCode chat"
-  case "cursor":
-    return "Cursor chat"
   default:
     return "Claude chat"
   }
@@ -484,7 +482,6 @@ func toolTypeForProvider(_ provider: String) -> String {
   case "pi": return "pi-chat"
   case "muse": return "muse-chat"
   case "opencode": return "opencode-chat"
-  case "cursor": return "cursor"
   default: return "claude-chat"
   }
 }
@@ -500,9 +497,8 @@ func workHarnessPresetBodyLabel(_ harness: String) -> String {
   case "pi": return "Pi"
   case "qwen": return "Qwen Code"
   case "kimi": return "Kimi"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "GitHub Copilot"
-  case "cursor": return "Cursor"
   default: return harness.isEmpty ? "Custom" : harness
   }
 }
@@ -514,7 +510,6 @@ func providerLabel(_ provider: String) -> String {
   case "claude": return "Claude"
   case "anthropic": return "Anthropic"
   case "opencode": return "OpenCode"
-  case "cursor": return "Cursor Composer"
   case "droid", "factory": return "Droid"
   case "pi": return "Pi"
   case "muse": return "Muse"
@@ -524,7 +519,7 @@ func providerLabel(_ provider: String) -> String {
   case "qwen": return "Qwen"
   case "kimi": return "Kimi"
   case "deepseek": return "DeepSeek"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "GitHub Copilot"
   case "devin": return "Devin"
   case "antigravity": return "Antigravity"
@@ -539,7 +534,6 @@ func shortProviderLabel(_ toolType: String?) -> String {
   if raw.isEmpty { return "Shell" }
   switch raw {
   case "shell": return "Shell"
-  case "cursor": return "Cursor"
   case "aider": return "Aider"
   case "continue": return "Continue"
   default: break
@@ -582,8 +576,6 @@ func providerIcon(_ provider: String) -> String {
     return "terminal.fill"
   case "muse":
     return "sparkles"
-  case "cursor":
-    return "cursorarrow"
   case "droid", "factory":
     return "cpu"
   case "ollama":
@@ -613,12 +605,13 @@ let workOpenAIMakerLogoKey = "maker-openai"
 
 /// Returns the bundled branded-logo asset name for a provider family when one
 /// exists, so the session row and chat header can render the real Claude /
-/// Codex / Cursor / OpenCode mark instead of a generic SF Symbol. Matches the
+/// Codex / OpenCode mark instead of a generic SF Symbol. Matches the
 /// desktop `ToolLogo` palette (LobeHub static SVGs copied into the iOS asset
 /// catalog). Returns nil for unknown providers so callers can fall back to
 /// `providerIcon(_:)`.
 func providerAssetName(_ provider: String?) -> String? {
   guard let provider, !provider.isEmpty else { return nil }
+  if provider.lowercased() == "xai" { return "ProviderXAI" }
   switch providerFamilyKey(provider) {
   case "maker-anthropic":
     return "ProviderAnthropic"
@@ -637,8 +630,6 @@ func providerAssetName(_ provider: String?) -> String? {
     return "ProviderCodex"
   case "openai":
     return "ProviderOpenAI"
-  case "cursor":
-    return "ProviderCursor"
   case "opencode":
     return "ProviderOpenCode"
   case "droid", "factory":
@@ -652,7 +643,7 @@ func providerAssetName(_ provider: String?) -> String? {
   case "deepseek":
     return "ProviderDeepSeek"
   case "grok":
-    return "ProviderXAI"
+    return "ProviderGrokBuild"
   case "copilot":
     // GitHub's Copilot mark is the one already bundled for the GitHub surfaces.
     return "ProviderGitHub"
@@ -676,8 +667,6 @@ func workRailLogoProvider(for catalogGroupKey: String) -> String {
     return "anthropic"
   case "codex", "openai":
     return "openai"
-  case "cursor":
-    return "cursor"
   case "droid", "factory":
     return "droid"
   case "opencode":
@@ -727,7 +716,7 @@ let workKnownUpstreamBrandKeys: Set<String> = [
   "claude", "codex", "google", "xai", "grok", "deepseek", "kimi", "moonshot",
   "qwen", "mistral", "groq", "openrouter", "together", "meta", "minimax",
   "zai", "perplexity", "nvidia", "cohere", "huggingface", "cerebras",
-  "baseten", "fireworks", "xiaomi", "cursor", "droid", "copilot",
+  "baseten", "fireworks", "xiaomi", "droid", "copilot",
 ]
 
 /// The maker named by a model id, for a route whose provider key names the
@@ -756,7 +745,7 @@ func workUpstreamBrandInModelId(_ raw: String) -> String? {
   return nil
 }
 
-/// Per-model row logo key. Mirrors desktop `ModelRowLogo` so Cursor/Droid/OpenCode
+/// Per-model row logo key. Mirrors desktop `ModelRowLogo` so Droid/OpenCode
 /// rows show the upstream brand (Claude, OpenAI, Gemini, etc.) instead of the
 /// runtime group logo.
 func workModelRowLogoProvider(for model: WorkModelOption, catalogGroupKey: String?) -> String {
@@ -766,18 +755,6 @@ func workModelRowLogoProvider(for model: WorkModelOption, catalogGroupKey: Strin
   // A DAEX Free Model wears its maker's mark on every page.
   if let free = workAdeFreeModel(modelId: model.id) { return free.maker.logoKey }
 
-  if group == "cursor" || modelId.contains("cursor/") || modelId.contains("composer") {
-    if modelId == "auto" || modelId.contains("composer") {
-      return "cursor"
-    }
-    if let brand = workUpstreamBrand(modelId: modelId) {
-      return brand
-    }
-    if modelId.contains("grok") {
-      return "xai"
-    }
-    return "cursor"
-  }
 
   if group == "droid" || group == "factory" || modelId.hasPrefix("droid/") {
     if let brand = workUpstreamBrand(modelId: modelId) {
@@ -791,7 +768,7 @@ func workModelRowLogoProvider(for model: WorkModelOption, catalogGroupKey: Strin
   }
 
   // Copilot resells other vendors' models, so its rows show the upstream mark
-  // for the same reason Cursor and Droid rows do.
+  // for the same reason Droid rows do.
   if group == "copilot" || modelId.hasPrefix("github-copilot/") {
     if let brand = workUpstreamBrand(modelId: modelId) {
       return brand
@@ -877,8 +854,6 @@ func providerTint(_ provider: String?) -> Color {
     return .orange
   case "muse":
     return ADESharedTheme.brandMuse
-  case "cursor":
-    return .indigo
   case "droid":
     return .gray
   case "ollama":
@@ -958,7 +933,7 @@ func workChatProviderFamilyFromToolType(_ toolType: String?) -> String? {
 /// Routed Pi models must stay on Pi rather than falling through to Claude.
 func workNormalizedChatProvider(_ provider: String) -> String {
   let family = providerFamilyKey(provider)
-  return ["claude", "codex", "muse", "cursor", "opencode", "droid", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity"].contains(family)
+  return ["claude", "codex", "muse", "opencode", "droid", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity"].contains(family)
     ? family
     : "claude"
 }
@@ -1217,55 +1192,6 @@ func workDroidRuntimeMode(droidPermissionMode: String?, permissionMode: String?)
   }
 }
 
-func workInitialCursorModeId(_ summary: AgentChatSessionSummary) -> String {
-  if summary.cursorModeIdWasCleared == true {
-    return "agent"
-  }
-  return summary.cursorModeId ?? workCursorCurrentModeId(summary.cursorModeSnapshot) ?? "agent"
-}
-
-func workCursorModeIds(_ snapshot: RemoteJSONValue?, fallback: String) -> [String] {
-  if case .object(let object) = snapshot,
-     case .array(let entries)? = object["availableModeIds"] {
-    let ids = entries.compactMap { value -> String? in
-      guard case .string(let string) = value else { return nil }
-      let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-      return trimmed.isEmpty ? nil : trimmed
-    }
-    if !ids.isEmpty {
-      return ids
-    }
-  }
-  return [fallback]
-}
-
-func workCursorCurrentModeId(_ snapshot: RemoteJSONValue?) -> String? {
-  guard case .object(let object)? = snapshot,
-        case .string(let currentModeId)? = object["currentModeId"]
-  else {
-    return nil
-  }
-  let trimmed = currentModeId.trimmingCharacters(in: .whitespacesAndNewlines)
-  return trimmed.isEmpty ? nil : trimmed
-}
-
-func workCursorModeLabel(_ modeId: String) -> String {
-  let normalized = modeId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  if normalized.isEmpty { return "Agent" }
-  switch normalized {
-  case "agent": return "Agent"
-  case "ask": return "Ask"
-  case "manual": return "Manual"
-  default:
-    return normalized
-      .split(whereSeparator: { $0 == "-" || $0 == "_" || $0 == "/" })
-      .map { part in
-        let word = String(part)
-        return word.prefix(1).uppercased() + word.dropFirst()
-      }
-      .joined(separator: " ")
-  }
-}
 
 func sessionStatusLabel(for status: String) -> String {
   switch status {
@@ -1513,7 +1439,7 @@ func workToolArgPreview(toolName: String, argsText: String?) -> String? {
       return stringValue("question")
     case "computer use", "computer_use":
       if let status = stringValue("status") { return "· \(status)" }
-      // Cursor Cloud's typed `computerUse` call: its description, else the actions it ran.
+      // Typed `computerUse` call: its description, else the actions it ran.
       if let description = stringValue("description") { return description }
       guard let actions = object["actions"] as? [[String: Any]] else { return nil }
       let parts: [String] = actions.compactMap { action in

@@ -154,6 +154,8 @@ export async function wakeCloudMachineForUse(
     logger?: CloudLogger;
     now?: () => number;
     reason?: CloudWakeReason;
+    action?: string;
+    clientSurface?: "desktop" | "web" | "cli";
     adProof?: CloudWakeAdProof | null;
     cause?: "machine_call";
     /** Told as the start request goes out, with whether it starts a Mac (`isCloudMacId`). */
@@ -233,7 +235,14 @@ async function wakeForUse(
   }
   const reason: CloudWakeReason = options.reason ?? (options.adProof ? "user_message" : options.cause === "machine_call" ? "agent_work" : "user_command");
   try {
-    await wakeThroughTransition(client, instance.id, now, { adProof: options.adProof ?? undefined, cause: options.cause, beforeSend: () => check(instance.id) });
+    await wakeThroughTransition(client, instance.id, now, {
+      adProof: options.adProof ?? undefined,
+      cause: options.cause,
+      wakeReason: reason,
+      ...(options.action ? { wakeAction: options.action } : {}),
+      ...(options.clientSurface ? { clientSurface: options.clientSurface } : {}),
+      beforeSend: () => check(instance.id),
+    });
     check(instance.id);
   } catch (error) {
     if (error instanceof AdeExpectedError) throw error;

@@ -423,17 +423,20 @@ export type CloudPhoneBuildLog = {
   complete: boolean;
 };
 
+/** Check ownership at dispatch, including retries. Only an exact screen read has a hard deadline. */
+export type CloudPhoneCallGuard = { check?: () => void; deadlineMs?: number };
+
 export type CloudPhoneDriver = {
   read(phone: CloudPhoneHeld): Promise<CloudPhoneRead>;
   /** One cheap call the provider counts as use: `gone` when the phone (or this token) is no longer there. */
   keepAlive(phone: CloudPhoneHeld): Promise<"alive" | "gone">;
   /** The screen as text: one element per line, `kind "label" #id state @x,y` in points. */
   /** `full`: the whole tree (NoMac saves it to a file link; Revyl lists elements off the screen too). */
-  look(phone: CloudPhoneHeld, input: { find?: string; screenshot?: boolean; full?: boolean }): Promise<CloudPhoneToolAnswer>;
+  look(phone: CloudPhoneHeld, input: { find?: string; screenshot?: boolean; full?: boolean }, guard?: CloudPhoneCallGuard): Promise<CloudPhoneToolAnswer>;
   /** Cancels a build or test job this brain still follows on the phone; true when one was cancelled. */
   cancelRunningJob?(phone: CloudPhoneHeld): Promise<boolean>;
   /** Steps in `look`'s words. */
-  act(phone: CloudPhoneHeld, steps: string[]): Promise<CloudPhoneToolAnswer>;
+  act(phone: CloudPhoneHeld, steps: string[], guard?: CloudPhoneCallGuard): Promise<CloudPhoneToolAnswer>;
   /** A full-size PNG of the screen, and the provider's link to it (empty when there is none). `blank`: known from a same-pass rotation decode when available. */
   screenshot(phone: CloudPhoneHeld): Promise<{ bytes: Buffer; link: string; blank?: boolean }>;
   /** Builds the packed project there and starts it: the app's first screen as text, or the build's errors. */
@@ -445,7 +448,7 @@ export type CloudPhoneDriver = {
    * appearance, … A launch's `args` are its launch arguments, one token each
    * (a provider that takes one string gets them joined); `env`, its env values.
    */
-  control(phone: CloudPhoneHeld, input: { action: string; value?: string; app?: string; args?: string[]; env?: string; root?: string; storekitFile?: VerifiedStoreKitFile; skipSettle?: boolean }): Promise<CloudPhoneToolAnswer>;
+  control(phone: CloudPhoneHeld, input: { action: string; value?: string; app?: string; args?: string[]; env?: string; root?: string; storekitFile?: VerifiedStoreKitFile; skipSettle?: boolean }, guard?: CloudPhoneCallGuard): Promise<CloudPhoneToolAnswer>;
   logs(phone: CloudPhoneHeld, input: { app?: string; since?: string; grep?: string; waitFor?: string; crashes?: boolean }): Promise<CloudPhoneToolAnswer>;
   /** `start`, then `stop`: the stop answers the video. */
   record(phone: CloudPhoneHeld, action: "start" | "stop"): Promise<{ answer: CloudPhoneToolAnswer; video: { bytes: Buffer; extension: "mp4" | "mov" } | null }>;

@@ -76,13 +76,6 @@ import {
   submitPiLoginPrompt,
 } from "../ai/piAuthService";
 import {
-  addCursorSdkAuthStatusListener,
-  cancelCursorSdkLogin,
-  getCursorSdkAuthStatus,
-  loginCursorSdk,
-  logoutCursorSdk,
-} from "../ai/cursorSdkAuth";
-import {
   getApiCredentialSummary,
   listApiCredentials,
   storeApiCredential,
@@ -242,7 +235,6 @@ import type {
   CtoAttentionState,
   CtoNeedsSnapshot,
   CtoRunProjectScanResult,
-  CursorCloudServiceTier,
   CtoRefreshContextResult,
   CtoUpdateNotesArgs,
   CtoGetSkillArgs,
@@ -325,7 +317,6 @@ import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopy
 import { launchAgentChatCli } from "../chat/agentChatCliLaunch";
 import { getSourceFaviconService, type ResolveSourceFaviconsArgs } from "../chat/sourceFaviconService";
 import { resolveSmartLinkImage } from "../chat/smartLinkPreviewService";
-import { assertCursorCloudRenameAllowed } from "../../../shared/cursorCloudNaming";
 import { deleteSessionRowWithRuntimeCleanup } from "../sessions/deleteTerminalSession";
 import { settleTerminalSession } from "../sessions/settleTerminalSession";
 import {
@@ -1725,7 +1716,6 @@ function buildChatDomainService(
           interactionMode: session.provider === "claude"
             ? session.interactionMode ?? requestedInteractionMode ?? null
             : null,
-          ...(session.provider === "cursor" ? { runtime: "local" } : {}),
         };
         noteSessionInputOrigin(sessionId, inputOrigin);
         void onHumanMessageSend?.(sessionId).catch(() => undefined);
@@ -2871,12 +2861,6 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       const record = (args && typeof args === "object" && !Array.isArray(args)
         ? args
         : {}) as UpdateSessionMetaArgs;
-      await assertCursorCloudRenameAllowed(
-        runtime.agentChatService
-          ? (sessionId) => runtime.agentChatService!.getSessionSummary(sessionId)
-          : null,
-        record,
-      );
       return sessionService.updateMeta(record);
     },
     async list(args?: ListSessionsArgs | null) {
@@ -3889,14 +3873,12 @@ function ensureAuthStatusRelayBridges(runtime: AdeRuntime): void {
   };
   const unsubscribeOpenCode = addOpenCodeOAuthStatusListener((event) => push("opencodeOAuthStatus", event));
   const unsubscribePi = addPiAuthStatusListener((event) => push("piAuthStatus", event));
-  const unsubscribeCursor = addCursorSdkAuthStatusListener((event) => push("cursorAuthStatus", event));
   const dispose = runtime.dispose;
   // Pass the reason on and return the teardown, so a brain exit still waits
   // for it and a removed project's devices still stop.
   runtime.dispose = (reason) => {
     unsubscribeOpenCode();
     unsubscribePi();
-    unsubscribeCursor();
     return dispose(reason);
   };
 }
@@ -4050,36 +4032,6 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       }),
     piLoginCancel: (args?: { providerId?: string }) => {
       cancelPiLogin({ providerId: requireNonEmptyString(args?.providerId, "providerId") });
-    },
-    cursorAuthStatus: () => getCursorSdkAuthStatus(),
-    cursorAuthLogin: async () => {
-      const result = await loginCursorSdk();
-      if (result.ok) {
-        noteProviderLoginChanged("cursor");
-        try {
-          aiIntegrationService.invalidateProviderReadinessCaches();
-        } catch (error) {
-          runtime.logger.warn("ai.cursor_auth_cache_invalidation_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-      return result;
-    },
-    cursorAuthLogout: async () => {
-      const result = await logoutCursorSdk();
-      if (result.ok) noteProviderLoginChanged("cursor");
-      try {
-        aiIntegrationService.invalidateProviderReadinessCaches();
-      } catch (error) {
-        runtime.logger.warn("ai.cursor_auth_cache_invalidation_failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-      return result;
-    },
-    cursorAuthCancel: () => {
-      cancelCursorSdkLogin();
     },
     // Custom providers: every model a harness can reach outside its own
     // sign-in, a one-token live check, and the terminal launcher's env.
@@ -4336,115 +4288,6 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
       projectConfigService.updateAiConfig(partial ?? {});
       void runtime.agentChatService?.refreshScheduledWork();
     },
-    listCursorCloudRepositories: (args?: { refresh?: boolean }) =>
-      aiIntegrationService.listCursorCloudRepositories({ refresh: args?.refresh === true }),
-    listCursorCloudAgents: (args?: { includeArchived?: boolean; limit?: number; cursor?: string | null }) =>
-      aiIntegrationService.listCursorCloudAgents(args ?? {}),
-    listCursorCloudRuns: (args?: { agentId?: string; limit?: number; cursor?: string | null }) =>
-      aiIntegrationService.listCursorCloudRuns({
-        agentId: requireNonEmptyString(args?.agentId, "agentId"),
-        ...(args?.limit !== undefined ? { limit: args.limit } : {}),
-        ...(args?.cursor !== undefined ? { cursor: args.cursor } : {}),
-      }),
-    createCursorCloudRun: (args: Parameters<typeof aiIntegrationService.createCursorCloudRun>[0]) =>
-      aiIntegrationService.createCursorCloudRun(args),
-    getCursorCloudLaneSecretNames: (args?: { laneId?: string }) =>
-      aiIntegrationService.getCursorCloudLaneSecretNames(requireNonEmptyString(args?.laneId, "laneId")),
-    archiveCursorCloudAgent: (args?: { agentId?: string }) =>
-      aiIntegrationService.archiveCursorCloudAgent(requireNonEmptyString(args?.agentId, "agentId")),
-    unarchiveCursorCloudAgent: (args?: { agentId?: string }) =>
-      aiIntegrationService.unarchiveCursorCloudAgent(requireNonEmptyString(args?.agentId, "agentId")),
-    deleteCursorCloudAgent: (args?: { agentId?: string }) =>
-      aiIntegrationService.deleteCursorCloudAgent(requireNonEmptyString(args?.agentId, "agentId")),
-    getCursorCloudAgent: (args?: { agentId?: string }) =>
-      aiIntegrationService.getCursorCloudAgent(requireNonEmptyString(args?.agentId, "agentId")),
-    getCursorAgentUsage: (args?: { agentId?: string; runId?: string | null }) =>
-      aiIntegrationService.getCursorAgentUsage({
-        agentId: requireNonEmptyString(args?.agentId, "agentId"),
-        ...(typeof args?.runId === "string" ? { runId: args.runId } : {}),
-      }),
-    listCursorCloudArtifacts: async (args?: { agentId?: string }) => {
-      const items = await aiIntegrationService.listCursorCloudArtifacts(requireNonEmptyString(args?.agentId, "agentId"));
-      return items.map((entry) => ({
-        path: entry.path,
-        ...(typeof entry.sizeBytes === "number" ? { sizeBytes: entry.sizeBytes } : {}),
-        ...(entry.updatedAt !== undefined ? { updatedAt: entry.updatedAt } : {}),
-        ...(entry.mimeType !== undefined ? { mimeType: entry.mimeType } : {}),
-      }));
-    },
-    downloadCursorCloudArtifact: (args?: { agentId?: string; path?: string }) =>
-      aiIntegrationService.downloadCursorCloudArtifact({
-        agentId: requireNonEmptyString(args?.agentId, "agentId"),
-        path: requireNonEmptyString(args?.path, "path"),
-      }),
-    cursorCloudStreamRun: (args?: { agentId?: string; runId?: string }) => {
-      const agentId = requireNonEmptyString(args?.agentId, "agentId");
-      const runId = requireNonEmptyString(args?.runId, "runId");
-      return { subscriptionId: `cursor-cloud-stream-${agentId}-${runId}` };
-    },
-    cancelCursorCloudRun: (args?: { agentId?: string; runId?: string }) =>
-      requireService(runtime.agentChatService, "Agent chat service not available.").cancelCursorCloudRun({
-        agentId: requireNonEmptyString(args?.agentId, "agentId"),
-        runId: requireNonEmptyString(args?.runId, "runId"),
-      }),
-    cursorCloudFollowUp: (args?: {
-      agentId?: string;
-      prompt?: string;
-      idempotencyKey?: string | null;
-      modelId?: string | null;
-      serviceTier?: CursorCloudServiceTier | null;
-    }) =>
-      requireService(runtime.agentChatService, "Agent chat service not available.").cursorCloudFollowUp({
-        agentId: requireNonEmptyString(args?.agentId, "agentId"),
-        prompt: requireNonEmptyString(args?.prompt, "prompt"),
-        ...(args?.idempotencyKey !== undefined ? { idempotencyKey: args.idempotencyKey } : {}),
-        ...(args?.modelId !== undefined ? { modelId: args.modelId } : {}),
-        ...(args?.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
-      }),
-    openCursorCloudChat: (args?: {
-      cloudAgentId?: string;
-      laneId?: string;
-      sessionId?: string;
-      modelId?: string;
-      reasoningEffort?: string | null;
-      fastMode?: boolean | null;
-      serviceTier?: CursorCloudServiceTier | null;
-    }) =>
-      requireService(runtime.agentChatService, "Agent chat service not available.").openCursorCloudChat({
-        cloudAgentId: requireNonEmptyString(args?.cloudAgentId, "cloudAgentId"),
-        laneId: requireNonEmptyString(args?.laneId, "laneId"),
-        ...(args?.sessionId ? { sessionId: args.sessionId } : {}),
-        ...(args?.modelId ? { modelId: args.modelId } : {}),
-        ...(args?.reasoningEffort !== undefined ? { reasoningEffort: args.reasoningEffort } : {}),
-        ...(args?.fastMode !== undefined ? { fastMode: args.fastMode } : {}),
-        ...(args?.serviceTier !== undefined ? { serviceTier: args.serviceTier } : {}),
-      }),
-    watchCursorCloudMirror: (args?: { sessionId?: string; watching?: boolean }) => {
-      if (typeof args?.watching !== "boolean") {
-        throw new Error("Expected 'watching' to be a boolean.");
-      }
-      requireService(runtime.agentChatService, "Agent chat service not available.").watchCursorCloudMirror({
-        sessionId: requireNonEmptyString(args?.sessionId, "sessionId"),
-        watching: args.watching,
-      });
-    },
-    getCursorCloudFleet: (args?: { includeArchived?: boolean; limit?: number }) =>
-      requireService(runtime.cursorCloudFleetService, "Cursor Cloud fleet not available.").getFleet({
-        includeArchived: args?.includeArchived !== false,
-        ...(args?.limit !== undefined ? { limit: args.limit } : {}),
-      }),
-    resolveCursorCloudAgentLane: (args?: { agentId?: string }) =>
-      requireService(runtime.cursorCloudFleetService, "Cursor Cloud fleet not available.").resolveLaneForAgent(
-        requireNonEmptyString(args?.agentId, "agentId"),
-      ),
-    pullCursorCloudAgentIntoLane: (args?: { agentId?: string }) =>
-      requireService(runtime.cursorCloudFleetService, "Cursor Cloud fleet not available.").pullIntoLane(
-        requireNonEmptyString(args?.agentId, "agentId"),
-      ),
-    stopCursorCloudAgentRun: (args?: { agentId?: string }) =>
-      requireService(runtime.cursorCloudFleetService, "Cursor Cloud fleet not available.").stopAgentRun(
-        requireNonEmptyString(args?.agentId, "agentId"),
-      ),
     listCloudAgents: (args?: { provider?: string; force?: boolean }) =>
       requireService(runtime.cloudAgentsService, "Cloud agents are not available.").list({
         provider: requireCloudAgentProvider(args?.provider),

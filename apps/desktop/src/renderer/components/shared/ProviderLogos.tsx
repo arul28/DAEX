@@ -21,7 +21,6 @@ import {
 } from "../../lib/lobeIcons";
 import {
   decodeOpenCodeRegistryId,
-  parseDynamicCursorModelRef,
   parseDynamicDroidModelRef,
   type ProviderFamily,
 } from "../../../shared/modelRegistry";
@@ -180,12 +179,6 @@ export function DevinLogo({ size = 16, className }: LogoProps) {
 }
 
 /**
- * The bare Cognition glyph with no tile/box, tinted by the surrounding text
- * color. Used where the mark sits inline next to other providers' bare marks
- * (the top-bar quick-view), so it reads at the same weight as Cursor Cloud
- * rather than as a tiny boxed app icon.
- */
-/**
  * The round DAEX mark: the white "æ" glyph on the app icon's violet, as a
  * disc. The glyph is the dark-theme wordmark picture (`logo.png`, white with
  * alpha) used as a mask, so no new asset; the violet is the icon's own and
@@ -222,37 +215,6 @@ export function DaexRoundMark({ size = 16, className }: LogoProps) {
       />
     </span>
   );
-}
-
-function CursorSubscriptionModelMark({ providerModelId, size, className }: { providerModelId: string; size: number; className?: string }) {
-  const s = providerModelId.trim().toLowerCase();
-  const c = lobeMarkClass(className);
-  if (s === "auto" || s.includes("composer")) {
-    return <Cursor.Avatar size={size} className={c} />;
-  }
-  if (/gemini/.test(s)) {
-    return <Gemini.Color size={size} className={c} />;
-  }
-  if (/grok/.test(s)) {
-    return <Grok.Avatar size={size} className={c} />;
-  }
-  if (/kimi/.test(s)) {
-    return <Kimi.Color size={size} className={cn(c, "ade-mark-kimi")} />;
-  }
-  if (/claude|sonnet|opus|haiku/.test(s)) {
-    return <Claude.Avatar size={size} className={c} />;
-  }
-  if (/^gpt|^o\d|codex/.test(s)) {
-    return <OpenAI size={size} className={c} />;
-  }
-  return <Cursor.Avatar size={size} className={c} />;
-}
-
-function resolveCursorProviderModelId(modelId: string | undefined, providerModelId: string | undefined): string {
-  const fromField = (providerModelId ?? "").trim();
-  if (fromField.length) return fromField;
-  const parsed = modelId ? parseDynamicCursorModelRef(modelId) : null;
-  return parsed?.providerModelId?.trim() ?? "";
 }
 
 function resolveDroidProviderModelId(modelId: string | undefined, providerModelId: string | undefined): string {
@@ -312,7 +274,7 @@ export function ProviderLogo({
       return <CodexAvatarMark size={size} className={className} />;
     case "openai":
       return <OpenAI size={size} className={c} />;
-    case "cursor":
+    case "grok":
       return <Cursor.Avatar size={size} className={c} />;
     case "factory":
     case "droid":
@@ -337,8 +299,6 @@ export function ProviderLogo({
       return <ZAI size={size} className={c} />;
     case "xai":
       return <XAI.Avatar size={size} className={c} />;
-    case "grok":
-      return <Grok.Avatar size={size} className={c} />;
     case "groq":
       return <Groq.Avatar size={size} className={c} />;
     case "openrouter":
@@ -379,7 +339,7 @@ export function ProviderLogo({
   }
 }
 
-/** Per-model row: product marks (Claude, Codex, Cursor lines, etc.). */
+/** Per-model row: product marks (Claude, Codex lines, etc.). */
 export function ModelRowLogo({
   modelFamily,
   cliCommand,
@@ -441,14 +401,6 @@ export function ModelRowLogo({
     // mark via the shared provider icon table instead of collapsing to the
     // OpenCode logo, which hid which company actually made the model.
     return <ProviderLogo family={sub} size={size} className={className} />;
-  }
-
-  if (fam === "cursor" || cli === "cursor") {
-    const providerModel = resolveCursorProviderModelId(modelId, providerModelId);
-    if (!providerModel.length) {
-      return <Cursor.Avatar size={size} className={c} />;
-    }
-    return <CursorSubscriptionModelMark providerModelId={providerModel} size={size} className={className} />;
   }
 
   if (fam === "muse" || cli === "muse") {

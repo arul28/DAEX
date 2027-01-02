@@ -133,7 +133,6 @@ async function probeClaudeStartup(): Promise<ClaudeStartupProbeResult> {
 async function main(): Promise<void> {
   const pty = await import("node-pty");
   const claude = await import("@anthropic-ai/claude-agent-sdk");
-  const cursor = await import("@cursor/sdk");
   const droid = await import("@factory/droid-sdk/node");
   const claudeExecutable = resolveClaudeCodeExecutable();
   const codexExecutable = resolveCodexExecutable();
@@ -142,16 +141,6 @@ async function main(): Promise<void> {
   // Informational: Muse is fetched on demand, so a fresh package has no binary
   // yet. What this proves is that the resolver loads inside the package.
   const museExecutable = resolveMuseExecutable();
-  const cursorNativePackageRoot = path.resolve(
-    __dirname,
-    "..",
-    "..",
-    "node_modules",
-    "@cursor",
-    "sdk-win32-x64",
-  );
-  const cursorNativeRgPath = path.join(cursorNativePackageRoot, "bin", "rg.exe");
-  const cursorNativeSandboxPath = path.join(cursorNativePackageRoot, "bin", "cursorsandbox.exe");
   const ptyProbe = await probePty();
   const crsqliteProbe = process.platform === "win32"
     ? probeCrsqliteExtension(
@@ -170,9 +159,6 @@ async function main(): Promise<void> {
     codexExecutable: typeof resolveCodexExecutable,
     codexExecutablePath: codexExecutable.path,
     codexExecutableSource: codexExecutable.source,
-    cursorSdkCreateAgentPlatform: typeof cursor.createAgentPlatform,
-    cursorNativeRgPath,
-    cursorNativeSandboxPath,
     droidSdkCreateSession: typeof droid.createSession,
     droidExecutablePath: droidExecutable.path,
     droidExecutableSource: droidExecutable.source,

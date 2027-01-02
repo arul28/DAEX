@@ -108,7 +108,7 @@ export type ResolvedProviderBinary = {
   version?: string | null;
   /** Set when spawning `--version` is wrong for this provider. */
   skipVersionProbe?: boolean;
-  /** True when the resolver proved an install without a spawnable binary (Cursor's SDK). */
+  /** True when the resolver proved an install without a spawnable binary. */
   installedWithoutBinary?: boolean;
   detail?: string | null;
 };
@@ -140,8 +140,7 @@ export type ProbeContext = {
   platform: NodeJS.Platform;
   /**
    * The CPU architecture, beside `platform` because availability is decided by
-   * the pair. `@cursor/sdk` ships no `win32-arm64` build, and a probe that knew
-   * only the platform offered a Windows-on-ARM user a CLI ADE refuses to load.
+   * the pair.
    */
   arch: NodeJS.Architecture;
   fs: FsLike;

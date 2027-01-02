@@ -12,7 +12,6 @@ const REFRESH_PROVIDER_BY_FAMILY: Partial<Record<ProviderFamily, AgentChatModelC
   opencode: "opencode",
   ollama: "ollama",
   lmstudio: "lmstudio",
-  cursor: "cursor",
   pi: "pi",
   muse: "muse",
   factory: "droid",
@@ -41,7 +40,7 @@ const RUNTIME_CATALOG_LOCAL_REFRESH_TTL_MS = 30_000;
 
 /**
  * A runtime model catalog is a MACHINE fact, not a process fact: the ollama and
- * LM Studio endpoints it enumerates, the installed `cursor-agent`, and the
+ * LM Studio endpoints it enumerates, and the
  * opencode inventory all live on whichever machine served `chat.modelCatalog`.
  * A Work tab shows chats from every machine on the account at once, so every
  * entry is keyed by the binding key of the machine it describes.
@@ -72,10 +71,6 @@ export function isPersonalChatCatalogScopeKey(scopeKey: string): boolean {
 type RuntimeCatalogScopeState = {
   catalog: AgentChatModelCatalog | null;
   providerRefreshedAt: Map<AgentChatModelCatalogRefreshProvider, number>;
-  // Cursor freshness is per discovery source: an SDK-scoped refresh must not
-  // mark the CLI surface fresh (a later Work-tab CLI picker would otherwise
-  // short-circuit its force refresh for the TTL and miss CLI-only changes).
-  cursorSourceRefreshedAt: Map<"sdk" | "cli", number>;
   // Descriptors parsed out of this machine's catalog. They live beside the
   // catalog rather than in a parallel registry so one cap and one eviction
   // govern both, and a dropped scope can never leave descriptors behind.
@@ -198,7 +193,6 @@ export function invalidateRuntimeCatalogScope(scopeKey: string): void {
   scope.invalidated = true;
   scope.invalidationGeneration += 1;
   scope.providerRefreshedAt.clear();
-  scope.cursorSourceRefreshedAt.clear();
   notifyRuntimeCatalogChanged(scopeKey);
 }
 
@@ -259,7 +253,6 @@ function runtimeCatalogScope(scopeKey: string): RuntimeCatalogScopeState {
     catalog: null,
     parsedCatalog: null,
     providerRefreshedAt: new Map(),
-    cursorSourceRefreshedAt: new Map(),
     descriptorsById: new Map(),
     serial: nextRuntimeCatalogScopeSerial++,
     machine: null,
@@ -379,20 +372,12 @@ function runtimeCatalogRefreshTtlMs(provider?: AgentChatModelCatalogRefreshProvi
 function catalogContainsRefreshProvider(
   catalog: AgentChatModelCatalog,
   provider: AgentChatModelCatalogRefreshProvider,
-  cursorFlavor?: "sdk" | "cli",
 ): boolean {
   return (catalog.groups ?? []).some((group) => {
     const groupMatches = provider === "droid"
       ? group.key === "droid"
       : group.key === provider;
     if (!groupMatches) return false;
-    // A cursor-flavored check must see rows the requesting surface can run:
-    // an SDK-only refresh must not satisfy a CLI-surface freshness check.
-    if (provider === "cursor" && cursorFlavor) {
-      return (group.providers ?? []).some((entry) =>
-        (entry.subsections ?? []).some((subsection) =>
-          (subsection.models ?? []).some((model) => model.cursorAvailability?.[cursorFlavor] === true)));
-    }
     return (group.providers ?? []).some((entry) => entry.modelCount > 0);
   });
 }
@@ -400,53 +385,26 @@ function catalogContainsRefreshProvider(
 function shouldMarkRefreshProviderFresh(
   catalog: AgentChatModelCatalog,
   provider: AgentChatModelCatalogRefreshProvider,
-  cursorFlavor?: "sdk" | "cli",
 ): boolean {
-  if (provider !== "cursor" && provider !== "copilot" && provider !== "codex") return true;
-  return catalogContainsRefreshProvider(catalog, provider, cursorFlavor);
+  if (provider !== "copilot" && provider !== "codex") return true;
+  return catalogContainsRefreshProvider(catalog, provider);
 }
 
 function markRuntimeCatalogProviderFresh(
   scopeKey: string,
   provider: AgentChatModelCatalogRefreshProvider,
   refreshedAt = Date.now(),
-  cursorFlavor?: "sdk" | "cli",
 ): void {
   const scope = runtimeCatalogScope(scopeKey);
-  if (provider === "cursor") {
-    const sources: ("sdk" | "cli")[] = cursorFlavor ? [cursorFlavor] : ["sdk", "cli"];
-    for (const source of sources) {
-      // Without an explicit flavor (generic cached-reuse marking), only mark a
-      // source fresh if the catalog actually carries rows it can run, so an
-      // sdk-only catalog never marks the cli surface fresh.
-      if (!cursorFlavor && scope.catalog && !catalogContainsRefreshProvider(scope.catalog, "cursor", source)) {
-        continue;
-      }
-      scope.cursorSourceRefreshedAt.set(source, refreshedAt);
-    }
-    return;
-  }
   scope.providerRefreshedAt.set(provider, refreshedAt);
 }
 
 export function runtimeCatalogProviderIsFresh(
   provider: AgentChatModelCatalogRefreshProvider,
-  cursorFlavor?: "sdk" | "cli",
   scopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
 ): boolean {
   const scope = peekRuntimeCatalogScope(scopeKey);
   if (!scope || scope.invalidated) return false;
-  if (provider === "cursor") {
-    if (!scope.catalog || !catalogContainsRefreshProvider(scope.catalog, provider, cursorFlavor)) {
-      return false;
-    }
-    const sources: ("sdk" | "cli")[] = cursorFlavor ? [cursorFlavor] : ["sdk", "cli"];
-    const ttl = runtimeCatalogRefreshTtlMs(provider);
-    return sources.every((source) => {
-      const at = scope.cursorSourceRefreshedAt.get(source);
-      return Boolean(at && Date.now() - at <= ttl);
-    });
-  }
   if ((provider === "copilot" || provider === "codex") && (!scope.catalog || !catalogContainsRefreshProvider(scope.catalog, provider))) {
     return false;
   }
@@ -459,7 +417,6 @@ export function rememberRuntimeCatalog(
   args: {
     mode: "cached" | "refresh-stale" | "force";
     refreshProvider?: AgentChatModelCatalogRefreshProvider;
-    cursorSource?: "sdk" | "cli";
     scopeKey?: string;
     /** Token from {@link reserveRuntimeCatalogScope}; omit to skip the check. */
     scopeSerial?: number;
@@ -485,7 +442,7 @@ export function rememberRuntimeCatalog(
   if (args.mode === "cached" && scope.catalog) {
     for (const provider of MODEL_CATALOG_REFRESH_PROVIDERS) {
       if (
-        runtimeCatalogProviderIsFresh(provider, undefined, scopeKey)
+        runtimeCatalogProviderIsFresh(provider, scopeKey)
         && catalogContainsRefreshProvider(scope.catalog, provider)
         && !catalogContainsRefreshProvider(catalog, provider)
       ) {
@@ -498,42 +455,30 @@ export function rememberRuntimeCatalog(
   // A cached read, or a host answer it flags stale, can be the very list the
   // invalidation was about, so only a fresh answer clears the mark.
   if (args.mode !== "cached" && catalog.stale !== true) scope.invalidated = false;
-  const cursorFlavor = args.refreshProvider === "cursor" ? args.cursorSource : undefined;
   if (catalog.stale === true) {
     // A provider-scoped stale answer (e.g. Copilot failed to probe live) drops
     // only that provider's TTL without wiping unrelated providers' TTLs. A
     // global stale answer (no refreshProvider) clears all provider TTLs so the
     // next rail click re-checks with the host.
-    if (args.refreshProvider === "cursor") {
-      for (const source of cursorFlavor ? [cursorFlavor] : (["sdk", "cli"] as const)) {
-        scope.cursorSourceRefreshedAt.delete(source);
-      }
-    } else if (args.refreshProvider) {
+    if (args.refreshProvider) {
       scope.providerRefreshedAt.delete(args.refreshProvider);
     } else {
       scope.providerRefreshedAt.clear();
-      scope.cursorSourceRefreshedAt.clear();
     }
   }
   notifyRuntimeCatalogChanged(scopeKey);
   // Cached catalogs can include ADE's static OpenCode rows without a live
   // probe, and a force response marked `stale: true` means the host could not
   // probe live (e.g. missing runtime or fallback cache). Only a non-stale
-  // active answer may start a live-inventory TTL. Cursor may still be marked
-  // from a cached catalog that actually carries Cursor rows.
+  // active answer may start a live-inventory TTL.
   if (
     args.refreshProvider
     && args.mode !== "cached"
     && catalog.stale !== true
-    && shouldMarkRefreshProviderFresh(catalog, args.refreshProvider, cursorFlavor)
+    && shouldMarkRefreshProviderFresh(catalog, args.refreshProvider)
   ) {
-    markRuntimeCatalogProviderFresh(scopeKey, args.refreshProvider, Date.now(), cursorFlavor);
+    markRuntimeCatalogProviderFresh(scopeKey, args.refreshProvider, Date.now());
     return catalog;
-  }
-  if (args.mode === "cached" && catalog.stale !== true) {
-    if (catalogContainsRefreshProvider(catalog, "cursor")) {
-      markRuntimeCatalogProviderFresh(scopeKey, "cursor");
-    }
   }
   return catalog;
 }

@@ -25,7 +25,17 @@ import type {
   AccountStaleDelete,
   AccountWriteResult,
 } from "../push/accountRelayRows";
-import type { AccountSettingsWriteOptions } from "../../../../desktop/src/shared/types/accountSettings";
+import { ACCOUNT_SCOPE_ALL } from "../../../../desktop/src/shared/accountSettingsScope";
+import {
+  PROVIDER_LOGINS_CLOUD_SETTING,
+  applyCloudSettingDelta,
+  composeCloudSettingDelta,
+  type CloudSettingDelta,
+} from "../../../../desktop/src/shared/providerLoginsCloudSetting";
+import {
+  ACCOUNT_SETTINGS_REVISION_ABSENT,
+  type AccountSettingsWriteOptions,
+} from "../../../../desktop/src/shared/types/accountSettings";
 
 /**
  * The machine's copy of the account settings store.
@@ -65,6 +75,8 @@ export const ACCOUNT_SCOUTS_LIMIT_REASON = "scouts_limit";
 const KEY_SEPARATOR = "\u0000";
 /** Internal sentinel used to abort `cache.mutate` before persistence on a CAS mismatch. */
 const EXPECTED_VALUE_MISMATCH = new Error("account_settings_expected_value_mismatch");
+const isCloudSharingSetting = (scope: string, key: string): boolean =>
+  scope === ACCOUNT_SCOPE_ALL && key === PROVIDER_LOGINS_CLOUD_SETTING;
 
 export type AccountSettingsLogger = AccountCacheLogger;
 
@@ -93,8 +105,8 @@ type PendingWrite = {
   parked?: { reason: string; at: string };
 } & LastOnAccount;
 
-/** For a setting that joins (`LANE_TEMPLATES_KEY`): what the account held last, and its stamp. Absent when unknown. `times` are the value's own (`CachedSetting`). */
-type LastOnAccount = { base?: unknown; baseAt?: string; times?: LaneTemplateTimes };
+/** For a setting that joins (`LANE_TEMPLATES_KEY`, `PROVIDER_LOGINS_CLOUD_SETTING`): what the account held last, and its stamp (`baseAbsent: true` when confirmed absent). Absent when unknown (cold cache or pre-upgrade queue). `cloudDelta` holds composed explicit local field changes across sequential edits and lost acknowledgments. */
+type LastOnAccount = { base?: unknown; baseAt?: string; baseAbsent?: true; cloudDelta?: CloudSettingDelta; times?: LaneTemplateTimes };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -155,6 +167,8 @@ function decodePendingWrite(value: unknown): PendingWrite | null {
     changedAt,
     seq: value.seq,
     ...(typeof value.baseAt === "string" ? { base: rowValue(key, value.base).value, baseAt: value.baseAt } : {}),
+    ...(value.baseAbsent === true ? { baseAbsent: true as const } : {}),
+    ...(isRecord(value.cloudDelta) ? { cloudDelta: value.cloudDelta as CloudSettingDelta } : {}),
     ...(isRecord(value.times) ? { times: value.times as LaneTemplateTimes } : {}),
   };
 }
@@ -208,15 +222,24 @@ export function createAccountSettingsStore(args: {
   const logger = args.logger ?? { info: () => {}, warn: () => {} };
 
   const lastOnAccount = (
-    current: { rows: Record<string, CachedSetting>; pending: PendingWrite[] },
+    current: { rows: Record<string, CachedSetting>; pending: PendingWrite[]; cursor: string | null },
     scope: string,
     key: string,
   ): LastOnAccount => {
     const queued = current.pending.find((entry) => entry.scope === scope && entry.key === key);
-    if (queued) return queued.baseAt ? { base: queued.base, baseAt: queued.baseAt } : {};
+    if (queued) {
+      const delta = queued.cloudDelta ? { cloudDelta: queued.cloudDelta } : {};
+      if (queued.baseAt) return { base: queued.base, baseAt: queued.baseAt, ...delta };
+      return queued.baseAbsent ? { baseAbsent: true, ...delta } : delta;
+    }
     const row = current.rows[cacheKey(scope, key)];
     // A value over the cap never reached the account.
-    if (!row || row.deleted || accountSettingSize(row.value) > MAX_ACCOUNT_SETTING_CHARS) return {};
+    if (!row || row.deleted) {
+      // Only claim the row is absent when this machine has pulled from the account
+      // (or saw a tombstone); a cold pre-pull cache or pre-upgrade write has no base.
+      return row?.deleted || current.cursor !== null ? { baseAbsent: true } : {};
+    }
+    if (accountSettingSize(row.value) > MAX_ACCOUNT_SETTING_CHARS) return {};
     return { base: row.value, baseAt: row.updatedAt };
   };
 
@@ -271,6 +294,7 @@ export function createAccountSettingsStore(args: {
         last.baseAt ? args.getDeviceId?.() ?? null : null,
         { relayTimes: true },
       );
+      if (abandoned()) return null;
       const result = answer?.results?.[0];
       if (result?.status !== "stale") {
         if (answer?.updatedAt && result?.status !== "rejected") goOnFrom(value, times, { base: value, baseAt: answer.updatedAt });
@@ -288,6 +312,109 @@ export function createAccountSettingsStore(args: {
       if (!theirs.deleted && isDeepStrictEqual(value, onAccount.value)) return { updatedAt: theirs.updatedAt, results: [{ status: "written" }] };
     }
     throw new Error("Another computer keeps changing these lane templates.");
+  };
+
+  /**
+   * Sends `providerLogins.cloud` with exact-revision CAS (`ifRevision`). When
+   * another device saved a newer revision (even in the same millisecond),
+   * three-way merge the fields (`enabled`, `off`, `inUse`, `claudePassMachines`,
+   * `turnedOn`, unknown fields) onto the server's row and retry. Older relays
+   * ignore `ifRevision` and accept the write as before.
+   */
+  const putCloudSharingSetting = async (
+    entry: PendingWrite,
+    joined: () => void,
+    abandoned: () => boolean,
+  ): Promise<AccountPutAnswer<AccountSettingRecord> | null> => {
+    const owner = cache.readCache().accountUserId;
+    let { value, changedAt } = entry;
+    const delta = entry.cloudDelta ?? composeCloudSettingDelta(undefined, entry.base, entry.value);
+    let last: LastOnAccount = entry.baseAt
+      ? { base: entry.base, baseAt: entry.baseAt }
+      : entry.baseAbsent
+        ? { baseAbsent: true }
+        : {};
+    const goOnFrom = (next: unknown, on: LastOnAccount, committed = false): void => {
+      const live = cache.readCache();
+      const queued = live.pending.find((other) => !other.deleted && other.scope === entry.scope && other.key === entry.key);
+      const row = live.rows[cacheKey(entry.scope, entry.key)];
+      if (live.accountUserId === owner && queued && row) {
+        if (!isDeepStrictEqual(next, value)) {
+          if (queued.seq === entry.seq) {
+            Object.assign(queued, { value: next, changedAt });
+          } else {
+            const supersedingDelta = composeCloudSettingDelta(undefined, value, queued.value);
+            queued.value = applyCloudSettingDelta(next, supersedingDelta);
+            if (committed) queued.cloudDelta = supersedingDelta;
+          }
+          row.value = queued.value;
+          joined();
+        } else if (committed && queued.seq !== entry.seq) {
+          // `value` committed cleanly on the server: only edits made after it remain uncommitted.
+          queued.cloudDelta = composeCloudSettingDelta(undefined, value, queued.value);
+        }
+        if (on.baseAt) {
+          queued.base = on.base;
+          queued.baseAt = on.baseAt;
+          delete queued.baseAbsent;
+        } else if (on.baseAbsent) {
+          delete queued.base;
+          delete queued.baseAt;
+          queued.baseAbsent = true;
+        } else {
+          delete queued.base;
+          delete queued.baseAt;
+          delete queued.baseAbsent;
+        }
+      }
+      value = next;
+      last = on;
+    };
+    for (let round = 0; round < MAX_JOINS_PER_UPLOAD; round += 1) {
+      if (abandoned()) return null;
+      if (accountSettingSize(value) > MAX_ACCOUNT_SETTING_CHARS) {
+        return { updatedAt: null, results: [{ status: "rejected", reason: "too_large" }] };
+      }
+      if (!cache.persist()) throw new Error("Cloud sign-in settings couldn't be saved on this computer.");
+      const writtenAt = round === 0 ? (entry.queuedAt ?? entry.changedAt) : new Date(now()).toISOString();
+      const answer = await args.relay!.putAccountSettings(
+        [{
+          scope: entry.scope,
+          key: entry.key,
+          value,
+          changedAt,
+          writtenAt,
+          ifRevision: last.baseAt ?? ACCOUNT_SETTINGS_REVISION_ABSENT,
+        }],
+        args.getDeviceId?.() ?? null,
+      );
+      if (abandoned()) return null;
+      const result = answer?.results?.[0];
+      if (result?.status !== "stale") {
+        if (answer?.updatedAt && result?.status !== "rejected") goOnFrom(value, { base: value, baseAt: answer.updatedAt }, true);
+        return answer;
+      }
+      const theirs = result.current;
+      const remoteValue = theirs && !theirs.deleted ? theirs.value : undefined;
+      // Replay the composed explicit local field intent (`delta`) over the
+      // authoritative server row so sequential edits and repeated lost
+      // acknowledgments (e.g. OFF -> ON (lost ack) -> OFF -> add exclusion)
+      // preserve every local intent without overwriting unrelated remote fields.
+      const merged = applyCloudSettingDelta(remoteValue, delta);
+      const nextLast: LastOnAccount = theirs && !theirs.deleted
+        ? { base: theirs.value, baseAt: theirs.updatedAt }
+        : { baseAbsent: true };
+      if (theirs) {
+        const theirsAt = theirs.changedAt ?? theirs.updatedAt;
+        if (Date.parse(theirsAt) >= Date.parse(changedAt)) changedAt = theirsAt;
+      }
+      const alreadyMatches = Boolean(theirs && !theirs.deleted && isDeepStrictEqual(merged, theirs.value));
+      goOnFrom(merged, nextLast, alreadyMatches);
+      if (alreadyMatches) {
+        return { updatedAt: theirs!.updatedAt, results: [{ status: "written" }] };
+      }
+    }
+    throw new Error("Another computer keeps changing Cloud sign-in settings.");
   };
 
   const cache = createAccountCacheStore<CachedSetting, PendingWrite, AccountSettingRecord>({
@@ -327,8 +454,10 @@ export function createAccountSettingsStore(args: {
     async upload(pending, abandoned) {
       const relay = args.relay!;
       const completedSeqs: number[] = [];
+      const hasCloudCasBase = (entry: PendingWrite): boolean =>
+        isCloudSharingSetting(entry.scope, entry.key) && (Boolean(entry.baseAt) || entry.baseAbsent === true);
       const writes = pending.filter((entry) => {
-        if (entry.deleted || entry.key === LANE_TEMPLATES_KEY) return false;
+        if (entry.deleted || entry.key === LANE_TEMPLATES_KEY || hasCloudCasBase(entry)) return false;
         if (accountSettingSize(entry.value) <= MAX_ACCOUNT_SETTING_CHARS) return true;
         // Retrying it can never succeed, and while it waits in the batch every
         // other setting this machine changes stays off the account too. It
@@ -340,21 +469,29 @@ export function createAccountSettingsStore(args: {
       // One setting the Worker will not take is set aside on its own, never
       // held against the rest of the batch.
       let rowsChanged = false;
+      const mergedWrites = pending.filter(
+        (entry) => !entry.deleted && (entry.key === LANE_TEMPLATES_KEY || hasCloudCasBase(entry)),
+      );
       const result = await uploadAccountItems<PendingWrite, AccountSettingRecord>({
-        groups: [writes, ...pending.filter((entry) => !entry.deleted && entry.key === LANE_TEMPLATES_KEY).map((entry) => [entry])],
+        groups: [writes, ...mergedWrites.map((entry) => [entry])],
         deletes: pending.filter((entry) => entry.deleted),
         maxBatch: MAX_SETTINGS_PER_PUT,
         completedSeqs,
-        put: (batch) => batch[0]!.key === LANE_TEMPLATES_KEY ? putLaneTemplates(batch[0]!, () => { rowsChanged = true; }, abandoned) : relay.putAccountSettings(
-          batch.map((entry) => ({
-            scope: entry.scope,
-            key: entry.key,
-            value: entry.value,
-            changedAt: entry.changedAt,
-            writtenAt: entry.queuedAt ?? entry.changedAt,
-          })),
-          args.getDeviceId?.() ?? null,
-        ),
+        put: (batch) => {
+          const single = batch[0]!;
+          if (single.key === LANE_TEMPLATES_KEY) return putLaneTemplates(single, () => { rowsChanged = true; }, abandoned);
+          if (hasCloudCasBase(single)) return putCloudSharingSetting(single, () => { rowsChanged = true; }, abandoned);
+          return relay.putAccountSettings(
+            batch.map((entry) => ({
+              scope: entry.scope,
+              key: entry.key,
+              value: entry.value,
+              changedAt: entry.changedAt,
+              writtenAt: entry.queuedAt ?? entry.changedAt,
+            })),
+            args.getDeviceId?.() ?? null,
+          );
+        },
         del: (entry) => relay.deleteAccountSetting(entry.scope, entry.key, {
           writtenAt: entry.queuedAt ?? entry.changedAt,
           deviceId: args.getDeviceId?.() ?? null,
@@ -503,12 +640,22 @@ export function createAccountSettingsStore(args: {
       return changeSetting(scope, key, options, (current, queue) => {
         const before = current.rows[composite];
         const changedAt = new Date(now()).toISOString();
+        const cloudBase = isCloudSharingSetting(scope, key) ? lastOnAccount(current, scope, key) : null;
         const last: LastOnAccount = key === LANE_TEMPLATES_KEY
           ? {
               ...lastOnAccount(current, scope, key),
               times: editedLaneTemplateTimes(value, before, changedAt),
             }
-          : {};
+          : cloudBase && (cloudBase.baseAt || cloudBase.baseAbsent)
+            ? {
+                ...cloudBase,
+                cloudDelta: composeCloudSettingDelta(
+                  cloudBase.cloudDelta,
+                  before && !before.deleted ? before.value : undefined,
+                  value,
+                ),
+              }
+            : {};
         current.rows[composite] = {
           value,
           // Provisional until the relay stamps it. Marked with the local clock so

@@ -1047,7 +1047,7 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
         )
       case "turn_resumable":
         event = workTurnResumableEvent(
-          provider: optionalString(eventDict["provider"]) ?? "cursor",
+          provider: optionalString(eventDict["provider"]) ?? "unknown",
           turnId: turnId ?? "",
           reason: optionalString(eventDict["reason"]) ?? "stopped",
           supportedActions: eventDict["supportedActions"] as? [String] ?? [],

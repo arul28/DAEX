@@ -4,6 +4,7 @@ import type { LaneDeleteProgress, LaneSummary } from "../../../shared/types";
 import { invalidateSessionListCache } from "../../lib/sessionListCache";
 import { useAppStore } from "../../state/appStore";
 import { useTabCopyPin } from "../../state/repositoryScope";
+import { isLaneDeleteHere } from "../app/toast/laneDeletesHere";
 import { showToast } from "../app/toast/toastStore";
 
 function isTerminalDeleteProgress(progress: LaneDeleteProgress): boolean {
@@ -123,7 +124,7 @@ export function useWorkLaneDeleteProgress({
       }
       retryAttemptsRef.current.delete(refreshKey);
       clearProgress(progress);
-      if (progress.overallStatus === "completed_with_warnings") {
+      if (progress.overallStatus === "completed_with_warnings" && !isLaneDeleteHere(progress.laneId)) {
         const laneName = lanesByIdRef.current.get(progress.laneId)?.name ?? progress.laneId;
         showToast({
           title: `Deleted ${laneName} with cleanup warnings`,
@@ -146,6 +147,8 @@ export function useWorkLaneDeleteProgress({
     const applyProgress = (progress: LaneDeleteProgress) => {
       if (progress.overallStatus === "failed" || progress.overallStatus === "cancelled") {
         clearProgress(progress);
+        // A delete this window started says so in its own row.
+        if (isLaneDeleteHere(progress.laneId)) return;
         const laneName = lanesByIdRef.current.get(progress.laneId)?.name ?? progress.laneId;
         showToast({
           title: progress.overallStatus === "cancelled"

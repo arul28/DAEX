@@ -637,7 +637,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 - `settings` (model, preset, effort, fast) picked while resting travel sealed
   with the message and are applied with `updateSession` before the send.
   `settings.controls` carries the agent's controls (access level, approval
-  policy, sandbox, interaction mode, Cursor values), so a model or access pick
+  policy, sandbox, interaction mode), so a model or access pick
   never wakes the computer on its own. The client sets
   `controlsRequired` when the picks change the chat's access level
   (`picksChangeAccessLevel`). A model switch alone keeps the level, and so
@@ -880,7 +880,7 @@ chat to an API route by itself.
 - A CLI for a provider without a capsule (OpenCode, and any other) starts fresh.
   It gets an info line, and the person's message is its first prompt.
 - Between computers, a fork moves provider-native data only for providers that
-  support it. Cursor and Droid hand off as a brief, not a fork
+  support it. Droid hand off as a brief, not a fork
   ([cross-machine session handoff](../sync-and-multi-device/cross-machine-session-handoff.md#fork-mode)).
 
 **Existing CLI commands**
@@ -1862,7 +1862,7 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
     computer awake but doesn't hold the full price. The computer's sleep
     clears it.
   - Not detected (a decision: that process list also decides what keeps a
-    computer awake): Pi, Qwen, Kimi, Grok, Copilot, Devin and Antigravity
+    computer awake): Pi, Qwen, Kimi, Grok Build, Copilot, Devin and Antigravity
     started by hand in a plain shell, and a hand-started CLI that runs under
     Node (its foreground process reads `node`, not its name). They send no
     proof, so the computer goes to the full price when its window ends, unless
@@ -4187,7 +4187,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   stay until its own list is read (`noteLiveMachineRead`, at most a minute), and
   a lost connection's until the next saved read (`holdSliceUntilSavedRead`).
 - **While resting**, saved rows carry the chat's settings and lane color; model,
-  reasoning, fast-mode, Daybreak, Cursor tier, and auto-continue picks ride the
+  reasoning, fast-mode, Daybreak, and auto-continue picks ride the
   next queued send without waking; thread comments and pasted/attached files
   stay staged on the device (`heldChatAttachments.ts`) whenever a remote chat is
   resting or disconnected until a send carries them (avoiding both unintended
@@ -4245,7 +4245,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   - `ModelPicker`'s `modelsFromAccount` turns off every read of the machine: the
     catalog, the provider status, the OpenCode check, the tool gate and the
     refresh. A pin that the account answers (`isAccountAnsweredPin`) turns it on
-    too. Cursor Cloud's picker does not use it.
+    too.
   - Pi's models, and OpenRouter's after a new key, appear after the computer
     starts, and the picker says so.
 - **The right-click menu at rest** (desktop, web and the phone's long-press)
@@ -4612,7 +4612,8 @@ migration `0106_cloud_repo_snapshots.sql`):
   origin's default branch (`setUpRepositoryOnThisMachine` -> `projectCopyService`
   `refresh` -> `syncSnapshotCheckout`). It holds for a new lane, the main folder and
   a runner, for lean (`daex.leanPrimary=true`) and full checkouts. It records the
-  cloud git credential helper (a snapshot has none) and keeps `node_modules/`.
+  cloud git credential helper (a snapshot has none). Verified installs stay outside
+  Node’s search path until the destination is checked.
 - **Once, before the folder is a project there:** after that, a chat or a person can
   work in it, so nothing moves it (`refresh` runs for a folder that is found, never
   for a registered one, and the outcome is kept in the launch's boot state). A
@@ -4627,8 +4628,22 @@ migration `0106_cloud_repo_snapshots.sql`):
   the code its chat sends with each command. The log line
   `cloud_boot_launch.clone_done` has `snapshotUsed` (the folder came from a
   snapshot) and `snapshotUpdated` (it got the newest code).
-- **Warm installs and refresh:** the lane worktree gets the snapshot's
-  `node_modules` and skips redundant JS installs when the lockfile SHA-256 matches.
+- **Warm installs and refresh:** the temporary fork checks root and nested npm
+  installs against the default branch, npm’s install record and locally cached
+  archives pinned by SHA-512 (enabled only for computers reporting the
+  `snapshot_deps` feature, so older images stay on root lockfile hashes without
+  refresh loops during rollout). It saves only complete verified groups, including
+  declared workspace links and non-hoisted packages. The snapshot fingerprint
+  binds the input files, npm record, links and tree digests. The fork reads
+  package contents and checks the digests again after the 12-second gate.
+  At startup the runtime trusts the sealed per-account snapshot for payload
+  bytes. It checks origin, both checkouts, workspace membership, npm records,
+  package directories, links and command eligibility before publishing a
+  group by rename or by copy-on-write clone for a managed copy. The verified
+  manifest covers npm overrides. Local spares keep their existing rules. Changed inputs, old snapshots without an inventory,
+  missing archives, unsupported workspace patterns, required build scripts
+  and unsupported clone operations leave the configured install in charge.
+  pnpm, Yarn and Bun also run normal setup because they lack equivalent proof.
   The computer asks for a new snapshot (`POST /cloud/snapshots/refresh`) when lockfiles
   changed or the snapshot is >=20 commits behind.
 - **First-launch notice & CLI:** Cold eligible first launches surface

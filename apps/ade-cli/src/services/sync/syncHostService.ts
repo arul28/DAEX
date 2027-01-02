@@ -247,7 +247,6 @@ import {
   verifyClerkAccountAttestation,
 } from "../account/accountAttestationVerifier";
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
-import type { createCursorCloudFleetService } from "../../../../desktop/src/main/services/chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../../../../desktop/src/main/services/chat/cloudAgentsService";
 import type { createAiIntegrationService } from "../../../../desktop/src/main/services/ai/aiIntegrationService";
 import type { JevService } from "../../../../desktop/src/main/services/jev/jevService";
@@ -586,7 +585,6 @@ const MOBILE_CHANGESET_EXCLUDED_TABLES = new Set([
   "cto_flow_policies",
   "cto_flow_policy_revisions",
   "cto_identity_state",
-  "cursor_cloud_ingress_events",
   "lane_branch_profiles",
   "linear_dispatch_queue",
   "linear_ingress_state",
@@ -1005,15 +1003,10 @@ export function isConcurrentReadCommandAction(action: string): boolean {
  * lanes) and writes only the host's own lane-status cache; `prs.refresh`
  * asks GitHub (1-1.5 s a call) and writes only the host's PR cache. As
  * barriers they held a connecting phone's chat open behind them.
- * `ai.cursorCloudFleet` is the older name of `ai.getCursorCloudFleet` (the
- * same `getFleet` read, which writes only its own cache). It asks Cursor's
- * API and took 49 s on a brain that had just started; as a barrier it held a
- * browser's chat link behind it for all of that time.
  */
 const CONCURRENT_READ_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
   "lanes.refreshSnapshots",
   "prs.refresh",
-  "ai.cursorCloudFleet",
   // The App Store Connect home asks Apple per app (seconds each, with asc
   // under ASC_READ_ONLY=1); as barriers they held a phone's chat behind them.
   "appStoreConnect.appStatus",
@@ -1034,7 +1027,6 @@ const CONCURRENT_READ_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
  * writes by clients (e.g. never auto-retried after a timeout).
  */
 const NON_READ_ONLY_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
-  "ai.getCursorAgentUsage",
 ]);
 
 /**
@@ -1470,7 +1462,6 @@ type SyncHostServiceArgs = {
   /** The tools each session uses now: the phone's and the web client's row marks. */
   sessionToolUse?: Pick<SessionToolUseRecord, "withToolUse"> | null;
   chatLaunchService?: ChatLaunchService | null;
-  cursorCloudFleetService?: ReturnType<typeof createCursorCloudFleetService> | null;
   /** The `cloud` action domain (the phone's ADE Cloud page); null with no project runtime yet. */
   cloudActions?: () => Record<string, unknown> | null;
   /** The `cloud_phone` action domain (the account's ADE Cloud iPhone), read lazily from the runtime's registry. */
@@ -3026,7 +3017,6 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     agentChatService: args.agentChatService,
     sessionToolUse: args.sessionToolUse ?? null,
     chatLaunchService: args.chatLaunchService,
-    cursorCloudFleetService: args.cursorCloudFleetService,
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
     laneShareMoveService: args.laneShareMoves,

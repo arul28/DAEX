@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { CloudModelCatalog } from "../../shared/accountCloudLaunches";
 import { connectionModelName, hasTestedApiKey, type ApiConnection } from "../../shared/apiConnections";
-import { encodeOpenCodeRegistryId, listModelDescriptorsForProvider } from "../../shared/modelRegistry";
+import { encodeOpenCodeRegistryId, listCuratedModelDescriptors } from "../../shared/modelRegistry";
 import { whereAllowsMachine } from "../../shared/whereScope";
 import { rememberAccountModels } from "../components/shared/ModelPicker/modelCatalog";
 import { clearAccountModelDescriptors } from "../components/shared/ModelPicker/runtimeCatalogCache";
@@ -80,9 +80,11 @@ async function load(): Promise<void> {
   const stamp = accountReadStamp();
   set({ ...state, loading: true, error: null });
   try {
-    const catalog = await read();
+    const response = await read();
     if (!isAccountReadCurrent(stamp)) return;
-    if (!catalog) throw new Error(`${BRAND.CLOUD_NAME} didn't list its models.`);
+    if (!response) throw new Error(`${BRAND.CLOUD_NAME} didn't list its models.`);
+    // Older account servers may still return the retired agent.
+    const catalog = { ...response, providers: response.providers.filter(({ provider }) => provider !== "cursor") };
     // The lists below carry ids only: a model this build does not know keeps the server's name and effort levels.
     rememberAccountModels(null, catalog.providers.flatMap(({ provider, models }) => models.map((model) => ({ ...model, provider }))));
     set({ catalog, error: null, loading: false });
@@ -190,10 +192,11 @@ export function resolveAdeCloudDraftModelIds(
   if (!catalog) return [];
   const ids: string[] = [];
   for (const provider of catalog.providers) {
+    if (provider.provider === "cursor") continue;
     if (provider.provider === "antigravity" && provider.models.length === 0) {
-      for (const descriptor of listModelDescriptorsForProvider("antigravity")) {
-        if (!descriptor.deprecated) ids.push(descriptor.id);
-      }
+      // There is no target account yet. A local Antigravity login may have
+      // access to previews the future Cloud computer won't have.
+      for (const descriptor of listCuratedModelDescriptors("antigravity")) ids.push(descriptor.id);
       continue;
     }
     for (const model of provider.models) ids.push(model.id);

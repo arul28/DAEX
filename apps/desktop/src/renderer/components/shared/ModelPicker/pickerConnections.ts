@@ -685,7 +685,7 @@ export function apiConnectionModelRows(connection: PickerConnection, options?: {
   const models = perModel ? api.models.filter((id) => directConnectionReason(api, harness, "chat", id) === null) : api.models;
   return connectionModelOptions(models, api.modelNicknames).map(({ value: id, label }) => {
     // Only what the connection states. A registry row with the same ID describes another provider's
-    // limits and speeds, and an ID such as "cursor/x" must not pick up that harness's behavior.
+    // limits and speeds, and an ID such as "copilot/x" must not pick up that harness's behavior.
     return withPickerConnection({
       // Not the raw ID: rules that read an ID (free models, Pi, newer versions) would take a paid
       // "opencode/…" or "pi/…" row for their own. `pickerModelId` gives the raw one back.

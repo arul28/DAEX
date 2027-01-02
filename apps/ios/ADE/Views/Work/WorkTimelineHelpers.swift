@@ -4305,7 +4305,7 @@ func workGroupingPresentedRuns(_ entries: [WorkTimelineEntry]) -> [WorkTimelineE
 /// stacked cards that eat the phone viewport.
 ///
 /// Low-signal event cards (status, activity, todo, etc.) do NOT break a tool
-/// cluster — Claude and Cursor typically emit reasoning between tool calls, and
+/// cluster — Claude typically emits reasoning between tool calls, and
 /// treating those as soft breaks keeps one tool group per burst. Hard boundaries
 /// (messages, turn separators, approvals, pending inputs, usage summaries,
 /// turn-end markers, artifacts) flush the cluster so the group never swallows a
@@ -6779,6 +6779,7 @@ func eventCard(
         nextAction: nextAction
       )
       card.errorCategory = category
+      card.offersModelSwitch = category == "model_unavailable"
       return card
     case .done:
       // Usage is drawn on the turn-end line. Avoid a generic event card here

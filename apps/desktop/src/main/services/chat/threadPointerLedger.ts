@@ -24,7 +24,6 @@ export function isThreadPointerLedgerEntry(value: unknown): value is ThreadPoint
     && (record.provider === "codex"
       || record.provider === "claude"
       || record.provider === "opencode"
-      || record.provider === "cursor"
       || record.provider === "droid"
       || record.provider === "copilot"
       || record.provider === "pi"

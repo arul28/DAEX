@@ -22,9 +22,11 @@ import type { CloudLaneLifeMethod } from "../../shared/cloudLaneLife";
 import type { CloudLaneLaunchMethod } from "../../shared/cloudLaneLaunch";
 import { isRecord } from "../../shared/guards";
 import { forwardLogToSentry } from "../../shared/sentry/logBridge";
-import { runInCapturedIpcCall, type CloudLaneProgress } from "./ipcCallScope";
+import { runInCapturedIpcCall, type CloudLaneProgress, type SyncReadProgress } from "./ipcCallScope";
 import { failureReason } from "./desktopFailure";
 import { readBrainFrames } from "../../shared/runtimeActionReplyError";
+import { readUsageStatsPhase } from "../../shared/usageStatsTimeout";
+import { readVaultSyncOutcome } from "./vaultSyncOutcome";
 import { IpcHandlerTimeoutError, ipcTimerFiredWhilePaused } from "./ipcHandlerTimeout";
 
 const SLOW_CALL_BREADCRUMB_MS = 250;
@@ -342,8 +344,11 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
       watchPowerEvents();
       const progress: CloudLaneProgress | undefined = channel === IPC.cloudLaneLifeCall || channel === IPC.cloudLaneLaunchCall
         ? { phase: "dispatch" } : undefined;
+      const syncRead: SyncReadProgress | undefined = channel === IPC.syncCheckLocalReachability
+        ? { method: "sync.checkReachability", phase: "dispatch" }
+        : channel === IPC.syncListDevices ? { method: "sync.listDevices", phase: "dispatch" } : undefined;
       try {
-        const result = await runInCapturedIpcCall(() => listener(event, ...args), progress);
+        const result = await runInCapturedIpcCall(() => listener(event, ...args), progress, syncRead);
         const durationMs = Date.now() - startedAt;
         if (durationMs >= SLOW_CALL_BREADCRUMB_MS) {
           addSentryBreadcrumb("ipc", labelFor(channel, args), { durationMs, ok: true });
@@ -365,6 +370,8 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
           const message = error instanceof Error ? error.message : String(error);
           const personAction = expectedOutcome && isPersonInitiatedAction(channel, label);
           if (!isExpectedRepeat(label, message, Date.now())) {
+            const vaultSyncOutcome = channel === IPC.apiCredentialsListAccount
+              ? readVaultSyncOutcome(error) : undefined;
             forwardLogToSentry("warn", `ipc.expected.${label}`, {
               ...laneTags,
               message,
@@ -372,7 +379,7 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
               // Logs search `initiated:person` lists what people were refused.
               ...(personAction ? { initiated: "person" } : {}),
               ...(timeout ? { lateMs: timeout.lateMs, cpuMs: timeout.cpuMs } : {}),
-            });
+            }, vaultSyncOutcome);
           }
           if (personAction) reportRepeatedPersonFailure(channel, label, error);
           throw error;
@@ -400,6 +407,8 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
           const runtimeAction = RUNTIME_ACTION_CHANNELS.has(channel);
           const rpcCode = (error as { rpcCode?: unknown } | null)?.rpcCode;
           const brainFrames = runtimeAction ? readBrainFrames(error) : null;
+          const usageStatsPhase = runtimeAction && label === "usage.getAdeUsageStats" && rpcCode === -32011
+            ? readUsageStatsPhase(error) : undefined;
           captureError(error, {
             tags: {
               "ipc.channel": channel,
@@ -415,8 +424,11 @@ export function installIpcErrorCapture(labelFor: (channel: string, args: readonl
             extra: {
               durationMs,
               ...(timeout ? timeoutDiagnostics(timeout, startedAt, startedMono) : {}),
+              ...(syncRead && error instanceof IpcHandlerTimeoutError && timeout?.limitMs === 30_000
+                ? { syncReadPhase: syncRead.phase } : {}),
               // Where the brain failed: its own top frames, `function:line`.
               ...(brainFrames ? { brainFrames } : {}),
+              ...(usageStatsPhase ? { usageStatsPhase } : {}),
             },
             // A runtime action's failure is rebuilt from the brain's reply and
             // has no stack of its own: group it by what failed, not by which

@@ -29,7 +29,6 @@ export function embeddedProviderLoginEnv(
     case "codex": return { CODEX_HOME: root };
     // Droid appends `.factory` to this home override.
     case "droid": return { FACTORY_HOME_OVERRIDE: root };
-    case "cursor": return { CURSOR_CONFIG_DIR: root };
     case "opencode": return { ADE_OPENCODE_XDG_ROOT: root };
     case "pi": return { PI_CODING_AGENT_DIR: root };
     case "muse": return {

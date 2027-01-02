@@ -49,7 +49,7 @@ export function ApiConnections({ connections, sources, native, context, loading,
   const matches = (...labels: (string | undefined)[]) => labels.some(label => label?.toLowerCase().includes(query));
   const saved = query ? connections.filter(row => matches(row.name, providerOfConnection(row).label,
     row.nativeKeyRef && linkedKeyLabel(row.nativeKeyRef), ...connectionHarnesses(row).map(agent => HARNESS_LABELS[agent]))) : connections;
-  const builtIn = query ? nativeRows.filter(keys => matches(keys.saved?.label, keys.spec.name, HARNESS_LABELS[keys.provider])) : nativeRows;
+  const builtIn = query ? nativeRows.filter(keys => matches(keys.saved?.label, keys.spec.name, keys.spec.hostLabel)) : nativeRows;
   // DAEX Web with no computer connected can't read these at all: that is no fault to report.
   const unread = native.wholeCloud ? [] : native.list.filter(keys => keys.error && !nativeKeyShows(keys));
   const empty = signedIn && !loading && !native.loading && !context.readError && !unread.length && total === 0;

@@ -32,7 +32,6 @@ Paths are under `apps/desktop/src/`.
 | `main/services/ai/apiKeyStore.ts`, `main/services/account/accountVaultBridge.ts` | DAEX provider keys, account vault mirror, purge on account change. |
 | `main/services/ai/codexExecutable.ts`, `droidExecutable.ts`, `claudeCodeExecutable.ts` | Pinned CLI resolution (never PATH). See [agent tools cache](../onboarding-and-settings/agent-tools-cache.md#resolution-order). |
 | `main/services/chat/codexAppServerPool.ts` | Shared `codex app-server` processes. |
-| `main/services/chat/cursorSdk*.ts`, `cursorModelSelection.ts`, `cursorModelsDiscovery.ts`, `shared/cursorModes.ts` | Cursor adapter, model params, catalog, modes. |
 | `main/services/chat/droidSdk*.ts`, `droidModelsDiscovery.ts` | Droid adapter (forked worker per session) and models. |
 | `main/services/chat/piSdk*.ts`, `piSession*.ts`, `main/services/ai/piInstallation.ts`, `piAuthService.ts` | Pi adapter, session store/lease/ownership, install resolution, sign-in. |
 | `main/services/chat/museSdkHost.ts`, `museSdkEventMapper.ts`, `museSessionSupport.ts` | Muse adapter. |
@@ -44,9 +43,7 @@ Paths are under `apps/desktop/src/`.
 
 - **Model discovery changes the registry.** `localModelDiscovery.ts` adds and
   removes descriptors; anything caching the registry must re-read.
-- **Cursor discovery is per surface** (`cursorSource`: `"sdk" | "cli" | "all"`).
-  Chat uses the SDK (fast); Work CLI drafts use `cursor-agent` (slow). The other
-  source is served from last-known-good (`runtimeCatalogCache.ts`).
+
 - **Claude account skills download first.** A claude.ai account syncs skills and
   plugins into `<config>/skills/synced` on its first session, which changes the
   skill list (and prompt cache) of a chat started meanwhile.
@@ -62,24 +59,24 @@ Paths are under `apps/desktop/src/`.
 
 ## Supported providers
 
-`AgentChatProvider` (`shared/types/chat.ts`) lists 13 providers plus an open
-string branch for discovered runtimes. Each has two surfaces: **chat** (DAEX
+DAEX ships 12 agent providers. The open string branch in `AgentChatProvider`
+also lets DAEX read historical transcripts. An archived provider cannot start
+a new session or send another turn. Continue in Grok Build starts a new chat
+using transcript replay. Each provider has two surfaces: **chat** (DAEX
 drives an SDK or protocol and gets typed events) and **CLI** (the provider's own
 program in a DAEX terminal; profile in `LAUNCH_PROFILE_TOOL_TYPE`). CLI turn
 status comes from `main/services/pty/cliTurnSignals.ts` (a barrel over
 `pty/turnSignals/*`). Exact sources: Claude Code hooks (`claude-hooks`),
 Copilot's HTTP hooks (`copilot-hooks`), Codex OSC 7501 (`codex-osc`),
 Antigravity OSC 7501 (`antigravity-osc`, with `AGY_CLI_OSC7501=on`), the
-vendor OSC 7501 reports of Droid, Pi, Muse, Qwen, Kimi, Grok and Devin
-(`vendor-osc`), and OpenCode's server events (`opencode-events`). Cursor is
-`heuristic` (output and quiet time). See
+vendor OSC 7501 reports of Droid, Pi, Muse, Qwen, Kimi, Grok Build and Devin
+(`vendor-osc`), and OpenCode's server events (`opencode-events`). See
 [Exact turn status](../terminals-and-sessions/pty-and-sessions.md#exact-turn-status-for-agent-clis).
 
 | Provider | Chat runtime | Adapter |
 |---|---|---|
 | `claude` | `@anthropic-ai/claude-agent-sdk` `query()` on DAEX's pinned Claude Code (with [fall-forward](../onboarding-and-settings/agent-tools-cache.md#claude-fall-forward)) | `agentChatService.ts` (inline) |
 | `codex` | Pinned `@openai/codex` `codex app-server` (JSON-RPC), shared per launch shape | `agentChatService.ts`, `codexAppServerPool.ts` |
-| `cursor` | `@cursor/sdk` in a worker pool; DAEX owns permissions, hooks, system prompt | `cursorSdk*.ts` |
 | `droid` | `@factory/droid-sdk` in a forked worker | `droidSdk*.ts` |
 | `opencode` | Pinned OpenCode server ([opencode-integration.md](opencode-integration.md)) | `services/opencode/*`, `agentChatService.ts` |
 | `pi` | Pinned Pi package loaded as a library in a forked worker | `piSdk*.ts` |
@@ -152,8 +149,37 @@ running installs within minutes.
 - `installed` / `path` come from the pinned resolvers, never PATH. Disk-only
   sign-ins (Copilot, ACP) are read before the download. Cache keyed on
   `pinnedToolInstallGeneration()`.
-- Cursor chat signs in via the SDK; the pinned `cursor-cli` is probed for CLI
-  models once downloaded.
+- A signed-out local provider shows its connection status. A new DAEX Cloud
+  computer has no provider identity yet, so its picker uses `GET /cloud/models`.
+  The account directory bundles the shared registry and also reads daily
+  listings for Copilot and OpenCode Zen/Go. A different computer's sign-in
+  cannot establish access. On the target, use its live provider list when
+  available. A sleeping computer keeps its own saved choices.
+  Review the starting list on every provider bump or run
+  `/update-providers grok --models-only` for a model release between bumps.
+- Grok Build uses one CLI for chat and terminal. The chat surface starts
+  `grok agent stdio` through the shared ACP host. The provider key is `grok`.
+  Set effort through `reasoning_effort` independently of permission flags.
+  The usual permission picker controls approvals. An effort choice belongs
+  to the model that advertised it. A new Cloud chat can request Grok 5 Beta
+  before sign-in. The target session must accept it before DAEX sends the
+  prompt. Max requires an offer from that model and DAEX leaves its context
+  window unchanged.
+- When a provider refuses a model, **Choose model** opens the chat’s picker.
+  Choose a replacement and press **Retry** to resend the original message
+  with its attachments. This keeps the same chat and computer. A sign-in
+  failure or a usage limit has its own recovery steps.
+- The pinned Grok Build CLI opens an account chooser for both local and remote login.
+  DAEX selects Grok Build. The remote link can arrive without a separate code.
+  A signed-out CLI can use `XAI_API_KEY`. When automatic fallback is enabled,
+  a new local chat or terminal can use a saved xAI key. The chat records the
+  credential and revision at creation, and uses a separate `GROK_HOME` so a
+  later login does not take over its billing. A terminal pins the same
+  choice on first launch and checks it again on resume. On DAEX Cloud,
+  only a new interactive chat can adopt a saved xAI key automatically,
+  with Cloud access and the separate Cloud chat preference enabled. The
+  key stays out of the shared process environment.
+
 - API-key providers check `apiKeyStore.ts`, then env. DAEX keys are
   account-owned (`provider_api_key` in the account vault) or device-only.
 - OpenCode's catalog comes from the live server; DAEX passes only credential
@@ -256,7 +282,6 @@ A substituted default is a real value that wins. The rule lives in
 | Claude | Agent SDK `settings` (flag tier) | user's settings chain | `"Default"` is a real output style |
 | Codex | `thread/start` + `turn/start` args | `config.toml` | `null` reports `"default"`, a downgrade |
 | Droid | `createSession` / `updateSettings` | `~/.factory/settings.json` | `null` wedges Droid RPC for 30 s; never send |
-| Cursor | `local.sandboxOptions` | `~/.cursor/sandbox.json` | DAEX always sends `false` |
 | OpenCode | `OPENCODE_CONFIG` (generated) | user's `opencode.json` outside isolated profiles | isolated profiles for a selected account or Console key disable project config |
 
 ### Provider config homes
@@ -286,8 +311,6 @@ a different folder than the spawned process.
   Spec pairs with `autonomyLevel: "off"`; the worker exits Spec once
   (`enteredSpecMode`). `reasoningEffort` is not nullable, so clearing restates
   the model's catalog default (`resolveDroidReasoningEffortUpdate`).
-- **Cursor:** local workers always get `sandboxOptions: { enabled: false }`;
-  DAEX's hook denials are the guard.
 - **OpenCode:** `share: "disabled"`, `update: "disable"`,
   `OPENCODE_DISABLE_AUTOUPDATE=1`; local provider blocks only when configured or
   discovered; DAEX agents are `hidden: true`. Only a confirmed 404 on
@@ -330,7 +353,6 @@ Every harness compacts by itself. DAEX sets its compaction config, renders one
 | Codex | `model_auto_compact_token_limit` in thread config | `thread/compact/start` |
 | OpenCode | `compaction: { buffer, keep }` | `session.command` when listed |
 | Pi | `settingsManager.applyOverrides({ compaction })` | `sdk.compact()` |
-| Cursor | Compact first only | local `agent.summarize()`; Cloud refuses |
 | Copilot | `backgroundCompactionThreshold` | Copilot's own compaction |
 | Droid, Muse, ACP | none | sent as a prompt where accepted |
 
@@ -488,7 +510,6 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
 | Provider | How Fast is sent |
 |---|---|
 | Codex | `serviceTier: "fast"` / `"ultrafast"` on every turn and thread start; explicit `null` when off (beats `config.toml`). `/fast` handled inline. |
-| Cursor | `fastMode: false` whenever off (the catalog default can be Fast); CLI uses `*-fast` aliases. |
 | Claude | `settings.fastMode`; CLI `--settings '{"fastMode":…}'`. Only models advertising `["fast"]`; Opus 5.6 has none (Anthropic runs it fast only on Google Cloud, and Claude Code 2.1.354 sends it at standard speed). |
 | OpenCode | A models.dev fast mode becomes a `<id>-fast` sibling (`resolveOpenCodeFastEffortSelection`); if no route keeps both effort and Fast, effort wins and the chip says why. |
 | Droid | Factory's fast model ids; fast-capable Anthropic rows get the toggle. |
@@ -551,78 +572,6 @@ With `mcp` on, the worker adds `createMcpExtension()`,
   fails.
 - Worker env is an allowlist (`buildPiWorkerEnvironment`). Pi's `/mcp login` is
   not reachable from chat; registry sign-ins bring their header.
-
-### Cursor
-
-- Modes in `shared/cursorModes.ts`; the session keeps a `cursorModeSnapshot`.
-- `cursorAvailability`: SDK rows serve chat, CLI rows Work CLI. Before the SDK
-  list loads, a start waits up to 3 s then lets the model through (Auto is never
-  refused).
-- `resolveCursorSdkPolicy` (`cursorSdkPolicy.ts`): hard guards refuse paths
-  outside the lane, with read-only exceptions for this lane's
-  `~/.cursor/projects/<slug>/` folders and the project's `.ade/attachments`.
-  `fullAuto` only partitions the pool; it is not the SDK's `local.force`.
-  Links count by where they lead, also when the target does not exist yet. A
-  command may name a link outside the lane only as the folder to run in (`cd`,
-  `git -C`), only when the link leads into the lane, and only when the command
-  has no `..` (a git range such as `@{u}..` is no `..`). With a second `cd` or a
-  `popd`, the link must lead to the lane's own folder, or the `cd` must have
-  `-P`. A command that a shell can read as text (`shellTextMarks.ts`: quotes,
-  `${…}`, comments, here-documents) gets no exception, and neither does one that
-  can name the link again (`$_`, or `$PWD` after a `cd` without `-P`). The guard
-  judges each command twice, as written and as the programs get it (joined lines,
-  no quotes, no escapes): a path must pass in both.
-- A worker answers calls by the access it starts with. When the chat's access or
-  model changes while a worker starts, `ensureCursorSdkRuntime` releases it and
-  starts again; a chat that left Cursor opens none. A chat has one start at a
-  time, which all callers join. A Stop ends that start only: a Stop of an idle
-  chat does not end its next message.
-- Hook timeout: the gate entry states `timeout: 86400`, the script denies 15 s
-  earlier; an abandoned hook retires the card
-  (`agent_chat.cursor_permission_hook_abandoned`).
-- **Cursor's own question** (`cursorSdkToolApproval.ts`): in Agent mode Cursor
-  checks each call after the hook allowed it (Auto-review, team and project
-  rules, protected files such as `.vscode/`). A call it wants a person for comes
-  through `local.onToolApproval` and gets its own card, "Cursor asks before …",
-  with Cursor's reason, Allow and Deny. Without a handler Cursor refuses the call.
-  - **Agent mode only.** With Auto-review off the SDK reads a handler as "ask
-    about every call", so Full access, Ask and Plan pass none. A chat switched to
-    Full access in the middle of a run answers the rest of its questions itself.
-  - **A flagged call has two cards**, DAEX's and then Cursor's. DAEX must answer
-    its hook before Cursor checks, so the first card cannot hold Cursor's reason,
-    and "allow for this chat" on the first never answers the second.
-  - **A delete has one.** Cursor asks about every delete and gives no reason, so
-    an Allow on DAEX's card answers Cursor too, for that call and that file, once
-    (`sdkAllowedDeletes`).
-  - The end of the run, a Stop, or the worker's death closes an open card.
-- **Cursor's rules** (SDK 1.7.0): Auto-review reads `autoRun` in
-  `.cursor/permissions.json` (project and user); the team's dashboard
-  instructions replace them. A team that turns Auto-review off gets the first
-  mode it leaves on: Allowlist, Run Everything, or ask before every call.
-- **Fork is a replay** (no SDK fork); `providerForkReplaysTranscript` marks it
-  and cross-machine fork excludes it.
-- **Sending during a turn:** inline via `Run.steer`, local or Cursor Cloud
-  (SDK 1.5.2 `steerRun` by the run's id; an account without cloud steering
-  refuses and the message is staged with a notice). Interrupt stops, settles and
-  sends the message as the next turn ("Interrupt & continue"). Refused steers
-  never throw (`tryCursorInlineSteer`): the row moves to queued or is sent as
-  its own turn.
-- Telemetry: `turnEnded` usage (no per-request figure); a `preCompact` hook in
-  `~/.cursor/hooks.json` (`ensureCursorSdkUserHook`, scripts always answer `{}`)
-  plus summary messages give compaction; `scheduleCursorDashboardReconcile`
-  fills served model and charge later for turns without a hook payload.
-
-#### Model params: local, cloud, and model options
-
-`ModelSelection { id, params }` from `cursorModelSelection.ts`.
-
-- Local sends are best-effort: load the catalog once if needed; without it, run
-  without params and post one notice.
-- Cloud create accepts only a fully verified selection
-  (`verifyExplicitCursorModelSelection`); follow-ups refuse only an unlisted
-  model and note what was not applied.
-- Model options (`cursorConfigValues`) send only user-set keys the model
-  declares; they never override effort or Fast.
 
 ### Muse
 
@@ -733,13 +682,13 @@ create.
 `shared/permissionLadder.ts` maps five levels onto every family so a family
 switch keeps the user's level.
 
-| Level | Claude | Codex | OpenCode | Droid | ACP | Cursor | Muse | Copilot |
-|---|---|---|---|---|---|---|---|---|
-| `plan` | `plan` | `untrusted` + `read-only` | `plan` | `read-only` | `plan` | `ask` | `denyUnmatched` | `plan` |
-| `ask` | `default` | `on-request` + `workspace-write` | `edit` | `auto-low` | `default` | `agent` | `promptUnmatched` | `ask` |
-| `auto-edit` | `acceptEdits` | — | — | `auto-medium` | `auto-edit` | — | `onRequest` | `auto-edit` |
-| `auto` | `auto` | `auto-review` + `workspace-write` | — | — | `auto` | — | `onRequest` | `assisted` |
-| `full-auto` | `bypassPermissions` | `never` + `danger-full-access` | `full-auto` | `auto-high` | `yolo` | `full-auto` | `allowAll` | `full-auto` |
+| Level | Claude | Codex | OpenCode | Droid | ACP | Muse | Copilot |
+|---|---|---|---|---|---|---|---|
+| `plan` | `plan` | `untrusted` + `read-only` | `plan` | `read-only` | `plan` | `denyUnmatched` | `plan` |
+| `ask` | `default` | `on-request` + `workspace-write` | `edit` | `auto-low` | `default` | `promptUnmatched` | `ask` |
+| `auto-edit` | `acceptEdits` | — | — | `auto-medium` | `auto-edit` | `onRequest` | `auto-edit` |
+| `auto` | `auto` | `auto-review` + `workspace-write` | — | — | `auto` | `onRequest` | `assisted` |
+| `full-auto` | `bypassPermissions` | `never` + `danger-full-access` | `full-auto` | `auto-high` | `yolo` | `allowAll` | `full-auto` |
 
 - A miss resolves to the nearest **lower** rung (`downgraded: true`). Codex has
   no auto-edit rung (`on-failure` was removed by Codex).
@@ -766,7 +715,6 @@ runs what it judges safe and asks about (or refuses) the rest.
 |---|---|
 | Claude | `auto` |
 | Codex | Auto-review, in the workspace-write sandbox |
-| Cursor | Agent mode, which always runs Cursor's Auto-review |
 | Muse | `onRequest` |
 | Qwen, Grok | `auto` |
 | Kimi | Kimi's `yolo`, which still asks before dangerous commands |
@@ -790,14 +738,13 @@ every call.
 |---|---|---|
 | Claude | `bypassPermissions` + `allowDangerouslySkipPermissions`; flag setting `sandbox.enabled: false` | `--dangerously-skip-permissions`; `--settings` with `sandbox.enabled: false` |
 | Codex | `approvalPolicy: never`, `danger-full-access` (thread and turn) | `--dangerously-bypass-approvals-and-sandbox` |
-| Cursor | approval `never`, no lane path guard or `.ade/secrets` fence (`hardGuards: false`) | `--force --sandbox disabled --approve-mcps` |
 | Droid | `autonomyLevel: high`; DAEX allows each request Droid still raises, once (not plan or mission reviews) | `--auto high` through `--settings` |
 | OpenCode | `ade-full-auto` = `* allow`, no lane guard; only OpenCode's tools for other chats are off | same agent and session rules |
 | Pi | every tool, MCP allowed, nothing gated | `--tools read,bash,edit,write,grep,find,ls` |
 | Muse | `allowAll` on a host started with `--disable-sandbox` | `--approval-mode never --disable-sandbox` |
 | Qwen | `mode` = `yolo`, `--sandbox false`; DAEX allows any request | `--approval-mode yolo --sandbox false` |
 | Kimi | `mode` = `auto` (Kimi's Never Ask: no dangerous-command guard, no questions); DAEX allows any request | `--auto` |
-| Grok | `--permission-mode bypassPermissions --sandbox off`; DAEX allows any request | same flags |
+| Grok Build | `--permission-mode bypassPermissions --sandbox off`; DAEX allows any request | same flags |
 | Copilot | `allow-all`; DAEX approves every request but an organization-required one | `--allow-all` (tools, paths, URLs) |
 | Devin | `bypass` mode; DAEX allows any request | `--permission-mode dangerous` |
 | Antigravity | DAEX allows every request (`default` mode underneath) | `--dangerously-skip-permissions` |
@@ -817,7 +764,7 @@ An agent never gives a chat more freedom than its own, and a spawned chat
 `permissionFieldsForLevel` write. Unreadable parent/caller = `ask`; unreadable
 child (Codex `config-toml`) = above any ceiling.
 
-Cursor's Agent mode and Muse's `onRequest` each cover two levels. A chat a
+Muse's `onRequest` covers two levels. A chat a
 person started in one may start Auto workers (`sessionGrantLevel`); a chat an
 agent started may not.
 
@@ -842,8 +789,7 @@ agent started may not.
 `AgentChatPermissionMode` (`default | auto | plan | edit | full-auto |
 config-toml`) → native via `permissionMapping.ts`: Claude
 `claudePermissionMode`; Codex policy + sandbox; OpenCode
-`opencodePermissionMode`; Cursor `cursorModeId` (derived only for `full-auto` and
-`plan`, so a derived `agent` is never saved); Droid `droidPermissionMode` or
+`opencodePermissionMode`; Droid `droidPermissionMode` or
 absent; Devin `devinPermissionMode` (Devin's own modes; Ask and Plan read as
 `plan`, see [acp-providers-spec.md](acp-providers-spec.md)); Pi uses the
 abstract field directly. The abstract field is saved beside the native ones.
@@ -905,9 +851,7 @@ open:
 - Claude's shell stays open. Its `PreToolUse` hook says where the shell is, and
   `canUseTool` finds the folder by the call's tool use id. Without it, a command is
   refused.
-- Cursor's shell stays open, and its hook does not say where the shell is. In plan
-  and ask, the answer sets the call's `cwd` to the folder that DAEX judged
-  (`allowCursorCall`).
+
 - Copilot, Kimi, Qwen, Antigravity, OpenCode, Pi and Grok's `Bash` tool start a new
   shell in the chat's folder for each command, or in the folder that the call names.
 - A Devin call, or a call of another Grok tool, that names no absolute folder gets a
@@ -973,17 +917,14 @@ each word judged on its own; add a harmless option there when a read needs it.
 Claude applies it in
 the `canUseTool` fence; Codex's plan guard accepts a read once when its
 programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
-open the brain's pipe, so every CLI command must leave the sandbox); Cursor's
-plan/ask gets `shell` behind the read-only hook, which refuses a call that names two
-folders (`cwd`, `workingDirectory`, `working_directory`) and answers with only the
-`cwd` that it judged; Pi gets `bash` (and
+open the brain's pipe, so every CLI command must leave the sandbox). Pi gets `bash` (and
 `powershell` on Windows) behind `withPiReadOnlyShell`, where a shell that DAEX does not
 know must read in every dialect of the computer (`shellCommandIsReadOnlyInShell`); OpenCode and Copilot
 answer a plan's shell ask `once` when it reads, but not when a host policy says
 `ask` (on OpenCode, any host policy); Grok, Kimi, Qwen, Devin and
 Antigravity allow an `execute` request once when it reads. Droid and Muse keep
 their own read-only modes. On Windows DAEX does not know which shell runs a
-Cursor or OpenCode command, so it must read under PowerShell, a POSIX shell and
+OpenCode command, so it must read under PowerShell, a POSIX shell and
 `cmd.exe` (`shellCommandIsReadOnlyOnPlatform`). A command inside a shell call
 (`powershell -Command "…"`, `bash -lc '…'`) is read only when every shell that can
 run the outer line sees one call with the same words
@@ -1032,7 +973,6 @@ The renderer resolves a `ModelDescriptor`; `createSession` stores `shortId` as
 |---|---|---|---|
 | Claude | `buildClaudeQueryOptions` (`resolveClaudeCliModel`) | teardown + new query (`setModel` on a live one) | change resets the query |
 | Codex | thread start/resume send model + effort | `thread/settings/update`; `turn/start` sends both every turn | every turn |
-| Cursor | `{ id, params }` in the pool key | teardown, deferred to turn end while busy | params every turn |
 | OpenCode | model + `variant` every prompt | fresh session with reconstruction context | reported variants only |
 | Droid | `modelId` + `reasoningEffort` every turn | teardown | `ultracode` → `xhigh` |
 | Pi | exact model, then `setThinkingLevel` | teardown (restart waits for the old worker, `piWorkerExits.ts`) | Pi's levels |
@@ -1104,10 +1044,7 @@ picker, `daex chat update --model`, a fallback chain move):
 - Codex → Codex with no live thread keeps its thread (the next `turn/start`
   names the new model); a preset with its own endpoint starts a new thread
   with the replay.
-- A Cursor run still going on a switch to another provider is stopped (a
-  Cursor Cloud run is cancelled); every other teardown only releases the
-  worker, so a Cloud run lives on and a shutdown leaves a local turn for
-  restart recovery.
+
 - The CTO may only move to a provider that can steer a live turn; any other
   switch is refused.
 
@@ -1146,16 +1083,15 @@ vendor that provider serves may name the chat:
 |---|---|---|
 | Claude | `BACKGROUND_UTILITY_CLAUDE_CLI_MODEL` (low) | pinned `claude -p` |
 | Codex | `BACKGROUND_UTILITY_CODEX_CLI_MODEL` (low) | pinned `codex exec` |
-| Cursor | `BACKGROUND_UTILITY_CURSOR_MODEL_ID` | Cursor SDK pool |
 | Copilot | MAI Code 2 Flash when the account lists it, else its cheapest `low` price band; Auto-only plans (Free, Student) use Auto (`copilotHelperModelId`) | Copilot SDK one-shot |
-| Muse, Qwen, Kimi, Grok, Antigravity | cheapest or lighter model the provider lists, else the chat's model | each runtime's one-shot mode |
+| Muse, Qwen, Kimi, Grok Build, Antigravity | cheapest or lighter model the provider lists, else the chat's model | each runtime's one-shot mode |
 | Droid, Devin, Pi | chat's model | pinned CLI print mode, read-only/no tools |
 | OpenCode, API-key, OpenRouter, local | chat's model | `runOpenCodeTextPrompt` |
 
 - `providerTaskRunner.ts` dispatches on `resolveCliProviderForModel`; runners in
   `pinnedCliTaskRunners.ts`. Timeouts SIGTERM then SIGKILL after 1.5 s
   (`taskkill /T /F` on Windows). No runner starts user MCP servers.
-- One-shots for Qwen, Kimi, Grok, Droid, Devin, Pi, Antigravity and Copilot are
+- One-shots for Qwen, Kimi, Grok Build, Droid, Devin, Pi, Antigravity and Copilot are
   text only.
 - Helpers run as the chat's own provider account.
 - No automatic call runs on a self-hosted model (`chat/selfHostedModel.ts`):
@@ -1166,8 +1102,7 @@ vendor that provider serves may name the chat:
   model over the next chat's (#2712). The chat keeps a title from its words and
   the agent's own `daex chat note`; the automatic status line, the auto title,
   and CLI auto titles are skipped. A rename the user asks for still runs.
-- DAEX chats wait ~8 s for a native title, then name a still-default one. Cursor
-  Cloud names stay Cursor's. `manuallyNamed: true` stops auto-titles. A CTO's
+- DAEX chats wait ~8 s for a native title, then name a still-default one. `manuallyNamed: true` stops auto-titles. A CTO's
   or scout's chat is never named from a message, its runtime or
   `generate-names`; only a rename sets its title.
   `daex chat generate-names` regenerates.
@@ -1175,10 +1110,7 @@ vendor that provider serves may name the chat:
 ## One-shot utility tasks
 
 DAEX does not write commit messages, PR text or issues. Every one-off goes
-through `runProviderTask`. Cursor one-offs run on the pooled worker
-(`runCursorSdkLocalPrompt`) under `CURSOR_SDK_ONESHOT_POLICY` (denies every
-tool), capped at `CURSOR_SDK_LOCAL_ONESHOT_MAX_WORKERS`; never `Agent.create` in
-the host process.
+through `runProviderTask`.
 
 ## CTO vs. regular chat routing
 

@@ -665,6 +665,11 @@ struct WorkCrossMachineHandoffSheet: View {
                 workNormalizedChatProvider(option.provider) == workNormalizedChatProvider(sourceProvider)
               }
             : nil,
+          // Handoff options carry the account machine key. isCloudFleetKey only
+          // accepts fleet keys, so a DAEX Cloud destination needs the account check.
+          existingCloudChat: selectedMachine.map {
+            syncService.isADECloudMachineKey($0.machineKey) || syncService.isCloudFleetKey($0.machineKey)
+          } ?? false,
           onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
             modelId = option.id
             let nextProvider = workNormalizedChatProvider(runtimeProvider)
@@ -1094,7 +1099,6 @@ struct WorkCrossMachineHandoffSheet: View {
       if let v = wire.copilotPermissionMode { args["copilotPermissionMode"] = v }
       if let v = wire.copilotContextTier { args["copilotContextTier"] = v }
       if let v = wire.copilotAutoTier { args["copilotAutoTier"] = v }
-      if let v = wire.cursorModeId { args["cursorModeId"] = v }
     }
     let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmedNote.isEmpty { args["continuationPrompt"] = trimmedNote }

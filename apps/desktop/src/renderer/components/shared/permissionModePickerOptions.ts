@@ -73,20 +73,6 @@ export const CODEX_PERMISSION_OPTIONS = getPermissionOptions({ family: "openai",
   .filter((option) => isCodexPreset(option.value))
   .map(codexPermissionPickerOption);
 
-export function cursorPermissionPickerOption(value: string, label: string): PermissionModePickerOption<string> {
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "plan") {
-    return { value, label, triggerLabel: label, detail: "Read-only planning mode.", tone: "purple", icon: "plan" };
-  }
-  if (normalized === "ask" || normalized === "edit") {
-    return { value, label, triggerLabel: label, detail: "Read-only Q&A mode.", tone: "green", icon: "manual" };
-  }
-  if (normalized === "full-auto" || normalized === "force" || normalized === "yolo") {
-    return { value, label, triggerLabel: label, detail: "Full access: no sandbox, no prompts, no limits.", tone: "red", icon: "full" };
-  }
-  return { value, label, triggerLabel: label, detail: "Cursor Agent's normal approval flow.", tone: "green", icon: "agent" };
-}
-
 export const COPILOT_PERMISSION_OPTIONS: Array<PermissionModePickerOption<AgentChatCopilotPermissionMode>> = [
   { value: "plan", label: "Plan", detail: "Read-only planning mode.", tone: "slate", icon: "plan" },
   { value: "ask", label: "Ask", detail: "Ask before each action.", tone: "slate", icon: "manual" },
@@ -218,10 +204,6 @@ export function permissionModePresentation(
   if (p === "codex") {
     if (!isCodexPreset(value)) return FALLBACK_PRESENTATION;
     const { tone, icon } = CODEX_PRESET_PRESENTATION[value];
-    return { tone, icon };
-  }
-  if (p === "cursor") {
-    const { tone, icon } = cursorPermissionPickerOption(value, value);
     return { tone, icon };
   }
   if (p === "droid" || p === "factory") return presentationIn(DROID_PERMISSION_OPTIONS, value) ?? FALLBACK_PRESENTATION;

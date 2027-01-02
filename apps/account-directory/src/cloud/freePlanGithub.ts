@@ -154,9 +154,14 @@ async function rulesOn(env: CloudEnv): Promise<"on" | "off" | "broken"> {
   return "broken";
 }
 
+/** Statement checking whether the account has claimed a GitHub account for its free plan (`hasClaim` and batched callers). */
+export function githubClaimStatement(env: CloudEnv, userId: string): D1PreparedStatement {
+  return env.DB.prepare("select 1 as one from cloud_free_github_claims where user_id = ?").bind(userId);
+}
+
 /** Whether the account has claimed a GitHub account for its free plan. */
 async function hasClaim(env: CloudEnv, userId: string): Promise<boolean> {
-  return (await env.DB.prepare("select 1 as one from cloud_free_github_claims where user_id = ?").bind(userId).first<{ one: number }>()) != null;
+  return (await githubClaimStatement(env, userId).first<{ one: number }>()) != null;
 }
 
 /**
@@ -519,6 +524,11 @@ async function handleBlockedGithub(
 const verifiedByClaimOnly = (account: AccountRow): boolean =>
   accountRules(account) === "free" && !cardOnFile(account) && account.free_github_exempt === 0;
 
+/** Evaluates `isUnverifiedFreeAccount` using a pre-fetched `cloud_free_github_claims` lookup. */
+export function isUnverifiedFreeWithClaim(account: AccountRow, claimed: boolean): boolean {
+  return verifiedByClaimOnly(account) && !claimed;
+}
+
 /**
  * Also true for a deleted account whose GitHub claim is under its hash by then. Every caller refuses or limits by it, so
  * its sign-in token gets no more than an unverified account does while it still works.
@@ -748,6 +758,31 @@ const STATE_OF: Record<FreeGithubHold, Exclude<CloudFreePlanGithubState, "ok">> 
 
 const holdOf = (account: Pick<AccountRow, "free_github_hold">): FreeGithubHold | null =>
   account.free_github_hold != null && HOLDS.has(account.free_github_hold) ? account.free_github_hold as FreeGithubHold : null;
+
+/**
+ * Whether a Free account has an active `free_github_hold` that blocks Free compute/ad windows.
+ * Paid and comp plans are never held. A card on file (`free_card_unlocked_at` or existing
+ * `stripe_subscription_id`) overrides non-`github_used` holds just as `phones.ts` and
+ * `hostedRepos.ts` do; `github_used` (duplicate/blocked GitHub) always stays held on Free.
+ */
+export function isFreeGithubHeld(
+  account: Pick<AccountRow, "plan" | "stripe_status" | "comp_plan" | "free_github_hold" | "free_card_unlocked_at" | "stripe_subscription_id">,
+): boolean {
+  if (accountRules(account) !== "free") return false;
+  const hold = holdOf(account);
+  if (!hold) return false;
+  if (hold !== "github_used" && cardOnFile(account)) return false;
+  return true;
+}
+
+/**
+ * Lazily settles a stale `free_github_hold` on routes that did not pre-settle in the top-level
+ * router (e.g. chat wakes, resizes, automations, ad proofs, server-side wakes). Zero DB cost when unheld.
+ */
+export async function settleIfFreeGithubHeld(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boolean> {
+  if (!isFreeGithubHeld(account)) return false;
+  return settleFreePlanGithub(env, account, ctx);
+}
 
 /** A card saved with no charge, or a paid plan before (a subscription on file). */
 const cardOnFile = (account: Pick<AccountRow, "free_card_unlocked_at" | "stripe_subscription_id">): boolean =>

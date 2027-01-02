@@ -1731,7 +1731,7 @@ function cloudChatCreate(create: NonNullable<ChatLaunchArgs["chat"]>["create"]):
     return { ...rest, presetId, disableAutomaticApiKey: true };
   }
   const route = decodeRoutePresetId(presetId);
-  const native = create.provider === "claude" || create.provider === "codex" || create.provider === "antigravity";
+  const native = create.provider === "claude" || create.provider === "codex" || create.provider === "antigravity" || create.provider === "grok";
   if ((instanceId && (instanceId !== create.provider || presetId || credentialId))
     || ((presetId || presetSnapshot) && (!route || route.source.kind === "account"
       || (route.source.kind === "key" && route.source.credentialId !== "default")))

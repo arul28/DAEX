@@ -206,9 +206,19 @@ final class WindowControl {
     /// user's screen, by window id. Read by `observe` as a warning, and
     /// dropped as soon as the window ends or reaches the lane's display.
     var offLaneWindows: [CGWindowID: OffLaneWindow] = [:]
+    /// A window that left the screen while a lane held it, with the original
+    /// frame and origin preserved so re-parking it on return does not overwrite
+    /// its home frame with the lane's display frame.
+    struct HiddenWindowHold {
+        var laneId: String
+        var pid: pid_t
+        var originalFrame: CGRect?
+        var origin: String?
+    }
+
     /// The windows that left the screen while a lane held them, but did not end: a palette
     /// that its app hides, or a window on another Space. See `returnHiddenWindows`.
-    var hiddenWindows: [CGWindowID: (laneId: String, pid: pid_t)] = [:]
+    var hiddenWindows: [CGWindowID: HiddenWindowHold] = [:]
     private var placements: [String: DisplayPlacement] = [:]
     private var displayIds: [String: CGDirectDisplayID] = [:]
     /// Lanes bound to the Mac's primary display (DAEX Cloud Mac). Their
@@ -740,6 +750,21 @@ final class WindowControl {
         return map.parents
     }
 
+    /// Resolves sheet → parent window mappings from scanned windows, excluding
+    /// any entry that is itself a sheet (either listed as a child sheet or
+    /// carrying `AXSheet` role).
+    private static func sheetParents(
+        from below: [(window: CGWindowID, sheets: [CGWindowID])],
+        nonSheetWindows: Set<CGWindowID>
+    ) -> [CGWindowID: CGWindowID] {
+        let sheets = Set(below.flatMap(\.sheets))
+        return below.filter { entry in
+            !sheets.contains(entry.window) && nonSheetWindows.contains(entry.window)
+        }.reduce(into: [CGWindowID: CGWindowID]()) { parents, entry in
+            for sheet in entry.sheets { parents[sheet] = entry.window }
+        }
+    }
+
     /// Asks an app for its sheets. A sheet (`AXSheet`) is a child of its window in
     /// the Accessibility tree, not one of the app's `AXWindows`, though the window
     /// server lists it as a window of its own.
@@ -758,18 +783,45 @@ final class WindowControl {
         let windows = elements.compactMap { element in AXWindowBridge.windowId(of: element).map { (element, $0) } }
         var windowIds: Set<CGWindowID> = []
         var below: [(window: CGWindowID, sheets: [CGWindowID])] = []
-        for (window, windowId) in windows {
-            guard let sheets = sheets(below: window, pid: pid) else { return known }
+        func partialResult(unscannedFrom index: Int) -> [CGWindowID: CGWindowID] {
+            // Preserve valid sheet mappings already discovered from earlier
+            // windows in this pass without caching the incomplete scan.
+            // Exclude windows already known to be sheets and any scanned
+            // window positioned as a sheet of an unscanned window so an
+            // `AXWindow`-role sheet scanned before a timed-out parent
+            // cannot claim a nested sheet (and bypass the stall guard).
+            let unscannedFrames = windows[index...].compactMap { shown[$0.1] }
+            let safeParents = windowIds.subtracting(known.keys).filter { id in
+                shown[id].map {
+                    !WindowLayerPolicy.couldBeSheet(frame: $0, otherWindowFrames: unscannedFrames)
+                } ?? true
+            }
+            let partial = Self.sheetParents(
+                from: below,
+                nonSheetWindows: safeParents
+            )
+            return known.merging(partial) { _, fresh in fresh }
+        }
+        for (index, (window, windowId)) in windows.enumerated() {
+            guard let sheets = sheets(below: window, pid: pid) else {
+                return partialResult(unscannedFrom: index)
+            }
             below.append((windowId, sheets.map(\.id).filter { $0 != windowId }))
             // An app can list a new sheet before the window of it does.
-            if Self.stringAttribute(window, kAXRoleAttribute) != kAXSheetRole { windowIds.insert(windowId) }
+            AXUIElementSetMessagingTimeout(window, AXTimeouts.walkRead)
+            var roleValue: CFTypeRef?
+            let roleStatus = AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &roleValue)
+            if AXCallResult.classify(rawError: roleStatus.rawValue) == .timedOut {
+                noteStall(pid: pid, during: "reading a window's role")
+                return partialResult(unscannedFrom: index)
+            }
+            if (roleValue as? String) != kAXSheetRole {
+                windowIds.insert(windowId)
+            }
         }
         // Some apps list a sheet among their windows too. It is no parent: what hangs from
         // it hangs from its window as well.
-        let sheets = Set(below.flatMap(\.sheets))
-        let parents = below.filter { !sheets.contains($0.window) }.reduce(into: [CGWindowID: CGWindowID]()) { parents, entry in
-            for sheet in entry.sheets { parents[sheet] = entry.window }
-        }
+        let parents = Self.sheetParents(from: below, nonSheetWindows: windowIds)
         lock.lock()
         defer { lock.unlock() }
         sheetMaps[pid] = SheetMap(shown: shown, parents: parents, windows: windowIds, since: last.flatMap { $0.shown == shown ? $0.since : nil } ?? Date())
@@ -1066,20 +1118,100 @@ final class WindowControl {
         // one app are genuinely ambiguous here, and that is reported by picking
         // nothing rather than picking wrong. An element that names a window is that
         // one and no other: a new window has no element yet, and a park of it moved
-        // the user's window with the same title.
+        // the user's window with the same title. When one unidentified window
+        // matches the title, also verify no identified sibling shares that title
+        // so filtering out identified windows cannot make an unrelated window look unique.
         let unnamed = named.filter { $0.id == nil }.map(\.element)
+        guard !unnamed.isEmpty else { return nil }
         if let title = window.title, !title.isEmpty {
-            let titled = unnamed.filter { Self.stringAttribute($0, kAXTitleAttribute) == title }
-            if titled.count == 1 { return titled[0] }
+            let identified = named.compactMap { $0.id != nil ? $0.element : nil }
+            let result = Self.resolveUniqueTitleMatch(
+                targetTitle: title,
+                unnamed: unnamed,
+                identified: identified,
+                readTitle: Self.readTitle
+            )
+            if result.timedOut {
+                noteStall(pid: window.pid, during: "reading a window's title")
+                return nil
+            }
+            if let matched = result.match { return matched }
         }
-        let matching = unnamed.filter { element in
-            guard let frame = Self.frame(of: element) else { return false }
-            return abs(frame.origin.x - window.frame.origin.x) < 2
+        var frameReader = AXWalkReader(deadline: .distantFuture)
+        var matching: [AXUIElement] = []
+        for element in unnamed {
+            AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
+            let frame = frameReader.frame(element)
+            if frameReader.timedOut {
+                noteStall(pid: window.pid, during: "reading a window's frame")
+                return nil
+            }
+            guard let frame else { continue }
+            if abs(frame.origin.x - window.frame.origin.x) < 2
                 && abs(frame.origin.y - window.frame.origin.y) < 2
                 && abs(frame.width - window.frame.width) < 2
-                && abs(frame.height - window.frame.height) < 2
+                && abs(frame.height - window.frame.height) < 2 {
+                matching.append(element)
+            }
         }
         return matching.count == 1 ? matching[0] : nil
+    }
+
+    enum TitleReadResult: Equatable {
+        case value(String)
+        case noTitle
+        case unreadable(timedOut: Bool)
+    }
+
+    /// Reads `kAXTitleAttribute`, distinguishing an untitled window (`.noValue` /
+    /// `.attributeUnsupported`) from a failed or timed-out accessibility read.
+    private static func readTitle(_ element: AXUIElement) -> TitleReadResult {
+        AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &value)
+        switch status {
+        case .success:
+            if let title = value as? String { return .value(title) }
+            return .unreadable(timedOut: false)
+        case .noValue, .attributeUnsupported:
+            return .noTitle
+        default:
+            return .unreadable(timedOut: AXCallResult.classify(rawError: status.rawValue) == .timedOut)
+        }
+    }
+
+    /// Matches a unique unidentified window by title only when every unidentified
+    /// window and every identified sibling's title could be reliably read (so a
+    /// failed or timed-out read never makes an unrelated window look uniquely titled).
+    static func resolveUniqueTitleMatch<T>(
+        targetTitle: String,
+        unnamed: [T],
+        identified: [T],
+        readTitle: (T) -> TitleReadResult
+    ) -> (match: T?, timedOut: Bool) {
+        var titled: [T] = []
+        for element in unnamed {
+            switch readTitle(element) {
+            case .value(let candidate) where candidate == targetTitle:
+                titled.append(element)
+            case .value, .noTitle:
+                break
+            case .unreadable(let timedOut):
+                return (nil, timedOut)
+            }
+        }
+        guard titled.count == 1 else { return (nil, false) }
+        for sibling in identified {
+            switch readTitle(sibling) {
+            case .value(let candidate) where candidate == targetTitle:
+                return (nil, false)
+            case .value, .noTitle:
+                break
+            case .unreadable(let timedOut):
+                return (nil, timedOut)
+            }
+        }
+        return (titled[0], false)
     }
 
     /// `axWindow`, but patient.
@@ -1145,7 +1277,12 @@ final class WindowControl {
     // Parking
     // -----------------------------------------------------------------------
 
-    func park(laneId: String, windowId: CGWindowID, origin: String = "claimed") throws -> DesktopWindow {
+    func park(
+        laneId: String,
+        windowId: CGWindowID,
+        origin: String = "claimed",
+        originalFrame: CGRect? = nil
+    ) throws -> DesktopWindow {
         if let refusal = stopGate.refusal(laneId: laneId, action: "take a window") { throw refusal }
         guard let placementAtStart = lanePlacement(forLane: laneId) else {
             throw DriverError(
@@ -1197,7 +1334,7 @@ final class WindowControl {
 
         lock.lock()
         if originalFrames[windowId] == nil {
-            originalFrames[windowId] = window.frame
+            originalFrames[windowId] = originalFrame ?? window.frame
         }
         windowOrigins[windowId] = origin
         windowPids[windowId] = window.pid
@@ -1372,14 +1509,19 @@ final class WindowControl {
     /// Drops a lane's hold on a window that ended. The lane's watch of an app that the
     /// user started ends with the last window that the lane holds of it: a watch that
     /// stayed parked the next windows of the user or of another lane.
-    func forgetEnded(windowId: CGWindowID, laneId: String) {
+    @discardableResult
+    func forgetEnded(windowId: CGWindowID, laneId: String) -> (originalFrame: CGRect?, origin: String?) {
         lock.lock()
         let pid = windowPids[windowId]
+        let origin = windowOrigins[windowId]
         lock.unlock()
-        forgetParked(windowId: windowId)
+        let originalFrame = forgetParked(windowId: windowId)
         guard let pid, !newWindows.isLaunched(pid: pid),
-              holds(ownership.windows(forLane: laneId), ofApp: pid).isEmpty else { return }
+              holds(ownership.windows(forLane: laneId), ofApp: pid).isEmpty else {
+            return (originalFrame, origin)
+        }
         stopWatching(pid: pid, forLane: laneId)
+        return (originalFrame, origin)
     }
 
     /// Drops the lane's hold on a window and the driver's notes about it.

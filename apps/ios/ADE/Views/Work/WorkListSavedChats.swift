@@ -103,8 +103,6 @@ enum WorkListSavedChats {
   /// The settings a chat's own page reads are large, and no row shows them.
   private static func trimmed(_ chat: AgentChatSessionSummary) -> AgentChatSessionSummary {
     var chat = chat
-    chat.cursorModeSnapshot = nil
-    chat.cursorConfigValues = nil
     chat.acpConfigSnapshot = nil
     chat.computerUse = nil
     chat.completion = nil

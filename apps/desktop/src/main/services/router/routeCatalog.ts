@@ -26,7 +26,7 @@ import type {
 export type RouteHarness = ChatProviderId;
 
 export type RouteBilling =
-  | { kind: "plan"; plan: "claude" | "codex" | "cursor" | "opencode-go" }
+  | { kind: "plan"; plan: "claude" | "codex" | "opencode-go" }
   | { kind: "metered"; channel: string }
   | { kind: "free" };
 
@@ -121,7 +121,7 @@ export function registryFamilyForModelId(modelId: string): string {
 
 /** Only these harnesses have billing support in shadow routing and replay.
  * The user-facing inventory below includes every native chat provider. */
-export const ROUTED_PROVIDERS = ["claude", "codex", "opencode", "cursor"] as const;
+export const ROUTED_PROVIDERS = ["claude", "codex", "opencode",] as const;
 
 export function routeHarnessOf(provider: string): RouteHarness | null {
   return ROUTED_PROVIDERS.find((id) => id === provider) ?? null;
@@ -133,7 +133,7 @@ export function routeBillingFor(harness: RouteHarness, modelId: string): RouteBi
   // suffix `registryFamilyForModelId` strips. A `free` segment in the middle of
   // a name must not override plan/metered billing.
   if (/(^|[-/])free$/.test(modelId)) return { kind: "free" };
-  if (harness === "claude" || harness === "codex" || harness === "cursor") return { kind: "plan", plan: harness };
+  if (harness === "claude" || harness === "codex") return { kind: "plan", plan: harness };
   // Only OpenCode encodes a billing gateway in its model id. Never assume
   // another provider's subscription covers a model without plan evidence.
   if (harness !== "opencode") return { kind: "metered", channel: harness };

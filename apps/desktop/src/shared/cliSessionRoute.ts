@@ -104,7 +104,7 @@ export function cliSessionRoute(row: TerminalSessionSummary): CliSessionRoute {
   if (direct && (presets.some(id => id && id !== direct)
     || (metadata?.provider && metadata.provider !== decodeConnectionRoute(direct)?.harness))) return { requiresLocalKey: true };
   const connectionKeyVersion = metadata?.connectionKeyVersion ?? launch?.connectionKeyVersion;
-  if (connectionKeyVersion !== undefined && (metadata?.provider === "codex" || metadata?.provider === "claude")) {
+  if (connectionKeyVersion !== undefined && (metadata?.provider === "codex" || metadata?.provider === "claude" || metadata?.provider === "grok")) {
     // The screen and the capsule must describe the same original key. Do
     // not repair inconsistent mirrors from whichever field happens to win.
     if ((row.toolType !== metadata.provider && row.toolType !== `${metadata.provider}-orchestrated`)
@@ -121,7 +121,7 @@ export function cliSessionRoute(row: TerminalSessionSummary): CliSessionRoute {
     && (metadata?.provider !== "opencode" || row.instanceId != null)) return { requiresLocalKey: true };
   return readCliSessionRoute({
     model: launch?.model,
-    disableAutomaticApiKey: (metadata?.provider === "antigravity" || metadata?.provider === "copilot") && launch?.disableAutomaticApiKey,
+    disableAutomaticApiKey: (metadata?.provider === "antigravity" || metadata?.provider === "copilot" || metadata?.provider === "grok") && launch?.disableAutomaticApiKey,
     // A preset stays the route. Its terminal can still run on a GitHub account.
     githubUserId: metadata?.provider === "copilot" && !presets.some(Boolean) ? launch?.githubUserId : undefined,
     instanceId: metadata?.instanceId ?? launch?.instanceId,

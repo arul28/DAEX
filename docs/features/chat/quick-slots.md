@@ -50,8 +50,7 @@ focus.
 - **Cycle permission** walks the provider's list and clamps. Leaving Claude's
   plan mode returns to Manual. Dangerous rungs (`Bypass`, `Full auto`,
   `allowAll`) get a warning tone.
-- **Fast mode** is refused when the model has no fast tier (and on Cursor Cloud,
-  which uses a service tier).
+- **Fast mode** is refused when the model has no fast tier.
 
 ### The caret rule
 

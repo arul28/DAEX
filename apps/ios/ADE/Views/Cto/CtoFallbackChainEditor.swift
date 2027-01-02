@@ -500,9 +500,9 @@ struct CtoFallbackChainEditor: View {
         let locked = trigger == .usageLimit
         // The host's list describes the saved chain; a backup added in this
         // draft can report more (only "CLI missing" depends on the provider:
-        // Cursor and Pi run in an SDK worker and never report it).
+        // Pi runs in an SDK worker and never reports it).
         let draftReports = trigger == .cliMissing
-          && rows.contains { !["cursor", "pi"].contains(providerFamilyKey($0.step.provider)) }
+          && rows.contains { providerFamilyKey($0.step.provider) != "pi" }
         let undetectable = !locked && !draftReports && view.detectableTriggers.map { !$0.contains(trigger) } == true
         Toggle(isOn: Binding(
           get: { locked || triggers.contains(trigger) },

@@ -1,18 +1,4 @@
-/**
- * Cloud agents: one contract over Devin Cloud sessions and Cursor Cloud agents.
- *
- * Each provider keeps its own client — Devin through the ACP relay directory
- * (`devin acp --cloud`, CLI login, no token), Cursor through its fleet service
- * (SDK + API key) — and this service maps both onto `CloudAgent` rows and the
- * same verbs: list, open, stop, archive, launch. Each provider is one
- * strategy (`cloudAgents/devinCloudAgents.ts`, `cloudAgents/cursorCloudAgents.ts`)
- * over a shared context (`cloudAgents/cloudAgentsContext.ts`).
- *
- * "Open" is the verb that makes a cloud agent part of ADE. It finds or makes
- * the agent's cloud lane — a lane on the agent's branch whose machine is the
- * provider's cloud — and opens the agent's chat in it. The chat is live: the
- * Devin chat rides the relay, the Cursor chat the SDK stream.
- */
+/** Opens Devin Cloud sessions in a dedicated lane using the ACP relay. */
 import type { Logger } from "../logging/logger";
 import type { LaneSummary } from "../../../shared/types/lanes";
 import type {
@@ -28,7 +14,6 @@ import type {
   CloudAgentProvider,
   CloudAgentRef,
 } from "../../../shared/types/cloudAgents";
-import type { CursorCloudFleetResult } from "../../../shared/types/config";
 import { normalizeDevinCloudSessionId } from "../../../shared/devinCloud";
 import { createDevinCloudDirectory, type DevinCloudDirectory } from "./devinCloudDirectory";
 import {
@@ -40,7 +25,6 @@ import {
 
 export type { CloudAgentsServiceDeps };
 import { devinCloudAgents } from "./cloudAgents/devinCloudAgents";
-import { cursorCloudAgents } from "./cloudAgents/cursorCloudAgents";
 import { markFeatureFound } from "../onboarding/featureFound";
 
 
@@ -54,12 +38,6 @@ export function createCloudAgentsService(deps: CloudAgentsServiceDeps) {
   const ctx = createCloudAgentsContext(deps);
   const strategies: Record<CloudAgentProvider, CloudAgentsStrategy> = {
     devin: devinCloudAgents(ctx, deps.devinDirectory),
-    cursor: cursorCloudAgents(ctx, {
-      fleet: deps.cursorFleet,
-      archive: deps.cursorArchive ?? null,
-      createRun: deps.cursorCreateRun ?? null,
-      unavailableReason: deps.cursorUnavailableReason ?? null,
-    }),
   };
   const inflight = new Map<string, Promise<CloudAgentOpenResult>>();
   const shareFlight = (key: string, run: () => Promise<CloudAgentOpenResult>): Promise<CloudAgentOpenResult> => {
@@ -128,7 +106,6 @@ export function createCloudAgentsServiceFromHost(host: {
   getAgentChatService: () => {
     listSessions: (laneId?: string, options?: { includeArchived?: boolean }) => Promise<AgentChatSessionSummary[]>;
     openDevinCloudChat: CloudAgentsServiceDeps["chats"]["openDevinCloudChat"];
-    openCursorCloudChat: CloudAgentsServiceDeps["chats"]["openCursorCloudChat"];
     interrupt: (args: { sessionId: string }) => Promise<unknown>;
     createSession: (args: {
       laneId: string;
@@ -139,10 +116,6 @@ export function createCloudAgentsServiceFromHost(host: {
     }) => Promise<{ id: string }>;
     sendMessage: (args: { sessionId: string; text: string }) => Promise<unknown>;
   } | null;
-  cursorFleet: CloudAgentsServiceDeps["cursorFleet"];
-  cursorCreateRun?: CloudAgentsServiceDeps["cursorCreateRun"];
-  archiveCursorAgent?: ((agentId: string) => Promise<unknown>) | null;
-  unarchiveCursorAgent?: ((agentId: string) => Promise<unknown>) | null;
   resolveDevinBinary: () => Promise<{ path: string; env: NodeJS.ProcessEnv } | null>;
 }): CloudAgentsService {
   const chats = () => {
@@ -150,15 +123,11 @@ export function createCloudAgentsServiceFromHost(host: {
     if (!service) throw new Error("Agent chat service not available.");
     return service;
   };
-  const { archiveCursorAgent, unarchiveCursorAgent } = host;
+  const { } = host;
   return createCloudAgentsService({
     projectRoot: host.projectRoot,
     logger: host.logger,
     devinDirectory: createDevinCloudDirectory({ logger: host.logger, cwd: host.projectRoot, resolveBinary: host.resolveDevinBinary }),
-    cursorFleet: host.cursorFleet,
-    cursorArchive: archiveCursorAgent && unarchiveCursorAgent
-      ? (agentId, archived) => (archived ? archiveCursorAgent(agentId) : unarchiveCursorAgent(agentId))
-      : null,
     lanes: {
       list: (args) => host.laneService.list(args),
       importBranch: (args) => host.laneService.importBranch(args),
@@ -170,7 +139,6 @@ export function createCloudAgentsServiceFromHost(host: {
       // and opening it must reuse it rather than make a second lane.
       list: () => chats().listSessions(undefined, { includeArchived: true }),
       openDevinCloudChat: (args) => chats().openDevinCloudChat(args),
-      openCursorCloudChat: (args) => chats().openCursorCloudChat(args),
       interrupt: (sessionId) => chats().interrupt({ sessionId }),
       createDevinCloudChat: (args) => chats().createSession({
         laneId: args.laneId,
@@ -181,6 +149,5 @@ export function createCloudAgentsServiceFromHost(host: {
       }),
       send: (args) => chats().sendMessage(args),
     },
-    cursorCreateRun: host.cursorCreateRun ?? null,
   });
 }

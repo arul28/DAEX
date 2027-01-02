@@ -1,6 +1,6 @@
 ---
 name: update-providers
-description: 'Plan a provider version bump on a pin-watcher PR branch (`pins/<item>`). Finds which agent provider the branch bumps, finds that provider''s newest stable version (even if newer than the PR''s), learns how DAEX pins it, reads every release between the current pin and the newest, sorts each change into three layers (works as-is / small DAEX change / new feature to design), and reports back for discussion. Research only: it changes no code and moves no pin until the owner decides. Use when the user runs /update-providers on a provider bump branch.'
+description: 'Plan a provider version bump on a pin-watcher PR branch (`pins/<item>`). Finds which agent provider the branch bumps, finds that provider''s newest stable version (even if newer than the PR''s), learns how DAEX pins it, reads every release between the current pin and the newest, sorts each change into three layers (works as-is / small DAEX change / new feature to design), and reports back for discussion. Research only: it changes no code and moves no pin until the owner decides. Use for /update-providers on a provider bump branch or /update-providers <provider> --models-only on any branch.'
 ---
 
 # /update-providers — plan a provider bump
@@ -14,6 +14,11 @@ the report and decides what to build.
 Policy and mechanics live in
 [docs/features/onboarding-and-settings/agent-tools-cache.md](../../../docs/features/onboarding-and-settings/agent-tools-cache.md).
 Read it first if any step below is unclear.
+
+For a model launch without a pin PR, run `/update-providers grok --models-only`
+(substitute the requested provider). Identify its current pin from step 3,
+then do the catalog check and report only the catalog findings and open
+questions. No bump branch or signed-in provider account is required.
 
 ## 1. Find the provider
 
@@ -45,13 +50,12 @@ opened for. Do not use alpha, beta, preview or nightly tags.
 | Codex | `codex` | SDK pin PR: `@openai/codex`, then `tools:manifest` | `ai/codexExecutable.ts`, `chat/codex*.ts`, app-server feature gates in `chat/codexAppServerFeatures.ts`, fall-forward in `ai/codexFallForward.ts` |
 | OpenCode | `opencode` | SDK pin PR: `@opencode/cli` + `@opencode/client`, then `tools:manifest` | `opencode/**` |
 | Copilot | `copilot` (SDK runtime), `copilot-cli` (terminal CLI) | SDK pin PR: `@microsoft/copilot-sdk` (runtime is pinned from the lockfile; SDK and runtime must stay the same version), then `tools:manifest`. `copilot-cli` moves with `tools:pin` | `chat/copilotSdk*.ts`, `ai/acpExecutables.ts` (runtime resolver), `pty/pinnedProviderCli.ts` |
-| Cursor | none for chat (`@cursor/sdk` ships in the installer); `cursor-cli` for terminals | SDK pin PR: `@cursor/sdk`. `cursor-cli` moves with `tools:pin` | `ai/cursorSdk*.ts`, `chat/cursorSdk*.ts`, `chat/cursorModelsDiscovery.ts` |
 | Droid | `droid` | SDK pin PR: `@factory/droid-sdk` (the SDK in the app). The `droid` binary moves with `tools:pin` | `ai/droidExecutable.ts`, `chat/droidSdk*.ts` |
 | Muse | `muse` | SDK pin PR: `@muse-code/sdk`, then `npm run tools:muse-pin` (the binary must pair with the SDK version) | `ai/museExecutable.ts`, `ai/museAuth.ts`, `chat/museSdkHost.ts`, fall-forward in `ai/museFallForward.ts` |
 | Pi | `pi` (npm tree), `node` (runs Pi's CLI) | `tools:pin -- pi <version>` | `ai/piInstallation.ts`, `chat/piSdk*.ts` |
 | Qwen | `qwen` | `tools:pin` (official standalone bundle with its own Node) | `chat/acpHost/acpDialects/qwen.ts`, `qwenSkillDefaults.ts` |
 | Kimi | `kimi` | `tools:pin` | `chat/acpHost/acpDialects/kimi.ts` |
-| Grok | `grok` | `tools:pin` | `chat/acpHost/acpDialects/grok.ts` |
+| Grok Build | `grok` | `tools:pin` | `chat/acpHost/acpDialects/grok.ts` |
 | Devin | `devin` | `tools:pin` | `chat/acpHost/acpDialects/devin.ts`, `devinCloud.ts` |
 | Antigravity | `antigravity` | `tools:pin` (GitHub releases of `google-antigravity/antigravity-cli`, checked against GitHub's asset digests) | `chat/acpHost/acpDialects/antigravity.ts`, `ai/antigravityAuth.ts`, `ai/antigravitySignIn.ts` |
 | Node runtime | `node` | `tools:pin -- node` (newest Node 24 LTS) | `pty/pinnedProviderCli.ts` (Pi terminal) |
@@ -87,6 +91,31 @@ For each version after the current pin, up to and including the newest:
   and session file formats (shared with the user's own CLI), Windows
   behavior, and anything a release calls breaking or deprecated.
 
+## Catalog check for every bump and models-only review
+
+1. Compare official provider model docs and release notes with the pinned
+   CLI, SDK or ACP interface. Cite sources and separate confirmed launch ids
+   from marketing names. Check aliases, removals, default, context, image
+   support, effort tiers and access limits. Record unknowns if a live list
+   requires sign-in. Never depend on a maintainer account or scrape docs at runtime.
+2. Trace the starting list in `apps/desktop/src/shared/modelRegistry.ts`,
+   `apps/desktop/src/shared/model-manifest.json` and
+   `apps/account-directory/src/cloud/models.ts`. Preserve saved ids. Keep
+   defaults broadly available. Put verified, restricted ACP choices such as
+   Grok 5 Beta in `CLOUD_PREVIEW_MODELS` only when the session can confirm
+   selection before dispatch. Verify both acceptance and refusal with no
+   silent fallback, and an explicit model change and retry in the same chat.
+   Check the daily listings for
+   Copilot and OpenCode Zen/Go in `apps/account-directory/src/modelRegistry.ts`
+   before proposing static entries. A registry change reaches new Cloud
+   computers when the account directory deploys.
+3. Check local signed-out guidance, a new Cloud draft without a provider
+   identity, and the target runtime after sign-in and after switching accounts.
+   A connected computer's private list cannot establish another computer's
+   access. Check that a missing selection is explained before sending and
+   that a model switch keeps the draft. Report what was verified, which
+   paths need authenticated checks, and any differences on web and iPhone.
+
 ## 5. Sort every change into three layers
 
 1. **Comes with the bump.** No DAEX change. The pin moves and it works
@@ -113,10 +142,11 @@ Write the report in chat, in this order:
    of each release note you read.
 2. The three layers as three lists. Each item: version, change, effect on
    DAEX, file(s), size of the work.
-3. Risks.
-4. What the owner must decide.
-5. The exact commands to move the pin when approved (for example
-   `npm run tools:pin -- grok 1.0.62` or the SDK pin PR plus
+3. Catalog findings, sources, verification gaps and proposed edits, even if the pin is current.
+4. Risks.
+5. What the owner must decide.
+6. The exact commands to move the pin when approved (for example
+   `npm run tools:pin -- grok 2.0.31` or the SDK pin PR plus
    `npm run tools:manifest`).
 
 Then stop. Do not edit code, pins or lockfiles. When the owner decides, the

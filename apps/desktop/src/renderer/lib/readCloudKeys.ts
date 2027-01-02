@@ -6,7 +6,7 @@ import { isAdeAvailable } from "./adeAvailability";
 import { isWebClientMode } from "./webClientMode";
 
 export type CloudKeyStatus = "loading" | "saved" | "manual" | "elsewhere" | "rejected" | "absent" | "unknown";
-type NativeKey = "codex" | "claude" | "antigravity";
+type NativeKey = "codex" | "claude" | "antigravity" | "grok";
 
 /** Older sign-in lists include retired integration keys and omit Claude. */
 export async function readCloudProviderKeys(): Promise<CloudProviderKeySummary[] | null> {
@@ -59,5 +59,5 @@ export async function readCloudKeys(): Promise<Record<NativeKey, CloudKeyStatus>
     if (!key && (row?.saved === false || (cloud && id === "claude"))) return "absent";
     return "unknown";
   }
-  return { claude: status("claude"), codex: status("codex"), antigravity: status("antigravity"), versions };
+  return { claude: status("claude"), codex: status("codex"), antigravity: status("antigravity"), grok: status("grok"), versions };
 }

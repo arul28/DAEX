@@ -68,17 +68,6 @@ export function readGitHubRateLimitState(
   return { limit, remaining, used, resetAt, resource };
 }
 
-function rateLimitRetryAt(
-  headers: Pick<Headers, "get">,
-  rateLimit: GitHubRateLimitState | null,
-): string | null {
-  const retryAfterSeconds = parseHeaderInteger(headers.get("retry-after"));
-  if (retryAfterSeconds != null) {
-    return new Date(Date.now() + retryAfterSeconds * 1_000).toISOString();
-  }
-  return rateLimit?.resetAt ?? null;
-}
-
 const RETRYABLE_CONNECTION_CODES = new Set(["UND_ERR_CONNECT_TIMEOUT", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN"]);
 
 type ConnectionFailure = { code: string; family: "IPv4" | "IPv6" | "unknown" };
@@ -135,6 +124,8 @@ export function classifyGitHubAuthFailure(args: {
   status?: number;
   message: string;
   headers?: Pick<Headers, "get">;
+  /** Request bucket when GitHub omits x-ratelimit-resource. */
+  resource?: string;
   /**
    * The OAuth `error` code, when the failure came from GitHub's OAuth endpoints.
    * Those answer a rejected refresh token with HTTP 200, so the status alone
@@ -152,6 +143,11 @@ export function classifyGitHubAuthFailure(args: {
   const rateLimit = args.headers ? readGitHubRateLimitState(args.headers) : null;
   const retryAfterSeconds = args.headers ? parseHeaderInteger(args.headers.get("retry-after")) : null;
   const knownRetryAt = args.retryAt?.trim() || null;
+  // A transient server error may itself carry Retry-After. It says nothing
+  // about the credential and must not park it.
+  if (args.status != null && args.status >= 500 && args.status <= 599) {
+    return { rateLimit, authFailure: { kind: "service_unavailable", message, retryAt: knownRetryAt } };
+  }
   const rateLimited =
     args.status === 429
     || retryAfterSeconds != null
@@ -159,14 +155,18 @@ export function classifyGitHubAuthFailure(args: {
     || rateLimit?.remaining === 0
     || /rate limit|too many requests|abuse detection/i.test(message);
   if (rateLimited) {
+    // Only a primary refusal inherits the hourly reset. Once the headers
+    // are gone an explicit Retry-After can be indistinguishable from it.
+    const primary = isGithubPrimaryRateLimit(message, rateLimit);
+    const reset = primary ? githubRateLimitResetAtMs(rateLimit) : null;
+    const after = retryAfterSeconds == null ? null : Date.now() + retryAfterSeconds * 1_000;
+    const deadline = Math.max(reset ?? 0, after ?? 0);
+    const retryAt = knownRetryAt ?? (deadline ? new Date(deadline).toISOString() : null);
     return {
-      rateLimit,
-      authFailure: {
-        kind: "rate_limited",
-        message,
-        retryAt: knownRetryAt
-          ?? (args.headers ? rateLimitRetryAt(args.headers, rateLimit) : rateLimit?.resetAt ?? null),
-      },
+      rateLimit: args.resource && !rateLimit?.resource && (primary || rateLimit)
+        ? { limit: null, remaining: null, used: null, resetAt: null, ...rateLimit, resource: args.resource }
+        : rateLimit,
+      authFailure: { kind: "rate_limited", message, retryAt },
     };
   }
   if (
@@ -283,7 +283,7 @@ export function classifyGitHubGraphqlCredentialFailure(
       status: 429,
       message,
       hasData,
-      ...classifyGitHubAuthFailure({ status: 429, message, headers }),
+      ...classifyGitHubAuthFailure({ status: 429, message, headers, resource: "graphql" }),
     };
   }
   const permissionDenied = errorTypes.includes("FORBIDDEN")
@@ -343,6 +343,7 @@ export function githubRateLimitRetryAtMs(
     const parsed = Date.parse(authFailure.retryAt);
     if (Number.isFinite(parsed)) return parsed;
   }
+  if (authFailure.kind === "rate_limited" && !isGithubPrimaryRateLimit(authFailure.message, rateLimit)) return null;
   return githubRateLimitResetAtMs(rateLimit);
 }
 
@@ -363,7 +364,7 @@ export function isGithubPrimaryRateLimit(
   message: string,
   rateLimit: GitHubRateLimitState | null,
 ): boolean {
-  if (/secondary rate limit|abuse detection/i.test(message)) return false;
+  if (/secondary rate limit|abuse detection|too many requests/i.test(message)) return false;
   if (rateLimit?.remaining != null) return rateLimit.remaining === 0;
   return /API rate limit (?:already )?exceeded for /i.test(message);
 }
@@ -373,29 +374,6 @@ export function isGithubPrimaryRateLimitError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const rateLimit = (error as { rateLimit?: GitHubRateLimitState | null }).rateLimit ?? null;
   return isGithubPrimaryRateLimit(error.message, rateLimit);
-}
-
-/**
- * The rate limit GitHub answered with, naming the bucket the request spent.
- * A primary refusal without `x-ratelimit-resource` was otherwise recorded
- * under `unknown`, which parks the credential for every bucket: a spent REST
- * quota then refused GraphQL calls GitHub would still have answered. A
- * secondary refusal keeps `unknown`: it is shared by every bucket.
- */
-export function withGithubRateLimitResource(
-  rateLimit: GitHubRateLimitState | null,
-  resource: string,
-  message: string,
-): GitHubRateLimitState | null {
-  if (rateLimit?.resource?.trim()) return rateLimit;
-  if (!isGithubPrimaryRateLimit(message, rateLimit)) return rateLimit;
-  return {
-    limit: rateLimit?.limit ?? null,
-    remaining: rateLimit?.remaining ?? null,
-    used: rateLimit?.used ?? null,
-    resetAt: rateLimit?.resetAt ?? null,
-    resource,
-  };
 }
 
 /** The bucket a rate limit belongs to, in words an agent can act on. */

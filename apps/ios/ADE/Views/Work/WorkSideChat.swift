@@ -13,8 +13,7 @@ import SwiftUI
 // MARK: - Contract mirror
 
 /// Providers with a native fork (or, for Muse, a native side chat). Mirrors
-/// `SIDE_CHAT_PROVIDERS` (`HANDOFF_FORK_PROVIDERS` without Cursor, whose fork
-/// replays the transcript).
+/// `SIDE_CHAT_PROVIDERS`.
 let workSideChatProviders: Set<String> = ["claude", "codex", "muse", "opencode", "droid", "copilot", "kimi", "pi", "antigravity"]
 
 func workProviderSupportsSideChat(_ provider: String?) -> Bool {

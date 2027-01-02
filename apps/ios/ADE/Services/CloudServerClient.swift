@@ -43,7 +43,7 @@ enum CloudRefusalCode {
     // A cancel that went through while its computer's delete waits: the
     // server deletes it later (`CLOUD_LAUNCH_DELETE_OWED`).
     "computer_delete_owed",
-    "mac_unsupported", "mac_busy", "computer_unavailable",
+    "mac_unsupported", "mac_busy", "computer_unavailable", "cloud_wake_thrash_guard",
   ]
 
   /// A delete that waited on the computer's saved work (`onlyIfRestedAt`)
@@ -1441,8 +1441,11 @@ struct CloudServerClient {
 
   /// Wakes (or starts) a computer. Answers its status: `running` once up (or `updating` when updating on wake).
   @discardableResult
-  func start(instanceId: String) async throws -> String {
-    status(of: try await send("POST", "cloud/instances/\(segment(instanceId))/start", body: Data("{}".utf8), timeout: 180), or: "running")
+  func start(instanceId: String, wakeReason: String? = nil) async throws -> String {
+    var payload: [String: String] = ["clientSurface": "ios"]
+    if let wakeReason, !wakeReason.isEmpty { payload["wakeReason"] = wakeReason }
+    let body = try JSONSerialization.data(withJSONObject: payload)
+    return status(of: try await send("POST", "cloud/instances/\(segment(instanceId))/start", body: body, timeout: 180), or: "running")
   }
 
   /// A person's update (`POST /cloud/instances/:id/update`): the computer
@@ -2115,11 +2118,11 @@ extension CloudServerClient {
   /// Wakes (or starts) a computer, trying again for a few seconds while it is
   /// still changing state (`wakeThroughTransition`). The server's refusals
   /// (out of hours, blocked, too many awake) are not tried again.
-  func wakeThroughTransition(instanceId: String) async throws {
+  func wakeThroughTransition(instanceId: String, wakeReason: String = "manual_wake") async throws {
     let deadline = Date().addingTimeInterval(15)
     while true {
       do {
-        try await start(instanceId: instanceId)
+        try await start(instanceId: instanceId, wakeReason: wakeReason)
         return
       } catch Failure.server(let status, _) where (status == 409 || status >= 500) && Date() < deadline {
         try await Task.sleep(for: .milliseconds(500))
@@ -2390,7 +2393,7 @@ extension CloudServerClient {
       var status = try await resize(instanceId: instanceId, cpu: tier.cpu, memoryGb: tier.memoryGb, shapeId: tier.shapeId)
       // A resize leaves it asleep on some sizes: wake it, as a send would.
       if wasAwake, status == "sleeping" || status == "stopped" {
-        status = (try? await start(instanceId: instanceId)) ?? status
+        status = (try? await start(instanceId: instanceId, wakeReason: "manual_wake")) ?? status
       }
       return CloudComputerOutcome(ok: true, message: status == "running"
         ? "Resized to \(tier.label). \(Brand.name) on it is starting again."
@@ -2440,7 +2443,7 @@ extension CloudServerClient {
       var status = try await resize(instanceId: instanceId, cpu: nil, memoryGb: nil, diskGb: toGb, computerIdle: true)
       if status == "sleeping" || status == "stopped" || status == "asleep" {
         do {
-          status = try await start(instanceId: instanceId)
+          status = try await start(instanceId: instanceId, wakeReason: "manual_wake")
         } catch {
           // The disk grew; only the start after it failed.
           CrashReporting.breadcrumb("cloud.disk_grow", message: "start_failed", data: ["error": CrashReporting.redactedErrorDescription(error)])

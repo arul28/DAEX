@@ -23,6 +23,22 @@ export function harnessHasTerminalLauncher(harness: HarnessPresetBody): boolean 
   return LAUNCHABLE.has(harness);
 }
 
+/**
+ * Node platform string (`win32` / `darwin` / `linux`) for a Settings machine's
+ * terminal launcher, or `undefined` to fall back to the local renderer host.
+ */
+export function terminalLauncherPlatform(
+  platform: "mac" | "windows" | "linux" | "unknown" | null | undefined,
+  options?: { isThisMachine?: boolean; isCloudComputer?: boolean },
+): string | undefined {
+  if (options?.isThisMachine && !options.isCloudComputer) return undefined;
+  if (platform === "windows") return "win32";
+  if (platform === "mac") return "darwin";
+  if (platform === "linux") return "linux";
+  if (options?.isCloudComputer) return "linux";
+  return undefined;
+}
+
 /** POSIX single-quote, so a model id with odd characters stays one word. */
 function shellWord(value: string): string {
   return /^[A-Za-z0-9._\-/:@]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;

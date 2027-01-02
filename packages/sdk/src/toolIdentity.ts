@@ -68,9 +68,9 @@ function parseDaexOwnedMcpTool(trimmed: string): ToolIdentity | null {
  *   - `mcp:<server>:<tool>` — the permission-policy spelling. `*` is a valid
  *     tool here and is returned as-is.
  *   - `mcp_<daex-server>_<tool>` / `<daex-server>_<tool>` / `<daex-server>__<tool>`
- *     — Antigravity, Droid, OpenCode, and Grok spellings for DAEX-owned servers
+ *     — Antigravity, Droid, OpenCode, and Grok Build spellings for DAEX-owned servers
  *     (`daex-cto`, `daex-apps`, legacy `ade-cto`).
- *   - `<server>:<tool>` — Codex, Copilot, Cursor, and ACP dialects.
+ *   - `<server>:<tool>` — Codex, Copilot, and ACP dialects.
  *   - `<tool>` — a built-in. `server` is null.
  *
  * Never throws. Surrounding whitespace is trimmed. A name that starts with

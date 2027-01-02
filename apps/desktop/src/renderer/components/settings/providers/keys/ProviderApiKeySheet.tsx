@@ -34,7 +34,7 @@ import { useIntegrationScopes } from "../../integrations/useIntegrationScopes";
 import { SettingsToggle } from "../../primitives/SettingsControls";
 import { useSettingsMachineScope } from "../../SettingsMachineScope";
 import { providerActionMessage } from "../providerErrorMessage";
-import type { MachineFirstSettingsProvider } from "../providerPageModel";
+import type { NativeKeySettingsProvider } from "./useAccountProviderKeys";
 import { signInMachineWords } from "../signInSheetParts";
 import { isCloudPinSleeping } from "../signInTransport";
 import { KeyTestStatus, TestConnectionButton, useKeyConnectionTest } from "./KeyConnectionTest";
@@ -345,10 +345,12 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
     <Dialog
       open
       onOpenChange={(open) => { if (!open) onClose(); }}
-      title={existing ? spec.name : `Add ${/^[AO]/.test(spec.name) ? "an" : "a"} ${spec.name}`}
+      title={existing ? spec.name : `Add ${/^[AOx]/i.test(spec.name) ? "an" : "a"} ${spec.name}`}
       closeLabel="Close API key"
       description={onCloudPage
         ? provider === "copilot" ? (existing?.here ? `This token is saved for ${BRAND.CLOUD_NAME}.` : "A fine-grained GitHub token with only the Copilot Requests permission.")
+          : provider === "grok"
+            ? (existing?.here || keys.cloudOnly ? `New chats on ${BRAND.CLOUD_NAME} use this key only when you turn that on below.` : `The key works on all your computers and ${BRAND.CLOUD_NAME}. New Cloud chats use it only when you turn that on.`)
           : existing?.here || keys.cloudOnly ? `Chats on ${BRAND.CLOUD_NAME} use this key only when you choose it.` : `The key works on all your computers and ${BRAND.CLOUD_NAME}. Cloud chats use it only when you choose it.`
         : provider === "antigravity"
         ? "Antigravity chats with this key are billed to your Gemini API account."
@@ -356,7 +358,9 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
           ? "Claude chats with this key are billed to your Anthropic API account."
           : provider === "copilot"
             ? "A fine-grained GitHub token with only the Copilot Requests permission."
-            : "Codex chats with this key are billed to your OpenAI API account."}
+            : provider === "grok"
+              ? "Grok Build chats and terminals using this key bill your xAI API account."
+              : "Codex chats with this key are billed to your OpenAI API account."}
       width={480}
       dismissible={busy !== "save" && busy !== "delete"}
       initialFocusRef={replacing ? keyRef : undefined}
@@ -494,7 +498,9 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
                     ? provider === "copilot"
                       ? `New chats you start on ${BRAND.CLOUD_NAME} use your GitHub account first, and this token when no GitHub account is available. `
                       : `New chats you start on ${BRAND.CLOUD_NAME} use this key, even when a subscription is signed in. `
-                    : `Choose this ${word} for individual chats when you need it. `}
+                    : provider === "grok"
+                      ? "New Cloud chats don't start on this key until you turn this on. "
+                      : `Choose this ${word} for individual chats when you need it. `}
                   Existing chats, Scouts, Lead chats and automations keep their own choice.
                 </>}
             </span>
@@ -503,7 +509,9 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
               <Receipt size={13} aria-hidden />{" "}
               {provider === "copilot"
                 ? `Chats on this token use your ${spec.billing}.`
-                : `Chats on this key are billed per use to your ${spec.billing}.`}
+                : provider === "grok"
+                  ? "This key bills API credit, not the Grok or Grok Build plan."
+                  : `Chats on this key are billed per use to your ${spec.billing}.`}
             </span>
           </section>
         ) : null}
@@ -519,7 +527,9 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
               <SettingsToggle id={`${id}-automatic`} checked={automatic} disabled={automaticLocked !== null || busy !== null || (rejectedKey && !automatic)} onChange={setAutomatic} />
             </div>
             <span className="ade-sif-hint">
-              {rejectedKey ? `Automatic use is paused while this ${word} is rejected.` : `Only new chats on your computers are affected. You can always choose the ${word} yourself.`}
+              {rejectedKey ? `Automatic use is paused while this ${word} is rejected.` : provider === "grok"
+                ? "Only new Grok Build chats and terminals on your computers are affected."
+                : `Only new chats on your computers are affected. You can always choose the ${word} yourself.`}
             </span>
             {automaticLocked ? <span className="ade-sif-hint">{automaticLocked}</span> : null}
           </div>
@@ -534,11 +544,12 @@ function SharedKeySheet({ keys, placeName, sameTarget, startReplacing = false, o
   );
 }
 
-const PAGE_PROVIDER: Record<NativeKeyProvider, MachineFirstSettingsProvider> = {
+const PAGE_PROVIDER: Record<NativeKeyProvider, NativeKeySettingsProvider> = {
   anthropic: "claude",
   openai: "codex",
   "antigravity-gemini": "antigravity",
   copilot: "copilot",
+  xai: "grok",
 };
 
 export type ProviderApiKeySheetProps = {
@@ -553,6 +564,8 @@ export type ProviderApiKeySheetProps = {
   defaultWhere?: WhereScope;
   /** The saved key as the caller last read it. The sheet reads it again and opens on what it finds. */
   existing?: AccountProviderKeySummary | null;
+  /** Open directly on the replacement input when a key is already saved. */
+  startReplacing?: boolean;
   /**
    * After an add, a replace or a change: the key as the host saved it. The
    * person may have picked other computers, or turned off automatic use, so
@@ -575,7 +588,7 @@ export function ProviderApiKeySheet({ open, ...props }: ProviderApiKeySheetProps
   return open ? <OpenSheet key={target} {...props} sameTarget={sameTarget} /> : null;
 }
 
-function OpenSheet({ provider, pin = null, defaultWhere, existing = null, sameTarget, onSaved, onRepaired, onDeleted, onClose }: Omit<ProviderApiKeySheetProps, "open"> & { sameTarget: () => boolean }) {
+function OpenSheet({ provider, pin = null, defaultWhere, existing = null, startReplacing = false, sameTarget, onSaved, onRepaired, onDeleted, onClose }: Omit<ProviderApiKeySheetProps, "open"> & { sameTarget: () => boolean }) {
   const scope = useSettingsMachineScope();
   const pagePlace = useKeyPlace();
   const samePin = (scope.pin?.key ?? null) === (pin?.key ?? null);
@@ -612,7 +625,7 @@ function OpenSheet({ provider, pin = null, defaultWhere, existing = null, sameTa
   const placeName = wholeCloud ? BRAND.CLOUD_NAME
     : samePin && !(scope.isThisMachine && isWebClientMode()) ? signInMachineWords(scope.isThisMachine, scope.machineName)
       : remote ? remote.runtimeName || remote.displayName : isWebClientMode() ? "the connected computer" : "this computer";
-  return <ApiKeySheetView keys={keys} placeName={placeName} sameTarget={sameTarget} onSaved={onSaved} onRepaired={onRepaired} onDeleted={onDeleted} onClose={onClose} />;
+  return <ApiKeySheetView keys={keys} placeName={placeName} startReplacing={startReplacing} sameTarget={sameTarget} onSaved={onSaved} onRepaired={onRepaired} onDeleted={onDeleted} onClose={onClose} />;
 }
 
 /** Another computer can take seconds to answer. A quick answer shows nothing in between. */

@@ -36,7 +36,7 @@ function isChatPipelineDefect(error: unknown): boolean {
 
 export function reportDetachedDispatch(error: unknown, provider: string): void {
   // Cursor setup rethrows an error that provider health has already handled.
-  if (provider === "cursor" || !isChatPipelineDefect(error)) return;
+  if (!isChatPipelineDefect(error)) return;
   const family = provider === "codex" || provider === "claude" || provider === "opencode" || provider === "copilot"
     ? provider : "other";
   reportBrainServiceProblem("chat_dispatch", `${family}_defect`);

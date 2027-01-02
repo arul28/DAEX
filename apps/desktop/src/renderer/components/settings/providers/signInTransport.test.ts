@@ -125,4 +125,31 @@ describe("signInTransport", () => {
     ).rejects.toThrow("not connected");
     expect(cancelledAttempts).toBe(1);
   });
+
+  it("resolves cross-OS target platforms for Settings Grok terminal launchers", async () => {
+    const { buildTerminalLauncher, terminalLauncherPlatform } = await import("../harnesses/harnessLauncher");
+    expect(terminalLauncherPlatform("windows", { isThisMachine: false })).toBe("win32");
+    expect(terminalLauncherPlatform("linux", { isThisMachine: false })).toBe("linux");
+    expect(terminalLauncherPlatform("mac", { isThisMachine: false })).toBe("darwin");
+    expect(terminalLauncherPlatform("unknown", { isThisMachine: false, isCloudComputer: true })).toBe("linux");
+    expect(terminalLauncherPlatform("windows", { isThisMachine: true })).toBeUndefined();
+
+    const winLauncher = buildTerminalLauncher({
+      presetId: "preset-grok-1",
+      harness: "grok",
+      model: "xai/grok-4-6",
+      platform: terminalLauncherPlatform("windows", { isThisMachine: false }),
+    });
+    expect(winLauncher).toContain("ade harness env preset-grok-1 --shell pwsh --text");
+    expect(winLauncher).toContain("grok -m $env:ADE_HARNESS_MODEL");
+
+    const linuxLauncher = buildTerminalLauncher({
+      presetId: "preset-grok-1",
+      harness: "grok",
+      model: "xai/grok-4-6",
+      platform: terminalLauncherPlatform("linux", { isThisMachine: false }),
+    });
+    expect(linuxLauncher).toContain(`__ade_env="$(ade harness env preset-grok-1 --text)"`);
+    expect(linuxLauncher).toContain(`grok -m "$ADE_HARNESS_MODEL"`);
+  });
 });

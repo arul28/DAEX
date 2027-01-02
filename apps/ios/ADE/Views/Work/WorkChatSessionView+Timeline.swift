@@ -711,6 +711,7 @@ extension WorkChatSessionView {
         catalogProject: (isPersonalChat || modelPickerUsesPersonalScope) ? nil : modelPickerCatalogProject,
         cloudCatalog: modelPickerCloudCatalog,
         restingCloudChatId: modelPickerCloudCatalog == nil ? nil : session.id,
+        existingCloudChat: providerSignInIsAdeCloud || modelPickerCloudCatalog != nil,
         onConfirm: { selectionJSON in
           await runSessionAction {
             await onSubmitQuestionAnswers(
@@ -871,11 +872,12 @@ extension WorkChatSessionView {
     } else if card.kind == "error" {
       WorkTurnErrorBlockView(
         card: card,
+        provider: chatSummaryContext.provider,
         fallbackModelLabel: nil,
         detailsExpanded: cardIsExpanded(card.id, entryId: entryId),
         onToggleDetails: { toggleCard(card.id, entryId: entryId) },
-        retryDisabled: !canSend || isStreamingTurn || sendingSnapshot,
-        onRetry: hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil,
+        retryDisabled: isRetiredCursorChat || !canSend || isStreamingTurn || sendingSnapshot,
+        onRetry: !isRetiredCursorChat && hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil,
         onSwitchModel: openModelPicker == nil ? nil : {
           if card.freeModelRefusal == .modelDayOver {
             modelPickerRequest = ModelPickerRequest(preferNonFreeDefault: true)
@@ -890,7 +892,7 @@ extension WorkChatSessionView {
           ?? (providerSignInHost as? SyncService).flatMap { sync in
             sync.workspaceMachineKey.flatMap { sync.hostAppVersionByMachineKey[$0] }
           },
-        onSelectFreeModel: sponsoredChatFreeModels == nil ? nil : { id in
+        onSelectFreeModel: isRetiredCursorChat || sponsoredChatFreeModels == nil ? nil : { id in
           guard !modelUpdateInFlight else { return }
           modelUpdateInFlight = true
           Task { @MainActor in
@@ -898,7 +900,7 @@ extension WorkChatSessionView {
             _ = await onSelectModel(id, "opencode")
           }
         },
-        onTurnAdsOn: !freeModelAdsNeedYes ? nil : {
+        onTurnAdsOn: isRetiredCursorChat || !freeModelAdsNeedYes ? nil : {
           turnFreeModelAdsOn(then: hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil)
         },
         onUseZen: openModelPicker == nil || !freeModelAdsNeedYes ? nil : { useOpenCodeZen() },
@@ -910,7 +912,7 @@ extension WorkChatSessionView {
         card: card,
         onOpenFile: { path in Task { await onOpenFile(path) } },
         onOpenPr: { number in Task { await onOpenPr(number) } },
-        onCompact: { Task {
+        onCompact: isRetiredCursorChat ? nil : { Task {
           if await onSend("/compact", [], .queue) {
             errorMessage = nil
           } else if errorMessage == nil {
@@ -1391,7 +1393,8 @@ extension WorkChatSessionView {
         commandScope: (isPersonalChat || modelPickerUsesPersonalScope) ? .personal : .project,
         personalMachineKey: personalMachineKey, catalogMachine: modelPickerMachine,
         catalogProject: (isPersonalChat || modelPickerUsesPersonalScope) ? nil : modelPickerCatalogProject,
-        cloudCatalog: modelPickerCloudCatalog
+        cloudCatalog: modelPickerCloudCatalog,
+        existingCloudChat: providerSignInIsAdeCloud || modelPickerCloudCatalog != nil
       )
     } else if let timedOutPendingInput {
       timedOutPendingInputStrip(timedOutPendingInput)
@@ -1604,6 +1607,7 @@ struct WorkPendingInputStrip: View {
   var catalogMachine: WorkFreeModelsMachine = .automatic
   var catalogProject: SyncCatalogProject?
   var cloudCatalog: CloudModelCatalog?
+  var existingCloudChat = false
 
   private var pendingSections: WorkPendingSections {
     WorkPendingSections(pendingInputs, identity: identity)
@@ -1758,6 +1762,7 @@ struct WorkPendingInputStrip: View {
         commandScope: commandScope, personalMachineKey: personalMachineKey,
         catalogMachine: catalogMachine, catalogProject: catalogProject,
         cloudCatalog: cloudCatalog, restingCloudChatId: cloudCatalog == nil ? nil : sessionId,
+        existingCloudChat: existingCloudChat || cloudCatalog != nil,
         onConfirm: { selection in _ = await respond(id, .answers(["selection": .string(selection)], nil)) },
         onCancel: { _ = await respond(id, .decline) }
       )

@@ -180,11 +180,11 @@ export async function buildAccountState(
       return undefined;
     }),
     // Pricing v3 (`adPrice.ts`): left out while `pricing_v3` doesn't reach the account; then nothing below changes.
-    pricingAccountState(env, account, computers, who, adsCountryHas(env, who.country), knowsV3, now).catch((error: unknown) => {
+    pricingAccountState(env, account, computers, who, adsCountryHas(env, who.country), knowsV3, now, settings).catch((error: unknown) => {
       reportCloudFailure("cloud.ad_price.state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
       return undefined;
     }),
-    freeModelsAccountState(env, account, who, now, request ?? undefined).catch((error: unknown) => {
+    freeModelsAccountState(env, account, who, now, request ?? undefined, settings).catch((error: unknown) => {
       reportCloudFailure("cloud.free_models.state_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
       return undefined;
     }),

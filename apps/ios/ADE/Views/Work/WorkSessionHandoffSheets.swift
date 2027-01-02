@@ -20,7 +20,7 @@ struct WorkSessionHandoffSubject: Identifiable, Equatable {
 /// in `shared/types/chat.ts`.
 func workProviderSupportsHandoffFork(_ provider: String?) -> Bool {
   guard let provider = provider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
-  return ["claude", "codex", "opencode", "droid", "copilot", "cursor", "muse", "pi", "kimi", "antigravity"].contains(provider)
+  return ["claude", "codex", "opencode", "droid", "copilot", "muse", "pi", "kimi", "antigravity"].contains(provider)
 }
 
 // MARK: - Session menu: Hand off ▸
@@ -187,8 +187,9 @@ struct WorkLocalHandoffSheet: View {
 
   init(subject: WorkSessionHandoffSubject) {
     self.subject = subject
-    _modelId = State(initialValue: subject.modelId)
-    _provider = State(initialValue: subject.provider)
+    let retiredCursor = workIsRetiredCursorChat(provider: subject.provider, toolType: nil)
+    _modelId = State(initialValue: retiredCursor ? (workDefaultCatalogModelId(provider: "grok") ?? "") : subject.modelId)
+    _provider = State(initialValue: retiredCursor ? "grok" : subject.provider)
     _mode = State(initialValue: subject.isAgentCli || workProviderSupportsHandoffFork(subject.provider) ? "fork" : "brief")
     _reasoningEffort = State(initialValue: subject.reasoningEffort)
     _fastMode = State(initialValue: subject.fastMode && subject.fastModeAllowed)
@@ -254,6 +255,7 @@ struct WorkLocalHandoffSheet: View {
       }
       .sheet(isPresented: $modelPickerPresented) {
         let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
+        let cloudChatKey = syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
         WorkModelPickerSheet(
           currentModelId: modelId,
           currentProvider: provider,
@@ -269,6 +271,7 @@ struct WorkLocalHandoffSheet: View {
             : nil,
           freeModelsMachine: pickerTarget.machine,
           catalogMachine: pickerTarget.machine,
+          existingCloudChat: syncService.isCloudFleetKey(cloudChatKey) || syncService.isADECloudMachineKey(cloudChatKey),
           onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
             modelId = option.id
             provider = workNormalizedChatProvider(runtimeProvider)
@@ -569,6 +572,7 @@ struct WorkAutoHandoffSheet: View {
       .task { await load() }
       .sheet(isPresented: $modelPickerPresented) {
         let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
+        let cloudChatKey = syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
         WorkModelPickerSheet(
           currentModelId: form.targetModelId,
           currentProvider: form.targetProvider.isEmpty ? subject.provider : form.targetProvider,
@@ -577,6 +581,7 @@ struct WorkAutoHandoffSheet: View {
           isBusy: false,
           freeModelsMachine: pickerTarget.machine,
           catalogMachine: pickerTarget.machine,
+          existingCloudChat: syncService.isCloudFleetKey(cloudChatKey) || syncService.isADECloudMachineKey(cloudChatKey),
           onSelect: { option, pickedReasoning, runtimeProvider, _ in
             form.targetModelId = option.id
             form.targetProvider = workNormalizedChatProvider(runtimeProvider)

@@ -72,8 +72,6 @@ export type ParkedThreadPointer = {
   piSessionId?: string;
   piSessionFile?: string;
   museSessionId?: string;
-  cursorSdkAgentId?: string;
-  cursorSdkAgentProtocolVersion?: number;
   acpSessionId?: string;
 };
 
@@ -86,7 +84,6 @@ const POINTER_STRING_FIELDS = [
   "piSessionId",
   "piSessionFile",
   "museSessionId",
-  "cursorSdkAgentId",
   "acpSessionId",
 ] as const satisfies readonly (keyof ParkedThreadPointer)[];
 
@@ -157,14 +154,6 @@ export function parkedThreadPointerFor(
     case "copilot": pointer = pick("copilotSdkSessionId"); break;
     case "pi": pointer = pick("piSessionId", "piSessionFile"); break;
     case "muse": pointer = pick("museSessionId"); break;
-    case "cursor": {
-      pointer = pick("cursorSdkAgentId");
-      const version = source.cursorSdkAgentProtocolVersion;
-      if (pointer.cursorSdkAgentId && typeof version === "number" && Number.isFinite(version)) {
-        pointer.cursorSdkAgentProtocolVersion = version;
-      }
-      break;
-    }
     default: pointer = pick("acpSessionId"); break;
   }
   const ref = persistedPointerState({ provider, ...pointer }).pointer;

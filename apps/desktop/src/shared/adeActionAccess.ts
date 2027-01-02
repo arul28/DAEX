@@ -255,13 +255,11 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: [
       "getStatus", "jevDecide", "jevStatus", "getContinueAfterRestart", "getProviderMachineSettings", "getMachineUpdateTrack", "getOpenCodeRuntimeDiagnostics", "isOpenCodeInstalled", "museBinaryStatus", "pinnedToolStatus", "getProviderContextInventory", "antigravitySignInStatus", "copilotAccountsList", "copilotAccountsSignInRead", "cliLoginStatus", "listAccountProviderApiKeys", "listApiCredentials",
       "getApiCredential", "listApiKeys", "opencodeAuthMethods", "opencodeAccounts", "listHarnessRoutes",
-      "piLoginProviders", "cursorAuthStatus", "listCursorCloudRepositories",
-      "listCursorCloudAgents", "listCursorCloudRuns", "getCursorCloudLaneSecretNames",
-      "getCursorCloudAgent", "listCursorCloudArtifacts", "getCursorCloudFleet",
+      "piLoginProviders",
       "listCloudAgents",
     ],
     write: [
-      "getCursorAgentUsage", "ensureMuseBinary", "pinnedToolDownload", "antigravitySignInStart", "antigravitySignInComplete",
+      "ensureMuseBinary", "pinnedToolDownload", "antigravitySignInStart", "antigravitySignInComplete",
       "antigravitySignInCancel", "copilotAccountsReuseGithub", "copilotAccountsSignInStart", "copilotAccountsSetWhere", "copilotAccountsRemove", "copilotAccountsSetDefault", "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
       "museSettings", "museSettingsClose",
       "acpProviderDiagnostics", "runAcpProviderDoctor", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential",
@@ -269,12 +267,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey",
       "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename",
       "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "testHarnessRoute", "harnessLaunchEnv",
-      "piLoginStart", "piLoginSubmit", "piLoginCancel", "cursorAuthLogin", "cursorAuthLogout",
-      "cursorAuthCancel", "createCursorCloudRun", "archiveCursorCloudAgent",
-      "unarchiveCursorCloudAgent", "deleteCursorCloudAgent", "downloadCursorCloudArtifact",
-      "cursorCloudStreamRun", "cancelCursorCloudRun", "cursorCloudFollowUp",
-      "openCursorCloudChat", "watchCursorCloudMirror", "resolveCursorCloudAgentLane",
-      "pullCursorCloudAgentIntoLane", "stopCursorCloudAgentRun", "openCloudAgent",
+      "piLoginStart", "piLoginSubmit", "piLoginCancel",
+      "openCloudAgent",
       "stopCloudAgent", "archiveCloudAgent", "launchCloudAgent",
     ],
   },
@@ -1119,8 +1113,6 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.terminateCodexBackgroundTerminal",
   "chat.stopCodexRealtime",
   "chat.stopGeminiVoice",
-  // AI passive usage / refreshes / cancellations / stops
-  "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",
   "ai.saveAccountProviderApiKey",
   "ai.removeApiCredential",
@@ -1136,11 +1128,8 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "ai.cliLoginCancel",
   "ai.opencodeOAuthCancel",
   "ai.piLoginCancel",
-  "ai.cursorAuthCancel",
   "ai.museSettingsClose",
   "ai.stopCloudAgent",
-  "ai.stopCursorCloudAgentRun",
-  "ai.cancelCursorCloudRun",
   // CTO passive refreshes / onboarding
   "cto_state.refreshContext",
   "cto_state.runProjectScan",
@@ -1231,6 +1220,12 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "provider_instances.dismissReplaced",
   "provider_instances.loginCancel",
   "provider_logins.captureNow",
+  // Passive reconnect / continuity / lifecycle hooks that must never wake a sleeping cloud computer
+  "chat.armUpdateResume",
+  "terminal.reattachChatCli",
+  "proxy.ensureRunning",
+  "project_config.validate",
+  "cloud.runner_membership_register",
 ]);
 
 /** Actions that represent a person sending a message, answer, or input into a live chat/CLI/shell. */

@@ -243,6 +243,46 @@ describe("brain Sentry privacy contract", () => {
     }
   });
 
+  it("reports only the triggering snapshot category across mixed failures without leaking the error", async () => {
+    const { createAccountMachinePublisherService } = await import("../services/account/accountMachinePublisherService");
+    let clock = 0;
+    let failure: unknown = Object.defineProperty(new Error("private-detail"), "code", {
+      get() { throw new Error("private-getter"); },
+    });
+    const service = createAccountMachinePublisherService({
+      getAccessToken: async () => null,
+      getSnapshot: async () => { throw failure; },
+      getMachineKey: () => "private-machine",
+      directoryBaseUrl: () => "https://directory.example",
+      now: () => clock,
+    });
+    connectSentry(Sentry);
+    try {
+      await service.publishNow();
+      clock = 150_000;
+      failure = Object.assign(new Error("private-path"), { code: "EPERM" });
+      await service.publishNow();
+      await Sentry.flush(2000);
+      expect(capturedEvents()).toHaveLength(0);
+      clock = 300_000;
+      failure = Object.assign(new Error(`private-query ${tokenCanary}`), { code: "ERR_SQLITE_ERROR", errcode: 517 });
+      await service.publishNow();
+      clock = 450_000;
+      failure = new Error("private-detail");
+      await service.publishNow();
+      await Sentry.flush(2000);
+      expect(capturedEvents()).toMatchObject([{
+        fingerprint: ["brain", "account_publish", "snapshot_stalled"],
+        tags: { daex_isolated: "brain_failure", snapshot_failure: "sqlite_busy" },
+      }]);
+      expect(JSON.stringify(capturedEnvelopes)).not.toMatch(/private-|ERR_SQLITE_ERROR/);
+      expect(JSON.stringify(capturedEnvelopes)).not.toContain(tokenCanary);
+    } finally {
+      service.dispose();
+      connectSentry(null as unknown as SentryApi);
+    }
+  });
+
   it("keeps rejected transcripts pending and isolates each distinct issue from ordinary event context", async () => {
     const { createCloudChatUploader } = await import("../services/cloudChats/cloudChatUploader");
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-report-"));

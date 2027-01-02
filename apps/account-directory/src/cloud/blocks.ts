@@ -164,7 +164,7 @@ export class BlockLookupUnavailable extends Error {
 const emailHashes = new Map<string, { hash: string; hashes: string[]; domains: string[]; until: number }>();
 
 /** Canonicalizes Gmail/Googlemail addresses (strips `+tag` and local-part dots) so banned Gmail accounts cannot evade blocks via alias tricks. */
-function canonicalGmailOf(email: string): string | null {
+export function canonicalGmailOf(email: string): string | null {
   const lower = email.trim().toLowerCase();
   const at = lower.lastIndexOf("@");
   if (at <= 0) return null;
@@ -243,22 +243,60 @@ async function cachedEmailDomainBlocked(env: CloudDb, userId: string, blocked: R
   }
 }
 
+/**
+ * Checks whether the request's IP prefix (`/64` or VPS `/48`) matches an
+ * explicit owner IP block recorded in the last 7 days (excluding automatic
+ * `blocked_email_domain%` soft-holds).
+ */
+export async function isRequestIpBlocked(env: CloudEnv, request: Request): Promise<boolean> {
+  const [hash, hash48] = await Promise.all([clientPrefixHash(env, request), clientPrefix48Hash(env, request)]);
+  // A shared network is a temporary signal. The identity block itself persists.
+  // Checking `/48` alongside `/64` only matches rows explicitly recorded for a blocked VPS/datacenter ASN.
+  // Automatic `blocked_email_domain%` IP prefixes soft-hold unverified accounts in `unverifiedBackstop.ts`
+  // rather than hard-blocking paid or verified users who may share a NAT/VPN IP.
+  const since = Date.now() - 7 * DAY_MS;
+  if (hash && hash48 && hash48 !== hash) {
+    return !!await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash in (?, ?) and reason not like 'blocked_email_domain%' and created_at > ? limit 1")
+      .bind(hash, hash48, since).first();
+  }
+  if (hash) {
+    return !!await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and reason not like 'blocked_email_domain%' and created_at > ? limit 1")
+      .bind(hash, since).first();
+  }
+  return false;
+}
+
+/**
+ * Checks a caller-supplied list of verified email addresses directly against
+ * blocked email domains and `cloud_blocks.email_hash` (exact + canonical Gmail
+ * form), with zero Clerk API round trips. Used before creating a brand-new
+ * Clerk user in 1-step GitHub sign-in so blocked identities never create
+ * orphan Clerk accounts.
+ */
+export async function isEmailListBlocked(env: CloudEnv, emails: readonly string[]): Promise<boolean> {
+  const cleaned = [...new Set(emails.map((email) => email.trim().toLowerCase()).filter(Boolean))];
+  if (cleaned.length === 0) return false;
+  const { domains: blockedDomains } = await readBlockedEmailDomains(env);
+  if (cleaned.some((email) => isDomainBlocked(emailDomainOf(email), blockedDomains))) return true;
+  if (!await env.DB.prepare("select 1 from cloud_blocks where email_hash is not null limit 1").first()) return false;
+  const hashInputs = [...new Set(cleaned.flatMap((addr) => {
+    const canonical = canonicalGmailOf(addr);
+    return canonical && canonical !== addr ? [canonical, addr] : [addr];
+  }))];
+  const hashes = await Promise.all(hashInputs.map((addr) => workerKeyedHash(env, "ade-cloud-block-email-v1", addr)));
+  if (hashes.length === 1) {
+    return !!await env.DB.prepare("select 1 from cloud_blocks where email_hash = ? limit 1").bind(hashes[0]).first();
+  }
+  return !!await env.DB.prepare("select 1 from cloud_blocks where email_hash in (select value from json_each(?)) limit 1")
+    .bind(JSON.stringify(hashes)).first();
+}
+
 // Never reuse an allow decision for an IP on a different network. Avoid a Clerk
 // round trip entirely until the owner has recorded an email block; blocked domains
 // are checked against the local D1 Clerk cache with zero Clerk API calls and also
 // verified whenever Clerk is already consulted for an email block.
 export async function identityBlocked(env: CloudEnv, userId: string, request: Request): Promise<boolean> {
-  const [hash, hash48] = await Promise.all([clientPrefixHash(env, request), clientPrefix48Hash(env, request)]);
-  // A shared network is a temporary signal. The identity block itself persists.
-  // Checking `/48` alongside `/64` only matches rows explicitly recorded for a blocked VPS/datacenter ASN.
-  const since = Date.now() - 7 * DAY_MS;
-  if (hash && hash48 && hash48 !== hash) {
-    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash in (?, ?) and created_at > ? limit 1")
-      .bind(hash, hash48, since).first()) return true;
-  } else if (hash) {
-    if (await env.DB.prepare("select 1 from cloud_blocks where ip_prefix_hash = ? and created_at > ? limit 1")
-      .bind(hash, since).first()) return true;
-  }
+  if (await isRequestIpBlocked(env, request)) return true;
   const { domains: blockedDomains } = await readBlockedEmailDomains(env);
   if (await cachedEmailDomainBlocked(env, userId, blockedDomains)) return true;
   if (!env.CLERK_SECRET_KEY || !await env.DB.prepare("select 1 from cloud_blocks where email_hash is not null limit 1").first()) return false;

@@ -43,7 +43,7 @@ export async function wakeThroughTransition(
   client: CloudProvider,
   instanceId: string,
   now: () => number = () => Date.now(),
-  start?: Pick<CloudStartOptions, "adProof" | "cause" | "beforeSend">,
+  start?: Pick<CloudStartOptions, "adProof" | "cause" | "wakeReason" | "wakeAction" | "clientSurface" | "beforeSend">,
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<string> {
   return withPendingWake(providerWakeScope(client), (check) => retryWake(client, instanceId, now, {

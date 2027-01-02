@@ -713,4 +713,25 @@ describe("roster delivery across overlapping builds", () => {
       fanout.dispose();
     }
   });
+
+  it("retains archived historical Cursor chat rows as top-level roster chats", async () => {
+    const project = createUnbootedProject("cursor-archived");
+    const { DatabaseSync } = loadNodeSqlite();
+    const db = new DatabaseSync(project.dbPath);
+    try {
+      db.prepare(`
+        insert into terminal_sessions (id, lane_id, tool_type, title, status, last_output_at)
+        values ('cursor-old-1', 'lane-1', 'cursor', 'Old Cursor chat', 'completed', '2026-01-01T00:00:00.000Z')
+      `).run();
+    } finally {
+      db.close();
+    }
+    const snapshot = await buildRosterSnapshot({
+      projectRegistry: { list: () => [project.record] },
+      scopeRegistry: emptyScopeRegistry,
+    });
+    expect(snapshot[0]?.chats.map((chat) => ({ id: chat.id, toolType: chat.toolType }))).toEqual([
+      { id: "cursor-old-1", toolType: "cursor" },
+    ]);
+  });
 });

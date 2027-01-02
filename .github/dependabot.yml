@@ -56,7 +56,6 @@ updates:
       - dependency-name: "@openai/codex"
       - dependency-name: "@opencode/cli"
       - dependency-name: "@opencode/client"
-      - dependency-name: "@cursor/sdk"
       - dependency-name: "@factory/droid-sdk"
       - dependency-name: "@microsoft/copilot-sdk"
       - dependency-name: "@muse-code/sdk"

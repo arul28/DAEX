@@ -6593,10 +6593,6 @@ describe("CTO-gated Linear sync commands", () => {
         "workTools.sendBrowserTabInput",
         // An open screen keeps a cloud computer awake, which spends the owner's credits.
         "workTools.noteWatching",
-        // Lane resolution can import a lane and pull mutates worktrees —
-        // both are host state mutations refused to read-only viewers.
-        "ai.cursorCloudResolveLane",
-        "ai.cursorCloudPullIntoLane",
         "ai.openCloudAgent",
         "ai.stopCloudAgent",
         "ai.archiveCloudAgent",
@@ -6652,17 +6648,6 @@ describe("CTO-gated Linear sync commands", () => {
         // An MCP App request runs a tool or reads a resource on the host, so a
         // read-only viewer never sends one.
         "chat.mcpAppRequest",
-        // Cursor Cloud writes are controller-only: phone/browser controllers
-        // may invoke them, but a desktop viewer must not.
-        "ai.createCursorCloudRun",
-        "ai.archiveCursorCloudAgent",
-        "ai.unarchiveCursorCloudAgent",
-        "ai.deleteCursorCloudAgent",
-        "ai.cancelCursorCloudRun",
-        "ai.cursorCloudFollowUp",
-        "ai.cursorCloudResolveLane",
-        "ai.cursorCloudPullIntoLane",
-        "ai.cursorCloudStopRun",
         // Running a chat's code block runs a command on the host: a person on
         // a phone or browser controller may, a read-only viewer never.
         "work.runShellBlock",
@@ -6714,15 +6699,6 @@ describe("CTO-gated Linear sync commands", () => {
         "work.runShellBlock",
         "machine.updateImpact",
         "machine.updateAndRestart",
-        "ai.createCursorCloudRun",
-        "ai.archiveCursorCloudAgent",
-        "ai.unarchiveCursorCloudAgent",
-        "ai.deleteCursorCloudAgent",
-        "ai.cancelCursorCloudRun",
-        "ai.cursorCloudFollowUp",
-        "ai.cursorCloudResolveLane",
-        "ai.cursorCloudPullIntoLane",
-        "ai.cursorCloudStopRun",
         "ai.openCloudAgent",
         "ai.stopCloudAgent",
         "ai.archiveCloudAgent",

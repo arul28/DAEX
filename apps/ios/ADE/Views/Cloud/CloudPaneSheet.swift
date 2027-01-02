@@ -659,7 +659,7 @@ final class CloudPaneStore: ObservableObject {
     }
     if writesThroughComputer { return await run("wake", on: machine) }
     await act(on: machine) { client in
-      try await client.start(instanceId: machine.instanceId)
+      try await client.start(instanceId: machine.instanceId, wakeReason: "manual_wake")
       return nil
     }
   }

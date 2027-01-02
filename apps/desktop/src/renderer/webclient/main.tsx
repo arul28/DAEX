@@ -5,6 +5,7 @@ import jetbrainsMonoUrl from "../../../node_modules/@fontsource-variable/jetbrai
 import geistVariableUrl from "../../../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2?url";
 import geistMonoVariableUrl from "../../../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2?url";
 import { WebClientBoot } from "./shell/WebClientBoot";
+import { WebBootErrorBoundary } from "./shell/WebBootErrorBoundary";
 import { installScrollingIndicator } from "../lib/scrollingIndicator";
 import { installAnimationPhaseAlignment } from "../lib/animationPhaseAlignment";
 import { isAdeUnavailableError } from "../lib/adeAvailability";
@@ -81,7 +82,9 @@ window.addEventListener("unhandledrejection", (event) => {
 installStaleChunkReload();
 
 createRoot(document.getElementById("root") as HTMLElement).render(
-  <WebClientBoot />,
+  <WebBootErrorBoundary>
+    <WebClientBoot />
+  </WebBootErrorBoundary>,
 );
 
 // Error tracking and privacy-masked session replay after the first paint, as their own chunks.

@@ -1265,25 +1265,6 @@ describe("previewHarnessLaunchPlan", () => {
     expect(JSON.stringify(preview)).not.toContain("sk-test-key");
   });
 
-  it("does not resolve or preview a gated Cursor CLI preset", () => {
-    const preview = previewHarnessLaunchPlan(
-      { provider: "cursor", presetId: "hp_cursor", mode: "cli" },
-      deps({
-        readPresets: () => {
-          throw new Error("the CLI gate should run before resolving the preset");
-        },
-      }),
-    );
-
-    expect(preview).toMatchObject({
-      status: "gated",
-      presetId: "hp_cursor",
-      model: null,
-      env: {},
-      reason: expect.stringMatching(/own sign-in/),
-    });
-  });
-
   it("projects Claude base-url and non-inherit subagent env", () => {
     const preview = previewHarnessLaunchPlan(
       { provider: "claude", presetId: "hp_claude" },
@@ -1311,7 +1292,7 @@ describe("previewHarnessLaunchPlan", () => {
     });
   });
 
-  it.each(["cursor", "pi"] as const)("reports %s credential presets as unsupported", (provider) => {
+  it.each([ "pi"] as const)("reports %s credential presets as unsupported", (provider) => {
     const preview = previewHarnessLaunchPlan(
       { provider, presetId: `hp_${provider}` },
       deps({

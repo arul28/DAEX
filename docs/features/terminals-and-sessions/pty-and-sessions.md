@@ -71,7 +71,7 @@ For CLIs that support automatic lane trust (`pty/cliFolderTrust.ts`), lane creat
 adds the entry in every config home on the lane's machine that already
 exists; each tracked CLI spawn ensures it again for its own home (old lanes,
 new account homes, cloud restores). Per-run flags, added after the provider
-word just before the pinned swap: Cursor `--trust`, Muse `--trust-workspace`,
+word just before the pinned swap: Muse `--trust-workspace`,
 Devin `--respect-workspace-trust=false`, Pi `--approve`, Grok `--trust` (Pi's
 and Grok's are left off over a saved "don't trust"). Entries written, add-only,
 by re-read plus atomic rename, never into a file that does not parse: Codex
@@ -85,8 +85,7 @@ home outside it. OpenCode has no trust.
 (Antigravity always, or a CLI whose flag or entry did not take), DAEX answers
 it with the trust choice (`LAUNCH_DIALOG_ANSWERS`, keys from each CLI's source
 or capture: Enter on the default trust option for Droid, Pi, Kimi, Qwen,
-Copilot and Devin; `1` then Enter for Muse; `y` for Grok; `w` or `a` for
-Cursor; the pointer moved onto "Yes, I trust this folder", then Enter, for
+Copilot and Devin; `1` then Enter for Muse; `y` for Grok; the pointer moved onto "Yes, I trust this folder", then Enter, for
 Antigravity). Antigravity's first-run wizard (a color scheme, then
 Google's terms) is never answered: only the person can accept Google's terms,
 so the Work row says "Antigravity needs you to accept Google's terms once on
@@ -119,9 +118,8 @@ the sign-in of the terminal's machine by its pin, and a row that reads
   see). The first message waits for that line and goes in once. A launch that
   brings its own sign-in (a preset, a stored key, a route home) is not read.
   With `awaitInitialInput` the create fails with "isn't signed in" instead of
-  waiting. Read before launch: Claude, Codex, Droid, Muse, Qwen, Kimi, Grok,
-  Copilot, Devin, Antigravity. Not read: Cursor (its login lives in its own
-  credential store), Pi (any key, local model or `models.json` works) and
+  waiting. Read before launch: Claude, Codex, Droid, Muse, Qwen, Kimi, Grok Build,
+  Copilot, Devin, Antigravity. Not read: Pi (any key, local model or `models.json` works) and
   OpenCode (Zen Free works signed out). [OpenCode terminal attachment](README.md#opencode-cli-attach-to-ades-server)
   checks the selected account or key separately.
 - *After it starts*, the startup output is read for 90 s, until the first
@@ -216,25 +214,13 @@ would write itself. A launch carries those settings as data
 metadata); only a session saved with no resume metadata has them read off its
 saved line. No server value reaches the command line.
 
-Cursor's CLI (cursor-agent 2026.11.22 to 2026.12.23 send no OSC 7501), and any other CLI
-without a row above, use the heuristic row. Cursor's plugin hooks
-(`beforeSubmitPrompt` / `stop` through `--plugin-dir`) are left out on
-purpose: cursor-agent 2026.11.22 to 2026.12.23 have only command and prompt hooks (no HTTP,
-no `async`), run a command hook through their shell transport (PowerShell on
-Windows) and wait for it, and `beforeSubmitPrompt` gates the prompt. Measured
-on Windows 11 (2026-11-29): bare PowerShell start 215 ms, DAEX's hook command
-350 ms direct, 552 ms through PowerShell, so every prompt would wait about
-0.55 s and every turn end another 0.55 s. Cursor's hooks also have no "waiting
-on you" event, so the screen heuristic would stay for approvals anyway. Revisit
-if Cursor adds HTTP or async hooks. The OpenCode, Droid and
-Pi rows are not yet checked in a live TUI.
+Other CLIs use the heuristic row.
 
 **Activity detail** (`planning`, `exploring`, `implementing`, `testing`,
 `debugging`, `reviewing`, `shipping`, `monitoring`) is separate from the phase.
 Tracked CLIs have no tool stream, so only agent reports (`daex chat activity`,
 scoped by `ADE_ACTIVITY_SESSION_ID`) set it. Guidance asks for reports from
-Codex and OpenCode outside Plan, write-capable Droid, Pi full-auto, and Cursor
-with an initial prompt; never Claude, Qwen, Kimi, Grok or Copilot.
+Codex and OpenCode outside Plan, write-capable Droid and Pi full-auto.
 
 ### Process tree termination
 
@@ -293,11 +279,11 @@ Never a raw `pty.write(text + "\r")`:
 3. `\r` as its own keystroke after the CLI's delay (`agentCliSubmitDelayMs`):
    25 ms after typed text, 100 ms after a paste, 250 ms for Kimi and
    Antigravity (their paste-burst detectors turn a quick Enter into a line
-   break), 500 ms for Cursor.
+   break).
 
 The stop key is per CLI too (`pty/agentCliKeys.ts`, used by `interruptAgentCli`):
 Esc for most; Esc twice for OpenCode and Devin (Devin's only mid-turn, since
-at an idle prompt it opens the revert picker); Ctrl-C for Cursor, Copilot and
+at an idle prompt it opens the revert picker); Ctrl-C for Copilot and
 Grok, where Esc does not stop a turn.
 
 Codex is the exception to step 3 (`submitCodexPaste`, `pty/codexPasteSubmit.ts`).
@@ -318,12 +304,12 @@ older clients: no line clear, no readiness wait; it joins the same
 ### AI-driven titles
 
 CLI sessions are DAEX-named with one model: the provider's cheap helper for
-Claude, Codex and Cursor CLIs, else the launch model. On failure the
+Claude, Codex CLIs, else the launch model. On failure the
 deterministic title stays. Provider-written titles (Claude `ai-title`, Codex
 thread names) never win.
 
 - Shells and non-agent terminals: after 6 s, up to 800 chars of output are summarized.
-- Agent CLIs (`CLI_USER_TITLE_TOOL_TYPES`: claude, codex, cursor-cli, droid, opencode, pi, muse): the first submitted line becomes a seed title at once, then after 5 s an AI title from the seed plus recent output. Never overwrites a rename.
+- Agent CLIs (`CLI_USER_TITLE_TOOL_TYPES`: claude, codex, droid, opencode, pi, muse): the first submitted line becomes a seed title at once, then after 5 s an AI title from the seed plus recent output. Never overwrites a rename.
 - At close, the transcript tail gets a final title. There is no AI end-of-session summary.
 
 ### Continuation metadata backfill

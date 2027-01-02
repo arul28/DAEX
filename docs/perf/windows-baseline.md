@@ -202,7 +202,7 @@ computer-use broker, and a send reads the cached answer without waiting.
 | The same, warm | 4.6 / 4.8 ms | *new* 6 ms |
 | OpenCode orphan recovery: longest main-thread block during the Windows process listing (`wmic`, then PowerShell `Get-CimInstance`; 478 processes). One-off script, no bench file yet: 5 interleaved warm runs of `listProcesses` (before, origin/main `56709aebc`) and `listProcessesAsync` (after) | after: median 20.5 ms, worst 24.7 ms, 43 event-loop ticks per call. Before: median 728 ms, worst 3,452 ms, 0 ticks. Wall time 727 → 672 ms median | *new* 30 ms |
 
-`copilot`, `agent`, `cursor-agent`, `gemini` and `bun` are not installed on
+`copilot`, `agent`, `gemini` and `bun` are not installed on
 this PC, so their lookups are misses (a miss walks every `PATH` entry).
 The `npx` row includes npm's own start. The `cmd.exe` wrapper alone
 (`cmd.exe /d /s /c exit 0`, median of 10) is 20.9 ms, about a bare `git`

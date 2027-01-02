@@ -284,7 +284,7 @@ const MAX_UNIX_SOCKET_PATH_BYTES = 103;
  * `TMPDIR` (an agent's scratch directory, a sandbox) pushes the longer socket
  * paths over the limit, and bind or connect then fails with a bare EINVAL that
  * says nothing about the behavior under test. Such a path goes under `/tmp`
- * instead, as `cursorSdkPool` does for its own socket. A Windows endpoint is a
+ * instead. A Windows endpoint is a
  * named pipe and has no such limit.
  */
 function socketSafeTempRoot(longestSocketTail: string): string {
@@ -3320,7 +3320,7 @@ setInterval(() => {}, 1000);
       await build({
         entryPoints: [path.join(adeCliRoot, "src", "cli.ts")],
         platform: "node", format: "cjs", target: "node22", bundle: true,
-        external: ["@anthropic-ai/claude-agent-sdk", "@cursor/sdk", "chokidar", "node-pty", "sqlite3", "zod"],
+        external: ["@anthropic-ai/claude-agent-sdk", "chokidar", "node-pty", "sqlite3", "zod"],
         nodePaths: [modules],
         alias: { electron: path.join(adeCliRoot, "src", "electronUnavailableStub.cjs") },
         define: { "import.meta.url": JSON.stringify(pathToFileURL(cliPath).href) },

@@ -228,7 +228,7 @@ struct NewBotSheet: View {
           currentProvider: brain?.provider ?? "claude",
           currentReasoningEffort: brain?.reasoningEffort ?? "",
           currentCodexFastMode: false,
-          cursorAvailabilityMode: .chat,
+          launchAvailabilityMode: .chat,
           lanes: [],
           commandScope: .personal,
           personalMachineKey: brainMachineKey,

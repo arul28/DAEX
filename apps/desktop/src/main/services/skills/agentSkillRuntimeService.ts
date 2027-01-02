@@ -13,7 +13,7 @@ import {
 } from "../../../shared/agentSkillRoots";
 import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { pathsEqual } from "../shared/pathCompare";
-import { adeHomeDir } from "./cursorAgentSkillShim";
+import { adeHomeDir } from "./agentSkillShim";
 
 export type RuntimeAgentSkill = {
   name?: string;
@@ -668,7 +668,7 @@ export function withoutAgentSkills(
 /**
  * An agent environment whose skill-root variables name {@link withoutAgentSkills}
  * mirrors, so every launch path that reads them (Claude's plugin root, Codex,
- * Cursor, OpenCode, Qwen, Pi, `ade skill list`) sees the same reduced catalog.
+ * OpenCode, Qwen, Pi, `ade skill list`) sees the same reduced catalog.
  */
 export function withoutAgentSkillsEnv(
   env: NodeJS.ProcessEnv,

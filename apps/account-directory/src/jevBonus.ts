@@ -1,9 +1,9 @@
 import * as Sentry from "@sentry/cloudflare";
 import { authenticate, type CallerTokenEnv, type CallerTokenFailureReason } from "./callerToken";
 import { captureJevBonus, type CloudWaitUntil } from "./cloud/analytics";
-import { isCloudBlocked } from "./cloud/blocks";
+import { identityBlocked, isCloudBlocked } from "./cloud/blocks";
 import type { CloudPlanId } from "./cloud/contract";
-import { isCompAccount, limitsPlanIdOf, takeRequest, type AccountRow } from "./cloud/store";
+import { isCompAccount, limitsPlanIdOf, takeRequest, type AccountRow, type CloudEnv } from "./cloud/store";
 import { JEV_IMAGES_HEADER, readJevBonusRequest } from "./jevBonusRequest";
 import { logJevBonusRequest } from "./logging";
 import { refuseSignedOutMachine } from "./machineGrants";
@@ -111,7 +111,7 @@ async function storedCount(env: JevBonusEnv, day: string, row: string): Promise<
 
 /** Takes `amount` from a row, or false once it is at its cap. The `where count < ?` is the cap. */
 async function claim(env: JevBonusEnv, day: string, row: string, cap: number, amount = 1): Promise<boolean> {
-  if (cap <= 0) return false;
+  if (!Number.isFinite(cap) || !Number.isFinite(amount) || cap <= 0 || amount <= 0) return false;
   const result = await env.DB.prepare(`
     insert into jev_bonus_days (day, user_id, count)
     values (?, ?, ?)
@@ -121,8 +121,9 @@ async function claim(env: JevBonusEnv, day: string, row: string, cap: number, am
   return (result.meta?.changes ?? 0) === 1;
 }
 
-/** Gives `amount` back to a row; a negative amount takes more. */
+/** Gives `amount` back to a row; a negative amount takes more. Ignores non-finite amounts. */
 async function refund(env: JevBonusEnv, day: string, row: string, amount = 1): Promise<void> {
+  if (!Number.isFinite(amount) || amount === 0) return;
   try {
     await env.DB.prepare(
       "update jev_bonus_days set count = max(0, count - ?) where day = ? and user_id = ?",
@@ -258,7 +259,8 @@ export async function handleJevBonusRequest(
   const signedOut = await refuseSignedOutMachine(request, authentication.userId, env);
   if (signedOut) return finish(signedOut, "machine_signed_out");
   try {
-    if (await isCloudBlocked(env, authentication.userId)) {
+    const cloudEnv = env as unknown as CloudEnv;
+    if (await isCloudBlocked(cloudEnv, authentication.userId) || await identityBlocked(cloudEnv, authentication.userId, request)) {
       return finish(json({ error: "account_blocked" }, 403), "account_blocked");
     }
   } catch {
@@ -346,9 +348,11 @@ export async function handleJevBonusRequest(
   }
   try {
     const answer = JSON.parse(body) as { usage?: { input_tokens?: unknown; output_tokens?: unknown } };
+    const rawIn = answer.usage?.input_tokens;
+    const rawOut = answer.usage?.output_tokens;
     usage = {
-      inputTokens: typeof answer.usage?.input_tokens === "number" ? answer.usage.input_tokens : undefined,
-      outputTokens: typeof answer.usage?.output_tokens === "number" ? answer.usage.output_tokens : undefined,
+      inputTokens: typeof rawIn === "number" && Number.isFinite(rawIn) && rawIn >= 0 ? Math.min(Math.round(rawIn), MAX_REQUEST_TOKENS) : undefined,
+      outputTokens: typeof rawOut === "number" && Number.isFinite(rawOut) && rawOut >= 0 ? Math.round(rawOut) : undefined,
     };
   } catch {
     // Passed through as-is; the brain reads a bad body as no answer.

@@ -122,7 +122,7 @@ export function resolveKimiExecutable(args?: {
   return resolveAcpExecutable("kimi", args);
 }
 
-/** Resolves ADE's xAI Grok CLI. */
+/** Resolves DAEX's Grok Build CLI. */
 export function resolveGrokExecutable(args?: {
   auth?: DetectedAuth[];
   env?: NodeJS.ProcessEnv;

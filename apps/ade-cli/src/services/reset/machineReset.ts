@@ -11,7 +11,6 @@ import {
 import {
   adeHomeCandidates,
   BUNDLE_IDS,
-  cursorHooksWithoutAde,
   desktopDataDirCandidates,
   exists,
   gitLines,
@@ -530,17 +529,6 @@ function clearConfigEntries(found: Inventory, receipt: MachineResetReceipt): voi
       }
     } catch (error) {
       receipt.failed.push({ target: file, error: error instanceof Error ? error.message : String(error) });
-    }
-  }
-  if (found.cursorHooksJson) {
-    try {
-      const next = cursorHooksWithoutAde(fs.readFileSync(found.cursorHooksJson, "utf8"));
-      if (next !== null) {
-        fs.writeFileSync(found.cursorHooksJson, next, "utf8");
-        receipt.removed.push(`${found.cursorHooksJson} (${BRAND.NAME} hooks)`);
-      }
-    } catch (error) {
-      receipt.failed.push({ target: found.cursorHooksJson, error: error instanceof Error ? error.message : String(error) });
     }
   }
 }

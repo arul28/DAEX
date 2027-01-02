@@ -37,6 +37,7 @@
  */
 
 import type { AfterDeleteOptions } from "./computerDeleteAfter";
+import { TIMED_WAKE_CAP_FREE, effectiveTimedWakeStreak } from "../cloudWake";
 import { forgetAskStatement } from "./deleteAskRows";
 import type { DeletePass } from "./deleteGate";
 import { runWithConcurrency } from "./concurrency";
@@ -68,7 +69,9 @@ import { macMode, macReaches } from "./macSwitch";
 import { readCloudSettings } from "./settings";
 import { MAC_MILLI_PER_MINUTE, cloudSizeFor, isMacRow, isMeteredStatus } from "./plans";
 import { accountWithUnsettledPhones } from "./credits";
-import { failMacLaunchAtBootCap, macBootJoinCode } from "./launches";
+import { computersSigningIn } from "./computerSignIn";
+import { computersInJobs } from "./jobs";
+import { computersJoiningLaunches, failMacLaunchAtBootCap, macBootJoinCode } from "./launches";
 import type { CloudWaitUntil } from "./analytics";
 import { errorOf, nomacViewLink, phoneLabelFor, webhookEndReason, type NomacAnswer } from "./phoneNomac";
 import { MAC_VERSION_SHAPE, clearUpkeepFor, handleUpkeepWebhook, stopUpkeepSession, templateDriveFor, upkeepClaimOf } from "./macDrives";
@@ -99,7 +102,7 @@ import {
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput } from "./provider";
 import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
-import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, statusGuard, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
+import { PAID_RULES_SQL, SAVED_DELETE_CLAIM_STALE_MS, earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, statusGuard, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
 import { channelOfComputer, followAccountTrack } from "./updates";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 
@@ -129,9 +132,12 @@ function macQueueSecondsLeft(row: ComputerRow, now: number): number {
  * A start's claim (`mac_start_token`, `<ms>.<uuid>`) keeps a held start's retries off this long: past what one start
  * takes (NoMac's calls end at 20 s), under the tick's minute, so one whose Worker was cut is tried at the next tick.
  */
-const MAC_START_CLAIM_MS = 45_000;
-/** The token of a start DAEX holds: no start under way, so the next retry may take it at once. */
-const MAC_START_HELD = "held";
+export const MAC_START_CLAIM_MS = 45_000;
+/**
+ * The token of a start DAEX holds, `held:<the claim it came from>` (an older Worker wrote only `held`): no start under
+ * way, so the next retry may take it at once. It never starts with a number, which is how every reader tells it from a claim.
+ */
+export const MAC_START_HELD = "held";
 /** The tick extends a session whose time limit is this close. */
 const MAC_EXTEND_WITHIN_MS = 20 * 60_000;
 /** The most held starts one tick tries again. */
@@ -393,7 +399,14 @@ export function macObservedStatements(env: CloudEnv, row: ComputerRow, session: 
         mac_drive_used_bytes = coalesce(?, mac_drive_used_bytes)
       where instance_id = ? and coalesce(mac_session_id, '') = ? and ${lands.sql}
     `).bind(state, state, now, ended ? 1 : 0, row.mac_session_id ?? "", ended ? failed : null, ended ? 1 : 0, ended ? 1 : 0, now, ended ? 1 : 0, driveUsed, row.instance_id, row.mac_session_id ?? "", ...lands.binds));
-    if (saving) statements.push(macWaitStatement(env, row.instance_id, { reason: MAC_WAIT_DRIVE_SAVING, savingUntil: saving.until }, now, startsSession(row.instance_id, session!.id, state)));
+    if (state === "queued" || state === "starting") {
+      const same = startsSession(row.instance_id, session!.id, state);
+      statements.push(saving
+        ? macWaitStatement(env, row.instance_id, { reason: MAC_WAIT_DRIVE_SAVING, savingUntil: saving.until }, now, same)
+        : macWaitOverStatement(env, row.instance_id, now, same));
+      row.mac_state_at = now;
+      row.mac_wait = saving ? { since: now, reason: MAC_WAIT_DRIVE_SAVING, savingUntil: saving.until, expiresAt: null } : null;
+    }
   } else if (state === "queued" || state === "starting") {
     // The wait came, moved or ended in the same state. A row read without its wait (`mac_wait` undefined) writes it again.
     const wait = macWaitOf(row);
@@ -437,9 +450,9 @@ export function macObservedStatements(env: CloudEnv, row: ComputerRow, session: 
   return statements;
 }
 
-/** The row still starts this session, in this state: what a wait of it is written under. */
+/** The row still starts this session, in this state, and hasn't been asked to stop: what a wait of it is written under. */
 const startsSession = (instanceId: string, sessionId: string, state: CloudMacStateName): StatusGuard => ({
-  sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_session_id = ? and mac_state = ?)",
+  sql: `exists (select 1 from cloud_computers where instance_id = ? and mac_session_id = ? and mac_state = ? and ${MAC_STOP_NOT_ASKED_SQL})`,
   binds: [instanceId, sessionId, state],
 });
 
@@ -535,8 +548,8 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
     }
   }
   const token = `${now}.${crypto.randomUUID()}`;
-  const claimed = await env.DB.prepare(`update cloud_computers set mac_start_token = ? where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null${retry ? " and mac_state = 'queued' and mac_session_id is null and coalesce(cast(mac_start_token as integer), 0) <= ?" : ""}`)
-    .bind(token, row.instance_id, ...(retry ? [now - MAC_START_CLAIM_MS] : [])).run();
+  const claimed = await env.DB.prepare(`update cloud_computers set mac_start_token = ? where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null and (idle_deleting_at is null or idle_deleting_at < ?)${retry ? " and mac_state = 'queued' and mac_session_id is null and coalesce(cast(mac_start_token as integer), 0) <= ?" : ""}`)
+    .bind(token, row.instance_id, now - SAVED_DELETE_CLAIM_STALE_MS, ...(retry ? [now - MAC_START_CLAIM_MS] : [])).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return retry ? "stopped" : macStatusOf((row.mac_state as CloudMacStateName | null) ?? "stopped");
   row.mac_start_token = token;
   const [creditMinutes, template] = await Promise.all([
@@ -621,18 +634,21 @@ export async function startMac(env: CloudEnv, row: ComputerRow, now: number, mac
 async function holdStart(env: CloudEnv, row: ComputerRow, now: number, why: string, reason = "start_held"): Promise<string> {
   const wait = why === "drive_saving" || why === "label_busy" ? MAC_WAIT_DRIVE_SAVING : why;
   const since = row.mac_state === "queued" ? row.mac_state_at ?? now : now;
-  const landed: StatusGuard = { sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_start_token = ? and mac_state = 'queued')", binds: [row.instance_id, MAC_START_HELD] };
+  // Per-call held token (starts with "held:", so `cast(mac_start_token as integer)` stays 0 for retries):
+  // a superseded start whose Statement 0 affected 0 rows never passes `landed` against a newer start's hold.
+  const heldToken = `${MAC_START_HELD}:${row.mac_start_token ?? crypto.randomUUID()}`;
+  const landed: StatusGuard = { sql: "exists (select 1 from cloud_computers where instance_id = ? and mac_start_token = ? and mac_state = 'queued')", binds: [row.instance_id, heldToken] };
   // One batch: a stop between the hold and its status would leave the Mac starting with nothing that starts it.
   const starting = { ...row };
   const [held] = await env.DB.batch([
     env.DB.prepare(`update cloud_computers set mac_state = 'queued', mac_state_at = case when mac_state = 'queued' then coalesce(mac_state_at, ?) else ? end,
-      mac_session_id = null, mac_start_failed = null, mac_start_token = ? where instance_id = ? and mac_start_token is ?`).bind(now, now, MAC_START_HELD, row.instance_id, row.mac_start_token ?? null),
+      mac_session_id = null, mac_start_failed = null, mac_start_token = ? where instance_id = ? and mac_start_token is ?`).bind(now, now, heldToken, row.instance_id, row.mac_start_token ?? null),
     macWaitStatement(env, row.instance_id, { reason: wait, holdMs: MAC_OWN_QUEUE_MS }, now, landed),
     ...statusChangeStatements(env, starting, "starting", now, reason, landed),
   ]);
   if ((held?.meta?.changes ?? 0) !== 1) return "stopped";
   Object.assign(row, starting, {
-    mac_start_token: MAC_START_HELD, mac_start_failed: null, mac_state: "queued", mac_state_at: since, mac_session_id: null,
+    mac_start_token: heldToken, mac_start_failed: null, mac_state: "queued", mac_state_at: since, mac_session_id: null,
     mac_wait: { since, reason: wait, savingUntil: null, expiresAt: since + MAC_OWN_QUEUE_MS },
   });
   logCloud("cloud.mac_start_held", { instanceId: row.instance_id, code: why });
@@ -1282,9 +1298,68 @@ async function syncAndExtendMac(env: CloudEnv, row: ComputerRow, now: number, re
  */
 async function extendMac(env: CloudEnv, row: ComputerRow, sessionId: string, deadline: number, now: number): Promise<void> {
   if (await isCloudBlocked(env, row.user_id)) return;
+  // Check whether any extension minutes can be purchased BEFORE running hung-Mac checks so a short
+  // low-credit session finishes its already-purchased time cleanly.
   const remaining = Math.ceil((deadline - now) / 60_000);
   const minutes = Math.min(MAC_RUN_MINUTES, await macCreditMinutesLeft(env, row.user_id, now, Boolean(row.upstream)) - remaining);
   if (!Number.isSafeInteger(minutes) || minutes < 1) return;
+  // Preserve the 30-minute post-wake launch grace (matching `sleepHungComputers`) so a newly started
+  // Mac with a short initial deadline is never stopped before its brain checks in.
+  const awakeMs = Math.min(
+    now - Math.max(row.status_changed_at ?? row.awake_since ?? row.created_at, row.update_started_at ?? 0),
+    now - (row.last_awake_at ?? row.awake_since ?? row.created_at),
+  );
+  if (awakeMs >= 30 * 60_000) {
+    // Verify the Mac brain is alive and actively working before extending its 4-hour hard deadline.
+    // Do NOT swallow D1 read errors into `null` — let transient read failures propagate to the tick
+    // error handler and retry next tick rather than stopping an active Mac.
+    const [activity, guard, machine, paidRow] = await Promise.all([
+      env.DB.prepare("select running_agents, reported_at from cloud_computer_activity where instance_id = ?")
+        .bind(row.instance_id).first<{ running_agents: number; reported_at: number }>(),
+      env.DB.prepare("select guard_active_at, active_work_at, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start from cloud_wake_guards where instance_id = ?")
+        .bind(row.instance_id).first<{
+          guard_active_at: number | null;
+          active_work_at: number | null;
+          timed_wake_streak: number | null;
+          timed_wake_streak_active_at: number | null;
+          timed_wake_window_start: number | null;
+        }>(),
+      row.machine_key
+        ? env.DB.prepare("select last_seen_at from machines where user_id = ? and machine_key = ?")
+          .bind(row.user_id, row.machine_key).first<{ last_seen_at: number | null }>()
+        : Promise.resolve(null),
+      env.DB.prepare(`select 1 as paid from cloud_accounts where user_id = ? and (${PAID_RULES_SQL})`)
+        .bind(row.user_id).first<{ paid: number }>(),
+    ]);
+    const effectiveLastActiveAt = Math.max(row.last_active_at ?? 0, guard?.guard_active_at ?? 0) || null;
+    const staleHumanWork = effectiveLastActiveAt == null || now - effectiveLastActiveAt >= 90 * 60_000;
+    const cappedFreeCron = paidRow == null && staleHumanWork && effectiveTimedWakeStreak(guard, now) >= TIMED_WAKE_CAP_FREE;
+    const brainAlive = (activity?.reported_at != null && now - activity.reported_at < 15 * 60_000)
+      || (machine?.last_seen_at != null && now - machine.last_seen_at < 15 * 60_000);
+    const activeWork = !cappedFreeCron && (
+      (activity?.running_agents ?? 0) > 0
+      || (guard?.active_work_at != null && now - guard.active_work_at < 30 * 60_000)
+      || !staleHumanWork
+    );
+    if (!brainAlive || !activeWork) {
+      // Apply the same joining-launch, server-job, and sign-in exclusions as `sleepHungComputers`.
+      const [joining, inJobs, signingIn] = await Promise.all([
+        computersJoiningLaunches(env, now),
+        computersInJobs(env),
+        computersSigningIn(env, now),
+      ]);
+      if (!joining.has(row.instance_id) && !inJobs.has(row.instance_id) && !signingIn.includes(row.instance_id)) {
+        logCloud("cloud.mac_hung_backstop_stopped", {
+          instanceId: row.instance_id,
+          brainAlive,
+          runningAgents: activity?.running_agents ?? null,
+          reportedAgeMs: activity?.reported_at != null ? now - activity.reported_at : null,
+        });
+        await stopMac(env, row, now, "hung_backstop");
+        return;
+      }
+    }
+  }
   const claimed = await env.DB.prepare(`update cloud_mac_sessions set extend_deadline_at = ?
     where session_id = ? and ended_at is null and upkeep = 0
       and (extend_deadline_at is null or extend_deadline_at < ?)

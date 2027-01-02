@@ -66,7 +66,6 @@ jobs:
           - { item: antigravity, kind: tool }
           - { item: pi, kind: tool }
           - { item: copilot-cli, kind: tool }
-          - { item: cursor-cli, kind: tool }
           - { item: ffmpeg, kind: tool }
           - { item: node, kind: tool }
           - { item: asc, kind: tool }
@@ -76,7 +75,6 @@ jobs:
           - { item: codex, kind: sdk, package: "@openai/codex" }
           - { item: opencode-cli, kind: sdk, package: "@opencode/cli" }
           - { item: opencode-client, kind: sdk, package: "@opencode/client" }
-          - { item: cursor-sdk, kind: sdk, package: "@cursor/sdk" }
           - { item: droid-sdk, kind: sdk, package: "@factory/droid-sdk" }
           - { item: copilot-sdk, kind: sdk, package: "@microsoft/copilot-sdk" }
           - { item: muse-sdk, kind: sdk, package: "@muse-code/sdk" }
@@ -275,7 +273,7 @@ jobs:
       - name: Close them
         run: |
           set -euo pipefail
-          sdks='@anthropic-ai/claude-agent-sdk @openai/codex @opencode/cli @opencode/client @cursor/sdk @factory/droid-sdk @github/copilot-sdk @microsoft/copilot-sdk @muse-code/sdk'
+          sdks='@anthropic-ai/claude-agent-sdk @openai/codex @opencode/cli @opencode/client @factory/droid-sdk @github/copilot-sdk @microsoft/copilot-sdk @muse-code/sdk'
           gh pr list --repo "${GITHUB_REPOSITORY}" --app dependabot --state open --limit 100 --json number,title,createdAt \
             --jq '.[] | select(.createdAt < env.CUTOFF) | "\(.number)\t\(.title)"' | while IFS=$'\t' read -r number title; do
             for sdk in ${sdks}; do

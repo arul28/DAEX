@@ -1,7 +1,13 @@
 import { captureProblem, isSentryActive, wasReportedToSentry } from "../../shared/sentry/capture";
 import { isExpectedFailure, isExpectedOutcome, isProgrammingError } from "../../shared/sentry/expectedFailure";
 import { createEventLimiter } from "../../shared/sentry/guardrails";
-import { ISOLATED_FAILURES, ACCOUNT_CALL_OPERATIONS } from "../../shared/sentry/isolatedFailures";
+import {
+  ISOLATED_FAILURES,
+  ACCOUNT_CALL_OPERATIONS,
+  type AccountFailureCause,
+  type AutoSaveStageCause,
+  type AutoSaveStageOp,
+} from "../../shared/sentry/isolatedFailures";
 
 const failures = ISOLATED_FAILURES.desktop_failure;
 const limiter = createEventLimiter({ perFingerprintPerHour: 1, totalPerHour: 12 });
@@ -26,9 +32,12 @@ type Details = {
   operation?: unknown;
   trigger?: "turn_end" | "turn_error" | "periodic_10m";
   retry?: "initial" | "after_wait";
+  /** Auto-save staging failures only: sub-operation and closed git failure class. */
+  stage_op?: AutoSaveStageOp;
+  stage_cause?: AutoSaveStageCause;
   /** Account settings and vault only: pool mode at failure reporting time and likely cause. */
   runtime_mode?: "primary" | "isolated" | "app_fallback";
-  cause?: "domain_unavailable" | "project_registration" | "connection" | "brain_reply" | "other";
+  cause?: AccountFailureCause;
 };
 
 /**
@@ -45,13 +54,15 @@ export function reportDesktopFailure(
     const status = (error as { status?: unknown } | null)?.status;
     if (stage.startsWith("cloud_") && typeof status === "number"
       && (status === 0 || (status >= 400 && status < 500) || [502, 503, 504].includes(status))) return;
-    const { operation, ...tags } = details;
+    const { operation, stage_op, stage_cause, ...tags } = details;
     if (!limiter.admit(`${stage}.${kind}`)) return;
+    const isAutoSaveStage = stage === "auto_save" && kind === "stage";
     captureProblem("DAEX operation failed", {
       fingerprint: ["desktop", stage, kind],
       tags: {
         daex_isolated: "desktop_failure", area: "desktop", stage, failure_kind: kind,
         outcome: "failed", ...tags,
+        ...(isAutoSaveStage ? { stage_op, stage_cause } : {}),
         reason: details.reason ?? (error != null ? failureReason(error) : undefined),
         operation: typeof operation === "string" && ACCOUNT_CALL_OPERATIONS.includes(operation) ? operation : undefined,
       },

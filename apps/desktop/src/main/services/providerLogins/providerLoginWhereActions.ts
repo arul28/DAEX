@@ -33,7 +33,7 @@ import { OFF_MESSAGES, PROVIDER_NAMES, STABLE_AGE_MS, clearLocalSlotsForPlace, d
 import { STUCK_MESSAGES, loginRows, type TurnedOn, type WhereParts } from "./providerLoginWhere";
 
 const OTHER_NAMES: Partial<Record<ProviderLoginProvider, string>> = {
-  claude: "Claude", cursor: "Cursor", copilot: "Copilot", qwen: "Qwen", devin: "Devin", antigravity: "Antigravity", muse: "Muse",
+  claude: "Claude", copilot: "Copilot", qwen: "Qwen", devin: "Devin", antigravity: "Antigravity", muse: "Muse",
 };
 const nameOf = (provider: ProviderLoginProvider): string => PROVIDER_NAMES[provider] ?? OTHER_NAMES[provider] ?? provider;
 const withArticle = (label: string): string => (/^[aeiou]/i.test(label) ? `an ${label}` : `a ${label}`);
@@ -50,7 +50,7 @@ type Ready = { vault: ProviderLoginVault; machine: ProviderLoginMachine; account
 
 export function createWhereActions(s: SyncShared, parts: WhereParts) {
   const { deps, now, jobs } = s;
-  const { metaFor, captureOffReason, cloudSetting, loadState, saveState, saveApplied } = s;
+  const { metaFor, captureOffReason, loadState, saveState, saveApplied } = s;
   const { stuck, presentKeys, accountOf, turnOnHere } = parts;
 
   /** Every copy in the account of the same account as `key`: each computer that signed in to it made its own. */
@@ -410,18 +410,20 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     if (told !== "ok") return failed(WHERE_FAILED[told]);
     if (cloud) {
       // The older switch of the same thing, which every app reads.
-      const setting = cloudSetting();
-      setting.off = on ? setting.off.filter((entry) => !keys.includes(entry)) : [...new Set([...setting.off, ...keys])];
-      if (on) {
-        const parsed = parseProviderLoginKey(key);
-        const place = parsed ? cloudChoiceKey(parsed.provider, parsed.slot) : key;
-        // Pin this account for DAEX Cloud so a background refresh of another
-        // account on another computer cannot silently take DAEX Cloud back.
-        setting.inUse[place] = key;
-      } else {
-        for (const [place, picked] of Object.entries(setting.inUse)) if (keys.includes(picked)) delete setting.inUse[place];
-      }
-      await jobs.saveSetting(setting);
+      await jobs.saveSetting((setting) => {
+        const off = on ? setting.off.filter((entry) => !keys.includes(entry)) : [...new Set([...setting.off, ...keys])];
+        const inUse = { ...setting.inUse };
+        if (on) {
+          const parsed = parseProviderLoginKey(key);
+          const place = parsed ? cloudChoiceKey(parsed.provider, parsed.slot) : key;
+          // Pin this account for DAEX Cloud so a background refresh of another
+          // account on another computer cannot silently take DAEX Cloud back.
+          inUse[place] = key;
+        } else {
+          for (const [place, picked] of Object.entries(inUse)) if (keys.includes(picked)) delete inUse[place];
+        }
+        return { ...setting, off, inUse };
+      });
       return { result: "done", message: on ? `${BRAND.CLOUD_NAME} can use this ${nameOf(provider)} account.` : `${BRAND.CLOUD_NAME} no longer uses this ${nameOf(provider)} account.` };
     }
     if (on) {

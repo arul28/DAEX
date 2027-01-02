@@ -1,5 +1,5 @@
 /**
- * Live quota for Kimi, Cursor, Copilot, and Grok: credentials,
+ * Live quota for Kimi, Copilot, and Grok: credentials,
  * requests, and polling. The response parsers are in `providerQuotaParsers.ts`.
  *
  * The request shapes follow the public CodexBar provider notes. ADE does not
@@ -7,7 +7,6 @@
  * A provider with no local credential returns `not_signed_in` before any
  * network call, so an unsigned install never becomes an error chip.
  */
-import type { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import path from "node:path";
 import { access, readFile } from "node:fs/promises";
@@ -22,7 +21,6 @@ import { getApiKey } from "../ai/apiKeyStore";
 import { parseCopilotLoggedInUsers } from "../ai/authDetector";
 import { getMachineMainLogger } from "../logging/machineLogger";
 import { readCopilotCurrentAuth } from "../chat/copilotSdkPool";
-import { openReadOnlyDatabase } from "../projects/readOnlySqlite";
 import { resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, grokConfigHome } from "../shared/providerConfigHomes";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
@@ -31,7 +29,6 @@ import { runGhAuthTokenCommand } from "../github/ghCliAuth";
 import {
   parseCopilotIdentity,
   parseCopilotQuota,
-  parseCursorUsageSummary,
   parseFactorySessionCredits,
   parseGrokCredits,
   parseKimiIdentity,
@@ -53,8 +50,6 @@ let copilotCreditsSpentAt = 0;
 export function noteCopilotCreditsSpent(): void {
   copilotCreditsSpentAt = Date.now();
 }
-
-const CURSOR_USAGE_URL = "https://cursor.com/api/usage-summary";
 const COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user";
 const COPILOT_USER_URL = "https://api.github.com/user";
 const GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
@@ -69,10 +64,8 @@ export type ExtraQuotaIo = {
   platform?: NodeJS.Platform;
   fetchImpl?: QuotaFetch;
   readText?: (filePath: string) => Promise<string | null>;
-  readCursorSession?: (dbPath: string) => Promise<{ token: string | null; unreadable: boolean }>;
   readGhToken?: (force: boolean) => Promise<string | null>;
   readFactoryApiKey?: () => string | null;
-  readCursorApiKey?: () => string | null;
   /** The Copilot runtime's `account.getCurrentAuth` answer; throws when the runtime cannot answer. */
   readCopilotRuntimeAuth?: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
   /** Optional DAEX Copilot OAuth / stored PAT token resolver (injectable for hermetic tests). */
@@ -86,10 +79,8 @@ type ResolvedIo = {
   platform: NodeJS.Platform;
   fetchImpl: QuotaFetch;
   readText: (filePath: string) => Promise<string | null>;
-  readCursorSession: (dbPath: string) => Promise<{ token: string | null; unreadable: boolean }>;
   readGhToken: (force: boolean) => Promise<string | null>;
   readFactoryApiKey: () => string | null;
-  readCursorApiKey: () => string | null;
   readCopilotRuntimeAuth: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
   resolveCopilotAccountToken: (env: NodeJS.ProcessEnv) => Promise<{ token: string; login?: string | null } | null>;
 };
@@ -121,10 +112,8 @@ function resolveIo(io: ExtraQuotaIo = {}): ResolvedIo {
     platform: io.platform ?? process.platform,
     fetchImpl: io.fetchImpl ?? ((input, init) => fetch(input, init)),
     readText: io.readText ?? readTextFile,
-    readCursorSession: io.readCursorSession ?? readCursorSessionToken,
     readGhToken: io.readGhToken ?? readCachedGhAuthToken,
     readFactoryApiKey: io.readFactoryApiKey ?? (() => readStoredApiKey("droid")),
-    readCursorApiKey: io.readCursorApiKey ?? (() => readStoredApiKey("cursor")),
     readCopilotRuntimeAuth: io.readCopilotRuntimeAuth ?? ((env, baseDirectory) => readCopilotCurrentAuth({ env, baseDirectory })),
     resolveCopilotAccountToken: io.resolveCopilotAccountToken ?? (io.fetchImpl ? async () => null : defaultResolveCopilotAccountToken),
   };
@@ -203,31 +192,9 @@ function xdgConfigDir(io: ResolvedIo): string {
   return configured && configured.length > 0 ? configured : path.join(io.homeDir, ".config");
 }
 
-export function cursorStateDbPath(io: Pick<ResolvedIo, "homeDir" | "platform" | "env">): string {
-  if (io.platform === "darwin") {
-    return path.join(io.homeDir, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb");
-  }
-  if (io.platform === "win32") {
-    return path.join(appDataDir(io as ResolvedIo), "Cursor", "User", "globalStorage", "state.vscdb");
-  }
-  return path.join(xdgConfigDir(io as ResolvedIo), "Cursor", "User", "globalStorage", "state.vscdb");
-}
-
 export function copilotHostsPath(io: Pick<ResolvedIo, "homeDir" | "platform" | "env">): string {
   if (io.platform === "win32") return path.join(appDataDir(io as ResolvedIo), "github-copilot", "hosts.json");
   return path.join(xdgConfigDir(io as ResolvedIo), "github-copilot", "hosts.json");
-}
-
-function sqliteText(value: unknown): string | null {
-  if (typeof value === "string") {
-    const text = value.replace(/\0/g, "").trim();
-    return text.length > 0 ? text : null;
-  }
-  if (value instanceof Uint8Array) {
-    const text = Buffer.from(value).toString("utf8").replace(/\0/g, "").trim();
-    return text.length > 0 ? text : null;
-  }
-  return null;
 }
 
 function jwtPayload(token: string): { exp?: unknown; sub?: unknown } | null {
@@ -246,22 +213,6 @@ function jwtExpiryMs(token: string): number | null {
   return exp == null ? null : exp * 1000;
 }
 
-/**
- * `cursor.com` rejects the bare access token as `WorkosCursorSessionToken`.
- * The cookie value is `userId::accessToken`. The user id is the JWT `sub`
- * after the last `|` (`github|12345678` → `12345678`). A token that already
- * contains `::` is already in that shape.
- */
-export function cursorSessionCookie(token: string): string {
-  const trimmed = token.trim();
-  if (!trimmed || trimmed.includes("::")) return trimmed;
-  const sub = jwtPayload(trimmed)?.sub;
-  if (typeof sub !== "string" || !sub.trim()) return trimmed;
-  const userId = sub.includes("|") ? sub.slice(sub.lastIndexOf("|") + 1) : sub.trim();
-  if (!userId || userId.includes(".")) return trimmed;
-  return `${userId}::${trimmed}`;
-}
-
 export function usableSessionToken(token: string | null, nowMs: number): string | null {
   if (!token) return null;
   const exp = jwtExpiryMs(token);
@@ -274,25 +225,6 @@ async function readTextFile(filePath: string): Promise<string | null> {
     return await readFile(filePath, "utf8");
   } catch {
     return null;
-  }
-}
-
-export async function readCursorSessionToken(dbPath: string): Promise<{ token: string | null; unreadable: boolean }> {
-  try {
-    await access(dbPath);
-  } catch {
-    return { token: null, unreadable: false };
-  }
-  let db: DatabaseSync | null = null;
-  try {
-    // Loads `node:sqlite` only now, when a Cursor session file is actually there.
-    db = openReadOnlyDatabase(dbPath);
-    const row = db.prepare("select value from ItemTable where key = ?").get("cursorAuth/accessToken") as { value?: unknown } | undefined;
-    return { token: sqliteText(row?.value ?? null), unreadable: false };
-  } catch {
-    return { token: null, unreadable: true };
-  } finally {
-    db?.close();
   }
 }
 
@@ -356,7 +288,7 @@ export function readKimiAccessToken(auth: unknown, nowMs: number): string | null
   return token;
 }
 
-function readStoredApiKey(provider: "droid" | "cursor"): string | null {
+function readStoredApiKey(provider: "droid"): string | null {
   try {
     return getApiKey(provider)?.trim() || null;
   } catch {
@@ -447,50 +379,6 @@ function freshResult(
     ...(facts.email ? { accountEmail: facts.email } : {}),
     ...(facts.plan ? { accountPlan: facts.plan } : {}),
   };
-}
-
-export async function pollCursorQuota(
-  context: UsageProviderPollContext = { reason: "automatic" },
-  io: ExtraQuotaIo = {},
-): Promise<UsageProviderPollResult> {
-  const resolved = resolveIo(io);
-  const dbPath = cursorStateDbPath(resolved);
-  let session: { token: string | null; unreadable: boolean };
-  try {
-    session = await resolved.readCursorSession(dbPath);
-  } catch {
-    session = { token: null, unreadable: true };
-  }
-  const token = usableSessionToken(session.token, resolved.nowMs);
-  if (!token) {
-    if (!session.unreadable && resolved.readCursorApiKey()) {
-      // Signed in through ADE: chats work, but the limits endpoint only takes
-      // the Cursor app's session. "Not signed in" would be wrong.
-      return {
-        windows: [],
-        errors: ["cursor: limits are only readable after signing in to the Cursor app"],
-        errorKind: "auth",
-        authMessage: "Sign in to the Cursor app to see Cursor limits",
-        source: "http",
-      };
-    }
-    if (!session.unreadable) return notSignedIn();
-    const hadWindows = context.previousSnapshot?.windows.some((window) => window.provider === "cursor") ?? false;
-    if (!hadWindows) return notSignedIn();
-    return {
-      windows: [],
-      errors: ["cursor: local session unreadable"],
-      errorKind: "unavailable",
-      source: "http",
-    };
-  }
-  const response = await fetchJson(resolved.fetchImpl, CURSOR_USAGE_URL, {
-    Accept: "application/json",
-    Cookie: `WorkosCursorSessionToken=${encodeURIComponent(cursorSessionCookie(token))}`,
-  });
-  if (!response.ok) return httpFailure("cursor", response);
-  const parsed = parseCursorUsageSummary(response.body, resolved.nowMs);
-  return freshResult("cursor", parsed.windows, { email: parsed.email, plan: parsed.plan }, "usage response had no plan percentage");
 }
 
 function envToken(env: NodeJS.ProcessEnv, ...names: string[]): string | null {

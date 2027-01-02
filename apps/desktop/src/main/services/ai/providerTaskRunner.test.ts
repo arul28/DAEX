@@ -30,7 +30,6 @@ const resolveGrokExecutableMock = vi.fn(() => ({
   path: "/ade-test/tools/grok",
   source: "tools-cache",
 }));
-const cursorLocalPromptMock = vi.fn();
 const copilotUtilityMock = vi.fn();
 const releaseCopilotConnectionMock = vi.fn();
 const acquireCopilotConnectionMock = vi.fn(async (_args: unknown) => ({
@@ -38,7 +37,6 @@ const acquireCopilotConnectionMock = vi.fn(async (_args: unknown) => ({
   poolKey: "copilot-pool",
   generation: 7,
 }));
-const assertCursorSdkSupportedMock = vi.fn();
 const openCodeTextPromptMock = vi.fn();
 const runAcpOneShotPromptMock = vi.fn();
 const antigravityCredentialsMock = vi.fn(async (_env: unknown): Promise<{ authenticated: boolean; verified: boolean; method: string | null }> => ({ authenticated: false, verified: false, method: null }));
@@ -110,14 +108,6 @@ vi.mock("../chat/acpHost/acpOneShotPrompt", () => ({
 // Cursor key stored would silently skip the missing-key branch.
 vi.mock("./apiKeyStore", () => ({
   getApiKey: (provider: string) => getApiKeyMock(provider),
-}));
-
-vi.mock("./cursorSdkLoader", () => ({
-  assertCursorSdkSupportedOnThisPlatform: (...args: unknown[]) => assertCursorSdkSupportedMock(...args),
-}));
-
-vi.mock("../chat/cursorSdkPool", () => ({
-  runCursorSdkLocalPrompt: (...args: unknown[]) => cursorLocalPromptMock(...args),
 }));
 
 // The Copilot SDK worker is a forked process; the pool is its boundary.
@@ -231,8 +221,6 @@ afterEach(() => {
   resolveQwenExecutableMock.mockClear();
   resolveKimiExecutableMock.mockClear();
   resolveGrokExecutableMock.mockClear();
-  cursorLocalPromptMock.mockReset();
-  assertCursorSdkSupportedMock.mockReset();
   getApiKeyMock.mockReset();
   getApiKeyMock.mockReturnValue(null);
   openCodeTextPromptMock.mockReset();
@@ -788,129 +776,6 @@ describe("runProviderTask", () => {
     "Image input is not supported with " + providerLabel + " native metadata tasks",
   );
     expect(spawnMock).not.toHaveBeenCalled();
-  });
-
-  it("routes every Cursor task through the SDK worker pool with no policy of its own", async () => {
-    cursorLocalPromptMock.mockResolvedValue({ text: "ok", agentId: "agent-1" });
-
-    const result = await runProviderTask({
-      cwd: "/tmp/lane",
-      descriptor: {
-        family: "cursor",
-        isCliWrapped: false,
-        providerModelId: "composer-2",
-      } as any,
-      prompt: "Ship the change.",
-      feature: "unit-test",
-      permissionMode: "full-auto",
-      auth: [{ type: "api-key", provider: "cursor", key: "cursor-test-key" }] as any,
-      projectConfig: {} as any,
-    });
-
-    expect(result.text).toBe("ok");
-    expect(result.sessionId).toBe("agent-1");
-    expect(assertCursorSdkSupportedMock).toHaveBeenCalledTimes(1);
-    expect(cursorLocalPromptMock).toHaveBeenCalledTimes(1);
-    const call = cursorLocalPromptMock.mock.calls[0]![0] as Record<string, any>;
-    expect(call).toMatchObject({
-      projectRoot: "/tmp/lane",
-      workspacePath: "/tmp/lane",
-      apiKey: "cursor-test-key",
-      modelSdkId: "composer-2",
-      promptText: "Ship the change.",
-      feature: "unit-test",
-      timeoutMs: 120_000,
-    });
-    // A one-shot is a tool-less text task and the pool denies every tool call
-    // it makes, so `permissionMode` decides nothing: the pool owns the policy.
-    expect(call.policy).toBeUndefined();
-  });
-
-  it("passes no policy for a middle-trust edit task either", async () => {
-    cursorLocalPromptMock.mockResolvedValue({ text: "ok", agentId: "agent-2" });
-
-    await runProviderTask({
-      cwd: "/tmp/lane",
-      descriptor: {
-        family: "cursor",
-        isCliWrapped: false,
-        providerModelId: "composer-2",
-      } as any,
-      prompt: "Inspect then patch.",
-      feature: "unit-test",
-      permissionMode: "edit",
-      auth: [{ type: "api-key", provider: "cursor", key: "cursor-test-key" }] as any,
-      projectConfig: {} as any,
-    });
-
-    const call = cursorLocalPromptMock.mock.calls[0]![0] as Record<string, any>;
-    expect(call.policy).toBeUndefined();
-  });
-
-  it("runs a read-only Cursor task in plan mode and parses its structured output", async () => {
-    cursorLocalPromptMock.mockResolvedValue({
-      text: '```json\n{"chatTitle":"Fix the namer"}\n```',
-      agentId: "agent-3",
-    });
-
-    const result = await runProviderTask({
-      cwd: "/tmp/lane",
-      descriptor: {
-        family: "cursor",
-        isCliWrapped: false,
-        providerModelId: "composer-2",
-      } as any,
-      prompt: "What does this file do?",
-      system: "Be concise.",
-      jsonSchema: { type: "object" },
-      feature: "unit-test",
-      permissionMode: "read-only",
-      auth: [{ type: "api-key", provider: "cursor", key: "cursor-test-key" }] as any,
-      projectConfig: {} as any,
-    });
-
-    expect(result.structuredOutput).toEqual({ chatTitle: "Fix the namer" });
-    const call = cursorLocalPromptMock.mock.calls[0]![0] as Record<string, any>;
-    expect(call.policy).toBeUndefined();
-    // System prompt and the schema instruction are folded into one prompt: the
-    // pool helper sends a single message, it has no system-prompt channel.
-    expect(call.promptText.startsWith("Be concise.\n\nWhat does this file do?")).toBe(true);
-    expect(call.promptText).toContain("Return only valid JSON matching this schema:");
-  });
-
-  it("surfaces a Cursor worker failure instead of swallowing it", async () => {
-    cursorLocalPromptMock.mockRejectedValue(new Error("Cursor SDK task failed."));
-
-    await expect(runProviderTask({
-      cwd: "/tmp/lane",
-      descriptor: {
-        family: "cursor",
-        isCliWrapped: false,
-        providerModelId: "composer-2",
-      } as any,
-      prompt: "Name this chat.",
-      feature: "unit-test",
-      permissionMode: "read-only",
-      auth: [{ type: "api-key", provider: "cursor", key: "cursor-test-key" }] as any,
-      projectConfig: {} as any,
-    })).rejects.toThrow("Cursor SDK task failed.");
-  });
-
-  it("never reaches the worker pool without a Cursor API key", async () => {
-    await expect(runProviderTask({
-      cwd: "/tmp/lane",
-      descriptor: {
-        family: "cursor",
-        isCliWrapped: false,
-        providerModelId: "composer-2",
-      } as any,
-      prompt: "Name this chat.",
-      feature: "unit-test",
-      permissionMode: "read-only",
-      auth: [] as any,
-      projectConfig: {} as any,
-    })).rejects.toThrow("Cursor tasks require a Cursor API key.");
-    expect(cursorLocalPromptMock).not.toHaveBeenCalled();
   });
 
   // Each provider's own model runs on that provider's pinned CLI. Before, these

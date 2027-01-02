@@ -190,6 +190,7 @@
             "expanded": true,
             "pages": [
               "changelog",
+              "changelog/2027-01",
               "changelog/2026-12",
               "changelog/2026-11",
               "changelog/2026-10",
@@ -563,7 +564,7 @@
     },
     {
       "source": "/ai-tools/cursor",
-      "destination": "/agents/pick-an-agent#cursor"
+      "destination": "/agents/pick-an-agent#grok-build"
     },
     {
       "source": "/ai-tools/droid",
@@ -591,7 +592,7 @@
     },
     {
       "source": "/ai-tools/grok",
-      "destination": "/agents/pick-an-agent#grok"
+      "destination": "/agents/pick-an-agent#grok-build"
     },
     {
       "source": "/ai-tools/copilot",

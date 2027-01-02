@@ -12,7 +12,6 @@ import type { SettingsProviderId } from "./types";
 export const SETTINGS_PROVIDER_LABELS: Readonly<Record<SettingsProviderId, string>> = {
   claude: "Claude Code",
   codex: "Codex CLI",
-  cursor: "Cursor",
   droid: "Droid",
   copilot: "GitHub Copilot",
   muse: PROVIDER_DISPLAY_NAME.muse,

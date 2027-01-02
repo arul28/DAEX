@@ -61,7 +61,6 @@ export type FeatureAnalyticsAction =
   | "fallback_chain_moved"
   | "lead_mode_set"
   | "model_fallback"
-  | "turn_resumed"
   | "turn_restarted"
   | "turn_kept_waiting"
   | "turn_nudged"
@@ -146,8 +145,8 @@ export function coarseProviderFamily(value: unknown): string {
     case "claude":
     case "anthropic":
       return "claude";
-    case "cursor":
-      return "cursor";
+    case "grok":
+      return "grok";
     case "droid":
       return "droid";
     case "opencode":
@@ -563,25 +562,7 @@ export function captureLeadModeAnalytics(args: {
   captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "lead_mode_set" });
 }
 
-/**
- * The user resumed an interrupted turn (`chat.recoverTurn` `resume_turn`):
- * the provider continued it from its last saved step (`completed`), or refused
- * and DAEX asked the agent to pick up the last request (`re_asked`). Never the
- * chat, the turn, or why it stopped. Each resume is a person's click, so its
- * volume stays far under the `ade_feature_used` daily budget.
- */
-export function captureTurnResumedAnalytics(args: {
-  analytics: FeatureAnalytics | null | undefined;
-  surface: ProductAnalyticsSurface;
-  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "re_asked">;
-  provider: unknown;
-}): void {
-  // One event per resume: the product question is the share Cursor really
-  // continues, which an hourly dedupe would flatten. The suffix is local only.
-  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "turn_resumed", dedupeSuffix: randomUUID() });
-}
-
-/** The analytics action for each turn-health card action (Resume has its own capture). */
+/** The analytics action for each turn-health card action. */
 const TURN_RECOVERY_ANALYTICS_ACTION = {
   restart_resume: "turn_restarted",
   wait: "turn_kept_waiting",

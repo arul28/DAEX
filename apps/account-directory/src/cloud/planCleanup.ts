@@ -12,7 +12,7 @@ import {
 } from "./contract";
 import { deleteThroughGate } from "./deleteGate";
 import { BACKUP_STATE_CODES } from "./deleteSave";
-import { sendCloudEmail } from "./email";
+import { OPEN_CLOUD_SETTINGS_URL, sendCloudEmail } from "./email";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { cleanupBusy, deleteClaimCutoff, notDeletingSql } from "./jobs";
 import { CLOUD_PLANS, cloudSizeFor, tierOf } from "./plans";
@@ -365,48 +365,72 @@ const utcDate = (ms: number): string => new Date(ms).toLocaleDateString("en-US",
 /** Where in ADE the person picks, and what ADE does with a pick: every email says it the same. */
 const WAYS_OUT = "DAEX deletes nothing on its own. In DAEX, delete computers yourself, or open Plans in DAEX Cloud settings to pick the ones DAEX frees. DAEX backs up their work first and keeps their lanes and chats.";
 
+const PLAN_ROW_NAMES: Record<CloudPlanId, string> = {
+  free: "Free",
+  plus: "Plus",
+  pro: "Pro",
+  max: "Max",
+};
+
 /**
  * The email when a downgrade or cancel is made outside ADE's question (the
  * billing portal) and the cheaper plan's limits would be passed (from the
  * Stripe webhook's `announceChange`). A pick made in ADE for it says nothing.
+ * Returns true when an over-limit warning email was sent.
  */
-export async function warnPlanCleanupAhead(env: CloudEnv, account: AccountRow, computers: ComputerRow[], toPlan: CloudPlanId): Promise<void> {
-  if (choiceOf(account)?.planId === toPlan) return;
+export async function warnPlanCleanupAhead(env: CloudEnv, account: AccountRow, computers: ComputerRow[], toPlan: CloudPlanId): Promise<boolean> {
+  if (choiceOf(account)?.planId === toPlan) return false;
   const cleanup = planCleanupFor(env, account, computers, toPlan);
-  if (!cleanup) return;
+  if (!cleanup) return false;
   const starts = utcDate(account.period_end);
   const planName = CLOUD_PLAN_SENTENCE_NAMES[toPlan];
   logCloud("cloud.plan_cleanup_warned_ahead", { userId: account.user_id, to: toPlan, computers: cleanup.computerCount, limit: cleanup.computerLimit });
-  await sendCloudEmail(env, {
+  const sent = await sendCloudEmail(env, {
     userId: account.user_id,
+    kind: "plan_cleanup",
+    badge: { label: "PLAN LIMIT", tone: "amber" },
     subject: `You have more DAEX Cloud computers than ${planName} allows from ${starts}`,
+    rows: [
+      { title: "Upcoming plan", detail: `DAEX Cloud ${PLAN_ROW_NAMES[toPlan]}` },
+      { title: "Effective date", detail: `${starts} (UTC)` },
+      { title: "Cloud computers", detail: `${cleanup.computerCount} of ${cleanup.computerLimit ?? 0} allowed` },
+    ],
     text: [
       `You move to ${planName} on ${starts}.`,
       cleanup.sentence,
       `From then, DAEX can't make a new computer until you have no more than ${cloudComputersPhrase(cleanup.computerLimit ?? 0)}.`,
       WAYS_OUT,
     ].join("\n"),
+    action: { label: "Manage cloud computers", url: OPEN_CLOUD_SETTINGS_URL },
   });
+  return sent === "sent";
 }
 
 /**
  * The email after a pick is done: `planCleanupDoneSentence` (what ADE shows
  * too, which already names each freed computer and its branch), then why each
- * kept computer was kept, which the sentence doesn't say.
+ * kept computer was kept in a structured callout (and appended to plain text).
  */
 async function tellPlanCleanupDone(env: CloudEnv, userId: string, stored: CloudPlanCleanupDone): Promise<void> {
   // The chat's title is read for the email alone, never kept in the stored notice: saved chats are sealed.
   const withChat = async <T extends Named>(entry: T): Promise<T> =>
     entry.runnerChatId ? { ...entry, name: `${entry.name} used by ${borrowerPhrase(await borrowingChatTitle(env, userId, entry.runnerChatId), entry.runnerProjectOrigin)}` } : entry;
   const done: CloudPlanCleanupDone = { ...stored, freed: await Promise.all(stored.freed.map(withChat)), kept: await Promise.all(stored.kept.map(withChat)) };
-  const lines = [planCleanupDoneSentence(done)];
-  for (const entry of done.kept) lines.push(`${entry.name}: ${entry.reason}`);
   await sendCloudEmail(env, {
     userId,
+    kind: "plan_cleanup",
+    badge: { label: done.freed.length ? "PLAN CLEANUP" : "ACTION NEEDED", tone: done.kept.length ? "amber" : "green" },
     subject: done.freed.length
       ? `DAEX Cloud freed ${done.freed.length === 1 ? "a computer" : `${done.freed.length} computers`} to fit ${CLOUD_PLAN_SENTENCE_NAMES[done.planId]}`
       : "DAEX Cloud couldn't push a computer's work",
-    text: lines.join("\n"),
+    rows: [
+      { title: "Plan", detail: `DAEX Cloud ${PLAN_ROW_NAMES[done.planId]}` },
+      ...(done.freed.length ? [{ title: "Freed", detail: `${done.freed.length} ${done.freed.length === 1 ? "computer" : "computers"}` }] : []),
+      ...(done.kept.length ? [{ title: "Kept", detail: `${done.kept.length} ${done.kept.length === 1 ? "computer" : "computers"}` }] : []),
+    ],
+    text: planCleanupDoneSentence(done),
+    ...(done.kept.length ? { callout: { title: "Why kept computers were not freed", items: done.kept.map((entry) => `${entry.name}: ${entry.reason}`), tone: "amber" as const } } : {}),
+    action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
   });
 }
 
@@ -455,14 +479,21 @@ async function tellOver(env: CloudEnv, account: Pick<AccountRow, "user_id">, ove
   const failure = { event: "cloud.plan_over_not_told", meta: { userId: account.user_id, email: "failed" } };
   const sent = await sendCloudEmail(env, {
     userId: account.user_id,
+    kind: "plan_cleanup",
+    badge: { label: "PLAN LIMIT", tone: "amber" },
     failure,
     subject: `You have more DAEX Cloud computers than ${CLOUD_PLAN_SENTENCE_NAMES[over.planId]} allows`,
+    rows: [
+      { title: "Current plan", detail: `DAEX Cloud ${PLAN_ROW_NAMES[over.planId]}` },
+      { title: "Cloud computers", detail: `${over.computerCount} of ${over.computerLimit ?? 0} allowed` },
+    ],
     text: [
       `Your account is on ${CLOUD_PLAN_SENTENCE_NAMES[over.planId]} now and you have more cloud computers than it allows.`,
       over.sentence,
       "DAEX can't make a new computer until you have fewer. Your computers and their work stay as they are.",
       WAYS_OUT,
     ].join("\n"),
+    action: { label: "Manage cloud computers", url: OPEN_CLOUD_SETTINGS_URL },
   });
   if (sent === "sent" || (sent === "skipped" && !isProduction(env))) {
     logCloud("cloud.plan_over_told", { userId: account.user_id, plan: over.planId, email: sent });

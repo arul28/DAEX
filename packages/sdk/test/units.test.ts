@@ -21,12 +21,8 @@ import {
 } from "../src/download.js";
 import { chatEnvelopeFromBufferedEvent, isBufferedEvent } from "../src/eventStream.js";
 import {
-  individualMcpToolEntries,
-  isPermissionPolicy,
-  mcpServersNotCoveredByPolicy,
-  normalizePermissionPolicy,
-  permissionArgs,
-  resolvePermissionArgs,
+  SUPPORTED_PROVIDERS, individualMcpToolEntries, isPermissionPolicy,
+  mcpServersNotCoveredByPolicy, normalizePermissionPolicy, permissionArgs, resolvePermissionArgs,
 } from "../src/permissions.js";
 import {
   approvalFromObserved,
@@ -213,11 +209,12 @@ describe("PATH discovery", () => {
 
 describe("permission presets", () => {
   it("gives every provider a full-auto shape for always-allow", () => {
-    for (const provider of ["claude", "codex", "cursor", "droid", "opencode", "pi"] as const) {
+    for (const provider of SUPPORTED_PROVIDERS) {
       expect(permissionArgs(provider, "always-allow").permissionMode).toBe("full-auto");
     }
     expect(permissionArgs("opencode", "always-allow").opencodePermissionMode).toBe("full-auto");
     expect(permissionArgs("droid", "always-allow").droidPermissionMode).toBe("auto-high");
+    expect(permissionArgs("muse", "always-allow").musePermissionMode).toBe("allowAll");
   });
 
   it("leaves the default preset alone", () => {

@@ -44,7 +44,7 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `CodexVoice.tsx`, `voiceCallConnection.ts`, `VoiceCallBar.tsx`, `geminiVoiceTransport.ts`, `VoiceSessionCard.tsx`, `main/services/voice/daexVoiceMainService.ts`, `main/services/chat/codexVoice*.ts`, `main/services/chat/geminiVoice*.ts`, `main/services/chat/voiceLiveTrace.ts`, `shared/codexVoice.ts`, `shared/daexVoiceProtocol.ts` | Live voice conversations (DAEX Voice via Gemini Live 1 and Codex Voice). |
 | `VoiceDictationButton.tsx`, `renderer/services/globalVoiceRecorder.ts`, `main/services/transcription/*` | Dictation (local Parakeet model). |
 | `chatSurfaceTheme.ts` | `chatAccentForRenderedChat`. |
-| `renderer/components/app/cloudAgents/`, `main/services/chat/cloudAgentsService.ts` | Devin Cloud / Cursor Cloud panels and service. |
+| `renderer/components/app/cloudAgents/`, `main/services/chat/cloudAgentsService.ts` | Devin Cloud panels and service. |
 | `apps/ios/ADE/Views/Work/Work*.swift` | iOS composer, pending-input strip, drafts, chips. |
 | `apps/ios/ADE/Views/Work/WorkDraftAttachmentRestore.swift`, `apps/ios/ADE/Views/Work/WorkImageAnnotatorSheet.swift` | iOS ordered draft attachment restore by stable ID; PencilKit markup sheet for draft images. |
 
@@ -484,9 +484,8 @@ form). See [drafts-and-scheduled-send.md](drafts-and-scheduled-send.md).
 
 - **Catalogs** load per machine bucket (`runtimeCatalogCache.ts`, ≤ 8 buckets,
   no fallback to another machine's bucket): 30 min after a live probe for
-  Cursor/Droid/OpenCode, 30 s for LM Studio/Ollama. A provider change on a
-  machine invalidates its buckets (`invalidateRuntimeCatalogScope`). Chat hides
-  CLI-only Cursor rows.
+  Droid/OpenCode, 30 s for LM Studio/Ollama. A provider change on a
+  machine invalidates its buckets (`invalidateRuntimeCatalogScope`).
 - **Allowlist mode** (`availableModelIdsOverride`) limits selection to exactly
   those ids.
 - **Reasoning effort:** `ReasoningEffortPicker` (one bar per tier); last effort
@@ -516,8 +515,7 @@ form). See [drafts-and-scheduled-send.md](drafts-and-scheduled-send.md).
   - The trigger names the action that is on ("High · Swarm"). A model with no
     levels (Antigravity) gets an "Actions" button with the same box. Copilot
     Auto's Fusion box shows the chips too.
-  - A Cursor `/goal` goes through DAEX's goal path (`controlGoal`), with the
-    message's attachments. A refused send drops the goal it would have set.
+
   - iPhone: the model picker's footer has an Actions menu beside effort and
     Fast (`WorkComposerMessageActions.swift`), for an open chat and a new
     chat's first message. It reads `WorkMessageActionsCatalog.swift`, which
@@ -559,7 +557,7 @@ by itself.
   `successorId` (`shared/modelRegistry.ts`). `findModelUpgrade`
   (`shared/modelSuccessors.ts`) follows the chain to its newest member in the
   composer's own list (`composerAvailableModelIds`, the chat machine's). A
-  model reached through another harness (Cursor, OpenCode, Pi, Droid,
+  model reached through another harness (OpenCode, Pi, Droid,
   Copilot, Antigravity) is a twin: the same wire id, dashed or dotted, in the
   id's last segment, so its newer version is the same id with the wire id
   swapped. Pairs today: Claude Fable, Opus and Sonnet; Codex Sol, Astra,
@@ -610,7 +608,7 @@ by itself.
   pick travels as `instanceId`.
 - Send is a split control; its caret offers background launch.
 - Permission controls use `PermissionModePicker` (Claude, Codex presets,
-  OpenCode modes, Cursor modes); popovers portal to `document.body`.
+  OpenCode modes); popovers portal to `document.body`.
 
 ### Parallel and auto-create launches
 
@@ -621,7 +619,7 @@ by itself.
   optimistic snapshot and fires `chatLaunch.start` (args from
   `buildChatCreateArgs`).
 - **Renderer-owned chain** (`launch/rendererOwnedLaunch.ts`): existing lane,
-  parallel, Cursor Cloud, or a runtime without `chat.startLaunch`. A
+  parallel, or a runtime without `chat.startLaunch`. A
   `DraftLaunchJob` goes `creating-lane` → `starting-session` →
   `sending-prompt` → `ready` / `failed`.
 - A foreground result opens only if no new draft was requested since Send
@@ -641,7 +639,6 @@ Per provider (`ACTIVE_TURN_DISPATCH_MODES`, `queuedSteersCanReorder`,
 | Claude | inline, queue, interrupt | yes | yes | yes |
 | Codex | inline, queue | no (app-server queue) | yes | yes |
 | Muse | inline, queue, interrupt | no | yes | yes |
-| Cursor (local and Cloud) | inline, queue, interrupt | yes | no | yes |
 | OpenCode | inline, queue | no | yes | yes |
 | Pi | inline, queue | yes | no | no |
 | Copilot | inline, queue | yes | no | no |
@@ -651,8 +648,7 @@ Per provider (`ACTIVE_TURN_DISPATCH_MODES`, `queuedSteersCanReorder`,
 | Qwen, Antigravity | queue | yes | no | no |
 
 - A refused inline dispatch returns `{ dispatchedAt: null }` without throwing;
-  the row stays staged with one notice. A refused inline send (Cursor Cloud on
-  an account without cloud steering, Grok's interject failing, a Devin build
+  the row stays staged with one notice. A refused inline send (Grok Build's interject failing, a Devin build
   without mid-turn prompts or a Devin Cloud chat) is staged with the same notice.
 - Grok and Devin inline is partial (not yet live-checked) and desktop-only; the
   iOS composer still offers them queue only.
@@ -661,7 +657,7 @@ Per provider (`ACTIVE_TURN_DISPATCH_MODES`, `queuedSteersCanReorder`,
 - Reordering (drag or keys) calls `ade.agentChat.moveSteer`; only DAEX-held
   queues move.
 - **Mid-turn split Send** (`ActiveTurnSendButton`): **Send during turn**,
-  **Send after turn**, **Interrupt & send** (Cursor: **Interrupt & continue**).
+  **Send after turn**, **Interrupt & send**.
   A mode with no wired handler falls back to queue, never interrupt.
 - **The CTO composer never offers Send after turn** (its steer queue cap is
   zero; `liveRedirectOnly`).
@@ -696,7 +692,7 @@ another provider's command shows no action (`providerSupportsCommandBackgroundin
 
 - `ContextUsageDial` shows a percent only for `state: "measured"`; the tick
   marks `compactAtTokens`. The popover offers **Compact now** for Claude,
-  Codex, Pi, OpenCode (when it lists `compact`) and local Cursor
+  Codex, Pi, OpenCode (when it lists `compact`)
   (`manualCompactAvailable`).
 - **Compact first:** when the estimated cache lifetime has elapsed and
   measured context is at least 200k tokens
@@ -724,7 +720,7 @@ another provider's command shows no action (`providerSupportsCommandBackgroundin
 - **Sending while an approval waits declines it and redirects**
   (`isRedirectablePendingRequest`): `submit` declines every waiting card via
   `respondToInput` first; a failed decline sends nothing.
-- **Still hard-locked:** ACP runtimes, Codex and Cursor plan approvals, and
+- **Still hard-locked:** ACP runtimes, Codex plan approvals, and
   user-only cards (`isUserOnlyConsentCard`: secrets, consent, MCP App calls).
 
 ### Launch memory
@@ -782,7 +778,7 @@ it.
   the OpenCode page, which keeps OpenCode's own free models.
   The Work chat composer and a chat without a project (Chats page, once the
   answer is `granted`) offer them; never in CLI mode, a subagent's
-  composer, a parallel set, Cursor Cloud, the CTO or an Upstream chat. They
+  composer, a parallel set, the CTO or an Upstream chat. They
   run in OpenCode on the chat's machine. Outside the US, Canada, the UK and
   Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
@@ -834,9 +830,7 @@ it.
     pin; only the chat's launch and turns go to its machine.
 - **DAEX Cloud drafts.** A new chat on DAEX Cloud lists
   `GET /cloud/models?freeModels=1` (desktop and web fall back to the build's
-  curated Antigravity rows if an older account-directory deploy omits them, and
-  keep `cursor/auto` available for both chat and CLI regardless of this
-  computer's local Cursor catalog): the marker says this app knows free
+  curated Antigravity rows if an older account-directory deploy omits them). The marker says this app knows free
   models, so free rows come (`free: { source, badge }`); an app without it gets
   none, and DAEX Free Models rows come only while their switch reaches the
   account. The picker gets
@@ -1104,13 +1098,13 @@ SHAs, the dialog shows per-file diffs, then `rewindFiles`. Codex also moves the
 thread ([Codex rewind](agent-routing.md#codex-rewind-and-0145-readiness)). Diffs
 and restores use the chat's `runtimePin`.
 
-Where the agent cannot go back in its own conversation (Cursor's SDK, Kimi's
+Where the agent cannot go back in its own conversation (Kimi's
 and Antigravity's ACP servers), the rewind is files only (`rewindFilesOnly`):
 DAEX restores the files from each turn's starting commit, the result carries
 `filesOnly` and `conversationRollback: false`, and the dialog and the chat
 notice both say the agent still remembers the later messages. Pi goes back in
 its own session tree (`navigateTree`, the worker's `rewind`) and DAEX restores
-the files. A Cursor Cloud chat has no Undo: it works on Cursor's computer.
+the files.
 
 ## Chat Info and subagents panel
 
@@ -1184,7 +1178,7 @@ keeps `OpenQuestionReceipt` / `AnsweredQuestionReceipt`. The pane draws
    `QUESTION_SKIPPED_FOR_REPLY_ANSWER`.
 
 - Decline sends `QUESTION_DECLINED_MODEL_MESSAGE` (stop and ask in plain text)
-  for Claude, DAEX `ask_user`, Codex and Cursor. Copilot's `ask_user` answer
+  for Claude, DAEX `ask_user`, Codex. Copilot's `ask_user` answer
   has no refusal field, so DAEX sends that text as the answer
   (`copilotUserInputReply`), never an empty one; Pi sends
   `QUESTION_UNANSWERED_MODEL_MESSAGE`; a live Codex question gets
@@ -1244,8 +1238,7 @@ opens it.
 
 **MCP elicitations:** one card for every provider (`mcpElicitation.ts`
 `buildMcpElicitationCard`): Claude `onElicitation`, Codex
-`mcpServer/elicitation/request`, Copilot `onElicitationRequest`, Cursor
-`onMcpElicitation` (links only) and ACP `elicitation/create`, plus Grok's own
+`mcpServer/elicitation/request`, Copilot `onElicitationRequest` and ACP `elicitation/create`, plus Grok Build's own
 `_x.ai/ask_user_question` (`grokAskUserQuestion.ts`: each question a form field
 `qN` with a folded `qN_other`, answered back as `{ outcome: "accepted", answers:
 { [question]: label | labels } }` or `skip_interview`). Form schemas become paged questions; URL mode shows
@@ -1319,7 +1312,7 @@ A subagent inside the chat's provider session (Claude background agent, Codex
 `spawn_agent` child, OpenCode child, Muse subagent) asks through the **parent**
 chat, with the parent's pin. DAEX child chats keep their own cards.
 
-- `subagent: { key, name }` names the card ("`<name>` asks"). Copilot, Cursor,
+- `subagent: { key, name }` names the card ("`<name>` asks"). Copilot,
   Droid and ACP carry no matchable id, so their cards stay unnamed.
 - `PendingInputStack` lists several open cards; Chat Info marks the subagent
   **needs you**.
@@ -1332,7 +1325,7 @@ chat, with the parent's pin. DAEX child chats keep their own cards.
 - **Lasting permission is a separate choice on an individual card.**
   For Codex and OpenCode DAEX remembers exact
   grants per chat (`sessionApprovalGrants.ts`) and answers matches itself.
-  Claude, Cursor and Pi remember a shell call by its exact command and any
+  Claude, Pi remember a shell call by its exact command and any
   other tool by name (`toolSessionApprovalKey`); their button says so ("Allow
   this command for this chat", "Allow `<tool>` for this chat"). For an ACP agent
   that offers only a one-time allow (Antigravity), DAEX remembers the exact call
@@ -1353,7 +1346,6 @@ drafts and question picks (never `isSecret` answers) in App Group defaults.
 |---|---|
 | Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). DAEX asks for HTML previews (`toolConfig.askUserQuestion.previewFormat`). |
 | Codex | `requestUserInput`: header, description, freeform, secret. Its live question (`isBlocking: false`, non-blocking) has a title and plain string choices only, never a picture. |
-| Cursor | Full via `normalizeCursorControlQuestions`. |
 | OpenCode | header, multiSelect, freeform, description, placeholder. |
 | Copilot | Questions and elicitation via the question card. |
 | Pi | DAEX `ask_user` (question, header, choices with description, preview, recommended). |
@@ -1384,26 +1376,24 @@ switch. `providerFromChatToolType` is the inverse of `chatToolTypeForProvider`
 - `chatTranscriptRows.ts`, `shared/chatTaskList.ts`, `chatExecutionSummary.ts`,
   `chatToolAppearance.tsx`.
 
-## Cloud agents (Devin Cloud and Cursor Cloud)
+## Cloud agents (Devin Cloud)
 
 A **cloud lane** keeps a local worktree as a mirror while its chats run on the
 cloud's VM. These are third-party clouds, separate from DAEX Cloud.
 
-- Tag `ade:cloud:devin` / `ade:cloud:cursor` (`shared/cloudLanes.ts`) marks the
+- Tag `ade:cloud:devin` (`shared/cloudLanes.ts`) marks the
   lane. One running cloud chat per lane.
 - Devin has no branch field, so `buildDevinCloudBranchPin` puts a checkout
   instruction in the first turn. After each turn `syncCloudLaneMirror`
   fast-forwards a clean mirror.
 - **Transport:** Devin Cloud uses `devin acp --cloud`
   (`acpDialects/devinCloud.ts`, CLI login); the directory
-  (`devinCloudDirectory.ts`) lists, cancels and archives. Cursor Cloud reuses
-  `cursorCloudFleetService`.
+  (`devinCloudDirectory.ts`) lists, cancels and archives.
 - `cloudAgentsService.ts` backs the `ai` actions `listCloudAgents`,
   `openCloudAgent`, `stopCloudAgent`, `archiveCloudAgent`, `launchCloudAgent`
   (IPC, `window.ade.cloudAgents.*`, sync commands).
 - Panels in `renderer/components/app/cloudAgents/`.
-- **Honest gating:** a Devin Cloud shell is `devin ssh <id>`; Cursor Cloud has
-  no shell; machine-bound tools are off in cloud lanes (`CLOUD_MACHINE_TOOLS`);
+- A Devin Cloud shell is `devin ssh <id>`. Machine-bound tools are off in cloud lanes (`CLOUD_MACHINE_TOOLS`).
   a Devin Cloud chat's model is fixed.
 
 ## Browser dock context

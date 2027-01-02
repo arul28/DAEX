@@ -19,20 +19,12 @@ import { sessionFilingBucket, type SessionFilingBucket } from "../../lib/termina
  * picking "Claude" means all of them.
  */
 export type WorkToolFamily =
-  | "claude"
-  | "codex"
-  | "muse"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "shell"
-  | "other";
+  "claude" | "codex" | "muse" | "droid" | "opencode" | "shell" | "other";
 
 export const WORK_TOOL_FAMILIES: readonly WorkToolFamily[] = [
   "claude",
   "codex",
   "muse",
-  "cursor",
   "droid",
   "opencode",
   "shell",
@@ -42,7 +34,6 @@ const TOOL_FAMILY_LABELS: Record<WorkToolFamily, string> = {
   claude: "Claude",
   codex: "Codex",
   muse: PROVIDER_DISPLAY_NAME.muse,
-  cursor: "Cursor",
   droid: "Droid",
   opencode: "OpenCode",
   shell: "Shell",
@@ -62,9 +53,6 @@ export function workToolFamily(toolType: TerminalToolType | null | undefined): W
     case "muse":
     case "muse-chat":
       return "muse";
-    case "cursor":
-    case "cursor-cli":
-      return "cursor";
     case "droid":
     case "droid-chat":
       return "droid";

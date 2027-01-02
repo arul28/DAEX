@@ -26,7 +26,7 @@
  * Log lines never carry the address, the recipient or the device.
  */
 
-import { FROM_ADDRESS, isExampleAddress, postToResend } from "./cloud/email";
+import { FROM_ADDRESS, isExampleAddress, OPEN_MACHINES_SETTINGS_URL, postToResend, SUPPORT_EMAIL, SUPPORT_MAILTO } from "./cloud/email";
 import { logCloud, reportCloudFailure } from "./cloud/store";
 import { escapeHtml, paragraph, renderEmailPage, rows } from "./emailFrame";
 
@@ -170,18 +170,36 @@ function renderNotice(email: ClerkEmail, vars: Record<string, unknown>, at: numb
   add("Location", text(vars.location, 120));
   add("IP address", text(vars.ip_address, 64));
   add("Time", signInTimeText(at));
-  const support = text(vars.support_email, 200);
+  const support = text(vars.support_email, 200) ?? SUPPORT_EMAIL;
   const heading = `New sign-in to your ${appName} account`;
   const ok = "If this was you, there's nothing to do.";
-  const act = `Not you? Change the password of the account you sign in with. Then, in ${appName}, go to Account > Your computers and remove any computer you don't know.`;
-  const help = support ? `Questions? Write to ${support}.` : null;
+  const act = `Not you? Change the password of the account you sign in with, then review Your computers in ${appName} and remove any device you don't recognize.`;
+  const help = `Questions? Write to ${support}.`;
   const subject = (text(email.subject, 200) ?? `New device signed in to your ${appName} account`).replace(/\s+/g, " ");
-  const plain = [heading, "", ...details.map(({ title, detail }) => `${title}: ${detail}`), "", ok, act, ...(help ? ["", help] : [])].join("\n");
+  const plain = [
+    heading,
+    "",
+    ...details.map(({ title, detail }) => `${title}: ${detail}`),
+    "",
+    ok,
+    act,
+    "",
+    `Review your computers: ${OPEN_MACHINES_SETTINGS_URL}`,
+    "",
+    help,
+  ].join("\n");
   const html = renderEmailPage({
     subject,
-    preheader: ok,
+    preheader: details.length ? `${details.map((d) => d.detail).slice(0, 2).join(" · ")} — ${ok}` : ok,
+    badge: { label: "SECURITY", tone: "violet" },
     heading,
-    body: [rows(details), "<div style=\"height:20px;line-height:20px;font-size:0;\">&nbsp;</div>", ...[ok, act, ...(help ? [help] : [])].map((line) => paragraph(escapeHtml(line)))].join("\n"),
+    action: { label: "Review your computers", url: OPEN_MACHINES_SETTINGS_URL },
+    secondary: { label: `Need help? Email ${support}`, url: support === SUPPORT_EMAIL ? SUPPORT_MAILTO : `mailto:${support}` },
+    body: [
+      rows(details),
+      paragraph(escapeHtml(ok)),
+      paragraph(escapeHtml(act)),
+    ].join("\n"),
     footer: `${appName} account security notice.`,
   });
   return { subject, text: plain, html };

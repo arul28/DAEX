@@ -287,6 +287,15 @@ export function useMacDesktopStatus(args: {
   const machineVersion = args.machineVersion ?? null;
 
   const storeKey = macDesktopStatusKey(laneId, runtimePin);
+  const storeKeyRef = useRef(storeKey);
+  storeKeyRef.current = storeKey;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const copyKey = macDesktopCopyKey(runtimePin);
   const laneKeyRef = useRef(args.laneKey);
   laneKeyRef.current = args.laneKey;
@@ -349,7 +358,12 @@ export function useMacDesktopStatus(args: {
     const epoch = eventEpochRef.current;
     const account = accountReadStamp();
     const newest = () => {
-      if (seq <= settledSeqRef.current || !isReadStillOwned(copyKey, account)) return false;
+      if (
+        !mountedRef.current
+        || storeKeyRef.current !== storeKey
+        || seq <= settledSeqRef.current
+        || !isReadStillOwned(copyKey, account)
+      ) return false;
       settledSeqRef.current = seq;
       statusAccountRef.current = account;
       return true;
@@ -369,7 +383,11 @@ export function useMacDesktopStatus(args: {
           seededRef.current = false;
           // A poll that found nothing new keeps the same object, so the pane
           // does not re-render for it. Only the web client polls.
-          setStatus((current) => (webClient && !seeded && sameMacDesktopStatus(current, next) ? current : next));
+          const published = webClient && !seeded && sameMacDesktopStatus(statusRef.current, next)
+            ? statusRef.current!
+            : next;
+          setStatus(published);
+          publishMacDesktopStatus(storeKey, { status: published, confirmed: true });
         }
         setReadError(null);
         setUnconfirmed(false);
@@ -377,12 +395,13 @@ export function useMacDesktopStatus(args: {
       return next;
     } catch (caught) {
       if (newest()) {
+        publishMacDesktopUnconfirmed(storeKey);
         setReadError(errorTextRef.current(caught));
         setUnconfirmed(true);
       }
       throw caught;
     }
-  }, [laneId, runtimePin, copyKey, sessionId, webClient]);
+  }, [laneId, runtimePin, copyKey, sessionId, storeKey, webClient]);
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
   const discardReadsInFlight = useCallback(() => {
@@ -392,10 +411,37 @@ export function useMacDesktopStatus(args: {
   statusRef.current = status;
 
   // The tool card draws from the same entry, so the two cannot disagree.
+  // Defer any fallback publish (e.g. from external setStatus/onEvent) out of
+  // React's passive-effect commit flush so useSyncExternalStore's synchronous
+  // SyncLane emit cannot trip Maximum update depth exceeded (ADE-WEB-2T).
   useEffect(() => {
-    if (!isReadStillOwned(copyKey, statusAccountRef.current)) return;
-    if (status && !seededRef.current) publishMacDesktopStatus(storeKey, { status, confirmed: !unconfirmed });
-    else if (unconfirmed) publishMacDesktopUnconfirmed(storeKey);
+    const account = statusAccountRef.current;
+    if (!isReadStillOwned(copyKey, account)) return;
+    const current = readMacDesktopStatusEntry(storeKey);
+    if (status && !seededRef.current) {
+      const confirmed = !unconfirmed;
+      if (current && current.status === status && current.confirmed === confirmed) return;
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled || !isReadStillOwned(copyKey, account)) return;
+        publishMacDesktopStatus(storeKey, { status, confirmed });
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (unconfirmed) {
+      if (current && !current.confirmed) return;
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled || !isReadStillOwned(copyKey, account)) return;
+        publishMacDesktopUnconfirmed(storeKey);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
   }, [copyKey, status, storeKey, unconfirmed]);
 
   /**

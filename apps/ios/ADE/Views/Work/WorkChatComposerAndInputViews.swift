@@ -1023,7 +1023,7 @@ struct WorkQueuedSteerStrip: View {
             await onCancel(steer.id)
           },
           onSave: { text in await onSaveEdit(steer.id, text) },
-          // A row the live turn cannot take (Cursor with attachments) is not
+          // A row the live turn cannot take is not
           // offered "Send now": pressing it could only re-queue the message.
           onDispatchInline: capability.inlineAttachmentBlockReason(
             attachmentTypes: (steer.attachments ?? []).map(\.type)
@@ -2396,6 +2396,7 @@ struct WorkModelSelectionPendingCard: View {
   let catalogProject: SyncCatalogProject?
   let cloudCatalog: CloudModelCatalog?
   let restingCloudChatId: String?
+  let existingCloudChat: Bool
   let onConfirm: @MainActor (String) async -> Void
   let onCancel: @MainActor () async -> Void
 
@@ -2417,6 +2418,7 @@ struct WorkModelSelectionPendingCard: View {
     catalogProject: SyncCatalogProject? = nil,
     cloudCatalog: CloudModelCatalog? = nil,
     restingCloudChatId: String? = nil,
+    existingCloudChat: Bool = false,
     onConfirm: @escaping @MainActor (String) async -> Void,
     onCancel: @escaping @MainActor () async -> Void
   ) {
@@ -2430,6 +2432,7 @@ struct WorkModelSelectionPendingCard: View {
     self.catalogProject = catalogProject
     self.cloudCatalog = cloudCatalog
     self.restingCloudChatId = restingCloudChatId
+    self.existingCloudChat = existingCloudChat
     self.onConfirm = onConfirm
     self.onCancel = onCancel
     let saved = draft?.model?.request == request ? draft?.model : nil
@@ -2473,6 +2476,7 @@ struct WorkModelSelectionPendingCard: View {
         restingCloudChatId: restingCloudChatId,
         freeModelsMachine: catalogMachine,
         catalogMachine: catalogMachine,
+        existingCloudChat: existingCloudChat,
         onSelect: { option, pickedReasoning, provider, pickedFastMode in
           draft?.model = (request, option, provider, pickedReasoning ?? "", pickedFastMode)
           selectedModel = option

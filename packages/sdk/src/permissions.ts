@@ -298,11 +298,6 @@ export function permissionArgs(
         permissionMode: "full-auto",
         droidPermissionMode: "auto-high",
       };
-    case "cursor":
-      // Cursor's approval behavior is carried by its mode snapshot, not by a
-      // dedicated permission union; the generic full-auto mode is the whole
-      // contract the chat service reads for it.
-      return { permissionMode: "full-auto" };
     case "pi":
       return { permissionMode: "full-auto" };
     case "muse":
@@ -318,7 +313,6 @@ export function permissionArgs(
 export const SUPPORTED_PROVIDERS: readonly DaexProvider[] = [
   "claude",
   "codex",
-  "cursor",
   "droid",
   "opencode",
   "pi",

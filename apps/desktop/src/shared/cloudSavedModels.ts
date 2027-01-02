@@ -104,8 +104,7 @@ export function compactCloudSavedModels(snapshot: Pick<CloudMentionSnapshot, "sa
   for (const group of groups) {
     for (const provider of group.providers) {
       for (const model of provider.subsections.flatMap((subsection) => subsection.models)) {
-        // A chat can't run a model that only Cursor's CLI has.
-        if (seen.has(model.id) || model.cursorAvailability?.sdk === false) continue;
+        if (seen.has(model.id)) continue;
         seen.add(model.id);
         const efforts = (model.reasoningEfforts ?? []).map(({ effort }) => effort).join(",");
         const route = wireRoute(model);

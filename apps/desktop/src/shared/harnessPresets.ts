@@ -40,7 +40,6 @@ export const HARNESS_PRESET_BODIES = [
   "kimi",
   "grok",
   "copilot",
-  "cursor",
 ] as const;
 
 export type HarnessPresetBody = (typeof HARNESS_PRESET_BODIES)[number];
@@ -58,9 +57,8 @@ export const HARNESS_PRESET_BODY_LABELS: Record<HarnessPresetBody, string> = {
   pi: "Pi",
   qwen: "Qwen Code",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "GitHub Copilot",
-  cursor: "Cursor",
 };
 
 export function harnessBodyLabel(body: string): string {
@@ -292,12 +290,6 @@ export const HARNESS_SUBAGENT_SUPPORT: Record<HarnessPresetBody, HarnessSubagent
     effort: false,
     agentTypes: [],
     reason: "GitHub Copilot runs subagents on the main model.",
-  },
-  cursor: {
-    model: false,
-    effort: false,
-    agentTypes: [],
-    reason: "Cursor runs subagents on the main model.",
   },
 };
 

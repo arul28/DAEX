@@ -23,14 +23,12 @@ const FAMILY_TOOL_PROVIDER_OVERRIDES: Partial<Record<ProviderFamily, string>> = 
 
 /**
  * The downloaded agent a picker family runs on, or null for one that ships
- * with DAEX. A Cursor chat runs the Cursor SDK that ships with DAEX; only its
- * terminal (`cli`) runs a download.
+ * with DAEX.
  */
 export function familyToolProvider(
   family: ProviderFamily,
   options: { cli?: boolean } = {},
 ): { provider: string; label: string } | null {
-  if (family === "cursor" && !options.cli) return null;
   const provider = FAMILY_TOOL_PROVIDER_OVERRIDES[family] ?? refreshProviderForFamily(family);
   const spec = provider ? PINNED_PROVIDER_TOOLS[provider] : undefined;
   if (!provider || !spec) return null;
@@ -80,7 +78,7 @@ export function ProviderToolGate({
   children,
 }: {
   family: ProviderFamily;
-  /** The picker is for a terminal (Cursor's CLI is a download; its chat is not). */
+  /** The picker is for a terminal. */
   cli?: boolean;
   /** The machine the picker is for (its chat's, the CTO's); null = the tab's. */
   runtimePin: OpenProjectBinding | null;

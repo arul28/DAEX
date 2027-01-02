@@ -103,7 +103,6 @@ export function laneSidebarAgentStatus(
 const PROVIDER_TOOL_TYPES: Record<string, TerminalToolType> = {
   claude: "claude",
   codex: "codex",
-  cursor: "cursor",
   droid: "droid",
   opencode: "opencode",
   pi: "pi",

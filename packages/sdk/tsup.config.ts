@@ -37,7 +37,7 @@ export default defineConfig([
       "src/electron/index.ts",
       "src/server.ts",
       "src/testing.ts",
-      // Sign in with ChatGPT / Cursor for other apps. `connect/browser` imports
+      // Sign in with ChatGPT for other apps. `connect/browser` imports
       // nothing from Node, so a page bundler can take it as is.
       "src/connect/index.ts",
       "src/connect/browser.ts",

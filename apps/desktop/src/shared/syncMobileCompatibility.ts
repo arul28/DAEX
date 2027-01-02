@@ -256,31 +256,6 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   // machine. Optional: an older host leaves the page without a download.
   "ai.pinnedToolStatus",
   "ai.pinnedToolDownload",
-  // Cursor Cloud watch/open. iOS and the web client presence-gate inbound
-  // sync on these; optional so an older phone against a newer host does not
-  // go limited, and an older host simply omits the actions.
-  "ai.openCursorCloudChat",
-  "ai.watchCursorCloudMirror",
-  "ai.listCursorCloudRepositories",
-  "ai.listCursorCloudAgents",
-  "ai.listCursorCloudRuns",
-  "ai.createCursorCloudRun",
-  "ai.getCursorCloudLaneSecretNames",
-  "ai.archiveCursorCloudAgent",
-  "ai.unarchiveCursorCloudAgent",
-  "ai.deleteCursorCloudAgent",
-  "ai.getCursorCloudAgent",
-  "ai.getCursorAgentUsage",
-  "ai.listCursorCloudArtifacts",
-  "ai.downloadCursorCloudArtifact",
-  "ai.cursorCloudStreamRun",
-  "ai.cancelCursorCloudRun",
-  "ai.cursorCloudFollowUp",
-  // Cursor Cloud fleet view. The phone gates its Cloud pane affordances on
-  // these; optional so an older brain simply omits the pane instead of going
-  // limited.
-  "ai.cursorCloudFleet",
-  "ai.getCursorCloudFleet",
   // The phone's ADE Cloud page & out-of-chat approval push actions; optional so an older brain simply omits them.
   "cloud.read",
   "cloud.write",
@@ -337,10 +312,7 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "cloudPhone.keepAlive",
   "cloudPhone.screenshot",
   "cloudPhone.record",
-  "ai.cursorCloudResolveLane",
-  "ai.cursorCloudPullIntoLane",
-  "ai.cursorCloudStopRun",
-  // Cloud agents (Devin Cloud and Cursor Cloud). The web client's Cloud
+  // Cloud agents (Devin Cloud). The web client's Cloud
   // agents panel rides these; optional so an older host simply omits it.
   "ai.listCloudAgents",
   "ai.openCloudAgent",

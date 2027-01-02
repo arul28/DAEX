@@ -470,7 +470,7 @@ jobs:
         run: cd apps/desktop && node scripts/install-cross-arch-packages.mjs --cpu=x64
 
       # electron-builder only fails on a missing required package. This also
-      # fails on a missing native build of an optional one (koffi, Cursor SDK).
+      # fails on a missing native build of an optional one (koffi).
       - name: Check that every package the app needs is installed
         run: node scripts/release-tools/check-desktop-packages.mjs --target darwin-${{ matrix.arch }}
 
@@ -767,7 +767,7 @@ jobs:
           exit "$fail"
 
       # electron-builder only fails on a missing required package. This also
-      # fails on a missing native build of an optional one (koffi, Cursor SDK).
+      # fails on a missing native build of an optional one (koffi).
       - name: Check that every package the app needs is installed
         run: node scripts/release-tools/check-desktop-packages.mjs
       - uses: actions/download-artifact@v8
@@ -894,7 +894,7 @@ jobs:
           exit "$fail"
 
       # electron-builder only fails on a missing required package. This also
-      # fails on a missing native build of an optional one (koffi, Cursor SDK).
+      # fails on a missing native build of an optional one (koffi).
       - name: Check that every package the app needs is installed
         run: node scripts/release-tools/check-desktop-packages.mjs
 
@@ -1305,7 +1305,7 @@ jobs:
       # bundles and packages it; the SEA host is the official darwin-x64 Node
       # of the same version, checked against nodejs.org's SHASUMS256.txt.
       # package-native-deps.mjs adds the x64 platform package the archive
-      # carries (the Cursor SDK's) from package-lock.json, and the Swift
+      # carries from package-lock.json, and the Swift
       # helpers are universal. Rosetta 2 runs the x64 Node to write the SEA
       # blob (without the code cache, see build-static.mjs) and runs the
       # binary for every check below that executes it.

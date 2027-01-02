@@ -163,8 +163,12 @@ export function claudeManagedInstructionsFile(args: { env?: NodeJS.ProcessEnv; p
 export const COPILOT_TOKEN_ENV_KEYS = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] as const;
 
 /** Windows treats names case-insensitively, even after process.env is copied into a plain object. */
-export function readEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
-  if (env[name] !== undefined || process.platform !== "win32") return env[name];
+export function readEnvCaseInsensitive(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (env[name] !== undefined || platform !== "win32") return env[name];
   const upper = name.toUpperCase();
   const key = Object.keys(env).find(candidate => candidate.toUpperCase() === upper);
   return key ? env[key] : undefined;
@@ -215,8 +219,8 @@ export function kimiCodeConfigHome(args: HomeArg = {}): string {
 }
 
 /** `GROK_HOME` names the config directory itself; it defaults to `~/.grok`. */
-export function grokConfigHome(args: HomeArg = {}): string {
-  const configured = trimmed((args.env ?? process.env).GROK_HOME);
+export function grokConfigHome(args: HomeArg & { platform?: NodeJS.Platform } = {}): string {
+  const configured = trimmed(readEnvCaseInsensitive(args.env ?? process.env, "GROK_HOME", args.platform));
   return configured ? path.resolve(configured) : path.join(baseHome(args), ".grok");
 }
 

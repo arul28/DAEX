@@ -12,9 +12,8 @@ type Mark = { file: string; background?: string; template?: boolean; scale?: num
 const MARKS: Readonly<Record<string, Mark>> = {
   claude: { file: "claude.svg", background: "#D97757", template: true, scale: 0.75 },
   codex: { file: "codex-color.svg", background: "#FFFFFF", scale: 1 },
-  cursor: { file: "cursor.svg", background: "#000000", template: true, scale: 0.6 },
   opencode: { file: "opencode.svg", background: "#000000", template: true, scale: 0.75 },
-  grok: { file: "grok.svg", background: "#000000", template: true, scale: 0.75 },
+  grok: { file: "grok-build.svg", background: "#000000", template: true, scale: 0.75 },
   copilot: { file: "githubcopilot.svg", background: "#000000", template: true, scale: 0.75 },
   droid: { file: "droid.svg" },
   pi: { file: "pi.svg", background: "#000000", template: true, scale: 0.9 },
@@ -25,7 +24,7 @@ const MARKS: Readonly<Record<string, Mark>> = {
   antigravity: { file: "antigravity-color.svg", background: "#000000", scale: 0.7 },
 };
 
-/** The avatar of a session's provider (`claude-chat`, `cursor-cli`, …); null draws the helper's plain mark. */
+/** The avatar of a session's provider (`claude-chat`, …); null draws the helper's plain mark. */
 export function notchAvatar(toolType: string | null, logosPath: string): NotchAvatar | null {
   const mark = toolType ? MARKS[toolType.replace(/-(chat|cli|orchestrated)$/, "")] : undefined;
   if (!mark) return null;

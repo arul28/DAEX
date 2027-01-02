@@ -270,15 +270,23 @@ export async function pendingWipeForRegister(
   return { nonce: row.nonce, requestedAt: row.requested_at };
 }
 
-export async function listMachineWipes(db: D1Database, userId: string, nowMs: number): Promise<MachineWipeStatus[]> {
-  const rows = (await db.prepare(`
+export function listMachineWipesStatement(db: D1Database, userId: string, nowMs: number): D1PreparedStatement {
+  return db.prepare(`
     select machine_key, device_id, name, requested_at, delivered_at, confirmed_at, gaps
       from machine_wipes
      where user_id = ? and requested_at > ?
      order by requested_at desc
      limit ?
-  `).bind(userId, nowMs - MACHINE_WIPE_LIST_WINDOW_MS, MAX_WIPES_LISTED).all<WipeRow>()).results ?? [];
-  return rows.map(statusOf);
+  `).bind(userId, nowMs - MACHINE_WIPE_LIST_WINDOW_MS, MAX_WIPES_LISTED);
+}
+
+export function parseMachineWipeRows(rows: readonly WipeRow[] | undefined): MachineWipeStatus[] {
+  return (rows ?? []).map(statusOf);
+}
+
+export async function listMachineWipes(db: D1Database, userId: string, nowMs: number): Promise<MachineWipeStatus[]> {
+  const rows = (await listMachineWipesStatement(db, userId, nowMs).all<WipeRow>()).results ?? [];
+  return parseMachineWipeRows(rows);
 }
 
 /**

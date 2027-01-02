@@ -7,6 +7,8 @@ import {
 } from "../../../shared/types/accountStore";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { isRecord } from "../../../shared/guards";
+import { BRAND } from "../../../shared/brand";
+import type { AccountFailureCause } from "../../../shared/sentry/isolatedFailures";
 import {
   REMOTE_SERVICE_PATTERN,
   isRemoteRuntimeConnectionError,
@@ -27,13 +29,34 @@ const PROJECT_REGISTRATION = new RegExp(
 );
 const RUNTIME_MODES = ["primary", "isolated", "app_fallback"] as const;
 
+// RuntimeRpcClient rebuilds a plain Error. The same -32603 code covers
+// ordinary service replies, the projectless vault guard and runtime faults.
+const MACHINE_VAULT_REPLY = new RegExp(
+  String.raw`^${REMOTE_SERVICE_PATTERN} method accountVault\.call failed \(code (-32603|-32010)\): `,
+);
+const VAULT_READ_REFUSAL = `With no project, account_vault.get reaches only the ${BRAND.CLOUD_NAME} items Settings uses, MCP server credentials, native provider keys, and a repository's Linear and Jira connections.`;
+
+function machineVaultReadCause(message: string): AccountFailureCause {
+  const wrapper = MACHINE_VAULT_REPLY.exec(message);
+  if (!wrapper) return "brain_reply";
+  if (wrapper[1] === "-32010") return "policy_denied";
+  const reply = message.slice(wrapper[0].length);
+  if (reply === VAULT_READ_REFUSAL) return "vault_scope_refused";
+  // A service error could quote the redaction sentence. Require the matching
+  // reference from the wire details too. Neither value leaves this process.
+  const fault = /^Internal error in accountVault\.call \(ref ([0-9a-f]{8})\) Details: /.exec(reply);
+  if (!fault || reply.length > 4096) return "brain_reply";
+  const details: unknown = JSON.parse(reply.slice(fault[0].length));
+  return isRecord(details) && details.errorId === fault[1] ? "runtime_fault" : "brain_reply";
+}
+
 /**
  * Where a failed account call stopped, as one fixed word for the failure
  * report. Only the word leaves: no text, code, method name or id.
  */
 function failureCause(
   error: unknown, message: string,
-): "domain_unavailable" | "project_registration" | "connection" | "brain_reply" | "other" {
+): AccountFailureCause {
   const replied = typeof (error as { rpcCode?: unknown } | null)?.rpcCode === "number";
   if (replied && DOMAIN_UNAVAILABLE.test(message)) return "domain_unavailable";
   if (PROJECT_REGISTRATION.test(message)) return "project_registration";
@@ -262,8 +285,11 @@ export function createAccountActionBridge<TRow>(options: AccountActionBridgeOpti
         try {
           cause = failureCause(error, message);
           mode = pool?.runtimeMode?.();
+          if (cause === "brain_reply" && viaMachineMethod && options.domain === "account_vault" && action === "get") {
+            cause = machineVaultReadCause(message);
+          }
         } catch {
-          // Diagnostics only: no mode tag.
+          // Keep the last known cause even if the mode or wire details were unreadable.
         }
         reportDesktopFailure(options.domain, action, error, {
           route: viaMachineMethod ? "machine" : "project", outcome: "unavailable",

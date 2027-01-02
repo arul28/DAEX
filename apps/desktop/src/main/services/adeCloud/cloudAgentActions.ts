@@ -360,7 +360,7 @@ function withCallerAccess(
   callerLevel: PermissionLevel | null,
 ): ChatLaunchChatArgs["create"] {
   if (!callerLevel) return create;
-  const named = SESSION_PERMISSION_FIELDS.some((field) => create[field] != null) || create.cursorConfigValues != null;
+  const named = SESSION_PERMISSION_FIELDS.some((field) => create[field] != null);
   if (!named && (callerLevel === "full-auto" || callerLevel === "auto")) {
     return { ...create, permissionMode: callerLevel, ...permissionFieldsForLevel(create.provider, callerLevel) };
   }
@@ -1324,9 +1324,17 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         }, beforeWake);
       }
       // An outside agent's wake says so, and the server refuses it on the free plan.
+      // A verified interactive terminal caller (`viaCli`) is a person running `daex cloud wake`.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
+      const viaCli = approval.by === "agent" && !viaAdeMcp && !approval.automation && !approval.chatSessionId && approval.viaCli === true;
       beforeWake();
-      return await runAction(box, { instanceId: box.instanceId, action: "wake", ...(viaAdeMcp ? { origin: "mcp" as const } : {}) }, beforeWake);
+      return await runAction(box, {
+        instanceId: box.instanceId,
+        action: "wake",
+        ...(viaAdeMcp ? { origin: "mcp" as const } : {}),
+        ...(approval.by === "agent" ? { who: "agent" } : {}),
+        ...(viaCli ? { viaCli: true } : {}),
+      }, beforeWake);
     }),
 
     /**

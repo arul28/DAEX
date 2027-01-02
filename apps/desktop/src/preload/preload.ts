@@ -391,7 +391,7 @@ import type {
 import type {
   ProductAnalyticsCapture,
   ProductAnalyticsCaptureResult,
-  ProductAnalyticsReplayConfig,
+  ProductAnalyticsReplayConfigResult,
   ProductAnalyticsStatus,
 } from "../shared/types/productAnalytics";
 import type { DiskPressureSnapshot } from "../main/services/storage/diskPressure";
@@ -604,29 +604,6 @@ import type {
   PiAuthStatusEvent,
   PiLoginMethod,
   PiLoginProvider,
-  CursorSdkAuthEvent,
-  CursorSdkAuthStatus,
-  CursorSdkLoginResult,
-  CursorCloudAgentSummary,
-  CursorCloudArtifactDownload,
-  CursorCloudArtifactSummary,
-  CursorCloudCreateRunRequest,
-  CursorCloudCreateRunResult,
-  CursorCloudFollowUpRequest,
-  CursorCloudFollowUpResult,
-  CursorCloudListAgentsResult,
-  CursorCloudListRunsResult,
-  CursorCloudRepository,
-  CursorCloudOpenChatRequest,
-  CursorCloudOpenChatResult,
-  CursorCloudWatchMirrorRequest,
-  CursorCloudFleetResult,
-  CursorCloudFleetEvent,
-  CursorCloudPullIntoLaneResult,
-  CursorAgentUsage,
-  CursorAgentUsageRequest,
-  CursorCloudStreamRunRequest,
-  CursorCloudStreamRunResult,
   CloudAgentArchiveArgs,
   CloudAgentLaunchArgs,
   CloudAgentList,
@@ -3092,7 +3069,7 @@ const CHAT_HOST_READS = new Set<string>([
   "getCopilotShellAuthPrompts",
 ]);
 
-// Live model inventories (OpenCode, ollama, LM Studio, cursor-agent) are facts
+// Live model inventories (OpenCode, ollama, LM Studio) are facts
 // about one machine. Falling through to Electron during a project-tab switch
 // answers with the window process's registry, not that machine's OpenCode.
 const MACHINE_INVENTORY_CHAT_ACTIONS = new Set<string>([
@@ -4350,17 +4327,6 @@ const remotePiAuthStatusFanout = createRemoteRuntimeFanout<PiAuthStatusEvent>({
     (event) => typeof event.providerId === "string",
   ),
 });
-const remoteCursorAuthStatusFanout = createRemoteRuntimeFanout<CursorSdkAuthEvent>({
-  eventType: "cursorAuthStatus",
-  label: "Cursor sign-in status",
-  onSubscribe: () => ensureRemoteRuntimeEventPump(),
-  matchKinds: ["cursorAuthStatus"],
-  extract: (payload) => toAuthStatusEvent<CursorSdkAuthEvent>(
-    payload,
-    "cursorAuthStatus",
-    (event) => event.providerId === "cursor",
-  ),
-});
 const remoteLaneDiagnosticsEventFanout = createRemoteRuntimeFanout<RuntimeDiagnosticsEvent>({
   eventType: "lane_diagnostics_event",
   label: "lane diagnostics",
@@ -4545,7 +4511,6 @@ export const REMOTE_RUNTIME_FANOUTS: readonly RemoteRuntimeFanoutEntry[] = [
   remoteLaneOAuthEventFanout,
   remoteOpenCodeOAuthStatusFanout,
   remotePiAuthStatusFanout,
-  remoteCursorAuthStatusFanout,
   remoteLaneDiagnosticsEventFanout,
   remotePtyDataEventFanout,
   remotePtyExitEventFanout,
@@ -4678,11 +4643,6 @@ const subscribeLocalPiAuthStatusEvents =
   createLocalIpcEventSubscription<PiAuthStatusEvent>(
     IPC.aiPiAuthStatus,
     "Pi sign-in status",
-  );
-const subscribeLocalCursorAuthStatusEvents =
-  createLocalIpcEventSubscription<CursorSdkAuthEvent>(
-    IPC.aiCursorAuthEvent,
-    "Cursor sign-in status",
   );
 
 let remoteRuntimeEventTimer: ReturnType<typeof setTimeout> | null = null;
@@ -5299,12 +5259,6 @@ function subscribeRemotePiAuthStatusEvents(
   cb: (payload: PiAuthStatusEvent) => void,
 ): () => void {
   return remotePiAuthStatusFanout.subscribe(cb);
-}
-
-function subscribeRemoteCursorAuthStatusEvents(
-  cb: (payload: CursorSdkAuthEvent) => void,
-): () => void {
-  return remoteCursorAuthStatusFanout.subscribe(cb);
 }
 
 function subscribeRemoteLaneDiagnosticsEvents(
@@ -6872,7 +6826,7 @@ const adeBridge = {
     getStatus: bindInvoke<ProductAnalyticsStatus>(IPC.analyticsGetStatus),
     setEnabled: bindInvokeWithArg<boolean, ProductAnalyticsStatus>(IPC.analyticsSetEnabled),
     // This desktop window's own replay settings; no pin (see registerSessionReplayIpc).
-    getReplayConfig: bindInvoke<ProductAnalyticsReplayConfig | null>(IPC.analyticsGetReplayConfig),
+    getReplayConfig: bindInvoke<ProductAnalyticsReplayConfigResult>(IPC.analyticsGetReplayConfig),
     setReplaySessionId: bindInvokeWithArg<string | null, void>(IPC.analyticsSetReplaySessionId),
     // This desktop app's own in-app survey; no pin (see registerSurveyIpc).
     surveys: {
@@ -7924,7 +7878,7 @@ const adeBridge = {
   },
   // One project's secrets (Passwords & Secrets, seen from that project), on
   // the machine the pin names: a chat's secret card, a webhook's signing
-  // secret, Cursor Cloud's env. Settings › Passwords & Secrets uses `passwords`.
+  // secret. Settings › Passwords & Secrets uses `passwords`.
   projectSecrets: {
     list: (pin: OpenProjectBinding): Promise<ProjectSecretsListResult> =>
       callPinnedRuntimeAction<ProjectSecretsListResult>(pin, "project_secret", "list", {}),
@@ -8373,187 +8327,6 @@ const adeBridge = {
       return () => {
         removeRemote();
         removeLocal();
-      };
-    },
-    cursorAuthStatus: bindScopedInvokeWithoutArgs<CursorSdkAuthStatus>("ai", "cursorAuthStatus", IPC.aiCursorAuthStatus),
-    cursorAuthLogin: async (pin?: OpenProjectBinding | null): Promise<CursorSdkLoginResult> =>
-      clearAround(
-        () => aiStatusCache.clear(),
-        () =>
-          callPinnedOrBoundRuntimeActionOr(pin, "ai", "cursorAuthLogin", {}, () =>
-            ipcRenderer.invoke(IPC.aiCursorAuthLogin),
-          ),
-      ),
-    cursorAuthLogout: async (pin?: OpenProjectBinding | null): Promise<{ ok: boolean; error?: string }> =>
-      clearAround(
-        () => aiStatusCache.clear(),
-        () =>
-          callPinnedOrBoundRuntimeActionOr(pin, "ai", "cursorAuthLogout", {}, () =>
-            ipcRenderer.invoke(IPC.aiCursorAuthLogout),
-          ),
-      ),
-    cursorAuthCancel: bindScopedInvokeWithoutArgs<void>("ai", "cursorAuthCancel", IPC.aiCursorAuthCancel),
-    onCursorAuthStatus: (
-      cb: (event: CursorSdkAuthEvent) => void,
-      pin?: OpenProjectBinding | null,
-    ) => {
-      const removePinned = subscribePinnedProjectRuntimeEvents(
-        pin,
-        (payload) => isRecord(payload) ? toAuthStatusEvent<CursorSdkAuthEvent>(
-          payload,
-          "cursorAuthStatus",
-          (event) => event.providerId === "cursor",
-        ) : null,
-        cb,
-        "Cursor sign-in status",
-      );
-      if (removePinned) return removePinned;
-      const removeLocal = subscribeLocalCursorAuthStatusEvents(cb);
-      const removeRemote = subscribeRemoteCursorAuthStatusEvents(cb);
-      return () => {
-        removeRemote();
-        removeLocal();
-      };
-    },
-    cursorCloudListRepositories: async (
-      args?: { refresh?: boolean },
-      pin?: OpenProjectBinding | null,
-    ): Promise<CursorCloudRepository[]> =>
-      callPinnedOrBoundRuntimeActionOr(pin, "ai", "listCursorCloudRepositories", { args: args ?? {} }, () =>
-        ipcRenderer.invoke(IPC.aiCursorCloudListRepositories, args ?? {}),
-      ),
-    cursorCloudListAgents: async (args?: {
-      includeArchived?: boolean;
-      limit?: number;
-      cursor?: string | null;
-    }, pin?: OpenProjectBinding | null): Promise<CursorCloudListAgentsResult> =>
-      callPinnedOrBoundRuntimeActionOr(pin,
-        "ai",
-        "listCursorCloudAgents",
-        { args: args ?? {} },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudListAgents, args ?? {}),
-      ),
-    cursorCloudListRuns: bindScopedInvoke<{
-      agentId: string;
-      limit?: number;
-      cursor?: string | null;
-    }, CursorCloudListRunsResult>("ai", "listCursorCloudRuns", IPC.aiCursorCloudListRuns),
-    cursorCloudCreateRun: bindScopedInvoke<CursorCloudCreateRunRequest, CursorCloudCreateRunResult>("ai", "createCursorCloudRun", IPC.aiCursorCloudCreateRun),
-    cursorCloudGetLaneSecretNames: async (laneId: string, pin?: OpenProjectBinding | null): Promise<string[]> =>
-      callPinnedOrBoundRuntimeActionOr(
-        pin,
-        "ai",
-        "getCursorCloudLaneSecretNames",
-        { args: { laneId } },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudGetLaneSecretNames, { laneId }),
-      ),
-    cursorCloudArchiveAgent: async (agentId: string, pin?: OpenProjectBinding | null): Promise<void> =>
-      callPinnedOrBoundRuntimeActionOr(pin,
-        "ai",
-        "archiveCursorCloudAgent",
-        { args: { agentId } },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudArchiveAgent, { agentId }),
-      ),
-    cursorCloudUnarchiveAgent: async (agentId: string, pin?: OpenProjectBinding | null): Promise<void> =>
-      callPinnedOrBoundRuntimeActionOr(pin,
-        "ai",
-        "unarchiveCursorCloudAgent",
-        { args: { agentId } },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudUnarchiveAgent, { agentId }),
-      ),
-    cursorCloudDeleteAgent: async (agentId: string, pin?: OpenProjectBinding | null): Promise<void> =>
-      callPinnedOrBoundRuntimeActionOr(pin,
-        "ai",
-        "deleteCursorCloudAgent",
-        { args: { agentId } },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudDeleteAgent, { agentId }),
-      ),
-    cursorCloudGetAgent: async (
-      agentId: string,
-      pin?: OpenProjectBinding | null,
-    ): Promise<CursorCloudAgentSummary | null> =>
-      callPinnedOrBoundRuntimeActionOr(pin,
-        "ai",
-        "getCursorCloudAgent",
-        { args: { agentId } },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudGetAgent, { agentId }),
-      ),
-    cursorCloudGetUsage: bindScopedInvoke<CursorAgentUsageRequest, CursorAgentUsage>("ai", "getCursorAgentUsage", IPC.aiCursorCloudGetUsage),
-    cursorCloudStreamRun: bindScopedInvoke<CursorCloudStreamRunRequest, CursorCloudStreamRunResult>("ai", "cursorCloudStreamRun", IPC.aiCursorCloudStreamRun),
-    cursorCloudCancelRun: bindScopedInvoke<{
-      agentId: string;
-      runId: string;
-    }, void>("ai", "cancelCursorCloudRun", IPC.aiCursorCloudCancelRun),
-    cursorCloudFollowUp: bindScopedInvoke<CursorCloudFollowUpRequest, CursorCloudFollowUpResult>("ai", "cursorCloudFollowUp", IPC.aiCursorCloudFollowUp),
-    cursorCloudListArtifacts: async (
-      agentId: string,
-      pin?: OpenProjectBinding | null,
-    ): Promise<CursorCloudArtifactSummary[]> =>
-      callPinnedOrBoundRuntimeActionOr(pin,
-        "ai",
-        "listCursorCloudArtifacts",
-        { args: { agentId } },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudListArtifacts, { agentId }),
-      ),
-    cursorCloudDownloadArtifact: bindScopedInvoke<{
-      agentId: string;
-      path: string;
-    }, CursorCloudArtifactDownload>("ai", "downloadCursorCloudArtifact", IPC.aiCursorCloudDownloadArtifact),
-    cursorCloudOpenChat: bindScopedInvoke<CursorCloudOpenChatRequest, CursorCloudOpenChatResult>("ai", "openCursorCloudChat", IPC.aiCursorCloudOpenChat),
-    cursorCloudWatchMirror: bindScopedInvoke<CursorCloudWatchMirrorRequest, void>("ai", "watchCursorCloudMirror", IPC.aiCursorCloudWatchMirror),
-    cursorCloudFleet: async (
-      args?: { includeArchived?: boolean; limit?: number },
-      pin?: OpenProjectBinding | null,
-    ): Promise<CursorCloudFleetResult> =>
-      callPinnedOrBoundRuntimeActionOr(pin, "ai", "getCursorCloudFleet", { args: args ?? {} }, () =>
-        ipcRenderer.invoke(IPC.aiCursorCloudFleet, args ?? {}),
-      ),
-    cursorCloudPullIntoLane: async (
-      agentId: string,
-      pin?: OpenProjectBinding | null,
-    ): Promise<CursorCloudPullIntoLaneResult> => {
-      const result = await callPinnedOrBoundRuntimeActionOr(pin,
-        "ai",
-        "pullCursorCloudAgentIntoLane",
-        { args: { agentId } },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudPullIntoLane, { agentId }),
-      );
-      // Pull can create a lane (importBranch) and moves refs; lane caches must
-      // not serve pre-pull answers.
-      clearGitReadCaches();
-      return result;
-    },
-    cursorCloudResolveLane: async (
-      agentId: string,
-      pin?: OpenProjectBinding | null,
-    ): Promise<{ laneId: string; laneName: string; created: boolean }> => {
-      const result = await callPinnedOrBoundRuntimeActionOr(pin,
-        "ai",
-        "resolveCursorCloudAgentLane",
-        { args: { agentId } },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudResolveLane, { agentId }),
-      );
-      if (result.created) clearGitReadCaches();
-      return result;
-    },
-    cursorCloudStopRun: async (
-      agentId: string,
-      pin?: OpenProjectBinding | null,
-    ): Promise<{ stopped: boolean }> =>
-      callPinnedOrBoundRuntimeActionOr(pin,
-        "ai",
-        "stopCursorCloudAgentRun",
-        { args: { agentId } },
-        () => ipcRenderer.invoke(IPC.aiCursorCloudStopRun, { agentId }),
-      ),
-    onCursorCloudFleetEvent: (cb: (event: CursorCloudFleetEvent) => void): (() => void) => {
-      const listener = (
-        _event: Electron.IpcRendererEvent,
-        payload: CursorCloudFleetEvent,
-      ) => cb(payload);
-      ipcRenderer.on(IPC.aiCursorCloudFleetEvent, listener);
-      return () => {
-        ipcRenderer.removeListener(IPC.aiCursorCloudFleetEvent, listener);
       };
     },
   },
@@ -11091,7 +10864,7 @@ const adeBridge = {
         : ipcRenderer.invoke(IPC.agentChatModels, args);
     },
     // Pinned exactly like `models`: the catalog enumerates ollama/LM Studio
-    // endpoints, the installed cursor-agent and the opencode inventory, all of
+    // endpoints, the the opencode inventory, all of
     // which are facts about the machine that serves the action. A composer
     // targeting another machine must read THAT machine's catalog rather than
     // the one this window's project tab happens to be bound to.

@@ -30,6 +30,7 @@ import {
   type MachineConnectOptions,
   type MachineConnectResult,
 } from "../../../shared/machineAddress";
+import { notePinnedConnectionFailure } from "../pinnedConnectionOperation";
 import { isWebRuntimePinUnroutableError } from "./runtimePinGuard";
 import { browserAccountIsSignedIn, type BrowserAccountClient } from "../account/client";
 import { webAccountCloudApi } from "../account/cloudApi";
@@ -1677,7 +1678,7 @@ export function createFederatedWebAdapter({
               const api = webAccountCloudApi(accountClient);
               const computer = serverComputer ?? await serverComputerOf(machineKey);
               if (!api || !computer) return false;
-              await api.wake(computer.id);
+              await api.wake(computer.id, { wakeReason: "manual_wake", clientSurface: "web" });
               return true;
             },
           });
@@ -2098,7 +2099,11 @@ export function createFederatedWebAdapter({
             // undoing the person's Disconnect and parking another computer
             // for room, which the next read dials back. Neither happens
             // here; the call fails as "not connected" instead.
-            const notConnected = () => markExpected(new Error("The machine is not connected."), "network");
+            const notConnected = () => {
+              const error = markExpected(new Error("The machine is not connected."), "network");
+              notePinnedConnectionFailure(error, path);
+              return error;
+            };
             const connectPinned = () => manager.connectEnvironment(pinned.targetId, { activate: false, background: true });
             if (isListenerMember(path)) {
               // It attaches when the machine's client arrives (see `pinnedSubscriptions`).

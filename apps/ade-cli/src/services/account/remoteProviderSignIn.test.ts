@@ -26,6 +26,18 @@ function fixture() {
   return { remote, flow, runner, sleep };
 }
 
+it("returns the Grok Build approval link without waiting for a separate code", async () => {
+  const link = "https://cursor.com/api/auth/login";
+  const start = vi.fn(async () => ({ loginId: "build", state: "running" as const, url: link, awaitingCode: false }));
+  const remote = createRemoteProviderSignIn({
+    agentClis: async () => ({ start, status: vi.fn(), submitCode: vi.fn() }),
+    antigravity: async () => { throw new Error("Unexpected Antigravity runner"); },
+    sleep: async () => { throw new Error("Grok Build already supplied its link"); },
+  });
+  expect(await remote.start("grok")).toMatchObject({ state: "pending", url: link, userCode: null });
+  expect(start).toHaveBeenCalledWith({ provider: "grok", deviceAuth: true });
+});
+
 describe("Antigravity remote sign-in", () => {
   it("waits for the paste link, isolates jobs across replacements and cancels by flow id", async () => {
     const { remote, runner, flow } = fixture();

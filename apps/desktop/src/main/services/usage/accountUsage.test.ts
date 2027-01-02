@@ -241,8 +241,6 @@ describe("account scope through the usage service", () => {
         pollCodexUsage: async () => ({ windows: [], errors: [] }),
         scanClaudeLogs: async () => [],
         scanCodexLogs: async () => [],
-        scanCursorLogs: async () => [],
-        scanCursorAgentLogs: async () => [],
         scanOpenClawLogs: async () => [],
         scanOpenCodeLogs: async () => [],
         scanDroidLogs: async () => [],
@@ -317,8 +315,6 @@ describe("account scope through the usage service", () => {
     const NO_INJECTED_SCANNERS = {
       scanClaudeLogs: undefined,
       scanCodexLogs: undefined,
-      scanCursorLogs: undefined,
-      scanCursorAgentLogs: undefined,
       scanOpenClawLogs: undefined,
       scanOpenCodeLogs: undefined,
       scanDroidLogs: undefined,

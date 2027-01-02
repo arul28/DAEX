@@ -1142,39 +1142,57 @@ const USER_TABLES_SQL = `with virtual_tables as materialized (
      and lower(m.sql) not like 'create virtual%'
      and not exists (select 1 from virtual_tables v where m.name like v.name || '\\_%' escape '\\')`;
 
-function retrofitLegacyPrimaryKeyNotNullSchema(
+async function retrofitLegacyPrimaryKeyNotNullSchema(
   db: DatabaseSyncType,
   ambiguousTables: ReadonlySet<string> = new Set(),
   logger?: Logger,
-): boolean {
-  const tables = allRows<{ name: string; sql: string }>(
-    db,
-    USER_TABLES_SQL
-  );
+): Promise<boolean> {
+  const busyDeadline = Date.now() + CRR_CONVERSION_BUDGET_MS;
+  let tables: Array<{ name: string; sql: string }>;
+  let crrSchema: ReturnType<typeof readCrrSchemaSnapshot>;
+  while (true) {
+    try {
+      ({ tables, crrSchema } = withAttemptBusyTimeout(db, () => ({
+        tables: allRows<{ name: string; sql: string }>(db, USER_TABLES_SQL),
+        // Read once: rebuilding a table that is not a live CRR never creates or
+        // drops a clock table, and drops only its own triggers.
+        crrSchema: readCrrSchemaSnapshot(db),
+      })));
+      break;
+    } catch (error) {
+      if (!isSqliteBusyOrLockedError(error) || Date.now() >= busyDeadline) throw error;
+      await waitForPeerLockRetry();
+    }
+  }
 
-  // Read once: rebuilding a table that is not a live CRR never creates or
-  // drops a clock table, and drops only its own triggers.
-  const crrSchema = readCrrSchemaSnapshot(db);
   let changed = false;
-  runStatement(db, "pragma foreign_keys = off");
-  try {
-    for (const table of tables) {
-      if (
-        ambiguousTables.has(table.name)
-        || table.name.startsWith("__ade_crr_repair_")
-        || table.name.startsWith("__ade_fk_repair_")
-      ) continue;
-      // Local-only tables never become CRRs, so their FK and unique-index
-      // schema must remain intact.
-      if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(table.name)) continue;
-      // A live CRR (clock and all three triggers) must be altered via
-      // crsql_begin_alter/commit_alter or rebuilt with rebuildCrrTableWithBackfill,
-      // never DROP/rename wholesale. A half-converted one (no clock, or missing
-      // triggers) is not replicating yet, so it is rebuilt here like any table.
-      if (isLiveCrr(crrTableState(crrSchema, table.name))) continue;
+  for (const table of tables) {
+    if (
+      ambiguousTables.has(table.name)
+      || table.name.startsWith("__ade_crr_repair_")
+      || table.name.startsWith("__ade_fk_repair_")
+    ) continue;
+    // Local-only tables never become CRRs, so their FK and unique-index
+    // schema must remain intact.
+    if (LOCAL_ONLY_CRR_EXCLUDED_TABLES.has(table.name)) continue;
+    // A live CRR (clock and all three triggers) must be altered via
+    // crsql_begin_alter/commit_alter or rebuilt with rebuildCrrTableWithBackfill,
+    // never DROP/rename wholesale. A half-converted one (no clock, or missing
+    // triggers) is not replicating yet, so it is rebuilt here like any table.
+    if (isLiveCrr(crrTableState(crrSchema, table.name))) continue;
 
+    let rebuilt = false;
+    let attempts = 0;
+    while (true) {
+      attempts += 1;
+      let retryForBusy = false;
+      runStatement(db, "pragma foreign_keys = off");
       try {
-        if (retrofitTableLegacyPrimaryKey(db, table.name, table.sql)) changed = true;
+        rebuilt = withAttemptBusyTimeout(db, () =>
+          retrofitTableLegacyPrimaryKey(db, table.name, table.sql));
+        if (attempts > 1) {
+          logger?.info("db.crr_retrofit_settled", { table: table.name, attempts });
+        }
       } catch (error) {
         // A connection left inside a failed transaction is not a per-table
         // problem: every later statement would run inside it.
@@ -1187,18 +1205,37 @@ function retrofitLegacyPrimaryKeyNotNullSchema(
           });
           throw error;
         }
-        // A rewrite SQLite rejects for ONE table must not wedge the database
-        // open for every other table, and with it the whole runtime. The
-        // rebuild rolls its own transaction back, so the table keeps the shape
-        // it had and the next open tries again.
-        logger?.warn("db.crr_repair_table_failed", {
-          table: table.name,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        if (isSqliteBusyOrLockedError(error)) {
+          if (Date.now() < busyDeadline) {
+            retryForBusy = true;
+          } else {
+            throw error;
+          }
+        } else {
+          // A rewrite SQLite rejects for ONE table must not wedge the database
+          // open for every other table, and with it the whole runtime. The
+          // rebuild rolls its own transaction back, so the table keeps the shape
+          // it had and the next open tries again.
+          logger?.warn("db.crr_repair_table_failed", {
+            table: table.name,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        runStatement(db, "pragma foreign_keys = on");
       }
+      if (retryForBusy) {
+        await waitForPeerLockRetry();
+        continue;
+      }
+      break;
     }
-  } finally {
-    runStatement(db, "pragma foreign_keys = on");
+    if (rebuilt) {
+      changed = true;
+      // Yield a macrotask between table rebuilds so multi-table upgrades or
+      // fresh opens do not hold the event loop continuously.
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+    }
   }
 
   return changed;
@@ -1285,7 +1322,7 @@ function planLegacyPrimaryKeyRetrofit(
         columnDefinition = `${columnDefinition} not null`;
       }
     }
-    if (column.notnull === 1 && column.dflt_value == null && !/\bdefault\b/i.test(columnDefinition)) {
+    if (column.pk === 0 && column.notnull === 1 && column.dflt_value == null && !/\bdefault\b/i.test(columnDefinition)) {
       columnDefinition = `${columnDefinition} default ${defaultLiteralForType(column.type)}`;
     }
     nextSql = nextSql.replace(match[0], columnDefinition);
@@ -6326,7 +6363,7 @@ async function openKvDbOnce(
 
       let retrofittedLegacyPrimaryKeySchema = false;
       try {
-        retrofittedLegacyPrimaryKeySchema = retrofitLegacyPrimaryKeyNotNullSchema(db, ambiguousRebuildTables, logger);
+        retrofittedLegacyPrimaryKeySchema = await retrofitLegacyPrimaryKeyNotNullSchema(db, ambiguousRebuildTables, logger);
       } catch (error) {
         if (!isReadonlyDatabaseError(error)) throw error;
       }

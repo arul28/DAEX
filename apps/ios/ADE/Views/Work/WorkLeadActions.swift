@@ -2,9 +2,9 @@ import SwiftUI
 import UIKit
 
 /// Whether a chat with `toolType` can be promoted to or managed as a Lead.
-/// T3 Chat sessions are hosted externally and cannot run DAEX Leads.
+/// T3 Chat sessions and archived legacy Cursor chats are read-only and cannot run DAEX Leads.
 func workCanBeLead(toolType: String?) -> Bool {
-  toolType != "t3-chat"
+  toolType != "t3-chat" && toolType != "cursor"
 }
 
 // What a Lead can be asked to do, once for every place that asks: the Work

@@ -63,7 +63,6 @@ function batchLaunchNativeDefaults(): NativeControlState {
   const controls = defaultNativeControls();
   return {
     ...controls,
-    cursorConfigValues: { ...controls.cursorConfigValues },
   };
 }
 
@@ -322,7 +321,8 @@ export function BatchLaunchModal({
     if (!open) return;
     const seedKey = `${projectRoot ?? ""}\0${issueSeedKey}`;
     if (seedKeyRef.current === seedKey) return;
-    const initialSeed = seedKeyRef.current == null;
+    const prevProjectRoot = seedKeyRef.current != null ? seedKeyRef.current.split("\0")[0] : null;
+    const initialSeed = seedKeyRef.current == null || prevProjectRoot !== (projectRoot ?? "");
     seedKeyRef.current = seedKey;
 
     const fallbackPrompt = allLinear ? safeLoadDefaultPrompt(projectRoot) : null;
@@ -344,7 +344,7 @@ export function BatchLaunchModal({
       const next: Record<string, PerIssueState> = {};
       for (const issue of issues) {
         const issueId = launchIssueIdentity(issue);
-        next[issueId] = current[issueId] ?? {
+        next[issueId] = (!initialSeed ? current[issueId] : undefined) ?? {
           ...makeInitialConfig(rowConfig.modelId || seedModel, fallbackPrompt ?? defaultIssueKickoffPrompt(issue)),
           presetId: rowConfig.presetId,
           payer: rowConfig.payer,
@@ -353,7 +353,6 @@ export function BatchLaunchModal({
           fastMode: rowConfig.fastMode,
           nativeControls: {
             ...rowConfig.nativeControls,
-            cursorConfigValues: { ...rowConfig.nativeControls.cursorConfigValues },
           },
         };
       }

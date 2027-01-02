@@ -4,6 +4,7 @@ import {
   createDynamicOpenCodeModelDescriptor,
   getModelById,
   LOCAL_PROVIDER_LABELS,
+  createDynamicAcpModelDescriptor,
   MODEL_REGISTRY,
   getLocalModelIdTail,
   modelRegistryGeneration,
@@ -191,6 +192,9 @@ function mergeAccountOverLive(account: ModelDescriptor, live: ModelDescriptor): 
   };
 }
 
+/** A future computer has no runtime catalog or saved provider account. */
+export const NEW_CLOUD_CATALOG_SCOPE = "cloud:new-computer";
+
 export function resolveModelDescriptorWithRuntimeCatalog(
   modelId: string | null | undefined,
   scopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
@@ -198,6 +202,9 @@ export function resolveModelDescriptorWithRuntimeCatalog(
 ): ModelDescriptor | undefined {
   const id = modelId?.trim();
   if (!id) return undefined;
+  if (scopeKey === NEW_CLOUD_CATALOG_SCOPE) {
+    return accountModelDescriptor(null, id) ?? MODEL_REGISTRY.find((model) => model.id === id);
+  }
   if (preferAccount) {
     const live = getRuntimeCatalogModelDescriptor(id, scopeKey);
     const account = accountModelDescriptor(scopeKey, id) ?? accountModelDescriptor(null, id);
@@ -241,7 +248,12 @@ export function rememberAccountModels(
   for (const model of models) {
     const { id, provider, displayName, reasoningTiers } = model;
     if (registry?.has(id)) continue;
-    const { defaultReasoningEffort, ...base } = resolveModelDescriptor(id) ?? createUnknownModelPlaceholder(id);
+    // A newer server can list a Grok Build model before this client knows it.
+    // Carry its native route so an unknown id cannot fall through to OpenCode.
+    const { defaultReasoningEffort, ...base } = resolveModelDescriptor(id)
+      ?? (provider === "grok" && id.startsWith("xai/")
+        ? createDynamicAcpModelDescriptor("grok", id.slice("xai/".length))
+        : createUnknownModelPlaceholder(id));
     descriptors.set(id, {
       ...rebucketOpenCodeFamily(base),
       id,
@@ -254,8 +266,6 @@ export function rememberAccountModels(
       },
       reasoningTiers: [...reasoningTiers],
       ...(defaultReasoningEffort && reasoningTiers.includes(defaultReasoningEffort) ? { defaultReasoningEffort } : {}),
-      // The server lists only the Cursor models that a chat can run.
-      ...(provider === "cursor" ? { cursorAvailability: { cli: base.cursorAvailability?.cli === true, sdk: true } } : {}),
       ...routeFields(model),
     });
   }
@@ -270,31 +280,14 @@ export function resolveScopedModelDescriptor(
 ): ModelDescriptor | undefined {
   const id = modelId?.trim();
   if (!id) return undefined;
-  return resolveModelDescriptorWithRuntimeCatalog(id, scopeKey, preferAccount) ?? getModelById(id);
+  return resolveModelDescriptorWithRuntimeCatalog(id, scopeKey, preferAccount)
+    ?? (scopeKey === NEW_CLOUD_CATALOG_SCOPE ? undefined : getModelById(id));
 }
 
 export function createUnknownModelPlaceholder(modelId: string): ModelDescriptor {
   const openCode = parseDynamicOpenCodeModelRef(modelId);
   if (openCode) {
     return createDynamicOpenCodeModelDescriptor(openCode.modelId);
-  }
-  if (modelId.startsWith("cursor/")) {
-    const tail = modelId.slice("cursor/".length);
-    return {
-      id: modelId,
-      shortId: tail || modelId,
-      displayName: tail || modelId,
-      family: "cursor",
-      authTypes: ["api-key"],
-      contextWindow: 0,
-      maxOutputTokens: 0,
-      capabilities: { tools: true, vision: false, reasoning: false, streaming: true },
-      color: "#A78BFA",
-      providerRoute: "cursor-sdk",
-      providerModelId: tail || modelId,
-      cliCommand: "cursor",
-      isCliWrapped: false,
-    };
   }
   const droidCli = parseDynamicDroidModelRef(modelId);
   if (droidCli) {
@@ -469,7 +462,6 @@ const PICKER_FAMILY_BY_CATALOG_GROUP: Record<ProviderGroupKey, ProviderFamily> =
   codex: "openai",
   muse: "muse",
   droid: "factory",
-  cursor: "cursor",
   opencode: "opencode",
   pi: "pi",
   qwen: "qwen",
@@ -486,7 +478,6 @@ const PICKER_FAMILY_BY_CATALOG_GROUP: Record<ProviderGroupKey, ProviderFamily> =
 const PICKER_FALLBACK_FAMILIES: readonly ProviderFamily[] = [
   "ollama",
   "lmstudio",
-  "cursor",
   "factory",
   "anthropic",
   "openai",
@@ -556,7 +547,7 @@ export function descriptorsFromAgentChatModelCatalog(
           const serviceTiers = model.serviceTiers
             ?.map((entry) => entry.trim().toLowerCase())
             .filter(Boolean);
-          const useSubsectionAsProvider = family === "cursor" || family === "factory" || family === "pi";
+          const useSubsectionAsProvider = family === "factory" || family === "pi";
           const capabilities = {
             ...base.capabilities,
             ...(typeof model.supportsReasoning === "boolean" ? { reasoning: model.supportsReasoning } : {}),
@@ -588,17 +579,6 @@ export function descriptorsFromAgentChatModelCatalog(
             catalogGroupKey: String(model.groupKey || group.key),
             catalogAvailable: model.isAvailable,
             catalogRequiresConfiguration: model.requiresConfiguration,
-            ...(model.cursorAvailability
-              ? { cursorAvailability: model.cursorAvailability }
-              : base.cursorAvailability
-                ? { cursorAvailability: base.cursorAvailability }
-                : {}),
-            ...(model.cursorCliVariants?.length
-              ? { cursorCliVariants: model.cursorCliVariants }
-              : base.cursorCliVariants?.length
-                ? { cursorCliVariants: base.cursorCliVariants }
-                : {}),
-            ...(model.cursorMaxModeOnly ?? base.cursorMaxModeOnly ? { cursorMaxModeOnly: true } : {}),
             ...(model.openCodeFast ? { openCodeFast: model.openCodeFast } : {}),
             // Copilot reports its context tiers and window sizes per model.
             ...(model.supportedContextTiers?.length ? { supportedContextTiers: model.supportedContextTiers } : {}),

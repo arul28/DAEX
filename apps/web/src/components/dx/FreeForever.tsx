@@ -8,7 +8,7 @@ import { AppleMark, LinuxMark, WindowsMark } from "../home/marks";
 import { ProviderMark, providerById } from "../home/providers";
 import { DownloadButton } from "./ctas";
 
-const AGENTS = ["claude", "codex", "cursor", "copilot", "grok", "opencode", "kimi", "qwen", "droid", "antigravity"];
+const AGENTS = ["claude", "codex", "copilot", "grok", "opencode", "kimi", "qwen", "droid", "antigravity"];
 const FREE_MODEL_MAKERS = Array.from(
   new Map(ALL_PLAN_MODELS.map((model) => [model.logo, { id: model.logo, name: model.maker }])).values(),
 );

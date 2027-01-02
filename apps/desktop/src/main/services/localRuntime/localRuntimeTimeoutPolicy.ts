@@ -291,13 +291,6 @@ export const LOCAL_RUNTIME_IPC_EVENT_POLL_TIMEOUT_MS =
  */
 export const PI_LOGIN_IPC_TIMEOUT_MS = 11 * 60_000;
 
-/**
- * Cursor.auth.login() polls the browser handshake for ~20 minutes. The
- * transport budget has to outlive that, or the renderer reports failure while
- * the daemon is still waiting on the browser.
- */
-export const CURSOR_LOGIN_IPC_TIMEOUT_MS = 21 * 60_000;
-
 export { DEMO_RECORDING_STOP_TIMEOUT_MS };
 
 /**
@@ -363,7 +356,6 @@ export const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, num
   ["cloud.runner_ensure", CLOUD_RUNNER_ENSURE_TIMEOUT_MS],
   ["ai.piLoginStart", PI_LOGIN_IPC_TIMEOUT_MS],
   ["file.deletePath", FILE_DELETE_TIMEOUT_MS],
-  ["ai.cursorAuthLogin", CURSOR_LOGIN_IPC_TIMEOUT_MS],
   ["ai.getStatus", AI_STATUS_TIMEOUT_MS],
   ["session.generateLeadAvatar", LEAD_AVATAR_DRAWING_TIMEOUT_MS],
   // Lane actions that run a checkout, `worktree add` or `worktree remove`; see
@@ -430,12 +422,6 @@ export const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, num
   // create and the send it replaces. Past it the window asks the machine
   // whether the chat has the message (it may still be running there).
   ["chat.createSessionAndSend", 60_000],
-  // Cursor Cloud open-chat hydrates conversation + boots a worker + attaches
-  // the live stream. The 30s default fired while Cursor's VM was still
-  // installing, so the renderer reported failure on the draft pane while the
-  // daemon later created an empty session (ADE-122 class).
-  ["ai.openCursorCloudChat", 120_000],
-  ["ai.createCursorCloudRun", 120_000],
   // An issue with pictures runs `gh issue create --attach` (up to 120s), then
   // a PATCH, a read and a sub-issue link. Timing out first would report a
   // failure while the issue is created, and a retry would file it twice.

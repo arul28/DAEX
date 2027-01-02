@@ -145,16 +145,12 @@ type AgentCardBody =
     provider's other options (`choices`, read through the shared chooser, so
     an option Allow, Allow for this chat or Deny already sends is never
     repeated) and whether Deny takes a typed reason (`denyNote`: Claude,
-    Copilot, Cursor, and Muse when the choice Deny sends accepts feedback). When no option
+    Copilot, and Muse when the choice Deny sends accepts feedback). When no option
     the provider offers fits a plain Allow (Droid's spec choices, an ACP
     request offering only refusals), the body says `allow: false` and drops
     `allowForChat`: desktop and the iPhone strip draw only the choices and
     Deny, so no Allow goes out as a cancel. A host that knows the choices
     always sends `choices`, even empty; its absence marks an older host.
-    `providerMetadata.subjectText` replaces a file or tool subject's text: Cursor's
-    own question puts the path with its diff there, or the tool's arguments.
-    `approvalPlainWords` puts the same subject after Cursor's reason where no card
-    is drawn: a text message, `daex chat pending` and inbox, a parent agent.
     `summary` says what a command does in the provider's own words: Copilot's
     `commandSummary` of a long command, or the `description` an agent sent
     with its command (Claude, Copilot's `intention`, and ACP agents that send
@@ -258,7 +254,7 @@ type AgentCardBody =
 ## Which option an answer sends (`shared/providerOptionChooser.ts`)
 
 Every provider that answers an approval with one of its own options goes
-through one chooser: ACP agents, Muse, Droid, Pi, OpenCode, Cursor, Copilot
+through one chooser: ACP agents, Muse, Droid, Pi, OpenCode, Copilot
 and Claude. Each provider's options are normalized to `allow_once`,
 `allow_always`, `reject_once` and `reject_always`, in the order the provider
 prefers them (`*ProviderOptions`, or `optionKinds` on the ACP and Muse cards),
@@ -345,7 +341,7 @@ tools pane when the chat is on Work, otherwise in the system browser.
   for every provider. Each card is answered `cancel` and gets exactly one
   `pending_input_resolved` receipt. Codex keeps its JSON-RPC store
   (`settleCodexPendingInputs`), OpenCode answers its permission and form
-  requests, Cursor and Droid answer their hook waiters; every other card waits
+  requests, Droid answer their hook waiters; every other card waits
   in `localPendingInputs` and closes by source (the provider's own plus the
   `ade` cards DAEX's tools raised during the turn).
 - **Claude parks on the shared path:** `parkClaudeCard` is a thin wrapper over
@@ -432,7 +428,7 @@ name when the model is unknown or the card is a subagent's), what happened in
 a few words ("No reply for 2 min", "Stopped mid-turn"), and the buttons:
 Keep waiting, then the main one (Restart or Resume) in the provider's own
 colour (`readableAccentOnAgentCard` / `ADEColor.readableAccentFill`, which
-fall back to the card's ink when a brand colour such as Cursor's near-black
+fall back to the card's ink when a brand colour such as a near-black accent
 cannot be seen). Codex's nudge and retry sit behind More. A failure shows on
 a small line under the row. On a narrow iPhone the buttons move under the
 text and share its width. It draws two things:
@@ -443,9 +439,6 @@ text and share its width. It draws two things:
   6 min"), or, when the provider's own log shows it, "Stopped responding.
   Antigravity is retrying" (`providerRetry`; "Could not answer." when the
   request failed instead of going silent).
-- **Resume** (`turn_resumable`, ADE-350): a local Cursor turn that stopped,
-  failed or lost its worker after Cursor started its run. Not offered after an
-  auth or usage-limit failure.
 
 Rules:
 

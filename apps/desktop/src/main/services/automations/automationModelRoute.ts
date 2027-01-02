@@ -68,7 +68,7 @@ export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined
     const model = launchModelIdFor(spec.harness, spec.source, spec.model);
     const descriptor = { ...createCredentialModelDescriptorBase(model, spec.harness), id: model };
     const key = spec.source.kind === "key" ? spec.source.provider : null;
-    const keyProvider = key === "anthropic" ? "claude" : key === "openai" ? "codex" : key === "antigravity-gemini" ? "antigravity" : null;
+    const keyProvider = key === "anthropic" ? "claude" : key === "openai" ? "codex" : key === "antigravity-gemini" ? "antigravity" : key === "xai" ? "grok" : null;
     return { selection: { presetId }, descriptor, keyProvider, env: {}, codexConfigToml: undefined };
   }
   // A legacy catalog row without a separate choice never authorizes billing.
@@ -83,7 +83,7 @@ export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined
     if (provider === "codex") throw new AdeExpectedError(UNATTENDED_CODEX_NOTICE, "user");
     return null;
   }
-  if (credentialId !== "default" || (provider !== "claude" && provider !== "codex" && provider !== "antigravity")) throw unsupported();
+  if (credentialId !== "default" || (provider !== "claude" && provider !== "codex" && provider !== "antigravity" && provider !== "grok")) throw unsupported();
   // A nested launch can specify the harness alone and let it choose its model.
   const descriptor = base ?? (launchProvider ? getDefaultModelDescriptor(provider) : undefined);
   if (!descriptor) throw unsupported();

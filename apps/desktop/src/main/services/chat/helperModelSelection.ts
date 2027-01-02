@@ -9,7 +9,6 @@ import { compareTextNumeric } from "../../../shared/formatting";
 import {
   BACKGROUND_UTILITY_CLAUDE_MODEL_ID,
   BACKGROUND_UTILITY_CODEX_MODEL_ID,
-  BACKGROUND_UTILITY_CURSOR_MODEL_ID,
   backgroundUtilityModelAllowed,
 } from "../../../shared/backgroundUtilityModel";
 import {
@@ -208,7 +207,7 @@ export function branchVarsFallbackModelIds(availableModels: ModelDescriptor[]): 
   const usable = (descriptor: ModelDescriptor) =>
     backgroundUtilityModelAllowed(descriptor.id) && !isFreeModelId(descriptor.id);
   const available = new Set(availableModels.filter(usable).map((descriptor) => descriptor.id));
-  const helpers = [BACKGROUND_UTILITY_CLAUDE_MODEL_ID, BACKGROUND_UTILITY_CODEX_MODEL_ID, BACKGROUND_UTILITY_CURSOR_MODEL_ID]
+  const helpers = [BACKGROUND_UTILITY_CLAUDE_MODEL_ID, BACKGROUND_UTILITY_CODEX_MODEL_ID,]
     .filter((id) => available.has(id));
   if (helpers.length) return helpers;
   const first = availableModels.find(usable);

@@ -50,7 +50,7 @@ function logPerformance(logger: Logger, operation: "observe" | "capture.screensh
     fields.captureBackend = captureBackend;
   }
   if (typeof fallbackReason === "string" &&
-      ["dxgi_unavailable", "gpu_unavailable", "cursor", "geometry", "no_windows", "uia_unavailable"].includes(fallbackReason)) {
+      ["dxgi_unavailable", "gpu_unavailable", "geometry", "no_windows", "uia_unavailable"].includes(fallbackReason)) {
     fields.fallbackReason = fallbackReason;
   }
   if (typeof errorCode === "string" &&

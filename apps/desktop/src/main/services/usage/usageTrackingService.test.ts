@@ -633,8 +633,6 @@ describe("createUsageTrackingService", () => {
     pollCodexUsage: vi.fn(async () => ({ windows: [] as never[], errors: [] as never[] })),
     scanClaudeLogs: vi.fn(async () => [] as never[]),
     scanCodexLogs: vi.fn(async () => [] as never[]),
-    scanCursorLogs: vi.fn(async () => [] as never[]),
-    scanCursorAgentLogs: vi.fn(async () => [] as never[]),
     scanOpenClawLogs: vi.fn(async () => [] as never[]),
     scanOpenCodeLogs: vi.fn(async () => [] as never[]),
     scanDroidLogs: vi.fn(async () => [] as never[]),
@@ -2283,8 +2281,6 @@ describe("per-account quota attribution", () => {
     return {
       scanClaudeLogs: vi.fn(async () => [] as never[]),
       scanCodexLogs: vi.fn(async () => [] as never[]),
-      scanCursorLogs: vi.fn(async () => [] as never[]),
-      scanCursorAgentLogs: vi.fn(async () => [] as never[]),
       scanOpenClawLogs: vi.fn(async () => [] as never[]),
       scanOpenCodeLogs: vi.fn(async () => [] as never[]),
       scanDroidLogs: vi.fn(async () => [] as never[]),

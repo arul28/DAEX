@@ -11,6 +11,22 @@ const brainStartupSteps = ["preflight", "runtime_imports", "services", "rpc", "b
 export type BrainStartupStep = (typeof brainStartupSteps)[number];
 export const BRAIN_STARTUP_PACKAGES = ["ws", "zod", "node-pty", "koffi", "chokidar"] as const;
 
+const accountCauses = ["domain_unavailable", "project_registration", "connection", "brain_reply", "other"] as const;
+const machineVaultReadCauses = ["vault_scope_refused", "policy_denied", "runtime_fault"] as const;
+export type AccountFailureCause = (typeof accountCauses)[number] | (typeof machineVaultReadCauses)[number];
+
+const snapshotFailures = ["sqlite_busy", "sqlite_other", "permission", "io", "other"] as const;
+export type SnapshotFailure = (typeof snapshotFailures)[number];
+
+const autoSaveStageOps = ["remove", "add", "exclude", "restore"] as const;
+export type AutoSaveStageOp = (typeof autoSaveStageOps)[number];
+
+const autoSaveStageCauses = [
+  "timeout", "worktree_missing", "index_lock", "disk_full", "permission",
+  "missing_path", "filter_failed", "line_ending", "invalid_path", "unindexable_file", "other",
+] as const;
+export type AutoSaveStageCause = (typeof autoSaveStageCauses)[number];
+
 const hostFailures = [
   "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError",
   "sqlite", "resource", "module", "assertion", "migration", "unexpected",
@@ -202,6 +218,9 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
     keep("last_step", ["available", "downloaded", "prepared", "unknown"]);
     keep("retry", ["initial", "stale_archive_retry"]);
   }
+  if (key === "brain_failure" && stage === "account_publish" && kind === "snapshot_stalled") {
+    keep("snapshot_failure", snapshotFailures);
+  }
   if (key === "brain_failure" && stages[stage] === hostFailures) {
     keep("detail_code", [
       "EIO", "EMFILE", "ENFILE", "ENOMEM", "MODULE_NOT_FOUND", "ERR_MODULE_NOT_FOUND",
@@ -234,11 +253,18 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
     if (stage === "auto_save" || stage === "auto_save_sync") {
       keep("trigger", ["turn_end", "turn_error", "periodic_10m"]);
       keep("retry", ["initial", "after_wait"]);
+      if (stage === "auto_save" && kind === "stage") {
+        keep("stage_op", autoSaveStageOps);
+        keep("stage_cause", autoSaveStageCauses);
+      }
     }
     if (stage === "account_settings" || stage === "account_vault") {
       keep("route", ["project", "machine"]);
       keep("runtime_mode", ["primary", "isolated", "app_fallback"]);
-      keep("cause", ["domain_unavailable", "project_registration", "connection", "brain_reply", "other"]);
+      keep("cause", accountCauses);
+      if (stage === "account_vault" && kind === "get" && tags.route === "machine") {
+        keep("cause", machineVaultReadCauses);
+      }
     }
     if (stage === "cloud_account") {
       keep("operation", ACCOUNT_CALL_OPERATIONS);

@@ -94,7 +94,6 @@ function providerHistorySources(): ProviderHistorySource[] {
     },
     { provider: "opencode", label: "OpenCode", paths: openCodeDataDirs(), note: "One database plus file snapshots, managed by OpenCode." },
     { provider: "droid", label: "Droid", paths: [path.join(factoryConfigHome(), "sessions")], note: "Managed by Droid." },
-    { provider: "cursor", label: "Cursor", paths: [path.join(home, ".cursor", "chats")], note: "Managed by Cursor." },
     { provider: "copilot", label: "Copilot", paths: [path.join(copilotConfigHome(), "session-state")], note: "Managed by Copilot." },
     { provider: "pi", label: "Pi", paths: [path.join(home, ".pi", "agent", "sessions")], note: "Managed by Pi." },
     { provider: "grok", label: "Grok", paths: [grokSessionsDir()], note: "Managed by Grok." },

@@ -44,12 +44,6 @@ describe("cliChildLineageFromRow", () => {
     });
   });
 
-  it("names the provider for tool types that differ from it", () => {
-    expect(cliChildLineageFromRow(cliRow({
-      toolType: "cursor-cli",
-      resumeMetadata: { ...cliRow().resumeMetadata!, provider: undefined as never },
-    }))?.provider).toBe("cursor");
-  });
 
   it("returns null for anything that is not a parented agent CLI", () => {
     expect(cliChildLineageFromRow(null)).toBeNull();

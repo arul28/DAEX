@@ -128,7 +128,7 @@ export type CreateDaexChatOptions = {
    * The environment the runtime starts with. Defaults to this process's
    * environment. `useMachineLogin: false` isolates the providers' sign-in
    * folders, not variables: an `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or
-   * `CURSOR_API_KEY` here is visible to the runtime, so leave them out when end
+   * `XAI_API_KEY` here is visible to the runtime, so leave them out when end
    * users must run only on their own logins and keys. The host's own `ADE_*`
    * variables are always removed.
    */
@@ -261,7 +261,6 @@ export type ThreadOpenOptions = {
    * |----------|-------------|------------------------------------------------|
    * | claude   | enforced    | nothing (MCP-wise)                             |
    * | codex    | best-effort | servers contributed by a Codex *plugin*        |
-   * | cursor   | best-effort | user-layer servers                             |
    * | droid    | best-effort | tools appearing only after the first sweep     |
    * | opencode | best-effort | the global OpenCode config dir (for auth)      |
    * | muse     | best-effort | ~/.config/muse and a trusted `.mcp.json`       |

@@ -999,10 +999,6 @@ describe("a person's plain message into a running turn", () => {
         return opened;
       }),
     },
-    {
-      provider: "cursor", model: "auto", modelId: "cursor/auto",
-      hold: () => { vi.stubEnv("CURSOR_API_KEY", "cursor-test-key"); mockState.cursorSendPromptGate = never(); },
-    },
     { provider: "droid", model: "claude-opus-4-6", modelId: "droid/claude-opus-4-6", hold: () => { mockState.droidPromptGate = never(); } },
     {
       provider: "opencode", model: "", modelId: "opencode/openai/gpt-5.4",

@@ -26,7 +26,7 @@ import type { TerminalToolType } from "../../../../shared/types";
 // Muse and Pi are left out: their own logos are already bare images (Meta's
 // mark, the Pi glyph), and their masked provider-marks draw as a solid square.
 const BARE_MARK_TOOLS: ReadonlySet<string> = new Set([
-  "claude", "codex", "cursor", "droid", "copilot", "opencode", "qwen", "kimi", "grok",
+  "claude", "codex", "droid", "copilot", "opencode", "qwen", "kimi", "grok",
 ]);
 
 type TileIdentity = Pick<ProviderDescriptor, "label" | "logo" | "preview"> & { id: string };

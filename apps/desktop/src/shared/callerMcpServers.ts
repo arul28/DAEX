@@ -77,7 +77,7 @@ export type CallerMcpSupport = {
  * row's `level` is a change to both of those too.
  *
  * The rows live in the provider profiles (`shared/providerCapabilities.ts`,
- * each profile's `chat.mcp`), so all 13 providers have one: a provider added
+ * each profile's `chat.mcp`), so all 12 providers have one: a provider added
  * without its MCP decision is a compile error there.
  */
 export const CALLER_MCP_SUPPORT: Readonly<Record<ProviderId, CallerMcpSupport>> =
@@ -359,7 +359,7 @@ export const CTO_MCP_SERVER_NAME = "daex-cto";
  * policies still match it as an alias of `daex-cto` (permissionPolicy.ts).
  */
 export const LEGACY_CTO_MCP_SERVER_NAME = "ade-cto";
-/** Secret-free stdio MCP bridge for Composio-connected apps (works on all 13 providers). */
+/** Secret-free stdio MCP bridge for Composio-connected apps (works on all 12 providers). */
 export const DAEX_APPS_MCP_SERVER_NAME = "daex-apps" as const;
 
 /**

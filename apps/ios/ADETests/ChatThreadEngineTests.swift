@@ -1152,7 +1152,7 @@ final class ChatThreadEngineTests: XCTestCase {
   }
 
   func testRefusedSteerHidesItsEarlierBubbleExactly() async {
-    // A Cursor/OpenCode steer shows as `accepted` while the live turn decides
+    // An OpenCode steer shows as `accepted` while the live turn decides
     // and comes back `queued` when it refuses; the newest row hides the
     // earlier bubble. The accepted row is below the checkpoint, so the message
     // fold cannot adopt the new hidden set and refolds.
@@ -1454,6 +1454,7 @@ private func chatThreadFramePresentationMismatch(
     )
   )
   if frame.isStreamingTurn != isStreaming { return "isStreamingTurn" }
+  if frame.activeTurnStartTimestamp != ((isStreaming || full.transcriptIndicatesActiveTurn) ? WorkActivityIndicator.activeTurnStartTimestamp(from: frame.transcript) : nil) { return "activeTurnStartTimestamp" }
   let streamingId = isStreaming && full.transcriptHasInterruptibleActivity ? full.latestMessageAssistantId : nil
   if frame.streamingAssistantMessageId != streamingId { return "streamingAssistantMessageId" }
   if frame.transcriptIndicatesActiveTurn != full.transcriptIndicatesActiveTurn { return "frame.transcriptIndicatesActiveTurn" }

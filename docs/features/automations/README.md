@@ -36,7 +36,6 @@ brain's project scope, and by desktop main when it hosts a project):
 | `automationPrBranchLane.ts` | `laneMode: "pr-branch"`: the PR's linked lane fast-forwarded to the PR head, or a lane imported from the head branch; never another lane. |
 | `githubPollingService.ts` | Direct GitHub REST polling; idle unless an enabled rule has a `github.*` trigger. |
 | `linearAutomationDispatch.ts`, `linearIngressService.ts`, `linearRelayConfig.ts` | Linear events over the relay. |
-| `cursorCloudIngressService.ts` | Cursor Cloud status events, polled every 45 s only while a `cursor.*` rule exists. |
 | `automationSecretService.ts` | `${env:VAR}` secrets. |
 
 Shared: `apps/desktop/src/shared/automationLimits.ts`, `automationAvailability.ts`,
@@ -185,7 +184,7 @@ rule belongs to, with a stored title), `originRequest`, `oneShot`, `maxRuns`
 - `{ kind: "built-in", targetLaneId?, builtIn: { actions } }`: deterministic DAEX actions.
 
 Triggers are time-based (`schedule`, 5-field cron) or action-based (manual,
-git, GitHub, lane, file, session, webhook, Linear, Cursor). See
+git, GitHub, lane, file, session, webhook, Linear). See
 [triggers-and-actions.md](./triggers-and-actions.md).
 
 ## Execution surfaces

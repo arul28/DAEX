@@ -36,8 +36,8 @@ type Logger = {
 const CLEANUP_WINDOW_MS = 10 * 60_000;
 /** A person's use is reported at most this often during the cleanup. */
 const USE_REPORT_EVERY_MS = 30_000;
-/** Outside the cleanup, a person's use is reported at most this often. */
-const PERSON_USE_REPORT_EVERY_MS = 60 * 60_000;
+/** Outside the cleanup, a person's use is reported at most this often (kept well under the server's 90m idle backstop). */
+const PERSON_USE_REPORT_EVERY_MS = 10 * 60_000;
 /** A use the server didn't take goes again after each of these, then with the next use. */
 const USE_RETRIES_MS = [2_000, 10_000, 30_000];
 /** The person's work waits at most this long for the `/use` answer. */

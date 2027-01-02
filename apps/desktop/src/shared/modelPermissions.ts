@@ -1,22 +1,4 @@
-// Canonical per-provider permission vocabulary for the composer's model chip and
-// the `@` model rows.
-//
-// A model chip carries a thinking level and a permission value. The permission
-// value is the PROVIDER'S OWN word for the mode — Claude's `bypassPermissions`,
-// Codex's `full-auto` preset, Droid's `auto-high` — not ADE's generic
-// `AgentChatPermissionMode`. That is what lets the chip show "Bypass" for Claude
-// and "Full auto" for OpenCode, matching the composer footer exactly.
-//
-// Pure: values + labels only, no rendering. The desktop footer, the chip
-// and iOS all read one list, so a provider that adds a mode cannot drift.
-//
-// The send-time token may carry either a native value or one of the legacy
-// generic values (`@model:…?perm=full-auto`) written before this module existed;
-// `resolveModelPermissionValue` maps both onto the provider's native vocabulary,
-// and `nativePermissionToCliMode` maps a native value back to the generic word
-// the `ade chat create` / `ade chat handoff` flags accept.
 
-import { CURSOR_AVAILABLE_MODE_IDS, formatCursorModeLabel } from "./cursorModes";
 import { isProfileProvider, offersAutoInOpenCodeWords, offersConfigFilePermissionMode } from "./providerCapabilities";
 import {
   AGENT_CHAT_DEVIN_CHAT_PERMISSION_MODE_VALUES,
@@ -98,10 +80,6 @@ export function piPermissionModeFromGeneric(mode: string | null | undefined): Pi
   return undefined;
 }
 
-const CURSOR_OPTIONS: ModelPermissionOption[] = CURSOR_AVAILABLE_MODE_IDS.map((id) => ({
-  value: id,
-  label: formatCursorModeLabel(id),
-}));
 
 const DROID_OPTIONS: ModelPermissionOption[] = AGENT_CHAT_DROID_PERMISSION_MODE_OPTIONS.map((option) => ({
   value: option.value,
@@ -283,7 +261,6 @@ export function modelPermissionOptions(provider: string | null | undefined): Mod
   const p = String(provider ?? "").trim().toLowerCase();
   if (p === "claude") return CLAUDE_OPTIONS;
   if (p === "codex") return CODEX_OPTIONS;
-  if (p === "cursor") return CURSOR_OPTIONS;
   if (isDroidProvider(p)) return DROID_OPTIONS;
   if (p === "muse") return MUSE_OPTIONS;
   if (p === "devin") return DEVIN_OPTIONS;
@@ -300,7 +277,6 @@ export function defaultModelPermission(provider: string | null | undefined): str
   const p = String(provider ?? "").trim().toLowerCase();
   if (p === "claude") return "default";
   if (p === "codex") return "default";
-  if (p === "cursor") return "agent";
   if (isDroidProvider(p)) return "auto-low";
   if (p === "muse") return DEFAULT_MUSE_PERMISSION_MODE;
   if (p === "devin") return "accept-edits";
@@ -336,18 +312,6 @@ export function legacyPermissionToNative(provider: string | null | undefined, le
   }
   if (p === "codex") {
     return isModelPermissionValue("codex", legacy) ? legacy : null;
-  }
-  if (p === "cursor") {
-    switch (legacy) {
-      case "plan": return "plan";
-      case "full-auto": return "full-auto";
-      case "default":
-      case "auto":
-      case "edit":
-      case "config-toml":
-        return "agent";
-      default: return null;
-    }
   }
   if (isDroidProvider(p)) {
     const native: AgentChatDroidPermissionMode | undefined =
@@ -413,17 +377,6 @@ export function nativePermissionToCliMode(provider: string | null | undefined, n
   }
   if (p === "codex") {
     return isModelPermissionValue("codex", native) ? native : null;
-  }
-  if (p === "cursor") {
-    switch (native) {
-      case "plan": return "plan";
-      case "full-auto": return "full-auto";
-      case "agent":
-      case "ask":
-      case "debug":
-      default:
-        return isModelPermissionValue("cursor", native) ? "default" : null;
-    }
   }
   if (isDroidProvider(p)) {
     if (native === "agi") return "full-auto";

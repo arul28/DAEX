@@ -5,6 +5,7 @@ import { installLaneShareRequestNotices } from "./laneShareRequestNotice";
 import { closeLaneShareSheet, useLaneShareStore } from "./laneShareStore";
 import { usePortalContainer } from "../ui/portalContainer";
 import { Z_LAYERS } from "../ui/zLayers";
+import { ActionDialogErrorBoundary } from "../app/ActionDialogErrorBoundary";
 import "./laneShare.css";
 
 /** The header popover's width (`LANE_SHARE_PANEL_WIDTH`), kept here so the lazy panel stays lazy. */
@@ -48,20 +49,26 @@ export function LaneShareSheetHost() {
           style={{ zIndex: Z_LAYERS.popover, width: LANE_SHARE_SHEET_WIDTH }}
           data-testid="lane-share-sheet"
         >
-          <Suspense fallback={<div className="ade-ls-sheet-loading">Loading…</div>}>
-            <LaneSharePanel
-              // A new lane, machine, or focused person is a fresh panel state.
-              key={`${request.listKey ?? ""}:${request.laneId}:${request.grantId ?? ""}`}
-              laneId={request.laneId}
-              laneName={request.laneName}
-              pin={request.pin}
-              listKey={request.listKey}
-              machineName={request.machineName}
-              focusGrantId={request.grantId ?? null}
-              isPrimary={request.isPrimary}
-              onClose={closeLaneShareSheet}
-            />
-          </Suspense>
+          <ActionDialogErrorBoundary
+            key={`${request.listKey ?? ""}:${request.laneId}:${request.grantId ?? ""}`}
+            name="lane_share_panel"
+            onRecover={closeLaneShareSheet}
+          >
+            <Suspense fallback={<div className="ade-ls-sheet-loading">Loading…</div>}>
+              <LaneSharePanel
+                // A new lane, machine, or focused person is a fresh panel state.
+                key={`${request.listKey ?? ""}:${request.laneId}:${request.grantId ?? ""}`}
+                laneId={request.laneId}
+                laneName={request.laneName}
+                pin={request.pin}
+                listKey={request.listKey}
+                machineName={request.machineName}
+                focusGrantId={request.grantId ?? null}
+                isPrimary={request.isPrimary}
+                onClose={closeLaneShareSheet}
+              />
+            </Suspense>
+          </ActionDialogErrorBoundary>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

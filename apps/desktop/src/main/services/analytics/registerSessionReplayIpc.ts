@@ -1,13 +1,20 @@
 import { ipcMain } from "electron";
 import { IPC } from "../../../shared/ipc";
-import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../../shared/types/productAnalytics";
+import {
+  normalizeReplaySessionId,
+  type ProductAnalyticsReplayConfigResult,
+} from "../../../shared/types/productAnalytics";
 import { isInternalInstall } from "../../sentry/priorOptOut";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import { resolveProductAnalyticsEndpoint, type ProductAnalyticsService } from "./productAnalyticsService";
 
+const DEFAULT_LOCK_RETRY_DELAYS_MS = [25, 75, 150] as const;
+
 /**
  * Hands this desktop window what it needs to record a session replay
- * (`renderer/lib/sessionReplay.ts`), or null while analytics is off.
+ * (`renderer/lib/sessionReplay.ts`), `{ busy: true }` when analytics consent is
+ * on but the state lock is held by another writer, or null while analytics is
+ * off.
  *
  * No remote pin: a replay records the window of THIS desktop app under this
  * computer's analytics consent, so it is never about a chat, lane, session or
@@ -19,11 +26,12 @@ export function registerSessionReplayIpc(args: {
   appVersion: string;
   releaseChannel: string;
   logger: { warn: (event: string, data: Record<string, unknown>) => void };
+  retryDelaysMs?: readonly number[];
 }): void {
   let activeSenderId: number | null = null;
   const watchedSenders = new Set<number>();
 
-  ipcMain.handle(IPC.analyticsGetReplayConfig, async (event): Promise<ProductAnalyticsReplayConfig | null> => {
+  ipcMain.handle(IPC.analyticsGetReplayConfig, async (event): Promise<ProductAnalyticsReplayConfigResult> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, args.logger, IPC.analyticsGetReplayConfig)) return null;
     // Null unless events are being sent: analytics off, DO_NOT_TRACK, or an
     // unconfigured build all answer null here.
@@ -31,16 +39,31 @@ export function registerSessionReplayIpc(args: {
     // flag also skips internal accounts once signed in; the install marker
     // covers a machine before sign-in.
     if (isInternalInstall()) return null;
-    const distinctId = args.analytics.getDistinctId();
     const endpoint = resolveProductAnalyticsEndpoint();
-    if (!distinctId || !endpoint) return null;
-    return {
-      projectToken: endpoint.token,
-      apiHost: endpoint.host,
-      distinctId,
-      appVersion: args.appVersion,
-      releaseChannel: args.releaseChannel,
-    };
+    if (!endpoint) return null;
+    const retryDelays = args.retryDelaysMs ?? DEFAULT_LOCK_RETRY_DELAYS_MS;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      let busy = false;
+      const distinctId = args.analytics.getDistinctId(() => { busy = true; });
+      if (distinctId) {
+        return {
+          projectToken: endpoint.token,
+          apiHost: endpoint.host,
+          distinctId,
+          appVersion: args.appVersion,
+          releaseChannel: args.releaseChannel,
+        };
+      }
+      if (!busy) return null;
+      if (attempt < retryDelays.length) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, retryDelays[attempt]!);
+          timer.unref?.();
+        });
+        if (event.sender.isDestroyed() || isInternalInstall()) return null;
+      }
+    }
+    return { busy: true };
   });
 
   ipcMain.handle(IPC.analyticsSetReplaySessionId, async (event, rawSessionId: unknown): Promise<void> => {

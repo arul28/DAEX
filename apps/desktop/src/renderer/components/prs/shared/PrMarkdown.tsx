@@ -341,17 +341,6 @@ function PrImage({
       </span>
     );
   }
-  if (altText && isCursorActionImage(src, altText)) {
-    return (
-      <span
-        data-pr-action-badge="true"
-        className="my-1 inline-flex items-center rounded-[6px] px-2 py-0.5 align-middle text-[11px] font-medium"
-        style={{ color: COLORS.textPrimary, background: COLORS.recessedBg, border: `1px solid ${COLORS.border}` }}
-      >
-        {altText}
-      </span>
-    );
-  }
   // A picture the author uploaded as proof carries its proof id in the title
   // (see prBodyProof.ts): this machine's copy when it has one, else GitHub's.
   const proofId = prProofIdFromTitle(title);

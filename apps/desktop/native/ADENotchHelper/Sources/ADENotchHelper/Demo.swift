@@ -23,7 +23,7 @@ enum Demo {
         // Lobe's avatar colours and mark sizes, as DAEX's ProviderLogo draws them.
         let claude = PeekAvatar(path: logo("ProviderClaude", "claude-color.svg"), background: "#D97757", template: true, scale: 0.62)
         let codex = PeekAvatar(path: logo("ProviderCodex", "codex-color.svg"), background: "#FFFFFF", scale: 1)
-        let cursor = PeekAvatar(path: logo("ProviderCursor", "cursor.svg"), background: "#000000", template: true, scale: 0.56)
+        let grokBuild = PeekAvatar(path: logo("ProviderGrokBuild", "grok-build.svg"), background: "#000000", template: true, scale: 0.56)
         let studio = PeekMachine(name: "Mac Studio", platform: .mac, formFactor: .box, color: "#2bc4b4")
         let macbook = PeekMachine(name: "MacBook", platform: .mac, formFactor: .laptop, color: "#e26fb1")
         let cloud = PeekMachine(name: "DAEX Cloud", platform: .linux, cloud: true)
@@ -33,7 +33,7 @@ enum Demo {
             PeekItem(id: "2", kind: .done, title: "Speed up the PR list", detail: "checks passing",
                      lane: "perf-pass", laneColor: "#2bc4b4", insertions: 184, deletions: 32, machine: cloud, avatar: codex),
             PeekItem(id: "3", kind: .failed, title: "Polish the settings page", detail: "tsc exited with code 2",
-                     lane: "ui-polish", laneColor: "#e8a33d", avatar: cursor),
+                     lane: "ui-polish", laneColor: "#e8a33d", avatar: grokBuild),
         ]
         let burst: [PeekItem] = [
             PeekItem(id: "4", kind: .done, title: "Add Linear sync retries", lane: "linear-sync", laneColor: "#8fc93a",

@@ -27,6 +27,7 @@ export type CloudActionOrigin = "person" | "agent" | "system" | "stripe_backstop
 /** The refusals worth counting, as the codes and reasons the routes answer with. */
 export type CloudRefusal =
   | "out_of_hours"
+  | "free_github_hold"
   /** Past the hidden cap on computers awake at once (never a plan limit). */
   | "awake_cap"
   /** Past the plan's computer limit (Pricing v2, `computer_limit`). */
@@ -666,6 +667,7 @@ export type CloudSafetyStep =
   | "burst_hold" | "blocked_email_domain" | "blocked_route_hit"
   | "scripted_ad_scraper" | "synthetic_chat_cap" | "bucket_rate_limited"
   | "zero_fill_cooldown" | "zero_fill_sustained_pause" | "zero_fill_recovered"
+  | "ad_price_zero_fill_refused"
   | "fallback_spend_warn" | "fallback_hard_cap";
 
 export type CloudSafetyOperation =
@@ -933,6 +935,196 @@ export function captureFreeModelsRefusal(
         ...(event.country ? { country: event.country } : {}),
         $geoip_disable: true,
       },
+    });
+  })());
+}
+
+/** Seed prefix for the nightly owner P&L and operational rollup (`ade_owner_day`). */
+export const OWNER_DAY_UUID_PREFIX = "ade-owner-day-v1";
+
+/**
+ * One fleet-wide owner daily P&L, spend, income, ad delivery, partner balance,
+ * and backlog summary emitted once per completed UTC day (`costReport.ts`).
+ * Aggregate totals only: never user IDs, emails, prompts, replies, or per-user billing.
+ * Money is USD (`null` when unreadable or unavailable, never a silent zero).
+ */
+export type OwnerDaySummary = {
+  computedAtMs: number;
+  // Spend by provider (USD)
+  spendCloudflareUsd: number | null;
+  spendAgent37Usd: number | null;
+  spendNomacUsd: number | null;
+  spendRevylUsd: number | null;
+  spendOpenrouterUsd: number | null;
+  spendTypesafeUsd: number | null;
+  spendComposioUsd: number | null;
+  spendVoiceUsd: number | null;
+  spendDiskEstimateUsd: number | null;
+  // Existing usage breakdown (USD)
+  spendComputeUsd: number;
+  spendDiskUsd: number;
+  spendSnapshotsUsd: number;
+  spendPhoneUsd: number;
+  spendFreeModelsUsd: number;
+  // Totals & fixed costs (USD)
+  spendTotalUsd: number;
+  fixedCostsMonthUsd: number | null;
+  fixedCostsDayUsd: number | null;
+  fixedCostsToDateUsd: number | null;
+  // Stripe (USD, excluding owner & test accounts)
+  stripeGrossUsd: number | null;
+  stripeFeesUsd: number | null;
+  stripeRefundsUsd: number | null;
+  stripeNetUsd: number | null;
+  stripeExcludedOwnerAndTestUsd: number | null;
+  // Gravity (USD)
+  gravityPublisherAdsUsd: number | null;
+  gravityPublisherIndexUsd: number | null;
+  gravityAdvertiseSpendUsd: number | null;
+  // Income & net (USD)
+  incomeTotalUsd: number | null;
+  netUsd: number | null;
+  // Ad delivery (total + Free Models vs Cloud/Phone where available)
+  adImpressions: number | null;
+  adClicks: number | null;
+  adHides: number;
+  adRequestsTotal: number;
+  adFilledTotal: number;
+  cloudPhoneAdRequests: number;
+  cloudPhoneAdFilled: number;
+  freeModelsAdRevenueUsd: number | null;
+  freeModelsAdImpressions: number | null;
+  freeModelsAdClicks: number | null;
+  cloudPhoneAdRevenueUsd: number | null;
+  cloudPhoneAdImpressions: number | null;
+  cloudPhoneAdClicks: number | null;
+  // Partner balances (point-in-time USD snapshots at nightly run time; never sum across days)
+  balanceAgent37Usd: number | null;
+  balanceNomacUsd: number | null;
+  balanceOpenrouterUsd: number | null;
+  balanceRevylCreditsUsd: number | null;
+  // Idle cleanup failed-save backlog
+  idleFailedSaveBacklog: number | null;
+  idleFailedSaveDiskUsd: number | null;
+  // Cost by account type (mutually exclusive USD partition of cloud_account_days)
+  ownerCostUsd: number;
+  giftedCostUsd: number;
+  testCostUsd: number;
+  freeCostUsd: number;
+  paidStripeCostUsd: number;
+  // Unreadable or estimated source names
+  sourceGaps: string[];
+};
+
+const nullableUsd = (value: number | null): number | null =>
+  value != null && Number.isFinite(value) ? Math.round(value * 1_000_000) / 1_000_000 : null;
+const finiteUsd = (value: number): number =>
+  Number.isFinite(value) ? Math.round(value * 1_000_000) / 1_000_000 : 0;
+const nullableInt = (value: number | null): number | null =>
+  value != null && Number.isFinite(value) ? Math.max(0, Math.round(value)) : null;
+const nonNegInt = (value: number): number =>
+  Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+
+/**
+ * Builds the PostHog capture payload for `ade_owner_day`.
+ * Pure helper so both the nightly cron and an optional dry-run/backfill script
+ * produce the exact same event shape and deterministic UUID.
+ */
+export async function buildOwnerDayEventPayload(
+  day: string,
+  summary: OwnerDaySummary,
+  revision?: string,
+): Promise<{
+  event: "ade_owner_day";
+  distinct_id: typeof SERVER_DISTINCT_ID;
+  uuid: string;
+  timestamp: string;
+  properties: Record<string, unknown>;
+}> {
+  const seed = revision ? `${OWNER_DAY_UUID_PREFIX}:${day}:${revision}` : `${OWNER_DAY_UUID_PREFIX}:${day}`;
+  return {
+    event: "ade_owner_day",
+    distinct_id: SERVER_DISTINCT_ID,
+    uuid: await uuidFromSeed(seed),
+    timestamp: `${day}T12:00:00.000Z`,
+    properties: {
+      client: "account",
+      activity_day: day,
+      computed_at_ms: nonNegInt(summary.computedAtMs),
+      spend_cloudflare_usd: nullableUsd(summary.spendCloudflareUsd),
+      spend_agent37_usd: nullableUsd(summary.spendAgent37Usd),
+      spend_nomac_usd: nullableUsd(summary.spendNomacUsd),
+      spend_revyl_usd: nullableUsd(summary.spendRevylUsd),
+      spend_openrouter_usd: nullableUsd(summary.spendOpenrouterUsd),
+      spend_typesafe_usd: nullableUsd(summary.spendTypesafeUsd),
+      spend_composio_usd: nullableUsd(summary.spendComposioUsd),
+      spend_voice_usd: nullableUsd(summary.spendVoiceUsd),
+      spend_disk_estimate_usd: nullableUsd(summary.spendDiskEstimateUsd),
+      spend_compute_usd: finiteUsd(summary.spendComputeUsd),
+      spend_disk_usd: finiteUsd(summary.spendDiskUsd),
+      spend_snapshots_usd: finiteUsd(summary.spendSnapshotsUsd),
+      spend_phone_usd: finiteUsd(summary.spendPhoneUsd),
+      spend_free_models_usd: finiteUsd(summary.spendFreeModelsUsd),
+      spend_total_usd: finiteUsd(summary.spendTotalUsd),
+      fixed_costs_month_usd: nullableUsd(summary.fixedCostsMonthUsd),
+      fixed_costs_day_usd: nullableUsd(summary.fixedCostsDayUsd),
+      fixed_costs_to_date_usd: nullableUsd(summary.fixedCostsToDateUsd),
+      stripe_gross_usd: nullableUsd(summary.stripeGrossUsd),
+      stripe_fees_usd: nullableUsd(summary.stripeFeesUsd),
+      stripe_refunds_usd: nullableUsd(summary.stripeRefundsUsd),
+      stripe_net_usd: nullableUsd(summary.stripeNetUsd),
+      stripe_excluded_owner_and_test_usd: nullableUsd(summary.stripeExcludedOwnerAndTestUsd),
+      gravity_publisher_ads_usd: nullableUsd(summary.gravityPublisherAdsUsd),
+      gravity_publisher_index_usd: nullableUsd(summary.gravityPublisherIndexUsd),
+      gravity_advertise_spend_usd: nullableUsd(summary.gravityAdvertiseSpendUsd),
+      income_total_usd: nullableUsd(summary.incomeTotalUsd),
+      net_usd: nullableUsd(summary.netUsd),
+      ad_impressions: nullableInt(summary.adImpressions),
+      ad_clicks: nullableInt(summary.adClicks),
+      ad_hides: nonNegInt(summary.adHides),
+      ad_requests_total: nonNegInt(summary.adRequestsTotal),
+      ad_filled_total: nonNegInt(summary.adFilledTotal),
+      cloud_phone_ad_requests: nonNegInt(summary.cloudPhoneAdRequests),
+      cloud_phone_ad_filled: nonNegInt(summary.cloudPhoneAdFilled),
+      free_models_ad_revenue_usd: nullableUsd(summary.freeModelsAdRevenueUsd),
+      free_models_ad_impressions: nullableInt(summary.freeModelsAdImpressions),
+      free_models_ad_clicks: nullableInt(summary.freeModelsAdClicks),
+      cloud_phone_ad_revenue_usd: nullableUsd(summary.cloudPhoneAdRevenueUsd),
+      cloud_phone_ad_impressions: nullableInt(summary.cloudPhoneAdImpressions),
+      cloud_phone_ad_clicks: nullableInt(summary.cloudPhoneAdClicks),
+      balance_agent37_usd: nullableUsd(summary.balanceAgent37Usd),
+      balance_nomac_usd: nullableUsd(summary.balanceNomacUsd),
+      balance_openrouter_usd: nullableUsd(summary.balanceOpenrouterUsd),
+      balance_revyl_credits_usd: nullableUsd(summary.balanceRevylCreditsUsd),
+      idle_failed_save_backlog: nullableInt(summary.idleFailedSaveBacklog),
+      idle_failed_save_disk_usd: nullableUsd(summary.idleFailedSaveDiskUsd),
+      owner_cost_usd: finiteUsd(summary.ownerCostUsd),
+      gifted_cost_usd: finiteUsd(summary.giftedCostUsd),
+      test_cost_usd: finiteUsd(summary.testCostUsd),
+      free_cost_usd: finiteUsd(summary.freeCostUsd),
+      paid_stripe_cost_usd: finiteUsd(summary.paidStripeCostUsd),
+      source_gaps: [...new Set(summary.sourceGaps)].sort(),
+      $process_person_profile: false,
+      $geoip_disable: true,
+    },
+  };
+}
+
+export function captureOwnerDay(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  day: string,
+  summary: OwnerDaySummary,
+  revision?: string,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    const payload = await buildOwnerDayEventPayload(day, summary, revision);
+    await sendAccountEvent(env, null, {
+      event: payload.event,
+      uuid: payload.uuid,
+      timestamp: payload.timestamp,
+      properties: payload.properties,
     });
   })());
 }

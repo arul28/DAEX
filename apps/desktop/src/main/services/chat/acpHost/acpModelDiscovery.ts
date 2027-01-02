@@ -105,6 +105,8 @@ export type LiveAcpModelEntry = { id: string; name?: string | null };
  * - Antigravity: no efforts (its models differ — an Orchestrator takes none —
  *   and `agy --effort` on such a model runs another model). Its dialect
  *   normally supplies `effortsByModel`, so this is the no-catalog fallback.
+ * - Grok Build: wait for that model. Plans can fix the effort, and Max on
+ *   a large-context beta says nothing about the other models in the list.
  * - Others: the session's listed efforts, the only evidence there is.
  *
  * `effortsByModel` is the exception that comes before all of that: a dialect
@@ -134,12 +136,20 @@ export function buildLiveAcpModelDescriptors(args: {
     if (known) reasoningTiers = [...known];
     else if (modelId === args.currentModelId) reasoningTiers = advertised;
     else if (learned.length) reasoningTiers = [...learned];
-    else reasoningTiers = args.provider === "antigravity" ? [] : advertised;
+    else reasoningTiers = args.provider === "antigravity" || args.provider === "grok" ? [] : advertised;
     const name = entry.name?.trim();
-    out.push(createDynamicAcpModelDescriptor(args.provider, modelId, {
+    const row = createDynamicAcpModelDescriptor(args.provider, modelId, {
       ...(name && name !== modelId ? { displayName: name } : {}),
       ...(reasoningTiers.length ? { reasoningTiers } : {}),
-    }));
+      ...(args.provider === "grok" && modelId === "grok-5-beta" ? { contextWindow: 256_000 } : {}),
+      // These models accepted inline images in the ACP probes in grok.ts.
+      ...(args.provider === "grok" && /^(?:grok-4\.6|grok-4\.7(?:-build-fast)?)$/.test(modelId)
+        ? { capabilities: { vision: true } } : {}),
+    });
+    if (args.provider === "grok" && modelId === args.currentModelId && !reasoningTiers.length) {
+      row.reasoningTiers = [];
+    }
+    out.push(row);
   }
   return out;
 }
@@ -159,8 +169,9 @@ type PersistedFile = { version: number; providers: Partial<Record<AcpModelProvid
  * Antigravity 4: each model's efforts come from the entry call's own catalog
  * (`models.availableModels`), so Claude Opus and Sonnet get their low/medium/
  * high pickers instead of none; a revision 3 list had them empty.
+ * Grok 3: drop effort lists inferred from a different model.
  */
-const CATALOG_REVISION: Partial<Record<AcpModelProviderGroup, number>> = { antigravity: 4 };
+const CATALOG_REVISION: Partial<Record<AcpModelProviderGroup, number>> = { antigravity: 4, grok: 3 };
 let fileMemo: PersistedFile | null = null;
 let appliedFromDisk = false;
 
@@ -296,7 +307,7 @@ export async function applyPersistedAcpModelCatalogsAsync(): Promise<void> {
 }
 
 function signature(models: readonly ModelDescriptor[]): string {
-  return JSON.stringify(models.map((model) => [model.id, model.displayName, model.reasoningTiers ?? []]));
+  return JSON.stringify(models.map((model) => [model.id, model.displayName, model.reasoningTiers]));
 }
 
 /** The last report each provider's registry took, and the registry generation it left. */
@@ -342,18 +353,21 @@ export function recordAcpSessionModelCatalog(provider: AcpModelProviderGroup, de
 
 /**
  * The provider's sign-in changed (signed out, or signed in again, possibly as
- * another account), so its saved list may belong to someone else. It stays
- * shown, but counts as old: the next catalog read probes for the real one.
+ * another account). Retire account-specific previews immediately. Other
+ * providers retain their existing stale-while-refreshing behavior.
  */
 export function markAcpModelCatalogStale(provider: AcpModelProviderGroup): void {
   // A discovery run that began before this belongs to the old sign-in: its
   // answer is dropped and no new request joins it (`runDiscovery`).
-  signInGeneration.set(provider, currentSignInGeneration(provider) + 1);
+  signInGeneration.set(provider, acpCatalogSignInGeneration(provider) + 1);
   const saved = readFile().providers[provider];
   lastEmptyAt.delete(provider);
   lastRecorded.delete(provider);
   failureBackoff.delete(provider);
-  if (saved && saved.savedAt !== 0) persist(provider, saved.models, 0);
+  if (provider === "grok" || provider === "antigravity") {
+    replaceDynamicAcpModelDescriptors(provider, []);
+    if (saved) persist(provider, [], 0);
+  } else if (saved && saved.savedAt !== 0) persist(provider, saved.models, 0);
 }
 
 /** Replace a provider's list with a complete answer from the provider, and persist it. */
@@ -449,12 +463,12 @@ const inFlight = new Set<AcpModelProviderGroup>();
 const runningDiscovery = new Map<AcpModelProviderGroup, { generation: number; promise: Promise<boolean> }>();
 /** Moves when a provider's sign-in changes (`markAcpModelCatalogStale`). */
 const signInGeneration = new Map<AcpModelProviderGroup, number>();
-function currentSignInGeneration(provider: AcpModelProviderGroup): number {
+export function acpCatalogSignInGeneration(provider: AcpModelProviderGroup): number {
   return signInGeneration.get(provider) ?? 0;
 }
 /** A discovery run is going that began under the current sign-in. */
 function hasCurrentRun(provider: AcpModelProviderGroup): boolean {
-  return runningDiscovery.get(provider)?.generation === currentSignInGeneration(provider);
+  return runningDiscovery.get(provider)?.generation === acpCatalogSignInGeneration(provider);
 }
 const failureBackoff = new Map<AcpModelProviderGroup, FailureBackoff>();
 function providerFailureBackoff(provider: AcpModelProviderGroup): FailureBackoff {
@@ -492,13 +506,13 @@ function providerOnDisk(provider: AcpModelProviderGroup, options?: DiscoveryOpti
 function runDiscovery(provider: AcpModelProviderGroup, options?: DiscoveryOptions): Promise<boolean> {
   // Requests under one sign-in share one run; a run from before a sign-in
   // change is not joined, so a Refresh after the change asks again.
-  const generation = currentSignInGeneration(provider);
+  const generation = acpCatalogSignInGeneration(provider);
   const running = runningDiscovery.get(provider);
   if (running && running.generation === generation) return running.promise;
   const run = (async () => {
     try {
       const models = await discoverProviderModels(provider, options?.env ?? process.env);
-      if (generation !== currentSignInGeneration(provider)) {
+      if (generation !== acpCatalogSignInGeneration(provider)) {
         // The sign-in changed while this run waited: its list may be the
         // previous account's, so it neither replaces the list nor clears the
         // old marker the change set.
@@ -519,7 +533,7 @@ function runDiscovery(provider: AcpModelProviderGroup, options?: DiscoveryOption
       return true;
     } catch (error) {
       // A run from before a sign-in change does not back the new sign-in off.
-      if (generation !== currentSignInGeneration(provider)) return false;
+      if (generation !== acpCatalogSignInGeneration(provider)) return false;
       const retryInMs = providerFailureBackoff(provider).recordFailure();
       options?.logger?.warn?.("ai.acp_model_discovery.failed", {
         provider,

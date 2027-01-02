@@ -21,7 +21,7 @@ const KIMI_PROVIDER_ID = "kimi-for-coding";
 // Providers that have a tile of their own on this page. OpenCode's inventory
 // also reports them, and listing them again under OpenCode read as a second,
 // half-empty copy ("devin · Connected · 0 models").
-const OPENCODE_CATALOG_EXCLUDED_IDS = new Set(["cursor", "ollama", "lmstudio", "devin"]);
+const OPENCODE_CATALOG_EXCLUDED_IDS = new Set([ "ollama", "lmstudio", "devin"]);
 
 const LOCAL_PROVIDER_SPECS: Array<{
   provider: LocalProviderFamily;

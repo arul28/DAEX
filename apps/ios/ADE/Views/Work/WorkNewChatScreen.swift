@@ -10,32 +10,6 @@ struct WorkAutoLaneNameSuggestion {
   let hostApplied: Bool
 }
 
-func workCursorCloudLaunchFingerprint(
-  projectId: String?,
-  laneId: String,
-  promptText: String,
-  repoUrl: String,
-  startingRef: String?,
-  modelId: String?,
-  serviceTier: String?,
-  autoCreatePR: Bool,
-  secretNames: [String]
-) -> String {
-  let material = [
-    projectId ?? "",
-    laneId,
-    promptText,
-    repoUrl,
-    startingRef ?? "",
-    modelId ?? "",
-    serviceTier ?? "",
-    autoCreatePR ? "1" : "0",
-    secretNames.sorted().joined(separator: "\u{1f}"),
-  ].joined(separator: "\u{1e}")
-  return SHA256.hash(data: Data(material.utf8))
-    .map { String(format: "%02x", $0) }
-    .joined()
-}
 
 @MainActor
 protocol WorkAutoLaneNamingClient: AnyObject {
@@ -638,7 +612,7 @@ private func workPriorityLaneNamingWords(cleanedPrompt: String) -> [String] {
     .replacingOccurrences(of: #"[^a-z0-9]+"#, with: " ", options: .regularExpression)
     .trimmingCharacters(in: .whitespacesAndNewlines)
   guard !normalized.isEmpty else { return [] }
-  let provider = ["claude", "codex", "muse", "cursor", "droid", "opencode", "pi"].first {
+  let provider = ["claude", "codex", "muse", "grok", "droid", "opencode", "pi"].first {
     workRegexContains(normalized, pattern: #"\b\#($0)\b"#)
   } ?? (workRegexContains(normalized, pattern: #"\bopen code\b"#) ? "opencode" : nil)
   guard let provider else { return [] }
@@ -855,6 +829,7 @@ struct WorkNewChatScreen: View {
   @State private var fallbackPageId = UUID()
   @State var errorMessage: String?
   @State private var modelPickerPresented = false
+  @State private var grokCloudDraftPayer: WorkGrokCloudDraftPayer? = nil
   /// The DAEX Free Models sheet a first message opened.
   @State private var cloudFreeModelsAsk: WorkCloudFreeModelsAsk?
   /// The DAEX Free Model a send stopped on because ads are off. While the
@@ -1074,7 +1049,6 @@ struct WorkNewChatScreen: View {
       codexApprovalPolicy: defaults.codexApprovalPolicy,
       codexSandbox: defaults.codexSandbox,
       opencodePermissionMode: defaults.opencodePermissionMode,
-      cursorModeId: defaults.cursorModeId,
       droidPermissionMode: defaults.droidPermissionMode,
       musePermissionMode: defaults.musePermissionMode,
       copilotPermissionMode: defaults.copilotPermissionMode,
@@ -1163,6 +1137,14 @@ struct WorkNewChatScreen: View {
       }
     }
     guard selectedPreset == nil else { return nil }
+    if usesGrokCloudDraftPayer,
+       let problem = WorkGrokCloudDraftPayer.staleProblem(
+         selected: grokCloudDraftPayer,
+         liveState: cloudKeyState,
+         liveVersion: cloudLaunches.launchKeyVersion("grok")
+       ) {
+      return problem
+    }
     return payers.problem(
       provider: provider, modelId: modelId, cli: sessionMode == .cli,
       automaticKey: isCloudTargetForSignIn && cloudCredentialId == "default"
@@ -1212,16 +1194,30 @@ struct WorkNewChatScreen: View {
     }
   }
 
+  private var usesGrokCloudDraftPayer: Bool {
+    isCloudTargetForSignIn && sessionMode == .chat && selectedPreset == nil && draftPayer?.isApi != true && provider == "grok"
+  }
+
   /// What the next start sends for its account or key.
   var payerFields: WorkPayerFields {
-    payers.fields(
+    if usesGrokCloudDraftPayer {
+      return WorkGrokCloudDraftPayer.fields(
+        selected: grokCloudDraftPayer,
+        liveState: cloudKeyState,
+        liveVersion: cloudLaunches.launchKeyVersion("grok")
+      )
+    }
+    return payers.fields(
       provider: provider, modelId: modelId, presetId: selectedPreset?.id, credentialId: cloudCredentialId,
       cloudKeyVersion: selectedCloudKeyVersion, disableAutomaticApiKey: googleSignInForCloudChat
     )
   }
 
   var cloudCredentialId: String? {
-    payers.credentialId(
+    if usesGrokCloudDraftPayer {
+      return WorkGrokCloudDraftPayer.credentialId(selected: grokCloudDraftPayer, liveState: cloudKeyState)
+    }
+    return payers.credentialId(
       provider: provider, modelId: modelId, cli: sessionMode == .cli, onCloud: isCloudTargetForSignIn,
       modelCredential: workLaunchCredential(modelId, option: selectedModelOption, catalog: isCloudSelected ? cloudProviderEntry : nil),
       keyState: cloudKeyState
@@ -1233,6 +1229,16 @@ struct WorkNewChatScreen: View {
   }
 
   private func useCloudKeyOnce() {
+    if provider == "grok" {
+      guard let version = cloudLaunches.launchKeyVersion("grok") else {
+        cloudLaunches.signInsMayHaveChanged()
+        Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+        errorMessage = "Couldn’t confirm your xAI API key version. Try again."
+        return
+      }
+      grokCloudDraftPayer = .explicitKey(version)
+      return
+    }
     payers.pickNativeKey(provider: provider, modelId: modelId, cli: sessionMode == .cli)
   }
 
@@ -1277,27 +1283,49 @@ struct WorkNewChatScreen: View {
 
   var selectedCloudKeyVersion: CloudKeyVersion? {
     guard isCloudTargetForSignIn, selectedPreset == nil, sessionMode == .chat, cloudCredentialId == "default" else { return nil }
+    if usesGrokCloudDraftPayer {
+      return WorkGrokCloudDraftPayer.pinnedCloudKeyVersion(
+        selected: grokCloudDraftPayer,
+        liveState: cloudKeyState,
+        liveVersion: cloudLaunches.launchKeyVersion("grok")
+      )
+    }
     return cloudLaunches.launchKeyVersion(provider)
   }
 
+  private var grokAutomaticKeyCaptureKey: String {
+    "\(usesGrokCloudDraftPayer)|\(cloudKeyState)|\(cloudLaunches.launchKeyVersion("grok")?.value ?? "")"
+  }
+
+  private func captureAutomaticGrokCloudKeyIfNeeded() {
+    guard usesGrokCloudDraftPayer else {
+      if grokCloudDraftPayer != nil { grokCloudDraftPayer = nil }
+      return
+    }
+    if grokCloudDraftPayer == nil, cloudKeyState == .automatic, let version = cloudLaunches.launchKeyVersion("grok") {
+      grokCloudDraftPayer = .automaticKey(version)
+    }
+  }
+
   // Capture the chosen sign-in on this request. A later change to the
-  // account default must never bill a draft shown as using Google.
+  // account default must never bill a draft shown as using Google or Grok Build.
   var googleSignInForCloudChat: Bool {
-    isCloudTargetForSignIn && sessionMode == .chat && provider == "antigravity" && cloudCredentialId == nil
+    isCloudTargetForSignIn && sessionMode == .chat && (provider == "antigravity" || provider == "grok") && cloudCredentialId == nil
   }
 
   private var cloudBillingNote: WorkCloudChatBillingNote? {
     guard isCloudTargetForSignIn, sessionMode == .chat, selectedPreset == nil, draftPayer?.isApi != true,
-          ["claude", "codex", "antigravity"].contains(provider) else { return nil }
-    let google = provider == "antigravity"
+          ["claude", "codex", "antigravity", "grok"].contains(provider) else { return nil }
+    let subscriptionChat = provider == "antigravity" || provider == "grok"
     let usingKey = cloudCredentialId == "default"
-    guard usingKey || (google && (cloudKeyState == .explicit || cloudKeyState == .automatic)) else { return nil }
+    guard usingKey || (subscriptionChat && (cloudKeyState == .explicit || cloudKeyState == .automatic)) else { return nil }
     return WorkCloudChatBillingNote(
       provider: provider,
       keyPicked: usingKey,
       onUseKey: useCloudKeyOnce,
       onUsePlan: {
-        if google { payers.pickAccount("google", provider: provider, modelId: modelId) }
+        if provider == "antigravity" { payers.pickAccount("google", provider: provider, modelId: modelId) }
+        else if provider == "grok" { grokCloudDraftPayer = .account }
         else { switchToCloudCli() }
       }
     )
@@ -1687,7 +1715,14 @@ struct WorkNewChatScreen: View {
             WorkPayerNote(
               problem: problem,
               onPick: { modelPickerPresented = true },
-              onRetry: { Task { await payers.refresh(payerPlace, host: selectedMachineHost, using: syncService, force: true) } },
+              onRetry: {
+                if usesGrokCloudDraftPayer {
+                  grokCloudDraftPayer = nil
+                  cloudLaunches.signInsMayHaveChanged()
+                  Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
+                }
+                Task { await payers.refresh(payerPlace, host: selectedMachineHost, using: syncService, force: true) }
+              },
               onSettings: { syncService.settingsPresented = true }
             )
             .padding(.horizontal, 22)
@@ -1819,10 +1854,22 @@ struct WorkNewChatScreen: View {
     ))
     // A machine with nothing signed in starts the chat on a free model.
     .task(id: freeDefaultTaskKey) { if cloudCliDraft == nil { await applyFreeDefaultIfNeeded() } }
-    .task(id: [provider, payerPlace.machineKey ?? ""]) {
-      if isCloudTargetForSignIn, ["claude", "codex", "antigravity"].contains(provider) {
+    .task(id: WorkGrokCloudDraftPayer.consentScopeKey(
+      provider: provider,
+      machineKey: payerPlace.machineKey,
+      isCloud: isCloudSelected,
+      isCli: sessionMode == .cli,
+      projectId: activeProjectId
+    )) {
+      grokCloudDraftPayer = nil
+      captureAutomaticGrokCloudKeyIfNeeded()
+      if isCloudTargetForSignIn, ["claude", "codex", "antigravity", "grok"].contains(provider) {
         await cloudLaunches.loadCatalogIfNeeded(using: syncService)
+        captureAutomaticGrokCloudKeyIfNeeded()
       }
+    }
+    .onChange(of: grokAutomaticKeyCaptureKey, initial: true) { _, _ in
+      captureAutomaticGrokCloudKeyIfNeeded()
     }
     .onChange(of: sessionMode) { _, mode in
       guard mode == .cli else { return }
@@ -1872,7 +1919,7 @@ struct WorkNewChatScreen: View {
         currentCodexFastMode: codexFastMode,
         // On ADE Cloud the catalog's flag decides at the start, not this computer's setting.
         fastModeAllowed: isCloudSelected ? true : fastModeAllowed,
-        cursorAvailabilityMode: sessionMode == .cli ? .cli : .chat,
+        launchAvailabilityMode: sessionMode == .cli ? .cli : .chat,
         onSwitchToChat: { pickStart(.chat) },
         lanes: visibleLanes,
         // Custom harnesses are the connected host's own; another machine's list
@@ -2994,7 +3041,7 @@ struct WorkNewChatScreen: View {
     let place = payerPlace
     guard payers.defaultsKnown(at: place) || modelId.isEmpty, !payers.keepsModel(provider: provider, modelId: modelId, at: place) else { return }
     let machineName = selectedMachineOption.name
-    let mode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
+    let mode: WorkLaunchAvailabilityMode = sessionMode == .cli ? .cli : .chat
     switch workNewChatModelCheck(
       machineKey: selectedMachineKey ?? syncService.workspaceMachineKey,
       provider: provider,

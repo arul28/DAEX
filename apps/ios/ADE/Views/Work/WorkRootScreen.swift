@@ -146,7 +146,7 @@ final class WorkRootBookkeeping {
   var heldPresentation: WorkRootSessionPresentation?
   let places: WorkListPlaceKeeper
   let rowCapabilities = WorkRowCapabilityTable()
-  /// What the Linear, Cursor and cloud menu entries were last asked for.
+  /// What the Linear and cloud menu entries were last asked for.
   var askedIntegrations: (key: String, at: Date)?
 
   init(listRow: SavedListRow?) {
@@ -658,7 +658,6 @@ struct WorkRootSyncInputs: Equatable {
   var pendingLaneDeletionIds: Set<String> = []
   var projectIconDataUrl: String?
   var showsLinear = false
-  var showsCursorCloud = false
   var showsGitHubIssues = false
   var showsCloud = false
   var laneColorAvailable = false
@@ -764,9 +763,6 @@ struct WorkRootSyncInputs: Equatable {
       projectIconDataUrl = activeProject?.iconDataUrl
     }
     showsLinear = sync.activeProjectId != nil || sync.linearReadsThroughAccount
-    showsCursorCloud = sync.activeProjectId != nil
-      && sync.cursorCloudConnected
-      && sync.supportsRemoteAction("ai.cursorCloudFleet")
     showsGitHubIssues = sync.activeProjectId.map { sync.githubIssuesMenuProjectIds.contains($0) } ?? false
     // Settings' rule: with no live brain (its computer asleep) the pane reads the account.
     showsCloud = sync.cloudSettingsOffered
@@ -846,9 +842,6 @@ struct WorkRootSyncInputs: Equatable {
       includeWorkspaceOwner: !sync.isAccountProjectScope
     )
     #if DEBUG
-    // The fixture has no machine to probe Cursor credentials on; show the entry
-    // so the overflow menu can be screenshotted whole.
-    if WorkRootPreviewFixture.active != nil { showsCursorCloud = true }
     // Nor any machine: name this one, and add a Mac Studio and three DAEX Cloud lane
     // computers through the real builder, so the filter panel's Machine row
     // shows, with DAEX Cloud folded into one choice.
@@ -1061,15 +1054,12 @@ struct WorkRootListScreen: View, Equatable {
        Date().timeIntervalSince(asked.at) < 60 { return }
     bookkeeping.askedIntegrations = (workIntegrationsTaskKey, Date())
     guard inputs.isAttached else {
-      // Preserve detached Cursor-status reset (local state only, zero network).
-      await syncService.refreshCursorCloudConnection()
       return
     }
     async let linear: Void = syncService.refreshLinearConnection()
-    async let cursor: Void = syncService.refreshCursorCloudConnection()
     async let cloud: Void = syncService.refreshCloudAvailability()
     GitHubIssuesMenuAvailability.shared.refresh(sync: syncService, projectId: inputs.activeProjectId)
-    _ = await (linear, cursor, cloud)
+    _ = await (linear, cloud)
   }
 
   private func loadOlderRemoteChatsForSearch() async {
@@ -3111,7 +3101,6 @@ struct WorkRootListScreen: View, Equatable {
       .accessibilityIdentifier("Duo.Work.NewChat")
       WorkHeaderOverflowMenu(
         showsLinear: inputs.showsLinear,
-        showsCursorCloud: inputs.showsCursorCloud,
         showsGitHubIssues: inputs.showsGitHubIssues,
         showsCloud: inputs.showsCloud,
         actions: workHeaderActions,
@@ -3801,9 +3790,7 @@ struct WorkRootListScreen: View, Equatable {
 
   fileprivate func workListTasks(proxy: ScrollViewProxy, duoColumn: Bool) -> some View {
     WorkRootListScopePart(screen: { self }, duoColumn: duoColumn)
-      // Keep both integration entry points honest when the active project or
-      // paired host changes. Cursor is stricter than Linear here: its toolbar
-      // button is rendered only after this host-owned credential probe passes.
+      // Recheck integrations when the active project or paired host changes.
       .workTabTask(id: workIntegrationsTaskKey) { key in
         guard key != nil else { return }
         await refreshWorkIntegrations()
@@ -4027,7 +4014,6 @@ struct WorkRootListScreen: View, Equatable {
               activeFilterCount: workActiveFilterCount,
               canStartChat: canStartNewChat,
               showsLinear: inputs.showsLinear,
-              showsCursorCloud: inputs.showsCursorCloud,
               showsGitHubIssues: inputs.showsGitHubIssues,
               showsCloud: inputs.showsCloud,
               selectionCount: isSelecting ? selectedSessionIds.count : nil,
@@ -4863,8 +4849,11 @@ struct WorkRootListScreen: View, Equatable {
       : bookkeeping.rowCapabilities.capabilities(syncService, sessionId: session.id, rest: rest)
     // Typed locals keep the row initializer (at the type-checker's limit)
     // free of conditional closure expressions.
+    let summary = effectiveChatSummaries[session.id]
+    let isRetiredCursor = workIsRetiredCursorChat(provider: summary?.provider, toolType: session.toolType)
     let live = rest == nil
     let leadActionsAvailable = live
+      && !isRetiredCursor
       && workCanBeLead(toolType: session.toolType)
       && syncService.supportsLeadActions(sessionId: session.id, knownToolType: session.toolType)
     let rowLeadMenu: WorkSessionLeadMenuActions? = leadActionsAvailable
@@ -4879,14 +4868,13 @@ struct WorkRootListScreen: View, Equatable {
       : nil
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = offers.workGroups ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = offers.workGroups ? workGroupCreateHandler : nil
-    let summary = effectiveChatSummaries[session.id]
     let parentReference = workOrchestrationParentId(session, summary: summary)
     var rowMoreMenu = WorkSessionMoreMenuActions(onOpenInWeb: openSessionInWeb)
     if live, isWorkAgentSession(session) {
       rowMoreMenu.onToggleArchive = { toggleArchive($0, at: place) }
     }
-    // A side chat stays on its main chat's model.
-    if offers.fallbackChain, isChatSession(session), summary?.sideChatParentSessionId == nil {
+    // A side chat stays on its main chat's model; archived Cursor chats are read-only.
+    if !isRetiredCursor, offers.fallbackChain, isChatSession(session), summary?.sideChatParentSessionId == nil {
       rowMoreMenu.onFallbackChain = { menuQuestion = .fallbackChain(WorkSessionTarget(session: $0, place: place)) }
     }
     let isLegacyCtoWithoutScout = session.isCtoChild && nonEmptyTrimmed(session.parentBotId) == nil
@@ -4954,12 +4942,12 @@ struct WorkRootListScreen: View, Equatable {
           ?? syncService.chatSummaryCache[parentId]?.title
           ?? syncService.remoteMachineRosterChat(sessionId: parentId)?.title
       },
-      spawnKindUpdateAvailable: offers.spawnKind,
+      spawnKindUpdateAvailable: !isRetiredCursor && offers.spawnKind,
       deleteSessionAvailable: offers.deleteSession,
       onDeleteSession: { deleteWorkSession($0, at: place) },
       // An archived lane's row keeps its chip but offers no lane actions.
       laneMenu: laneById[session.laneId]?.archivedAt == nil ? workLaneMenuActions : nil,
-      generateNamesAvailable: offers.generateNames,
+      generateNamesAvailable: !isRetiredCursor && offers.generateNames,
       onGenerateNames: generateSessionNames,
       // Per chat: a chat on another machine (or in another project) is served
       // by that brain, so each item asks the host that owns THIS chat.
@@ -4969,16 +4957,16 @@ struct WorkRootListScreen: View, Equatable {
       // Asked of the chat's own computer, which takes the command.
       onAssignWorkGroup: rowAssignWorkGroup,
       onCreateWorkGroup: rowCreateWorkGroup,
-      restartAvailable: offers.restart,
+      restartAvailable: !isRetiredCursor && offers.restart,
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
       leadMenu: rowLeadMenu,
       moreMenu: rowMoreMenu,
       localHandoffAvailable: offers.localHandoff,
-      crossMachineHandoffAvailable: offers.crossMachineHandoff
-        || workCloudRestingMoveTarget(session: session, title: session.title, sync: syncService) != nil,
+      crossMachineHandoffAvailable: !isRetiredCursor && (offers.crossMachineHandoff
+        || workCloudRestingMoveTarget(session: session, title: session.title, sync: syncService) != nil),
       crossMachineCancelAvailable: offers.crossMachineCancel,
       crossMachineRetryAvailable: offers.crossMachineRetry,
-      autoHandoffAvailable: offers.autoHandoff,
+      autoHandoffAvailable: !isRetiredCursor && offers.autoHandoff,
       autoHandoffRuleCount: autoHandoffRuleIdsBySession[session.id]?.count,
       onHandoff: handleSessionHandoff,
       isMuted: isChatSession(session) && (mutedSessionIds ?? self.mutedSessionIds).contains(session.id),
@@ -5027,7 +5015,6 @@ struct WorkRootListScreen: View, Equatable {
         syncService.linearPaneAttachSessionId = nil
         syncService.linearPanePresented = true
       },
-      onOpenCursorCloud: { syncService.cursorCloudPanePresented = true },
       onOpenCloud: { syncService.cloudPanePresented = true },
       onOpenGitHubIssues: { syncService.githubIssuesPanePresented = true },
       onOpenSettings: { syncService.settingsPresented = true }

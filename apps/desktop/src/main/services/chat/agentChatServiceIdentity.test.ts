@@ -418,127 +418,6 @@ describe("createAgentChatService", () => {
         await service.dispose({ sessionId: session.id });
       }
     });
-
-    it("passes raw CLI access env to the Cursor SDK pool for worker sanitization", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const getAdeCliAgentEnv = vi.fn(() => ({
-        PATH: "/Applications/ADE Beta.app/Contents/Resources/ade-cli/bin:/usr/bin",
-        ADE_PACKAGE_CHANNEL: "beta",
-        ADE_HOME: "/Users/admin/.ade-beta",
-        ADE_RUNTIME_SOCKET_PATH: "/Users/admin/.ade-beta/sock/ade.sock",
-        ADE_RPC_SOCKET_PATH: "/Users/admin/.ade-beta/sock/ade.sock",
-        ADE_CLI_PATH: "/Applications/ADE Beta.app/Contents/Resources/ade-cli/bin/ade-beta",
-        ADE_CLI_BIN_DIR: "/Applications/ADE Beta.app/Contents/Resources/ade-cli/bin",
-        ADE_CLI_ENTRY_PATH: "/Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs",
-        ADE_CLI_JS: "/Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs",
-        ADE_CLI_INSTALL_NAME: "ade-beta",
-      }));
-
-      const { service } = createService({ getAdeCliAgentEnv });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "Run locally.",
-      }, { awaitDispatch: true });
-
-      expect(getAdeCliAgentEnv).toHaveBeenCalled();
-      const baseEnv = mockState.cursorSdkAcquireCalls.at(-1)?.baseEnv as NodeJS.ProcessEnv | undefined;
-      expect(baseEnv).toEqual(expect.objectContaining({
-        ADE_CLI_PATH: "/Applications/ADE Beta.app/Contents/Resources/ade-cli/bin/ade-beta",
-        ADE_CLI_BIN_DIR: "/Applications/ADE Beta.app/Contents/Resources/ade-cli/bin",
-        ADE_PACKAGE_CHANNEL: "beta",
-        ADE_HOME: "/Users/admin/.ade-beta",
-        ADE_RUNTIME_SOCKET_PATH: "/Users/admin/.ade-beta/sock/ade.sock",
-        ADE_RPC_SOCKET_PATH: "/Users/admin/.ade-beta/sock/ade.sock",
-        ADE_CLI_ENTRY_PATH: "/Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs",
-        ADE_CLI_JS: "/Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs",
-        ADE_CLI_INSTALL_NAME: "ade-beta",
-        ADE_DEFAULT_ROLE: "agent",
-        ADE_CHAT_SESSION_ID: session.id,
-        ADE_LANE_ID: "lane-1",
-        ADE_PROJECT_ROOT: tmpRoot,
-      }));
-      await service.dispose({ sessionId: session.id });
-    });
-
-    it("targets Cursor SDK activity reports at the service runtime and disables them without an exact socket", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const cliPath = path.join(tmpRoot, "activity-cli", "ade");
-      fs.mkdirSync(path.dirname(cliPath), { recursive: true });
-      fs.writeFileSync(cliPath, "#!/bin/sh\nexit 0\n");
-      fs.chmodSync(cliPath, 0o755);
-      const runtimeSocketPath = "/Users/admin/.ade-beta/sock/ade.sock";
-      const getAdeCliAgentEnv = vi.fn(() => ({
-        PATH: path.dirname(cliPath),
-        ADE_CLI_PATH: cliPath,
-        // The service's socket is authoritative if a launcher carries stale env.
-        ADE_RUNTIME_SOCKET_PATH: "/Users/admin/.ade/sock/ade.sock",
-      }));
-
-      const { service } = createService({ getAdeCliAgentEnv, runtimeSocketPath });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await service.sendMessage({ sessionId: session.id, text: "Run locally." }, { awaitDispatch: true });
-
-      expect(mockState.cursorSdkAcquireCalls.at(-1)).toEqual(expect.objectContaining({
-        activityRuntimeSocketPath: runtimeSocketPath,
-      }));
-      expect(String(mockState.cursorSdkSendCalls.at(-1)?.promptText ?? ""))
-        .toContain(`chat activity debugging --session '${session.id}'`);
-      await service.dispose({ sessionId: session.id });
-
-      mockState.cursorSdkAcquireCalls = [];
-      mockState.cursorSdkSendCalls = [];
-      const fallbackSocketPath = "/runtime/fallback.sock";
-      const { service: fallbackService } = createService({
-        runtimeSocketPath: "   ",
-        getAdeCliAgentEnv: () => ({
-          PATH: path.dirname(cliPath),
-          ADE_CLI_PATH: cliPath,
-          ADE_RUNTIME_SOCKET_PATH: fallbackSocketPath,
-        }),
-      });
-      const fallbackSession = await fallbackService.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await fallbackService.sendMessage({ sessionId: fallbackSession.id, text: "Run locally." }, { awaitDispatch: true });
-
-      expect(mockState.cursorSdkAcquireCalls.at(-1)).toEqual(expect.objectContaining({
-        activityRuntimeSocketPath: fallbackSocketPath,
-      }));
-      await fallbackService.dispose({ sessionId: fallbackSession.id });
-
-      mockState.cursorSdkAcquireCalls = [];
-      mockState.cursorSdkSendCalls = [];
-      const { service: noSocketService } = createService({
-        getAdeCliAgentEnv: () => ({ PATH: path.dirname(cliPath), ADE_CLI_PATH: cliPath }),
-      });
-      const noSocketSession = await noSocketService.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await noSocketService.sendMessage({ sessionId: noSocketSession.id, text: "Run locally." }, { awaitDispatch: true });
-
-      expect(mockState.cursorSdkAcquireCalls.at(-1)).not.toHaveProperty("activityRuntimeSocketPath");
-      expect(String(mockState.cursorSdkSendCalls.at(-1)?.promptText ?? ""))
-        .not.toContain("chat activity testing --session");
-      await noSocketService.dispose({ sessionId: noSocketSession.id });
-    });
   });
 
   // --------------------------------------------------------------------------
@@ -586,7 +465,7 @@ describe("createAgentChatService", () => {
       expect(sessionService.list).toHaveBeenLastCalledWith(expect.objectContaining({
         laneId: "lane-1",
         limit: 500,
-        toolTypes: expect.arrayContaining(["codex-chat", "claude-chat", "opencode-chat", "cursor", "droid-chat"]),
+        toolTypes: expect.arrayContaining(["codex-chat", "claude-chat", "opencode-chat", "droid-chat"]),
       }));
     });
 
@@ -665,7 +544,7 @@ describe("createAgentChatService", () => {
       expect(sessions[0]?.summary).toBeNull();
     });
 
-    it("hydrates requestedCwd, cursorConfigValues, and awaitingInput from persisted summaries", async () => {
+    it("keeps a retired chat readable without reviving an approval or running its agent", async () => {
       installRealTranscriptParser();
       const { service, sessionService } = createService();
       sessionService.create({
@@ -681,8 +560,13 @@ describe("createAgentChatService", () => {
         path.join(transcriptDir, "restored-cursor-session.jsonl"),
         `${JSON.stringify({
           sessionId: "restored-cursor-session",
-          timestamp: "2026-03-25T00:00:03.000Z",
+          timestamp: "2026-03-25T00:00:02.000Z",
           sequence: 1,
+          event: { type: "user_message", text: "Review the rollout checklist" },
+        })}\n${JSON.stringify({
+          sessionId: "restored-cursor-session",
+          timestamp: "2026-03-25T00:00:03.000Z",
+          sequence: 2,
           event: {
             type: "approval_request",
             itemId: "cursor-card-1",
@@ -701,12 +585,6 @@ describe("createAgentChatService", () => {
         provider: "cursor",
         model: "auto",
         modelId: "cursor/auto",
-        cursorModeId: "ask",
-        cursorConfigValues: {
-          voice: true,
-          temperature: 0.5,
-          notes: "mobile",
-        },
         awaitingInput: true,
         requestedCwd: "example/mobile/client",
         updatedAt: "2026-03-25T00:00:05.000Z",
@@ -715,17 +593,19 @@ describe("createAgentChatService", () => {
       await expect(service.listSessions()).resolves.toMatchObject([
         expect.objectContaining({
           sessionId: "restored-cursor-session",
-          cursorModeId: "ask",
-          cursorConfigValues: {
-            voice: true,
-            temperature: 0.5,
-            notes: "mobile",
-          },
-          awaitingInput: true,
-          pendingInputItemId: "cursor-card-1",
+          provider: "cursor",
           requestedCwd: "example/mobile/client",
         }),
       ]);
+      expect((await service.listSessions())[0]?.awaitingInput).not.toBe(true);
+      await expect(service.sendMessage({ sessionId: "restored-cursor-session", text: "hi" })).rejects.toThrow(/read-only/);
+      const fork = await service.handoffSession({
+        sourceSessionId: "restored-cursor-session",
+        targetModelId: "xai/grok-4-6",
+        mode: "fork",
+      });
+      expect(fork.session.provider).toBe("grok");
+      expect(readPersistedChatState(fork.session.id).pendingTranscriptReplay).toContain("Review the rollout checklist");
     });
 
     it("keeps lifecycle projection when one session's scheduled-work summary is malformed", async () => {
@@ -883,26 +763,64 @@ describe("createAgentChatService", () => {
       expect(sessionService.setHeadShaStart).toHaveBeenLastCalledWith(session.id, "lane-1-sha");
     });
 
-    it("does not wait for the best-effort HEAD lookup before creating a chat", async () => {
-      let finishGit!: (result: { stdout: string; stderr: string; exitCode: number }) => void;
-      vi.mocked(runGit).mockImplementation(() => new Promise<Awaited<ReturnType<typeof runGit>>>((resolve) => {
-        finishGit = resolve;
-      }));
+    it.each(["close", "reopen"])("creates a chat without waiting for HEAD and saves the result after %s", async (scenario) => {
+      const lookup = Promise.withResolvers<Awaited<ReturnType<typeof runGit>>>();
+      let started = false;
+      const cwd = fs.realpathSync(tmpRoot);
+      await vi.mocked(runGit).withImplementation(async (args, options) => {
+        if (!started && options.cwd === cwd && args.join(" ") === "rev-parse HEAD") {
+          started = true;
+          return lookup.promise;
+        }
+        return { stdout: "end-head", stderr: "", exitCode: 0 };
+      }, async () => {
+        const { service, sessionService } = createService();
+        const session = await service.createSession({
+          laneId: "lane-1",
+          provider: "opencode",
+          model: "",
+          modelId: "opencode/anthropic/claude-sonnet-5",
+        });
 
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/anthropic/claude-sonnet-5",
+        expect(session.id).toBeTruthy();
+        expect(sessionService.setHeadShaStart).not.toHaveBeenCalled();
+
+        await vi.waitFor(() => expect(started).toBe(true));
+        await service.dispose({ sessionId: session.id });
+        expect(sessionService.setHeadShaEnd).toHaveBeenCalledWith(session.id, "end-head");
+        if (scenario === "reopen") await service.resumeSession({ sessionId: session.id });
+        lookup.resolve({ stdout: "lane-1-sha\n", stderr: "", exitCode: 0 });
+        await vi.waitFor(() => {
+          expect(sessionService.setHeadShaStart).toHaveBeenCalledWith(session.id, "lane-1-sha");
+        });
       });
+    });
 
-      expect(session.id).toBeTruthy();
-      expect(sessionService.setHeadShaStart).not.toHaveBeenCalled();
-
-      finishGit({ stdout: "lane-1-sha\n", stderr: "", exitCode: 0 });
-      await vi.waitFor(() => {
-        expect(sessionService.setHeadShaStart).toHaveBeenCalledWith(session.id, "lane-1-sha");
+    it("keeps a refreshed identity baseline when the creation lookup finishes last", async () => {
+      const first = Promise.withResolvers<Awaited<ReturnType<typeof runGit>>>();
+      const cwd = fs.realpathSync(tmpRoot);
+      let started = false;
+      await vi.mocked(runGit).withImplementation(async (args, options) => {
+        if (!started && options.cwd === cwd && args.join(" ") === "rev-parse HEAD") {
+          started = true;
+          return first.promise;
+        }
+        return { stdout: "new-head", stderr: "", exitCode: 0 };
+      }, async () => {
+        const { service, sessionService } = createService();
+        const session = await service.createSession({
+          laneId: "lane-1",
+          provider: "opencode",
+          model: "",
+          modelId: "opencode/anthropic/claude-sonnet-5",
+          identityKey: "cto",
+        });
+        await vi.waitFor(() => expect(started).toBe(true));
+        await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-2" });
+        await vi.waitFor(() => expect(sessionService.setHeadShaStart).toHaveBeenCalledWith(session.id, "new-head"));
+        first.resolve({ stdout: "old-head", stderr: "", exitCode: 0 });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(sessionService.setHeadShaStart).toHaveBeenCalledTimes(1);
       });
     });
 

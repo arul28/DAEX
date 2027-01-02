@@ -97,4 +97,148 @@ final class CloudHoursAtPriceTests: XCTestCase {
       message: "DAEX Free Models need tracking allowed for DAEX on the iPhone watching this chat.", detail: "free_models_consent"
     ))
   }
+
+  /// A recent text wake heuristic must never obscure an explicit account refusal
+  /// or a deleted cloud computer, while still waking a resting non-deleted
+  /// `cloud-saved:<key>` scout when the account allows starting it.
+  @MainActor
+  func testScoutTextWakeRespectsAccountRefusalAndDeletedState() {
+    let sync = SyncService(database: DatabaseService(), keychain: KeychainService())
+    let store = AccountCloudStore()
+    let savedKey = sync.cloudSavedFleetKey(accountMachineKey: "acct-scout-1")
+    let now = Date()
+    sync.scoutTextWake = ScoutTextWake(botId: "bot-1", fleetKey: savedKey, textedAt: now, since: now)
+
+    let restingBox = CloudServerInstance(
+      id: "inst-scout-1",
+      name: "Scout",
+      status: "stopped",
+      pastDue: false,
+      metadata: ["ade_machine_key": "acct-scout-1"]
+    )
+    sync.cloudServerInstances = [restingBox]
+    XCTAssertEqual(cloudLaneState(fleetKey: savedKey, sync: sync, store: store), .waking)
+
+    store.seedPreview(
+      access: .init(enabled: false, readOnly: true, reason: "Account is out of credits."),
+      account: nil
+    )
+    XCTAssertEqual(
+      cloudLaneState(fleetKey: savedKey, sync: sync, store: store),
+      .refused("Account is out of credits.")
+    )
+
+    sync.cloudServerInstances = []
+    store.seedPreview(access: nil, account: nil)
+    XCTAssertEqual(cloudLaneState(fleetKey: savedKey, sync: sync, store: store), .deleted)
+  }
+
+  /// Event wakes (scout texts) do not carry a fresh interactive ad proof: at 0
+  /// credits on Free with ads on, a resting Small without a live proof stays
+  /// asleep instead of spinning a text wake, while a live 0-rate proof or a
+  /// paid Small (0 full rate) still wakes.
+  @MainActor
+  func testScoutTextWakeMatchesServerEventWakeAdProofEligibility() throws {
+    let nowMs = 1_700_000_000_000.0
+    let boxData = Data(#"""
+      {
+        "id": "inst-scout-v3",
+        "name": "Scout",
+        "status": "stopped",
+        "pastDue": false,
+        "metadata": { "ade_machine_key": "acct-scout-v3" },
+        "type": "default",
+        "resources": { "cpu": 2, "memory": 4, "disk": 20 }
+      }
+      """#.utf8)
+    let box = try JSONDecoder().decode(CloudServerInstance.self, from: boxData)
+    func makeAccount(plan: String, rules: String, smallFull: Int, computerPriceJSON: String) throws -> CloudPhoneAccount {
+      let json = #"""
+        {
+          "plan": "\#(plan)",
+          "rules": "\#(rules)",
+          "hours": { "state": "zero", "usedMilli": 5000, "includedMilli": 5000, "leftMilli": 0 },
+          "catalog": {
+            "plans": { "free": { "includedMilli": 5000 }, "paid": { "includedMilli": 50000 } },
+            "sizes": [{ "id": "c-2x4", "offered": true, "type": "default", "tier": "small", "label": "Small", "cpu": 2, "memoryGb": 4, "multiplierMilli": \#(smallFull), "adMultiplierMilli": 0 }]
+          },
+          "pricing": {
+            "creditScale": 10,
+            "ads": { "available": true, "on": true, "startsOn": false, "noticeSeen": true, "discountPct": 20, "windowMinutes": 60 },
+            "computers": [\#(computerPriceJSON)]
+          }
+        }
+        """#
+      return try JSONDecoder().decode(CloudPhoneAccount.self, from: Data(json.utf8))
+    }
+
+    let noProof = try makeAccount(
+      plan: "free", rules: "free", smallFull: 500,
+      computerPriceJSON: #"{"instanceId":"inst-scout-v3","now":"full","reason":"not_in_use","rateMilli":500,"otherRateMilli":0}"#
+    )
+    XCTAssertNotNil(noProof.catalog)
+    XCTAssertEqual(cloudStartSize(of: box, account: noProof), .small)
+    XCTAssertTrue(cloudEventWakeOutOfCredits(noProof, instance: box, nowMs: nowMs))
+
+    // Catalog fallback when pricing.computers omits the instance.
+    let noProofCatalogOnly = try makeAccount(plan: "free", rules: "free", smallFull: 500, computerPriceJSON: "")
+    XCTAssertTrue(cloudEventWakeOutOfCredits(noProofCatalogOnly, instance: box, nowMs: nowMs))
+
+    let liveProof = try makeAccount(
+      plan: "free", rules: "free", smallFull: 500,
+      computerPriceJSON: #"{"instanceId":"inst-scout-v3","now":"ad","rateMilli":0,"otherRateMilli":500,"adUntil":1700000060000}"#
+    )
+    XCTAssertFalse(cloudEventWakeOutOfCredits(liveProof, instance: box, nowMs: nowMs))
+
+    let expiredProof = try makeAccount(
+      plan: "free", rules: "free", smallFull: 500,
+      computerPriceJSON: #"{"instanceId":"inst-scout-v3","now":"ad","rateMilli":0,"otherRateMilli":500,"adUntil":1699999999000}"#
+    )
+    XCTAssertTrue(cloudEventWakeOutOfCredits(expiredProof, instance: box, nowMs: nowMs))
+
+    let paidSmall = try makeAccount(plan: "paid", rules: "paid", smallFull: 0, computerPriceJSON: "")
+    XCTAssertFalse(cloudEventWakeOutOfCredits(paidSmall, instance: box, nowMs: nowMs))
+
+    // Wire-through into cloudLaneState: Free Small with ads on and no live proof stays .asleep, not .waking.
+    let sync = SyncService(database: DatabaseService(), keychain: KeychainService())
+    let store = AccountCloudStore()
+    let savedKey = sync.cloudSavedFleetKey(accountMachineKey: "acct-scout-v3")
+    let now = Date()
+    sync.scoutTextWake = ScoutTextWake(botId: "bot-v3", fleetKey: savedKey, textedAt: now, since: now)
+    sync.cloudServerInstances = [box]
+    store.seedPreview(access: nil, account: noProof)
+    XCTAssertEqual(cloudLaneState(fleetKey: savedKey, sync: sync, store: store), .asleep)
+
+    // Pricing v3 off (server omits `pricing`): a zero-rate paid Small still preserves .waking
+    // for a matching scout text, while an unknown-size / charged computer still reports .refused.
+    let paidSmallNoPricingJSON = #"""
+      {
+        "plan": "paid",
+        "rules": "paid",
+        "hours": { "state": "zero", "usedMilli": 50000, "includedMilli": 50000, "leftMilli": 0 },
+        "catalog": {
+          "plans": { "free": { "includedMilli": 5000 }, "paid": { "includedMilli": 50000 } },
+          "sizes": [{ "id": "c-2x4", "offered": true, "type": "default", "tier": "small", "label": "Small", "cpu": 2, "memoryGb": 4, "multiplierMilli": 0 }]
+        }
+      }
+      """#
+    let paidSmallNoPricing = try JSONDecoder().decode(CloudPhoneAccount.self, from: Data(paidSmallNoPricingJSON.utf8))
+    XCTAssertNil(paidSmallNoPricing.pricing)
+    store.seedPreview(access: nil, account: paidSmallNoPricing)
+    XCTAssertEqual(cloudLaneState(fleetKey: savedKey, sync: sync, store: store), .waking)
+
+    let unknownSizeBox = CloudServerInstance(
+      id: "inst-scout-v3",
+      name: "Scout",
+      status: "stopped",
+      pastDue: false,
+      metadata: ["ade_machine_key": "acct-scout-v3"]
+    )
+    sync.cloudServerInstances = [unknownSizeBox]
+    if case .refused? = cloudLaneState(fleetKey: savedKey, sync: sync, store: store) {
+      // Expected: unknown size at 0 credits without pricing cannot prove 0-rate wake.
+    } else {
+      XCTFail("Expected .refused for unknown-size computer at 0 credits without pricing")
+    }
+  }
 }

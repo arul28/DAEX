@@ -43,6 +43,7 @@ export function planGitFileRewind(args: {
   let targetTurnId: string | null = null;
   let targetAtMs: number | null = null;
   let hasLaterUserMessage = false;
+  const turnsInRange = new Set<string>();
   const restoreByPath = new Map<string, GitFileRewindRestore>();
   const skippedByPath = new Map<string, AgentChatRewindSkippedFile["reason"]>();
 
@@ -51,12 +52,30 @@ export function planGitFileRewind(args: {
     if (event.type === "user_message" && event.messageId === args.messageId) {
       sawTargetMessage = true;
       targetTurnId = event.turnId?.trim() || null;
+      if (targetTurnId) turnsInRange.add(targetTurnId);
       const at = Date.parse(envelope.timestamp);
       targetAtMs = Number.isFinite(at) ? at : null;
       continue;
     }
 
     if (!sawTargetMessage) continue;
+    if (event.type === "user_message" || (event.type === "status" && event.turnStatus === "started")) {
+      const turnId = event.turnId?.trim();
+      if (turnId) turnsInRange.add(turnId);
+    }
+    if (event.type === "turn_diff_summary" && event.lateForRewind) {
+      // Arrival order cannot put a prior turn in this rewind. For a turn
+      // we did see open, a later clean snapshot cannot vouch for its files.
+      if (turnsInRange.has(event.turnId.trim())) {
+        for (const file of event.files) {
+          const filePath = file.path.trim();
+          if (!filePath || skippedByPath.has(filePath)) continue;
+          restoreByPath.delete(filePath);
+          skippedByPath.set(filePath, "unknown_start_state");
+        }
+      }
+      continue;
+    }
     if (event.type === "user_message") {
       hasLaterUserMessage = true;
     } else if (!targetTurnId) {

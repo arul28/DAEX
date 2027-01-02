@@ -1476,8 +1476,7 @@ struct WorkSessionListRow: View {
   // the host cannot honour is hidden.
 
   fileprivate var canRename: Bool {
-    !CursorCloudNaming.ownsName(session.cursorCloudAgentId)
-      && !CursorCloudNaming.ownsName(chatSummary?.cursorCloudAgentId)
+    true
   }
 
   /// Desktop shows "Set tag…" only on a running Claude chat: tag writes need a
@@ -2509,7 +2508,6 @@ struct WorkRootHeaderActions {
   var onCancelSelection: () -> Void = {}
   var onOpenActivity: () -> Void = {}
   var onOpenLinear: () -> Void = {}
-  var onOpenCursorCloud: () -> Void = {}
   var onOpenCloud: () -> Void = {}
   var onOpenGitHubIssues: () -> Void = {}
   var onOpenSettings: () -> Void = {}
@@ -2520,7 +2518,7 @@ struct WorkRootHeaderActions {
 ///     [project / back] Work [ search ……………… (filter) ] [new chat] [⋯]
 ///
 /// The project control keeps the hub-back behaviour of `ADEHubBackButton`.
-/// Linear, Cursor Cloud, Settings and the Activity drawer live in the overflow
+/// Linear,  Settings and the Activity drawer live in the overflow
 /// menu, whose icon carries the unread dot the bell used to.
 struct WorkRootHeader: View {
   let projectIconDataUrl: String?
@@ -2533,7 +2531,6 @@ struct WorkRootHeader: View {
   /// opens the page; its Send says what happens to that computer.
   let canStartChat: Bool
   let showsLinear: Bool
-  let showsCursorCloud: Bool
   var showsGitHubIssues = false
   var showsCloud = false
   /// Non-nil while multi-select is on; the row becomes "N selected · Cancel".
@@ -2580,7 +2577,6 @@ struct WorkRootHeader: View {
       .accessibilityHint(canStartChat ? "Opens a new chat" : "Sign in to \(Brand.name) or reconnect to the machine to start a chat")
       WorkHeaderOverflowMenu(
         showsLinear: showsLinear,
-        showsCursorCloud: showsCursorCloud,
         showsGitHubIssues: showsGitHubIssues,
         showsCloud: showsCloud,
         actions: actions
@@ -2845,7 +2841,7 @@ struct WorkHeaderSearchField: View {
   }
 }
 
-/// The "⋯" menu: Activity, Linear, Cursor Cloud, Settings. A plain icon with a
+/// The "⋯" menu: Activity, Linear,  Settings. A plain icon with a
 /// warning dot while the Activity drawer has unread needs-you items — the same
 /// `unreadCount` the bell used — so moving the bell in here loses no signal.
 ///
@@ -2924,7 +2920,6 @@ struct WorkHeaderOverflowMenu: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @EnvironmentObject private var drawer: ActivityDrawerModel
   let showsLinear: Bool
-  let showsCursorCloud: Bool
   var showsGitHubIssues = false
   /// the provider is set up on the account and this machine can run the page.
   var showsCloud = false
@@ -2982,14 +2977,6 @@ struct WorkHeaderOverflowMenu: View {
           Label { Text("GitHub Issues") } icon: { Image("ProviderGitHub") }
         }
       }
-      if showsCursorCloud {
-        Button {
-          ADEHaptics.light()
-          actions.onOpenCursorCloud()
-        } label: {
-          Label { Text("Cursor Cloud") } icon: { Image("CursorCloudLogo") }
-        }
-      }
       if showsCloud {
         Button {
           ADEHaptics.light()
@@ -3012,7 +2999,11 @@ struct WorkHeaderOverflowMenu: View {
     .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: unread > 0)
     .accessibilityLabel(unread > 0 ? "More, \(unread) activity \(unread == 1 ? "item needs" : "items need") you" : "More")
     // Only the entries this menu shows: ADE Cloud is named only for an account that has it.
-    .accessibilityHint(showsCloud ? "Activity, Linear, GitHub Issues, Cursor Cloud, \(Brand.cloudName) and Settings" : "Activity, Linear, GitHub Issues, Cursor Cloud and Settings")
+    .accessibilityHint({
+      return showsCloud
+        ? "Activity, Linear, GitHub Issues, \(Brand.cloudName) and Settings"
+        : "Activity, Linear, GitHub Issues and Settings"
+    }())
   }
 
   private var phoneLabel: some View {

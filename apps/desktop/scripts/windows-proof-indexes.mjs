@@ -4,7 +4,7 @@ export const EVIDENCE_KINDS = ["gui", "log", "db", "process", "ipc", "network"];
 
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 const SAFE_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-const PROVIDERS = ["claude", "codex", "cursor", "opencode", "droid"];
+const PROVIDERS = ["claude", "codex", "opencode", "droid"];
 const PROVIDER_STATES = [
   "authenticated", "unauthenticated", "fresh", "resume", "recovery-metadata",
   "recovery-instructions", "redaction",
@@ -163,7 +163,7 @@ export function validateInventory(inventory) {
   const requiredDimensions = {
     operatingSystems: ["windows-10-22h2-x64", "windows-11-x64"],
     shells: ["powershell-5-1", "powershell-7", "cmd", "git-bash"],
-    providers: ["claude", "codex", "cursor", "droid", "opencode"],
+    providers: ["claude", "codex", "droid", "opencode"],
     clients: ["windows-desktop", "ade-cli", "hosted-web", "ios", "desktop-peer"],
     routes: ["lan", "tailscale", "relay"],
     journeys: ["account-oauth", "account-directory", "signed-n-to-n-plus-one-update", "windows-regressions"],

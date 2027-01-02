@@ -16,7 +16,6 @@ import type { AgentChatProviderLoginNotice } from "./chat";
 const PROVIDER_LOGIN_PROVIDERS = [
   "claude",
   "codex",
-  "cursor",
   "opencode",
   "pi",
   "copilot",

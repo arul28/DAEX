@@ -23,7 +23,6 @@ struct WorkModelOption: Identifiable, Hashable {
   /// Runtime-recommended reasoning effort for a newly selected model.
   let defaultReasoningEffort: String?
   let serviceTiers: [String]
-  let cursorAvailability: CursorModelAvailability?
   var isAvailable: Bool
   /// Runtime model reference and native Pi identity supplied by the host.
   /// These are optional so older hosts and non-Pi models remain compatible.
@@ -71,7 +70,6 @@ struct WorkModelOption: Identifiable, Hashable {
     reasoningEfforts: [AgentChatModelReasoningEffort] = [],
     defaultReasoningEffort: String? = nil,
     serviceTiers: [String] = [],
-    cursorAvailability: CursorModelAvailability? = nil,
     isAvailable: Bool = true,
     runtimeModelId: String? = nil,
     piProfileId: String? = nil,
@@ -86,7 +84,6 @@ struct WorkModelOption: Identifiable, Hashable {
     self.reasoningEfforts = reasoningEfforts
     self.defaultReasoningEffort = defaultReasoningEffort
     self.serviceTiers = serviceTiers
-    self.cursorAvailability = cursorAvailability
     self.isAvailable = isAvailable
     self.runtimeModelId = runtimeModelId
     self.piProfileId = piProfileId
@@ -187,61 +184,32 @@ extension WorkModelOption {
   var supportsCodexFastMode: Bool { supportsServiceTier("fast") }
 }
 
-enum WorkCursorAvailabilityMode {
+enum WorkLaunchAvailabilityMode {
   case chat
   case cli
 }
 
-/// Convert ADE's provider-prefixed Cursor model id to the native id accepted
-/// by the Cursor SDK. The prefix is part of ADE's shared catalog contract; it
-/// is not part of Cursor's `Agent.create` model id.
-func workCursorCloudSDKModelId(for rawModelId: String) -> String? {
-  let trimmed = rawModelId.trimmingCharacters(in: .whitespacesAndNewlines)
-  guard !trimmed.isEmpty else { return nil }
-  // "Auto" is an ADE picker fallback, not a Cursor API model id. Omitting
-  // the selection lets Cursor choose its service-side default safely.
-  if trimmed.caseInsensitiveCompare("auto") == .orderedSame { return nil }
-  let prefix = "cursor/"
-  if trimmed.lowercased().hasPrefix(prefix) {
-    let native = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-    return native.isEmpty ? nil : native
-  }
-  return trimmed
-}
-
-func workModelSupportsCursorAvailabilityMode(
+func workModelSupportsLaunchAvailabilityMode(
   _ model: WorkModelOption,
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> Bool {
   if mode == .cli && workIsAdeFreeModel(model.id) { return false }
-  guard let availability = model.cursorAvailability else { return true }
-  switch mode {
-  case .chat:
-    return availability.sdk
-  case .cli:
-    return availability.cli
-  }
+  return true
 }
 
-func workAgentChatModelSupportsCursorAvailabilityMode(
+func workAgentChatModelSupportsLaunchAvailabilityMode(
   _ model: AgentChatModelInfo,
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> Bool {
   if mode == .cli && (workIsAdeFreeModel(model.modelId) || workIsAdeFreeModel(model.id)) { return false }
-  guard let availability = model.cursorAvailability else { return true }
-  switch mode {
-  case .chat:
-    return availability.sdk
-  case .cli:
-    return availability.cli
-  }
+  return true
 }
 
-func workFilterChatModelsForCursorAvailability(
+func workFilterChatModelsForLaunchAvailability(
   _ models: [AgentChatModelInfo],
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> [AgentChatModelInfo] {
-  models.filter { workAgentChatModelSupportsCursorAvailabilityMode($0, mode: mode) }
+  models.filter { workAgentChatModelSupportsLaunchAvailabilityMode($0, mode: mode) }
 }
 
 /// Preserve the host's flat model catalog while pinning the GPT-6 family and the
@@ -288,7 +256,6 @@ func workResolveCliProvider(for modelId: String, provider: String) -> String? {
   case "claude": return "claude"
   case "codex": return "codex"
   case "muse": return "muse"
-  case "cursor": return "cursor"
   case "droid": return "droid"
   case "pi": return "pi"
   case "qwen": return "qwen"
@@ -305,10 +272,10 @@ func workResolveCliProvider(for modelId: String, provider: String) -> String? {
 func workModelAllowedForAvailabilityMode(
   modelId: String,
   provider: String,
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> Bool {
   if mode == .cli && workIsAdeFreeModel(modelId) { return false }
-  let groups = workFilterCatalogForCursorAvailability(
+  let groups = workFilterCatalogForLaunchAvailability(
     workModelCatalogGroups(currentModelId: modelId, currentProvider: provider),
     mode: mode
   )
@@ -321,10 +288,10 @@ func workModelAllowedForAvailabilityMode(
 
 func workDefaultModelIdForAvailabilityMode(
   preferredProvider: String,
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> (modelId: String, provider: String)? {
   let family = providerFamilyKey(preferredProvider)
-  let filtered = workFilterCatalogForCursorAvailability(workCuratedModelCatalogGroups(), mode: mode)
+  let filtered = workFilterCatalogForLaunchAvailability(workCuratedModelCatalogGroups(), mode: mode)
   if let match = filtered.first(where: { $0.key == family })?
     .providers
     .flatMap(\.models)
@@ -337,14 +304,14 @@ func workDefaultModelIdForAvailabilityMode(
   return nil
 }
 
-func workFilterCatalogForCursorAvailability(
+func workFilterCatalogForLaunchAvailability(
   _ groups: [WorkModelCatalogGroup],
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> [WorkModelCatalogGroup] {
   groups.compactMap { group -> WorkModelCatalogGroup? in
     let providers = group.providers.compactMap { provider -> WorkModelProvider? in
       let models = provider.models.filter { model in
-        workModelSupportsCursorAvailabilityMode(model, mode: mode)
+        workModelSupportsLaunchAvailabilityMode(model, mode: mode)
       }
       guard !models.isEmpty else { return nil }
       return WorkModelProvider(key: provider.key, displayName: provider.displayName, models: models)
@@ -354,7 +321,7 @@ func workFilterCatalogForCursorAvailability(
   }
 }
 
-/// One provider inside a group. Claude/Codex/Cursor groups almost always
+/// One provider inside a group. Claude/Codex groups almost always
 /// have a single provider; OpenCode has many (Anthropic, OpenAI, Google,
 /// LM Studio, Ollama, …) matching the desktop ModelCatalogPanel layout.
 struct WorkModelProvider: Identifiable, Hashable {
@@ -370,7 +337,7 @@ struct WorkModelProvider: Identifiable, Hashable {
 /// picker and mirrors the desktop `ModelCatalogPanel` group layout.
 struct WorkModelCatalogGroup: Identifiable, Hashable {
   var id: String { key }
-  /// Runtime key such as "claude", "codex", "cursor", or "opencode".
+  /// Runtime key such as "claude", "codex", or "opencode".
   let key: String
   let displayName: String
   let providers: [WorkModelProvider]
@@ -401,7 +368,6 @@ private let workModelGroupOrder = [
   "claude",
   "codex",
   "muse",
-  "cursor",
   "devin",
   "antigravity",
   "opencode",
@@ -613,7 +579,7 @@ func workDefaultCatalogModelId(provider: String) -> String? {
 
 /// Desktop-shaped hierarchical catalog: group → provider → models. Mirrors
 /// `apps/desktop/src/shared/modelRegistry.ts` + `ModelCatalogPanel` so mobile
-/// users see the same CLAUDE / CODEX / CURSOR / OPENCODE tab strip and, within
+/// users see the same CLAUDE / CODEX / OPENCODE tab strip and, within
 /// OPENCODE, the same Anthropic / OpenAI / Google / local provider badges.
 /// This remains a curated fallback/metadata source; the live picker can also
 /// build the same hierarchy from host-returned `chat.models` payloads.
@@ -858,35 +824,39 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
     ]
   ))
 
+
+  // Mirrors the curated Grok Build rows in shared/modelRegistry.ts. A live
+  // host replaces these with the session's live catalog (including account
+  // previews such as Grok 5 Beta and effort tiers).
   groups.append(WorkModelCatalogGroup(
-    key: "cursor",
-    displayName: "Cursor",
+    key: "grok",
+    displayName: "Grok Build",
     providers: [
       WorkModelProvider(
-        key: "anthropic",
-        displayName: "Anthropic",
+        key: "grok",
+        displayName: "Grok Build",
         models: [
-          WorkModelOption(id: "claude-fable-5-1-thinking-high", displayName: "Claude Fable 5.1 Thinking High", tier: .flagship, tagline: "Cursor-routed Fable", provider: "claude"),
-          WorkModelOption(id: "claude-fable-5-1-thinking-xhigh", displayName: "Claude Fable 5.1 Thinking XHigh", tier: .flagship, tagline: "Cursor-routed Fable", provider: "claude"),
-          WorkModelOption(id: "claude-fable-5-thinking-high", displayName: "Claude Fable 5 Thinking High", tier: .flagship, tagline: "Cursor-routed Fable", provider: "claude"),
-          WorkModelOption(id: "claude-fable-5-thinking-xhigh", displayName: "Claude Fable 5 Thinking XHigh", tier: .flagship, tagline: "Cursor-routed Fable", provider: "claude"),
-          WorkModelOption(id: "cursor/claude-4.6-sonnet-medium", displayName: "Claude Sonnet 5", tier: .balanced, tagline: "Balanced · 1M context", provider: "cursor"),
-        ]
-      ),
-      WorkModelProvider(
-        key: "openai",
-        displayName: "OpenAI",
-        models: [
-          WorkModelOption(id: "gpt-5", displayName: "GPT-5", tier: .flagship, tagline: "Flagship reasoning", provider: "codex"),
-          WorkModelOption(id: "gpt-5-codex", displayName: "GPT-5 Codex", tier: .balanced, tagline: "Cursor-routed Codex", provider: "codex"),
-        ]
-      ),
-      WorkModelProvider(
-        key: "cursor",
-        displayName: "Cursor",
-        models: [
-          WorkModelOption(id: "auto", displayName: "Auto", tier: .balanced, tagline: "Cursor picks per turn", provider: "cursor"),
-          WorkModelOption(id: "cursor/grok-4.6", displayName: "Grok 4.6", tier: .balanced, tagline: "Grok via Cursor Cloud", provider: "cursor"),
+          WorkModelOption(
+            id: "xai/grok-4-6",
+            displayName: "Grok 4.6",
+            tier: .flagship,
+            tagline: "Grok Build default · 500k context",
+            provider: "grok"
+          ),
+          WorkModelOption(
+            id: "xai/grok-4.7",
+            displayName: "Grok 4.7",
+            tier: .flagship,
+            tagline: "Latest Grok · 256k context",
+            provider: "grok"
+          ),
+          WorkModelOption(
+            id: "xai/grok-4-5",
+            displayName: "Grok 4.5",
+            tier: .balanced,
+            tagline: "Previous Grok · 500k context",
+            provider: "grok"
+          ),
         ]
       )
     ]
@@ -1043,11 +1013,19 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
 
 /// Curated catalog with the current live model injected when needed.
 func workModelCatalogGroups(currentModelId: String, currentProvider: String) -> [WorkModelCatalogGroup] {
-  injectCurrentWorkModelIfNeeded(
-    into: workCuratedModelCatalogGroups(),
-    currentModelId: currentModelId,
-    currentProvider: currentProvider
+  workActiveModelCatalog(
+    injectCurrentWorkModelIfNeeded(
+      into: workCuratedModelCatalogGroups(),
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    )
   )
+}
+
+private func workActiveModelCatalog(
+  _ groups: [WorkModelCatalogGroup]
+) -> [WorkModelCatalogGroup] {
+  return groups.filter { $0.key != "cursor" }
 }
 
 /// Live host-driven catalog used by the mobile Work picker. The host decides
@@ -1109,10 +1087,12 @@ func workModelCatalogGroups(
     groups.append(WorkModelCatalogGroup(key: groupKey, displayName: displayName, providers: providers))
   }
 
-  return injectCurrentWorkModelIfNeeded(
-    into: groups,
-    currentModelId: currentModelId,
-    currentProvider: currentProvider
+  return workActiveModelCatalog(
+    injectCurrentWorkModelIfNeeded(
+      into: groups,
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    )
   )
 }
 
@@ -1138,7 +1118,11 @@ func workModelCatalogGroups(cloudCatalog: CloudModelCatalog) -> [WorkModelCatalo
       )
     }
   }
-  return workModelCatalogGroups(availableModelsByProvider: byProvider, currentModelId: "", currentProvider: "")
+  return workModelCatalogGroups(
+    availableModelsByProvider: byProvider,
+    currentModelId: "",
+    currentProvider: ""
+  )
 }
 
 /// The models to offer for a chat whose DAEX Cloud computer can't be asked: it
@@ -1311,10 +1295,12 @@ func workModelCatalogGroups(
   }
   .filter { !$0.providers.isEmpty }
 
-  return injectCurrentWorkModelIfNeeded(
-    into: groups,
-    currentModelId: currentModelId,
-    currentProvider: currentProvider
+  return workActiveModelCatalog(
+    injectCurrentWorkModelIfNeeded(
+      into: groups,
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    )
   )
 }
 
@@ -1418,7 +1404,6 @@ private func workCatalogModelOption(
       fallback: nil
     ),
     serviceTiers: model.serviceTiers ?? [],
-    cursorAvailability: model.cursorAvailability,
     isAvailable: model.isAvailable,
     runtimeModelId: model.runtimeModelId,
     piProfileId: piMetadata?.profileId,
@@ -1714,6 +1699,14 @@ func workKnownModelDisplayName(_ raw: String?) -> String? {
     return "Muse Spark 1.3"
   case "muse/muse-spark-1.2", "muse-spark-1.2":
     return "Muse Spark 1.2"
+  case "xai/grok-4-6", "xai/grok-4.6", "grok-4.6", "grok":
+    return "Grok 4.6"
+  case "xai/grok-4.7", "xai/grok-4-7", "grok-4.7":
+    return "Grok 4.7"
+  case "xai/grok-4-5", "xai/grok-4.5", "grok-4.5":
+    return "Grok 4.5"
+  case "xai/grok-5-beta", "grok-5-beta":
+    return "Grok 5 Beta"
   case "opus", "opus-5.6", "opus-5-6",
        "anthropic/claude-opus-5-6", "anthropic/claude-opus-5-6-api", "claude-opus-5-6",
        "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-6":
@@ -1753,7 +1746,7 @@ func workKnownModelDisplayName(_ raw: String?) -> String? {
        "anthropic/claude-sonnet-5-5", "claude-sonnet-5-5",
        "opencode/anthropic/claude-sonnet-5-5":
     return "Claude Sonnet 5.5"
-  case "anthropic/claude-sonnet-5", "claude-sonnet-5", "sonnet-5", "cursor/claude-4.6-sonnet-medium",
+  case "anthropic/claude-sonnet-5", "claude-sonnet-5", "sonnet-5",
        "anthropic/claude-sonnet-4-6", "claude-sonnet-4-6",
        "opencode/anthropic/claude-sonnet-5":
     return "Claude Sonnet 5"
@@ -1858,11 +1851,10 @@ private func workProviderDisplayName(
   case "groq": return "Groq"
   case "ollama": return "Ollama"
   case "together": return "Together"
-  case "cursor": return "Cursor"
   case "factory": return "Droid Core"
   case "qwen": return "Qwen"
   case "moonshot", "moonshotai", "kimi": return "Kimi"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot", "github-copilot": return "GitHub Copilot"
   case "devin": return "Devin"
   case "antigravity": return "Antigravity"
@@ -2073,29 +2065,9 @@ private func workModelProviderKey(for model: AgentChatModelInfo, topLevelProvide
       }
     }
     return normalizedFamily.isEmpty ? "opencode" : normalizedFamily
-  case "cursor":
-    if normalizedId == "auto" || normalizedId.hasPrefix("cursor/") || normalizedId.contains("composer") {
-      return "cursor"
-    }
-    if normalizedFamily == "cursor" {
-      return "cursor"
-    }
-    if normalizedFamily == "anthropic" || normalizedId.contains("claude") || normalizedId.contains("fable") || normalizedId.contains("sonnet") || normalizedId.contains("opus") || normalizedId.contains("haiku") {
-      return "anthropic"
-    }
-    if normalizedFamily == "openai" || normalizedFamily == "codex" || normalizedId.contains("gpt") || normalizedId.contains("codex") {
-      return "openai"
-    }
-    if normalizedFamily == "google" || normalizedId.contains("gemini") {
-      return "google"
-    }
-    if normalizedFamily == "xai" || normalizedId.contains("grok") {
-      return "xai"
-    }
-    return normalizedFamily.isEmpty ? "cursor" : normalizedFamily
   case "copilot":
     // Copilot resells other vendors' models, so split it by upstream brand the
-    // way Cursor and Droid are split rather than showing one flat list.
+    // way Droid are split rather than showing one flat list.
     if normalizedId.contains("claude") || normalizedId.contains("sonnet") || normalizedId.contains("opus") || normalizedId.contains("haiku") {
       return "anthropic"
     }
@@ -2173,7 +2145,7 @@ func workModelBrandKey(
   }
 
   // Only a gateway group fronts models from many makers. A direct harness
-  // (Cursor, Droid, Qwen…) keeps its own mark no matter which family the model
+  // (Droid, Qwen…) keeps its own mark no matter which family the model
   // underneath belongs to.
   guard topLevelProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "opencode" else {
     return providerKey
@@ -2260,7 +2232,6 @@ private func workDynamicModelOption(
       fallback: curated?.defaultReasoningEffort
     ),
     serviceTiers: model.serviceTiers ?? curated?.serviceTiers ?? [],
-    cursorAvailability: model.cursorAvailability,
     runtimeModelId: topLevelProvider.lowercased() == "pi"
       ? piMetadata.map { "\($0.providerId)/\($0.modelId)" } ?? model.modelId
       : model.modelId,
@@ -2480,9 +2451,6 @@ func workModelCatalogGroupKey(for currentModelId: String, currentProvider: Strin
   }
   if provider == "muse" || modelId.hasPrefix("muse/") || modelId.hasPrefix("muse-") {
     return "muse"
-  }
-  if provider == "cursor" || modelId.contains("cursor/") || modelId.contains("cursor-") || modelId.contains("composer") {
-    return "cursor"
   }
   if modelId.hasPrefix("opencode/") || provider == "opencode" {
     return "opencode"

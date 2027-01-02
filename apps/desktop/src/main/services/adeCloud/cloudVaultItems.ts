@@ -10,7 +10,7 @@
  *
  * ADE Cloud items use scope `all` and kind `integration`.
  */
-import { MCP_SECRET_VAULT_KIND, isValidMcpFieldName, isValidMcpRegistryName } from "../../../shared/mcpRegistry";
+import { MCP_SECRET_VAULT_KIND, isValidMcpFieldName, isValidMcpRegistrationSlot } from "../../../shared/mcpRegistry";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { CLOUD_KEY_API_STORE_KIND, CLOUD_SIGN_INS, cloudSignInVaultKey } from "../../../shared/cloudSignIns";
 import { isRecord } from "../../../shared/guards";
@@ -40,7 +40,7 @@ function allows(action: string, [scope, kind, key]: unknown[]): boolean {
 function isMcpRegistryItem(scope: unknown, kind: unknown, key: unknown): boolean {
   if (scope !== ACCOUNT_SCOPE_ALL || kind !== MCP_SECRET_VAULT_KIND || typeof key !== "string") return false;
   const [prefix, server, field, name, extra] = key.split("/");
-  return prefix === "mcp" && extra === undefined && isValidMcpRegistryName(server ?? "")
+  return prefix === "mcp" && extra === undefined && isValidMcpRegistrationSlot(server ?? "")
     && ((field === "oauth" && (name === "token" || name === "required"))
       || ((field === "env" || field === "header") && isValidMcpFieldName(name ?? "")));
 }
@@ -51,12 +51,12 @@ function isProjectConnection(scope: unknown, kind: unknown, key: unknown): boole
 }
 
 /** The native provider keys Settings manages, their separate Cloud copies, and the description of each. */
-const NATIVE_KEYS: readonly NativeKeyProvider[] = ["anthropic", "openai", "antigravity-gemini", "copilot"];
+const NATIVE_KEYS: readonly NativeKeyProvider[] = ["anthropic", "openai", "antigravity-gemini", "copilot", "xai"];
 const PERSONAL_KEY_ITEMS: ReadonlySet<string> = new Set(NATIVE_KEYS);
 const CLOUD_KEY_ITEMS: ReadonlySet<string> = new Set(NATIVE_KEYS.map((key) => `${key}#ade-cloud`));
 const KEY_DESCRIPTION_ITEMS: ReadonlySet<string> = new Set([...PERSONAL_KEY_ITEMS, ...CLOUD_KEY_ITEMS].map(providerKeyMetadataKey));
 /** The older Cloud copies of these keys: a key change removes them and never reads them. */
-const OLD_CLOUD_KEY_ITEMS: ReadonlySet<string> = new Set((["codex", "antigravity", "copilot"] as const).map(cloudSignInVaultKey));
+const OLD_CLOUD_KEY_ITEMS: ReadonlySet<string> = new Set((["codex", "antigravity", "copilot", "grok"] as const).map(cloudSignInVaultKey));
 
 function isPersonalKey(scope: unknown, kind: unknown, key: unknown): boolean {
   return scope === ACCOUNT_SCOPE_ALL && kind === CLOUD_KEY_API_STORE_KIND && typeof key === "string" && PERSONAL_KEY_ITEMS.has(key);

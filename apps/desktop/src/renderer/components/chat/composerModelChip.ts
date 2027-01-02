@@ -85,7 +85,7 @@ export type ComposerModelInfo = {
   title: string;
   /** "Harness · route", e.g. "OpenCode · OpenCode Go". */
   subtitle: string;
-  /** Chat runtime provider: claude, codex, opencode, cursor, … */
+  /** Chat runtime provider: claude, codex, opencode, grok, … */
   provider: string;
   /** The harness's display label (Claude Code, OpenCode, …) for the hover title. */
   harness: string;

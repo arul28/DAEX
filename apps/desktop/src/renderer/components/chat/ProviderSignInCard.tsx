@@ -48,7 +48,7 @@ import { ProviderLogo } from "../shared/ProviderLogos";
 import { providerBrand } from "../settings/providers/providerBrand";
 import { pinnedProviderInstances } from "../settings/providers/accounts/useProviderInstances";
 import { useSignInApiKey } from "../settings/providers/keys/SignInApiKey";
-import { isMachineFirstSettingsProvider } from "../settings/providers/providerPageModel";
+import { hasAccountKeySheet } from "../settings/providers/keys/useAccountProviderKeys";
 import { formatSignInFailureReport } from "../settings/providers/providerDiagnosticsReport";
 import { providerActionMessage } from "../settings/providers/providerErrorMessage";
 import {
@@ -110,7 +110,7 @@ function captureSignInOutcome(provider: string, outcome: "completed" | "cancelle
   }
 }
 
-type SignInKind = "account" | "cli" | "cursor" | "antigravity" | "settings";
+type SignInKind = "account" | "cli" | "antigravity" | "settings";
 
 type ProviderSignInSpec = {
   label: string;
@@ -128,9 +128,8 @@ type ProviderSignInSpec = {
 const SPECS: Record<string, ProviderSignInSpec> = {
   claude: { label: "Claude Code", via: "Claude", kind: "account" },
   codex: { label: "Codex", kind: "account" },
-  cursor: { label: "Cursor", via: "Cursor", kind: "cursor" },
   copilot: { label: "GitHub Copilot", via: "GitHub", kind: "cli" },
-  grok: { label: "Grok", via: "xAI", kind: "cli" },
+  grok: { label: "Grok Build", via: "Grok Build", kind: "cli" },
   kimi: { label: "Kimi Code", via: "Kimi", kind: "cli" },
   droid: { label: "Droid", via: "Factory", kind: "cli" },
   muse: { label: "Muse Code", via: "Meta", kind: "cli" },
@@ -325,7 +324,7 @@ function useProviderSignInFlow(args: {
     if (kind === "account") void pinnedProviderInstances(p)?.loginCancel?.({ loginId: open.id }).catch(() => undefined);
     else if (kind === "cli") void window.ade?.ai?.cliLoginCancel?.({ loginId: open.id }, p).catch(() => undefined);
     else if (kind === "antigravity") void window.ade?.ai?.antigravitySignInCancel?.({ flowId: open.id }, p).catch(() => undefined);
-    else if (kind === "cursor") void window.ade?.ai?.cursorAuthCancel?.(p).catch(() => undefined);
+    else {}
   }, [kind]);
 
   useEffect(() => {
@@ -428,6 +427,7 @@ function useProviderSignInFlow(args: {
           // out: a login still on disk is one the provider refused, so the
           // machine must not end the sign-in "signed in" on it (Droid).
           savedLoginRejected: true,
+          ...(provider === "grok" && !browserOnHost(runsHere) ? { deviceAuth: true } : {}),
         }, p);
         applyHost(seq, next, false);
         return;
@@ -455,25 +455,6 @@ function useProviderSignInFlow(args: {
         }, p);
         applyAntigravity(seq, next);
         return;
-      }
-      if (kind === "cursor") {
-        const login = window.ade?.ai?.cursorAuthLogin;
-        if (!login) throw new Error("This window cannot sign in to Cursor. Sign in from Settings.");
-        loginRef.current = { id: `cursor:${seq}`, live: true };
-        setFlow({ ...IDLE, phase: "waiting" });
-        const result = await login(p);
-        if (seq !== seqRef.current || !aliveRef.current) return;
-        loginRef.current = null;
-        if (!result.ok) {
-          setFlow({ ...IDLE, phase: "failed", message: result.error || "Cursor sign-in failed." });
-          return;
-        }
-        setFlow((prev) => ({ ...prev, phase: "verifying" }));
-        const verified = await window.ade.ai.verifyApiKey("cursor", p).catch(() => null);
-        if (seq !== seqRef.current || !aliveRef.current) return;
-        setFlow(verified && !verified.ok
-          ? { ...IDLE, phase: "failed", message: verified.message || "Cursor did not accept that sign-in." }
-          : { ...IDLE, phase: "done", email: result.email ?? null });
       }
     };
     const confirmCloudWake = async (p: OpenProjectBinding | null): Promise<boolean> => {
@@ -536,32 +517,11 @@ function useProviderSignInFlow(args: {
   }, [applyAntigravity, applyHost, endAttempt, instanceId, kind, machineName, provider, runsHere, stopOnHost]);
 
 
-  // Cursor reports its sign-in page through its status: show it, and open it
-  // here when the chat runs on another computer (the SDK opened it there).
-  const cursorWaitingForLink = kind === "cursor" && flow.phase === "waiting" && !flow.url;
-  useSignInPoll({
-    active: cursorWaitingForLink && Boolean(window.ade?.ai?.cursorAuthStatus),
-    intervalMs: POLL_MS,
-    poll: async () => {
-      const read = window.ade?.ai?.cursorAuthStatus;
-      if (!read) return;
-      const seq = seqRef.current;
-      try {
-        const status = await read(pinRef.current);
-        const url = signInPageUrl(status?.loginUrl);
-        if (!url || seq !== seqRef.current || !aliveRef.current) return;
-        openOnce(`cursor:${seq}`, url, true);
-        setFlow((prev) => (prev.phase === "waiting" ? { ...prev, url } : prev));
-      } catch {
-        return false;
-      }
-    },
-  });
 
   // Poll the machine's sign-in while it runs. Pauses while the tab is hidden
   // (e.g. approving in another browser tab) and wakes immediately on return.
   // Transient transport/reconnect errors keep the flow & paste box alive.
-  const pollActive = kind !== "cursor" && (flow.phase === "waiting" || flow.phase === "verifying");
+  const pollActive = (flow.phase === "waiting" || flow.phase === "verifying");
   useSignInPoll({
     active: pollActive,
     intervalMs: POLL_MS,
@@ -708,7 +668,7 @@ export function ProviderSignInComposer({
   });
   const useRemoteTerminalSheet = (need.provider === "claude" || need.provider === "codex") && !browserOnHost(runsHere);
   const terminalProvider = need.provider === "codex" ? "codex" : "claude";
-  const [keySaved, setKeySaved] = useState(false);
+  const [keySaved, setKeySaved] = useState<{ automatic: boolean } | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [region, setRegion] = useState<KimiLoginRegion>("global");
   const [code, setCode] = useState("");
@@ -774,7 +734,7 @@ export function ProviderSignInComposer({
     start({ antigravityTransport: "paste" });
   }, [start]);
 
-  // A Claude, Codex or Gemini key goes to the account, through the sheet Settings uses.
+  // Use the same account key and computer scopes as Settings.
   const key = useSignInApiKey(need.provider, spec.label, pin, (here, automatic) => {
     invalidateAiDiscoveryCache();
     if (!here) return;
@@ -782,9 +742,9 @@ export function ProviderSignInComposer({
     if (need.provider === "antigravity" && automatic) {
       setReadBack(null);
       start({ antigravityMethod: "gemini-api-key" });
-    } else setKeySaved(true);
+    } else setKeySaved({ automatic });
   });
-  const addKey = isMachineFirstSettingsProvider(need.provider) ? key.actions[0] ?? null : null;
+  const addKey = hasAccountKeySheet(need.provider) ? key.actions[0] ?? null : null;
 
   const submit = useCallback(() => {
     const value = code;
@@ -811,7 +771,11 @@ export function ProviderSignInComposer({
   // A failed turn is also what a computer that was never signed in reports.
   const heading = target ? `Sign in to ${target} again` : `Sign in to ${spec.label}`;
   const startLabel = spec.via ? `Continue with ${spec.via}` : `Sign in to ${spec.label}`;
-  const reason = keySaved
+  const reason = keySaved && need.provider === "grok"
+    ? keySaved.automatic
+      ? "xAI API key saved. New Grok Build chats will use it automatically, or sign in to continue this one."
+      : "xAI API key saved with automatic use off. Turn that on in Grok Build's settings for new chats, or sign in to continue this one."
+    : keySaved
     ? need.provider === "antigravity"
       ? "API key saved for manual use only. Choose it in Antigravity's settings to use it, or sign in to continue."
       : "API key saved. Select it in the model picker to use it, or sign in to continue with this subscription."
@@ -1050,7 +1014,7 @@ export function ProviderSignInComposer({
             fallbackToDefaultAccount
             onClose={(ok, savedKey) => {
               setTerminalOpen(false);
-              if (savedKey) setKeySaved(true);
+              if (savedKey) setKeySaved({ automatic: true });
               if (ok) onSignedIn();
             }}
           />

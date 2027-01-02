@@ -30,8 +30,7 @@ export function RefreshChatButton({ sessionId, active }: { sessionId: string; ac
     } catch (cause) {
       const { text, next } = plainError(cause, { fallback: "Could not refresh this chat." });
       if (next !== "update" && !isConnectionTroubleText(text)
-        && !text.includes("Wait for this chat to finish its work")
-        && !text.includes("Cursor Cloud keeps the integrations it started with")) {
+        && !text.includes("Wait for this chat to finish its work")) {
         captureProblem("Chat integration refresh failed", {
           fingerprint: ["chat", "refresh_integrations"],
           level: "warning",

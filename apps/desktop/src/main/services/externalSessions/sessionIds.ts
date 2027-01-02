@@ -40,11 +40,6 @@ export function validateRecoverySessionId(provider: ExternalSessionProvider, id:
  */
 export function validateExternalSessionId(provider: ExternalSessionProvider, id: string): string {
   const trimmed = id.trim();
-  if (provider === "cursor" && trimmed.startsWith("agent-")) {
-    throw new Error(
-      "cursor external session id is not resumable by cursor-agent; refusing to import SDK-origin transcript.",
-    );
-  }
   if (!isWellFormedExternalSessionId(provider, trimmed)) {
     throw new Error(
       `${provider} external session id is invalid; refusing to import '${trimmed || "(empty)"}'.`,

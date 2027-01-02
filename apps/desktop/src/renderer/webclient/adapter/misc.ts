@@ -49,22 +49,6 @@ import {
   type CtoRecallArchivedArgs,
   type CtoGetLinearIssuePickerDataResult,
   type NormalizedLinearIssue,
-  type CursorAgentUsage,
-  type CursorCloudAgentSummary,
-  type CursorCloudArtifactDownload,
-  type CursorCloudArtifactSummary,
-  type CursorCloudCreateRunRequest,
-  type CursorCloudCreateRunResult,
-  type CursorCloudFleetEvent,
-  type CursorCloudFleetResult,
-  type CursorCloudFollowUpRequest,
-  type CursorCloudFollowUpResult,
-  type CursorCloudListAgentsResult,
-  type CursorCloudListRunsResult,
-  type CursorCloudPullIntoLaneResult,
-  type CursorCloudRepository,
-  type CursorCloudStreamRunRequest,
-  type CursorCloudStreamRunResult,
   type PersonalChatStreamEventsResult,
   type SyncDeviceRuntimeState,
   type SyncRoleSnapshot,
@@ -144,9 +128,6 @@ import type {
   OpenCodeCloudConnectResult,
   PiAuthStatusEvent,
   PiLoginProvider,
-  CursorSdkAuthEvent,
-  CursorSdkAuthStatus,
-  CursorSdkLoginResult,
   AdeUsagePriceOverrides,
   AdeUsageStats,
   UsageSnapshot,
@@ -548,7 +529,6 @@ export function createMiscNamespaces(
   const OAUTH_STATUS_MAX_MS = 21 * 60_000;
   const AUTH_TERMINAL_STATES: Record<string, Set<string>> = {
     piAuthStatus: new Set(["success", "error"]),
-    cursorAuthStatus: new Set(["success", "error", "cancelled", "logged-out"]),
   };
   /** One key per flow, so start, terminal status, and cancel name the same entry. */
   const oauthFlowKey = (kind: string, providerId: string): string => `${kind}:${providerId}`;
@@ -628,7 +608,7 @@ export function createMiscNamespaces(
       const kind = typeof payload?.kind === "string" ? payload.kind : "";
       const terminalStates = AUTH_TERMINAL_STATES[kind];
       if (!terminalStates || !payload.event || typeof payload.event !== "object") continue;
-      const statusEvent = payload.event as PiAuthStatusEvent | CursorSdkAuthEvent;
+      const statusEvent = payload.event as PiAuthStatusEvent;
       oauthLastStatusAt = Date.now();
       events.emit(kind as never, statusEvent as never);
       if (typeof statusEvent.providerId === "string" && terminalStates.has(statusEvent.state)) {
@@ -732,81 +712,6 @@ export function createMiscNamespaces(
     openCodeSignIns.clear();
     openCodeSignInPoller.stop();
   });
-
-  // The desktop receives Cursor's fleet event directly from the ingress
-  // service. Hosted clients only have the sync command channel, so keep the
-  // same event contract with a small, subscriber-scoped poll. It is dormant
-  // until a fleet pane is mounted and emits only when the fleet changes.
-  const cursorCloudFleetListeners = new Set<(event: CursorCloudFleetEvent) => void>();
-  let cursorCloudFleetSnapshot = new Map<string, string>();
-  // Identical snapshots back off: the first three polls stay at 2 s, then the
-  // interval doubles up to this ceiling. A change or a fleet action resets it.
-  const cursorCloudFleetPoller = createBackoffPoller({
-    baseMs: 2_000,
-    maxMs: 15_000,
-    isActive: () => cursorCloudFleetListeners.size > 0,
-    read: async () => {
-      const result = await call<CursorCloudFleetResult>(
-        "ai.cursorCloudFleet",
-        { includeArchived: true, limit: 100 },
-        { items: [], relayState: "unconfigured", lastEventAt: null, fetchedAt: new Date(0).toISOString() },
-      );
-      const next = new Map(result.items.map((entry) => [
-        entry.agent.agentId,
-        JSON.stringify({
-          status: entry.runStatus ?? entry.agent.status ?? null,
-          summary: entry.agent.summary,
-          branch: entry.branch,
-          prUrl: entry.prUrl,
-          archived: entry.agent.archived === true,
-        }),
-      ]));
-      const previousSize = cursorCloudFleetSnapshot.size;
-      const changed = [...next.entries()].find(([agentId, value]) => cursorCloudFleetSnapshot.get(agentId) !== value);
-      if (cursorCloudFleetSnapshot.size > 0 && changed) {
-        const entry = result.items.find((candidate) => candidate.agent.agentId === changed[0]);
-        if (entry) {
-          const parsed = JSON.parse(changed[1]) as {
-            status?: string | null;
-            summary?: string;
-            branch?: string | null;
-            prUrl?: string | null;
-          };
-          const event: CursorCloudFleetEvent = {
-            agentId: entry.agent.agentId,
-            status: parsed.status ?? "unknown",
-            summary: parsed.summary ?? entry.agent.summary,
-            branchName: parsed.branch ?? entry.branch,
-            prUrl: parsed.prUrl ?? entry.prUrl,
-            eventId: `web-fleet-${Date.now()}-${entry.agent.agentId}`,
-            createdAt: new Date().toISOString(),
-          };
-          events.emit("cursorCloudFleetEvent", event);
-        }
-      }
-      cursorCloudFleetSnapshot = next;
-      return changed !== undefined || next.size !== previousSize;
-    },
-  });
-  const stopCursorCloudFleetPolling = (): void => {
-    cursorCloudFleetPoller.stop();
-    cursorCloudFleetListeners.clear();
-    cursorCloudFleetSnapshot = new Map();
-  };
-  infra.addDispose(stopCursorCloudFleetPolling);
-  const onCursorCloudFleetEvent = (listener: (event: CursorCloudFleetEvent) => void): (() => void) => {
-    cursorCloudFleetListeners.add(listener);
-    const unsubscribe = events.on("cursorCloudFleetEvent", listener);
-    if (cursorCloudFleetListeners.size === 1) cursorCloudFleetPoller.start({ immediate: true });
-    return () => {
-      unsubscribe();
-      cursorCloudFleetListeners.delete(listener);
-      if (cursorCloudFleetListeners.size === 0) stopCursorCloudFleetPolling();
-    };
-  };
-  /** Runs after a fleet action settles, so the list shows its effect at once. */
-  const afterCursorCloudFleetAction = <T>(action: Promise<T>): Promise<T> =>
-    action.finally(() => cursorCloudFleetPoller.kick());
 
   const ai: Record<string, unknown> = {
     // Pinned in the Electron contract: the AI status describes the machine that
@@ -1066,7 +971,7 @@ export function createMiscNamespaces(
     // offline shape: a sign-in the brain cannot report is an error.
     cliLoginStart: async (args: AgentCliLoginStartArgs, pin?: RuntimePinArg) => {
       assertWebRuntimePinRoutable("ai.cliLoginStart", pin, infra);
-      return await call<AgentCliLoginStatus>("ai.cliLoginStart", args, () => {
+      return await call<AgentCliLoginStatus>("ai.cliLoginStart", args.provider === "grok" ? { ...args, deviceAuth: true } : args, () => {
         throw new Error("The sign-in could not be started on that machine.");
       }, false);
     },
@@ -1255,90 +1160,6 @@ export function createMiscNamespaces(
       ),
     onPiAuthStatus: (cb: (status: PiAuthStatusEvent) => void) =>
       events.on("piAuthStatus" as never, cb as never),
-    cursorAuthStatus: () =>
-      call<CursorSdkAuthStatus>("ai.cursorAuthStatus", undefined, {
-        sdkStatus: "logged-out",
-        adeKeyPresent: false,
-        loginInProgress: false,
-      }),
-    cursorAuthLogin: async () => {
-      await startOAuthDrain("cursorAuthStatus", "cursor");
-      try {
-        return await call<CursorSdkLoginResult>(
-          "ai.cursorAuthLogin",
-          undefined,
-          unavailableOnHost("Cursor sign-in is unavailable in the web client while offline"),
-          false,
-        );
-      } catch (error) {
-        oauthActiveProviders.delete(oauthFlowKey("cursorAuthStatus", "cursor"));
-        if (oauthActiveProviders.size === 0) stopOAuthDrain();
-        throw error;
-      }
-    },
-    cursorAuthLogout: () =>
-      call<{ ok: boolean; error?: string }>(
-        "ai.cursorAuthLogout",
-        undefined,
-        { ok: false, error: "Cursor sign-out is unavailable in the web client while offline" },
-        false,
-      ),
-    cursorAuthCancel: () =>
-      endOAuthFlowAfterCancel("cursorAuthStatus", "cursor", call<void>("ai.cursorAuthCancel", undefined, undefined, false)),
-    onCursorAuthStatus: (cb: (status: CursorSdkAuthEvent) => void) =>
-      events.on("cursorAuthStatus" as never, cb as never),
-    cursorCloudListRepositories: (args?: { refresh?: boolean }) =>
-      call<CursorCloudRepository[]>("ai.listCursorCloudRepositories", args ?? {}, [], true),
-    cursorCloudListAgents: (args?: { includeArchived?: boolean; limit?: number; cursor?: string | null }) =>
-      call<CursorCloudListAgentsResult>(
-        "ai.listCursorCloudAgents",
-        args ?? {},
-        { items: [] },
-      ),
-    cursorCloudListRuns: (args: { agentId: string; limit?: number; cursor?: string | null }) =>
-      call<CursorCloudListRunsResult>("ai.listCursorCloudRuns", args, { items: [] }),
-    cursorCloudCreateRun: (args: CursorCloudCreateRunRequest) =>
-      afterCursorCloudFleetAction(call<CursorCloudCreateRunResult>(
-        "ai.createCursorCloudRun",
-        args,
-        unavailableOnHost("Cursor Cloud launches are unavailable while the host is offline."),
-        false,
-      )),
-    cursorCloudGetLaneSecretNames: (laneId: string) =>
-      call<string[]>("ai.getCursorCloudLaneSecretNames", { laneId }, []),
-    cursorCloudArchiveAgent: (agentId: string) =>
-      afterCursorCloudFleetAction(call<void>("ai.archiveCursorCloudAgent", { agentId }, unavailableOnHost("Cursor Cloud archive is unavailable while the host is offline."), false)),
-    cursorCloudUnarchiveAgent: (agentId: string) =>
-      afterCursorCloudFleetAction(call<void>("ai.unarchiveCursorCloudAgent", { agentId }, unavailableOnHost("Cursor Cloud unarchive is unavailable while the host is offline."), false)),
-    cursorCloudDeleteAgent: (agentId: string) =>
-      afterCursorCloudFleetAction(call<void>("ai.deleteCursorCloudAgent", { agentId }, unavailableOnHost("Cursor Cloud delete is unavailable while the host is offline."), false)),
-    cursorCloudGetAgent: (agentId: string) =>
-      call<CursorCloudAgentSummary | null>("ai.getCursorCloudAgent", { agentId }, null),
-    cursorCloudGetUsage: (args: { agentId: string; runId?: string | null }) =>
-      call<CursorAgentUsage>("ai.getCursorAgentUsage", args, { agentId: args.agentId, runId: args.runId ?? null, inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, totalTokens: null, reasoningTokens: null, cost: null }),
-    cursorCloudStreamRun: (args: CursorCloudStreamRunRequest) =>
-      call<CursorCloudStreamRunResult>("ai.cursorCloudStreamRun", args, unavailableOnHost("Cursor Cloud streaming is unavailable while the host is offline."), false),
-    cursorCloudCancelRun: (args: { agentId: string; runId: string }) =>
-      afterCursorCloudFleetAction(call<void>("ai.cancelCursorCloudRun", args, unavailableOnHost("Cursor Cloud cancellation is unavailable while the host is offline."), false)),
-    cursorCloudFollowUp: (args: CursorCloudFollowUpRequest) =>
-      afterCursorCloudFleetAction(call<CursorCloudFollowUpResult>("ai.cursorCloudFollowUp", args, unavailableOnHost("Cursor Cloud follow-up is unavailable while the host is offline."), false)),
-    cursorCloudListArtifacts: (agentId: string) =>
-      call<CursorCloudArtifactSummary[]>("ai.listCursorCloudArtifacts", { agentId }, []),
-    cursorCloudDownloadArtifact: (args: { agentId: string; path: string }) =>
-      call<CursorCloudArtifactDownload>("ai.downloadCursorCloudArtifact", args, unavailableOnHost("Cursor Cloud artifacts are unavailable while the host is offline."), false),
-    cursorCloudOpenChat: (args: unknown) =>
-      call("ai.openCursorCloudChat", args, unavailableOnHost("Opening a Cursor Cloud chat is unavailable in the web client while offline"), false),
-    cursorCloudWatchMirror: (args: unknown) =>
-      call("ai.watchCursorCloudMirror", args, undefined, false),
-    cursorCloudFleet: (args?: { includeArchived?: boolean; limit?: number }) =>
-      call<CursorCloudFleetResult>("ai.cursorCloudFleet", args ?? {}, { items: [], relayState: "unconfigured", lastEventAt: null, fetchedAt: new Date(0).toISOString() }),
-    cursorCloudPullIntoLane: (agentId: string) =>
-      call<CursorCloudPullIntoLaneResult>("ai.cursorCloudPullIntoLane", { agentId }, unavailableOnHost("Pulling a Cursor Cloud branch requires the host desktop."), false),
-    cursorCloudResolveLane: (agentId: string) =>
-      call<{ laneId: string; laneName: string; created: boolean }>("ai.cursorCloudResolveLane", { agentId }, unavailableOnHost("Resolving a Cursor Cloud lane requires the host desktop."), false),
-    cursorCloudStopRun: (agentId: string) =>
-      afterCursorCloudFleetAction(call<{ stopped: boolean }>("ai.cursorCloudStopRun", { agentId }, unavailableOnHost("Stopping a Cursor Cloud run is unavailable while the host is offline."), false)),
-    onCursorCloudFleetEvent,
   };
 
   const projectConfig: Record<string, unknown> = {
@@ -2264,10 +2085,9 @@ function aiStatus(): Record<string, unknown> {
         auth: { ready: false, mode: "none", detail: null },
       },
       codex: false,
-      cursor: false,
       droid: false,
     },
-    models: { claude: [], codex: [], cursor: [], droid: [] },
+    models: { claude: [], codex: [], droid: [] },
     features: [],
     availableModelIds: [],
     opencodeProviders: [],

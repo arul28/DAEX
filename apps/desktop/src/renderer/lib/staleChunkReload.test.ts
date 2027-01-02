@@ -2,8 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRouteChunkLoader } from "./routePreload";
 import {
   cancelPendingStaleChunkReload,
+  chunkFailureKey,
   getRecordedCssPreloadFailure,
   installStaleChunkReload,
+  isChunkLoadFailure,
+  isExpectedChunkReloadError,
+  isExpectedWebChunkNoise,
   isStaleChunkReloading,
   reloadForStaleChunk,
   resetStaleChunkReloadForTest,
@@ -13,8 +17,10 @@ import {
   withOptionalChunkImport,
 } from "./staleChunkReload";
 
+let webClientMode = true;
+
 vi.mock("./webClientMode", () => ({
-  isWebClientMode: () => true,
+  isWebClientMode: () => webClientMode,
 }));
 
 function makeMemoryStorage(): Storage {
@@ -45,6 +51,7 @@ describe("staleChunkReload", () => {
   };
 
   beforeEach(() => {
+    webClientMode = true;
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-25T12:00:00.000Z"));
     resetStaleChunkReloadForTest();
@@ -218,5 +225,41 @@ describe("staleChunkReload", () => {
     expect(reloadMock).toHaveBeenCalledTimes(4);
     cancelPendingStaleChunkReload();
     expect(isStaleChunkReloading()).toBe(false);
+  });
+
+  it("classifies extended chunk patterns, wrapped cause chains, and web-only chunk noise", () => {
+    const failedScript = new TypeError("Failed to load module script: Expected a JavaScript module script");
+    const cssChunk = new Error("Loading CSS chunk 42 failed.");
+    const wrapped = new Error("Module load failed", {
+      cause: new TypeError("Failed to fetch dynamically imported module: https://app.ade-app.dev/assets/Banner-abc.js"),
+    });
+    const circular: Error & { cause?: unknown } = new Error("Not a chunk error");
+    circular.cause = circular;
+
+    expect(isChunkLoadFailure(failedScript)).toBe(true);
+    expect(isChunkLoadFailure(cssChunk)).toBe(true);
+    expect(isChunkLoadFailure(wrapped)).toBe(true);
+    expect(chunkFailureKey(wrapped)).toBe("https://app.ade-app.dev/assets/Banner-abc.js");
+    expect(isChunkLoadFailure(circular)).toBe(false);
+
+    // Web optional/degradable chunks suppress stale-deploy noise even when not reloading;
+    // desktop mode keeps reporting because app.asar chunks are never swapped live.
+    expect(isExpectedWebChunkNoise(wrapped)).toBe(true);
+    expect(isExpectedWebChunkNoise(circular)).toBe(false);
+
+    // Foreground Sentry beforeSend (`isExpectedChunkReloadError`) only drops chunk errors
+    // while a reload is underway or the browser is offline, so post-guard exhausted errors still report.
+    expect(isExpectedChunkReloadError(wrapped)).toBe(false);
+    onLine = false;
+    expect(isExpectedChunkReloadError(wrapped)).toBe(true);
+    onLine = true;
+    expect(reloadForStaleChunk(wrapped)).toBe(true);
+    expect(isExpectedChunkReloadError(wrapped)).toBe(true);
+    cancelPendingStaleChunkReload();
+    expect(isExpectedChunkReloadError(wrapped)).toBe(false);
+
+    webClientMode = false;
+    expect(isExpectedWebChunkNoise(wrapped)).toBe(false);
+    expect(isExpectedChunkReloadError(wrapped)).toBe(false);
   });
 });

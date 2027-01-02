@@ -100,6 +100,10 @@ export const OPTIONAL_SECRETS = [
     name: "CLOUD_LAUNCH_JOIN_KEY",
     effect: "starting an ADE Cloud lane from the web, the phone or an automation (POST /cloud/launches) answers 503",
   },
+  {
+    name: "POSTHOG_PROJECT_TOKEN",
+    effect: "Clerk sign-up analytics (/webhooks/clerk) answers 503 and production survey reward verification (/cloud/survey-rewards) fails closed",
+  },
   ...["PHOTON_API_KEY", "PHOTON_PROJECT_ID", "PHOTON_WEBHOOK_SECRET"].map((name) => ({
     name,
     effect: "texting a scout from Messages is hidden for everyone (/cloud/scout-texts)",

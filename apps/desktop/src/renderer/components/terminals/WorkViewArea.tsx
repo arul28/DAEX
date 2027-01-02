@@ -391,7 +391,6 @@ function canContinueAgentCliSession(session: TerminalSessionSummary): boolean {
 
 function continuationProviderLabel(provider: TerminalResumeProvider | null): string {
   if (provider === "claude") return "Claude Code";
-  if (provider === "cursor") return "Cursor Agent";
   return providerDisplayLabel(provider, "agent CLI");
 }
 

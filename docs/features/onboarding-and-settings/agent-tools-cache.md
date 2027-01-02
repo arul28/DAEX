@@ -62,12 +62,11 @@ one-shots, terminals):
 ## What is fetched
 
 Fetched: Codex, Claude Code (the binary half of the Agent SDK), OpenCode, the
-Copilot SDK runtime (`copilot`) and Copilot CLI (`copilot-cli`), Cursor CLI,
-Droid, Grok, Qwen Code, Kimi Code, Devin, Antigravity (`agy`), Pi (an npm tree),
+Copilot SDK runtime (`copilot`) and Copilot CLI (`copilot-cli`),
+Droid, Grok Build, Qwen Code, Kimi Code, Devin, Antigravity (`agy`), Pi (an npm tree),
 Node (Pi's terminal runtime only) and Muse. Versions are in the manifest.
 
-Still bundled: `@cursor/sdk` (Cursor chats; small, reached by bare `import()`),
-`@factory/droid-sdk` (pure JS), and the JS launcher/SDK halves of the npm tools
+Still bundled: `@factory/droid-sdk` (pure JS), and the JS launcher/SDK halves of the npm tools
 (`@anthropic-ai/claude-agent-sdk`, `@openai/codex`, `@opencode/client`,
 `@microsoft/copilot-sdk`). Only their native platform siblings move to the cache.
 
@@ -80,7 +79,7 @@ Still bundled: `@cursor/sdk` (Cursor chats; small, reached by bare `import()`),
 | `apps/ade-cli/package-lock.json` | `codex`, `claude-code`, `opencode` |
 | `apps/desktop/package-lock.json` | `copilot` (paired with `@microsoft/copilot-sdk`, a desktop dependency; an SDK bump alone fails `tools:manifest:check`) |
 | `apps/ade-cli/scripts/muse-release.json` | `muse` (generation fails when its `sdkVersion` is not the locked `@muse-code/sdk`) |
-| `apps/ade-cli/scripts/pins/<tool>.json` | `droid`, `grok`, `qwen`, `kimi`, `devin`, `antigravity`, `pi`, `copilot-cli`, `cursor-cli`, `node`, `ffmpeg`, `asc` |
+| `apps/ade-cli/scripts/pins/<tool>.json` | `droid`, `grok`, `qwen`, `kimi`, `devin`, `antigravity`, `pi`, `copilot-cli`, `node`, `ffmpeg`, `asc` |
 
 Lockfile pins carry `checkoutCopy: true`: a source checkout resolves them from
 `node_modules` and never downloads them.
@@ -89,7 +88,7 @@ Pin formats: `npm-tarball` (SRI-checked, optional brotli `decompress` step for
 Grok), `file` (the download is the binary: Muse, `asc`), `archive` (sha256 and size
 checked **before** unpacking), `npm-tree` (every package at its lockfile path,
 no install scripts). An entry may name extra required `files` (Qwen's and
-Cursor's `script`, Pi's `module` and `cli`); an install that lacks one is not
+Pi's `module` and `cli`); an install that lacks one is not
 usable. A `*` in an entry path matches one directory level (Codex nests its
 binary under a Rust target triple).
 
@@ -228,7 +227,7 @@ Runtime starts, one-shots and automations call
 
 Every spawn of a pinned copy applies `shared/pinnedToolSpawnEnv.ts` (env vars,
 or a flag where the tool has no env switch: Codex
-`-c check_for_update_on_startup=false`, Cursor `--disable-auto-update`). Qwen's
+`-c check_for_update_on_startup=false`). Qwen's
 switch lives in DAEX's own system-defaults file; the user's
 `~/.qwen/settings.json` is never written. Devin and Muse have none (Devin
 3000.18.13 has a user-config `auto_update` key and no env var, and its docs say
@@ -401,7 +400,7 @@ failed ask is silent: Send tries again, without the two-minute backoff.
   `runtimeDownloadPending`, so a chat can still start and its first turn
   downloads. Otherwise a DAEX Cloud computer with every sign-in copied would
   fetch every agent on every wake.
-- Saving an API key (other than Cursor's) starts OpenCode's download.
+- Saving an API key starts OpenCode's download.
 - `daex providers status` shows "initializing 42%" while a first download runs.
   `ai.getStatus` carries it as `initializingProviders`, read live and not from
   the status cache.

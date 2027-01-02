@@ -186,7 +186,7 @@ jobs:
           src/main/packagedRuntimeSmoke.test.ts
           src/main/services/localRuntime/localRuntimeConnectionPool.test.ts
           src/main/services/localRuntime/localRuntimeRepair.test.ts
-          src/main/services/chat/cursorSdkPool.test.ts
+          src/main/services/chat/chatStaleRunSweep.test.ts
           src/main/services/chat/piSdkPool.test.ts
           src/main/services/adeCloud/cloudPhonePack.test.ts
           src/main/services/appControl/appControlLaunchCommand.test.ts
@@ -194,6 +194,7 @@ jobs:
           src/main/services/shared/offThreadSpawn.test.ts
           src/main/services/shared/processExecution.test.ts
           src/main/services/ai/cliExecutableResolver.test.ts
+          src/main/services/ai/grokPlatformContracts.test.ts
           src/main/services/updates/autoUpdateService.test.ts
           src/main/services/shared/layers/layerVerifier.test.ts
           src/main/services/shared/layers/layerStore.test.ts
@@ -201,7 +202,6 @@ jobs:
           src/main/services/shared/layers/bootShim.test.ts
           src/main/services/uiProtocol/daexUiProtocol.test.ts
           src/main/services/uiProtocol/legacyOriginMigration.test.ts
-          src/main/windowAppearance.test.ts
           src/renderer/lib/pathUtils.test.ts
           src/renderer/components/chat/sideChatState.test.ts
           src/main/services/projects/adeDirMigration.test.ts
@@ -210,13 +210,13 @@ jobs:
           src/main/services/lanes/hotSpareFs.test.ts
           src/main/services/chat/codexApprovalContainment.test.ts
           src/main/services/chat/agentChatServiceOpenCodeRewind.test.ts
-          src/main/services/chat/cursorSdkPolicy.test.ts
           src/main/services/chat/readOnlyShellCommand.test.ts
           src/main/services/externalSessions/discoveryUtils.test.ts
           src/main/services/externalSessions/discoverProviders.test.ts
           src/main/services/externalSessions/externalSessionsService.test.ts
           src/main/services/git/daexAutoSaveService.test.ts
           src/main/services/usage/usageStatsDbWorker.test.ts
+          src/main/services/usage/antigravityLiveQuota.test.ts
           src/main/services/lanes/laneEnvironmentService.test.ts
           src/main/services/chat/scheduledWorkCheck.test.ts
           src/main/services/lanes/laneStorageLifecycle.test.ts
@@ -228,6 +228,8 @@ jobs:
           src/shared/pathContainment.test.ts
           src/shared/artifactStreamUrl.test.ts
           src/shared/sentry/eventFilter.test.ts
+          src/main/services/analytics/productAnalyticsService.test.ts
+          src/main/services/account/accountBridge.test.ts
           src/main/services/remoteRuntime/remoteBootstrap.test.ts
 
       - name: Test Windows PowerShell session-reference prompt

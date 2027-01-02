@@ -246,7 +246,7 @@ const CONSOLE_COOKIE_HEADER_RE = /(["']?)\b(cookie|set-cookie)\b\1\s*:\s*(["']?)
 const CONSOLE_KV_SECRET_RE = /(["']?)\b(cookie|set-cookie|authorization|access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret)\b\1\s*([=:])\s*(["']?)([^\s"',;}{]{6,})\4/gi;
 const CONSOLE_URL_RE = /https?:\/\/[^\s"'<>)]+/gi;
 
-function redactUrlUserInfoAndQuery(rawUrl: string): string {
+export function redactUrlUserInfoAndQuery(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.username || parsed.password) {

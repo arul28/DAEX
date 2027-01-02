@@ -558,11 +558,12 @@ export function createDaexUiProtocolHandler(
     };
 
     // Electron extracts packed files to a temporary path for stream opens.
-    // Windows can lose that copy while the app is still running. readFile
+    // On Windows that copy can fail at startup or disappear later. readFile
     // reads the archive directly. Keep large assets and range requests streamed.
+    const isShell = resolved.relativePath === "index.html";
     const readArchive = platform === "win32" && method === "GET" && !range
       && length <= MAX_BUFFERED_ASAR_ASSET_BYTES
-      && /\.asar[\\/]/i.test(realFilePath) && /\.(?:[cm]?js|css)$/i.test(realFilePath);
+      && /\.asar[\\/]/i.test(realFilePath) && (isShell || /\.(?:[cm]?js|css)$/i.test(realFilePath));
     try {
       if (readArchive) {
         if (request.signal.aborted) return Response.error();
@@ -601,6 +602,8 @@ export function createDaexUiProtocolHandler(
         tags: { area: "ui_protocol", step: readArchive ? "asar_read" : "stream" },
         fingerprint: ["ui_protocol", "read_failed"],
       });
+      // A 500 page can commit as the main document and skip loadURL's startup recovery.
+      if (readArchive && isShell) return Response.error();
       return new Response("Internal Server Error", { status: 500 });
     }
   };

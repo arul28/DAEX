@@ -17,7 +17,6 @@ import {
   LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS,
   LOCAL_RUNTIME_SYNC_STATUS_IPC_TIMEOUT_MS,
   PI_LOGIN_IPC_TIMEOUT_MS,
-  CURSOR_LOGIN_IPC_TIMEOUT_MS,
   LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS,
   USAGE_REFRESH_HISTORY_TIMEOUT_MS,
   IOS_SIMULATOR_LAUNCH_TIMEOUT_MS,
@@ -94,7 +93,6 @@ const BUILT_IN_BROWSER_SAVED_LOGINS_CALL_BUDGET_MS = 60_000;
 const RUNTIME_ACTION_CHANNEL: Record<string, Record<string, string>> = {
   ai: {
     piLoginStart: IPC.aiPiLoginStart,
-    cursorAuthLogin: IPC.aiCursorAuthLogin,
   },
   lane: {
     create: IPC.lanesCreate,
@@ -362,8 +360,6 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // Awaits the user finishing Pi's own sign-in in a browser.
     case IPC.aiPiLoginStart:
       return PI_LOGIN_IPC_TIMEOUT_MS;
-    case IPC.aiCursorAuthLogin:
-      return CURSOR_LOGIN_IPC_TIMEOUT_MS;
     // A forced refresh on a remote ADE older than the disk-only status read
     // still waits on its ACP auth probes; see AI_STATUS_TIMEOUT_MS. A plain
     // read keeps the default.

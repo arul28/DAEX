@@ -100,7 +100,6 @@ private struct DuoLanesFixtureScreen: View {
             .accessibilityLabel("Add lane")
             WorkHeaderOverflowMenu(
               showsLinear: false,
-              showsCursorCloud: false,
               actions: WorkRootHeaderActions(onOpenActivity: {}, onOpenSettings: {})
             )
           }

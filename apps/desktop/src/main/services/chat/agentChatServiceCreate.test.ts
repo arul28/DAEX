@@ -1117,20 +1117,6 @@ describe("createAgentChatService", () => {
         });
       });
 
-      it("refuses to continue a provider whose own session an ADE chat cannot reopen", async () => {
-        const { service, sessionService } = createService();
-
-        await expect(service.importExternalChatSession({
-          provider: "cursor",
-          externalSessionId: "cursor-session-1",
-          laneId: "lane-1",
-          cwd: tmpRoot,
-          fork: false,
-        })).rejects.toThrow("Cursor sessions can't be continued as a DAEX chat. Open a copy instead.");
-
-        expect(vi.mocked(loadExternalSessionEvents)).not.toHaveBeenCalled();
-        expect(sessionService.get("test-uuid-1")).toBeNull();
-      });
 
       it("refuses to continue a session from another folder or on another family's model", async () => {
         const { service, sessionService } = createService();
@@ -2175,22 +2161,6 @@ describe("createAgentChatService", () => {
   // getSessionCapabilities
   // --------------------------------------------------------------------------
 
-  describe("getSessionCapabilities", () => {
-
-    it("returns a cursor capability that lists subagents but cannot take over a transcript", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "",
-        modelId: "cursor/auto",
-      });
-
-      const caps = service.getSessionCapabilities({ sessionId: session.id });
-      expect(caps.subagent.canList).toBe(true);
-      expect(caps.subagent.canViewFullTranscript).toBe(false);
-    });
-  });
 
   // --------------------------------------------------------------------------
   // warmupModel

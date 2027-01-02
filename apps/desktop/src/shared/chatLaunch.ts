@@ -190,7 +190,6 @@ const CHAT_LAUNCH_SETTING_KEYS = [
   "copilotPermissionMode",
   "musePermissionMode",
   "devinPermissionMode",
-  "cursorModeId",
 ] as const satisfies ReadonlyArray<keyof ChatLaunchChatSettings>;
 
 /** The picked settings of a launch's chat, for display before the chat exists (only these keys, never routes or keys). */

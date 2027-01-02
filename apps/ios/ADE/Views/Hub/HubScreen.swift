@@ -196,8 +196,27 @@ struct HubRootView: View, Equatable {
 
   // MARK: - Body
 
-  var body: some View {
-    let hub = hubForms
+  // Concrete view boundaries break the 27-level `ModifiedContent<...>` chain
+  // (`answeringRequests(keepingCards(presentingPages(hub)))`) so Frame 1 of
+  // cold launch does not decode one giant generic type on the main thread
+  // (`ADE-IOS-49` / `ADE-IOS-3D`).
+  private struct BasePart: View {
+    let root: () -> HubRootView
+    var body: some View { root().hubBaseView }
+  }
+
+  private struct PresentationsPart: View {
+    let root: () -> HubRootView
+    var body: some View { root().presentingPages(BasePart(root: root)) }
+  }
+
+  private struct CardsSyncPart: View {
+    let root: () -> HubRootView
+    var body: some View { root().keepingCards(PresentationsPart(root: root)) }
+  }
+
+  private var hubBaseView: some View {
+    hubForms
       .overlay {
         if reopensChat { ADEColor.pageBackground.ignoresSafeArea() }
       }
@@ -208,7 +227,34 @@ struct HubRootView: View, Equatable {
       .background {
         if personalChatsPresented { ScoutsPageHost(place: scoutsPlace, isWide: usesWideHome) }
       }
-    return answeringRequests(keepingCards(presentingPages(hub)))
+  }
+
+  var body: some View {
+    // The parts capture this render of `HubRootView`. Read dynamic inputs
+    // observed inside child parts here so SwiftUI keeps delivering updates.
+    let _ = model.purgeCount
+    let _ = hiddenList.keys
+    let _ = scoutsPlace.selection
+    let _ = scoutsPlace.over
+    let _ = presence.openChat?.id
+    let _ = composerExpanded
+    let _ = selecting
+    let _ = selectedIds
+    let _ = personalChatsPresented
+    let _ = reopensChat
+    let _ = showConnectBeat
+    let _ = addProjectSheetPresented
+    let _ = machinesSheet
+    let _ = machinesAsCover
+    let _ = whatsNew
+    let _ = locationTarget
+    let _ = publishTarget
+    let _ = removalTarget
+    let _ = createdToast
+    let _ = projectOpenFailureToast
+    let _ = dynamicTypeSize
+    let _ = duo
+    return answeringRequests(CardsSyncPart { self })
       .onAppear {
         model.use(sync: syncService, fleet: machineFleet)
         model.setMounted(true)
@@ -537,7 +583,7 @@ struct HubRootView: View, Equatable {
   }
 
   /// Shows the pending Hub notice as a toast, once the Hub is what the user
-  /// sees. While the Linear, Cursor Cloud or GitHub Issues pane is up (it may
+  /// sees. While the Linear or GitHub Issues pane is up (it may
   /// hold a draft, so it is never closed for this), the notice is held and
   /// shown when the pane closes, however long that takes.
   private func showHubNoticeIfVisible() {

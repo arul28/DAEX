@@ -119,7 +119,7 @@ Labels: `high` at 0.78 or more, `medium` at 0.52 or more, else `low`.
 ## Verification
 
 `AutomationVerification` is `{ verifyBeforePublish, mode?: "intervention" |
-"dry-run" }`. `dry-run` forces plan mode (Claude, Codex, OpenCode, Cursor) and
+"dry-run" }`. `dry-run` forces plan mode (Claude, Codex, OpenCode) and
 tells the agent not to publish. `requiresPublishGate(rule)` is true when
 `verifyBeforePublish` is set and the mode is not `dry-run`; such runs set
 `verification_required = 1`, land in the review queue, and get a narrower

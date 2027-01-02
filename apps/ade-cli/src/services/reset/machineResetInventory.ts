@@ -188,7 +188,6 @@ export type Inventory = {
   keychainServices: string[];
   simulators: Array<{ udid: string; markerPath: string }>;
   shellRcFiles: string[];
-  cursorHooksJson: string | null;
   notes: string[];
 };
 
@@ -656,30 +655,6 @@ export function stripAdeShellLines(raw: string): string | null {
   return changed ? out.join("\n") : null;
 }
 
-export function cursorHooksWithoutAde(raw: string): string | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  const hooks = (parsed as { hooks?: Record<string, unknown> } | null)?.hooks;
-  if (!hooks || typeof hooks !== "object") return null;
-  let changed = false;
-  for (const [event, entries] of Object.entries(hooks)) {
-    if (!Array.isArray(entries)) continue;
-    const kept = entries.filter((entry) => {
-      const command = (entry as { command?: unknown })?.command;
-      const isAde = typeof command === "string"
-        && CURSOR_HOOK_FILE_PREFIXES.some((prefix) => command.includes(prefix));
-      if (isAde) changed = true;
-      return !isAde;
-    });
-    hooks[event] = kept;
-  }
-  return changed ? `${JSON.stringify(parsed, null, 2)}\n` : null;
-}
-
 function backgroundItemBlocked(plistPath: string, deps: MachineResetDeps): boolean {
   const { command, args } = backgroundItemStatusCommand(plistPath);
   const result = deps.run(command, args, { timeoutMs: 5_000 });
@@ -690,13 +665,6 @@ export function inventory(deps: MachineResetDeps): Inventory {
   const adeHomes = adeHomeCandidates(deps);
   const desktopDataDirs = desktopDataDirCandidates(deps);
   const projects = inventoryProjects(deps, projectRootCandidates(adeHomes, desktopDataDirs), adeHomes);
-  const cursorHooksPath = path.join(deps.homeDir, ".cursor", "hooks.json");
-  let cursorHooksJson: string | null = null;
-  try {
-    if (cursorHooksWithoutAde(fs.readFileSync(cursorHooksPath, "utf8")) !== null) cursorHooksJson = cursorHooksPath;
-  } catch {
-    // no Cursor hooks
-  }
   const notes: string[] = [];
   const services = inventoryServices(deps);
   if (deps.platform === "darwin" && services.some((service) =>
@@ -718,7 +686,6 @@ export function inventory(deps: MachineResetDeps): Inventory {
     keychainServices: deps.platform === "darwin" ? [...KEYCHAIN_SERVICES] : [],
     simulators: inventorySimulators(deps),
     shellRcFiles: shellRcCandidates(deps),
-    cursorHooksJson,
     notes,
   };
 }
@@ -809,9 +776,6 @@ function toPlan(found: Inventory, deps: MachineResetDeps): MachineResetPlan {
       label: `PATH line ${BRAND.NAME} added`,
       target: file,
     })),
-    ...(found.cursorHooksJson
-      ? [{ kind: "config_entry" as const, label: `Cursor hook ${BRAND.NAME} added`, target: found.cursorHooksJson }]
-      : []),
   ];
   const projects: MachineResetProject[] = found.projects.map(({ rootPath, displayName, exists: projectExists, lanes }) => ({
     rootPath,

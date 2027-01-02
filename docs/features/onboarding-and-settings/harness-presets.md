@@ -7,7 +7,7 @@
 > saved links and exported files.
 
 A harness preset pairs a **harness** (the program DAEX runs: `claude`, `codex`,
-`opencode`, `droid`, `pi`, `qwen`, `kimi`, `grok`, `copilot`, `cursor`) with a
+`opencode`, `droid`, `pi`, `qwen`, `kimi`, `grok`, `copilot`) with a
 **source** (the account, key or subscription that answers), plus a model, a
 thinking level, subagent settings, a name, an accent and a logo. It carries no
 permission mode (chosen at launch, like every provider) and never a credential.
@@ -129,7 +129,7 @@ Grok, Kimi, Devin or Muse sign-in (`borrowedLogins.ts`).
   OpenAI goes through its Responses API (gpt-5.x
   refuses the chat translation's `max_tokens`). Removing a key drops its
   upstream.
-- **impossible**, with a reason: Cursor, Copilot, Kimi and Pi run only on their
+- **impossible**, with a reason: Copilot, Kimi and Pi run only on their
   own sign-in. Claude and Codex accounts work only in their native harnesses. OpenCode Zen free models and an OpenAI sign-in inside OpenCode
   answer only inside OpenCode.
 
@@ -189,10 +189,9 @@ from an agent, script or DAEX MCP names its model (`launchModelRule.ts`,
 | Droid | `FACTORY_HOME_OVERRIDE` with `customModels` (camelCase) | — | — |
 | Qwen | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL` | — | — |
 | Kimi | `KIMI_CODE_HOME` with `[providers.ade]` and an `ade/<model>` alias | — | — |
-| Grok | `GROK_HOME` with `[model."<id>"]` and the session header | `[subagents.models]` | — |
+| Grok Build | `GROK_HOME` with `[model."<id>"]` and the session header | `[subagents.models]` | — |
 | Copilot | `COPILOT_PROVIDER_*` BYOK variables; the Copilot worker passes the same endpoint per session as a named provider (`ade-route`, with GitHub's models off) | — | — |
 | Pi | `PI_CODING_AGENT_DIR` with an `ade` provider in `models.json` | — | — |
-| Cursor | not supported (single-slot key store shared by every session) | — | — |
 
 Config-file harnesses get an owner-only home under
 `<adeHome>/provider-homes/preset/<presetId>/`; the user's own config is never
@@ -208,7 +207,7 @@ moves). Its template holes (shell, Glob/Grep) are filled from Claude's
 `system/init` tool list (`claudeCodeInit.ts`). A pinned role stops tracking
 upstream; the editor says so.
 
-**The CLI gate.** In CLI mode a preset on Cursor, Copilot or Kimi launches the
+**The CLI gate.** In CLI mode a preset on Copilot or Kimi launches the
 native CLI with the reason recorded; CLI surfaces show those as unavailable.
 
 ### Running one outside DAEX

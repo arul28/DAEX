@@ -257,7 +257,7 @@ struct WorkModelPickerSheet: View {
   /// disabled; the composer's bolt already shows the locked glyph.
   let fastModeAllowed: Bool
   let availableModelIds: [String]?
-  let cursorAvailabilityMode: WorkCursorAvailabilityMode
+  let launchAvailabilityMode: WorkLaunchAvailabilityMode
   let onSwitchToChat: (() -> Void)?
   let lanes: [LaneSummary]
   let isBusy: Bool
@@ -303,7 +303,12 @@ struct WorkModelPickerSheet: View {
   let selectionFailure: String?
   let retryLabel: String?
   let retrySelection: (() -> Void)?
+  /// Explicit Grok Build billing switch (`account:grok` or `key:xai:default` +
+  /// pinned `keyVersion`) with optional selected reasoning effort for an
+  /// existing chat on its own live computer.
+  let onSelectGrokBilling: ((ChatSessionConnection, String, String?) -> Void)?
   @State private var needsLivePayer = false
+  @State private var stagedGrokBilling: ChatSessionConnection? = nil
   let freeModelsMachine: WorkFreeModelsMachine
   /// Where a `.project` catalog is read: `.automatic` is the workspace owner
   /// connection; another machine's host reads that machine's models (the
@@ -333,7 +338,7 @@ struct WorkModelPickerSheet: View {
     currentCodexFastMode: Bool = false,
     fastModeAllowed: Bool = true,
     availableModelIds: [String]? = nil,
-    cursorAvailabilityMode: WorkCursorAvailabilityMode = .chat,
+    launchAvailabilityMode: WorkLaunchAvailabilityMode = .chat,
     onSwitchToChat: (() -> Void)? = nil,
     lanes: [LaneSummary] = [],
     commandScope: WorkModelPickerScope = .project,
@@ -360,6 +365,7 @@ struct WorkModelPickerSheet: View {
     selectionFailure: String? = nil,
     retryLabel: String? = nil,
     retrySelection: (() -> Void)? = nil,
+    onSelectGrokBilling: ((ChatSessionConnection, String, String?) -> Void)? = nil,
     onSelect: @escaping (WorkModelOption, String?, String, Bool) -> Void
   ) {
     self.messageActions = messageActions
@@ -371,6 +377,7 @@ struct WorkModelPickerSheet: View {
     self.selectionFailure = selectionFailure
     self.retryLabel = retryLabel
     self.retrySelection = retrySelection
+    self.onSelectGrokBilling = onSelectGrokBilling
     self.freeModelsMachine = freeModelsMachine
     self.catalogMachine = catalogMachine
     self.catalogProject = catalogProject
@@ -383,7 +390,7 @@ struct WorkModelPickerSheet: View {
     self.currentCodexFastMode = currentCodexFastMode
     self.fastModeAllowed = fastModeAllowed
     self.availableModelIds = availableModelIds
-    self.cursorAvailabilityMode = cursorAvailabilityMode
+    self.launchAvailabilityMode = launchAvailabilityMode
     self.onSwitchToChat = onSwitchToChat
     self.lanes = lanes
     self.commandScope = commandScope
@@ -435,7 +442,7 @@ struct WorkModelPickerSheet: View {
   /// SwiftUI re-runs on every search keystroke, so scope once and read the result.
   ///
   /// The raw groups are retained because scoping also depends on `availableModelIds`
-  /// and `cursorAvailabilityMode`. Those are `let`s, but a `let` on a View struct is
+  /// and `launchAvailabilityMode`. Those are `let`s, but a `let` on a View struct is
   /// not a constant input: the parent replaces the whole struct while `@State`
   /// persists, so both can change under a live cache. `.onChange` below re-scopes
   /// from the raw copy. Write both only through `setHostGroups` so they cannot drift.
@@ -548,6 +555,7 @@ struct WorkModelPickerSheet: View {
     rawCatalogGroups = nil
     rescopeCatalog()
     selectedProviderTabKey = nil
+    stagedGrokBilling = nil
     machineCatalogError = nil
     // The old list's read no longer ends this.
     isLoadingCatalog = false
@@ -593,7 +601,7 @@ struct WorkModelPickerSheet: View {
   private func freeGroups(scopedMain: [WorkModelCatalogGroup]) -> [WorkFreeModelGroup] {
     // The ADE Free Models come from the account: any machine, never a CLI launch.
     let adeFree = offeredAdeFree
-    let include = cursorAvailabilityMode != .cli
+    let include = launchAvailabilityMode != .cli
     let fill = modelFilter == nil && runtimeProviderLock == nil && availableModelIds == nil
     guard separateFreeModelsHost != nil else {
       return workFreeModelGroups(scopedMain, adeFree: adeFree, cloudFree: cloudFreeEntries, includeAdeFree: include, fillFromAccount: fill)
@@ -605,7 +613,7 @@ struct WorkModelPickerSheet: View {
   /// a CLI launch) from every page, so none is picked around the account's answer.
   private func gatingAdeFreeModels(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
     let adeFree = offeredAdeFree
-    let allowed = cursorAvailabilityMode != .cli
+    let allowed = launchAvailabilityMode != .cli
     return groups.compactMap { group -> WorkModelCatalogGroup? in
       let providers = group.providers.compactMap { provider -> WorkModelProvider? in
         let models = provider.models.filter { !workIsAdeFreeModel($0.id) || (allowed && adeFree?.offers($0.id) == true) }
@@ -739,7 +747,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private var canSwitchToChat: Bool {
-    cursorAvailabilityMode == .cli && onSwitchToChat != nil
+    launchAvailabilityMode == .cli && onSwitchToChat != nil
   }
 
   private var freeChatAction: (() -> Void)? {
@@ -820,17 +828,6 @@ struct WorkModelPickerSheet: View {
     !catalog.isEmpty || hasConsolePage
   }
 
-  private var cursorCatalogSourceValue: String {
-    switch cursorAvailabilityMode {
-    case .chat: return "sdk"
-    case .cli: return "cli"
-    }
-  }
-
-  private func cursorCatalogSource(for refreshProvider: String? = nil) -> String? {
-    guard refreshProvider == nil || refreshProvider == "cursor" else { return nil }
-    return cursorCatalogSourceValue
-  }
 
   private var piLoginLane: LaneSummary? {
     let candidateLanes = lanes.isEmpty ? fallbackLoginLanes : lanes
@@ -939,10 +936,10 @@ struct WorkModelPickerSheet: View {
                 onShowPlans: { showsCloudPlans = true },
                 syncService: syncService,
                 cheapestFirst: showsAdeFreeTab,
-                cloudChat: cloudCatalog != nil && cursorAvailabilityMode == .chat,
+                cloudChat: cloudCatalog != nil && launchAvailabilityMode == .chat,
                 runtimeProvider: runtimeProvider(for:),
                 dimmedTabs: Set(payerPage?.sources.filter(\.isBlocked).map { Self.payerTab($0.id) } ?? []),
-                payerBar: payerPage == nil ? nil : AnyView(payerBar),
+                payerBar: (payerPage != nil || grokBillingState != nil || activePayerTab == "current:opencode") ? AnyView(payerBar) : nil,
                 consoleEmpty: consoleEmpty,
                 isCurrent: isCurrentRow
               )
@@ -1011,7 +1008,7 @@ struct WorkModelPickerSheet: View {
     // re-scope it. Both are `let`s the parent can replace while this `@State`
     // survives, so neither can be assumed constant for the sheet's lifetime.
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
-    .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
+    .onChange(of: launchAvailabilityMode) { _, _ in rescopeCatalog() }
     // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
     .onChange(of: offeredAdeFree) { _, _ in rescopeCatalog() }
     .onChange(of: AccountService.shared.identity?.userId) { _, _ in
@@ -1122,7 +1119,7 @@ struct WorkModelPickerSheet: View {
 
   private func scopedCatalogByAvailability(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
     let availabilityScoped = applyModelFilter(
-      workFilterCatalogForCursorAvailability(groups, mode: cursorAvailabilityMode)
+      workFilterCatalogForLaunchAvailability(groups, mode: launchAvailabilityMode)
     )
     guard let availableModelIds else { return availabilityScoped }
     let scopedIds = availableModelIds
@@ -1300,7 +1297,7 @@ struct WorkModelPickerSheet: View {
 
   private func payerView(_ harness: ConnectionHarness) -> WorkPayerHarness? {
     guard payers.listsPayers else { return nil }
-    return payers.harness(harness, cli: cursorAvailabilityMode == .cli)
+    return payers.harness(harness, cli: launchAvailabilityMode == .cli)
   }
 
   private var activePayer: WorkDraftPayer? {
@@ -1311,7 +1308,7 @@ struct WorkModelPickerSheet: View {
     if let activePayer { return activePayer.harness == harness ? activePayer.selection : nil }
     // A DAEX Cloud chat with no choice of its own starts on the key that
     // Settings lets every Cloud chat use.
-    guard payers.listsPayers, payers.openChat == nil, payers.place?.isCloud == true, cursorAvailabilityMode == .chat, selectedPresetId == nil,
+    guard payers.listsPayers, payers.openChat == nil, payers.place?.isCloud == true, launchAvailabilityMode == .chat, selectedPresetId == nil,
           currentProvider == harness.rawValue else { return nil }
     return payerView(harness)?.sources.first { $0.kind == .key }?.options
       .first { $0.kind == .key && $0.block == nil && !$0.manualOnly }?.selection
@@ -1411,7 +1408,7 @@ struct WorkModelPickerSheet: View {
   }
 
   private func apiRows(_ payer: WorkPayerOption) -> [WorkModelOption] {
-    let cli = cursorAvailabilityMode == .cli
+    let cli = launchAvailabilityMode == .cli
     guard payer.api?.openCodeConsole == true else { return WorkModelOption.rows(of: payer, cli: cli) }
     return consoleInventory.rows(of: payer, cli: cli).filter(allowedConsoleModel)
   }
@@ -1620,6 +1617,25 @@ struct WorkModelPickerSheet: View {
     }.padding().frame(maxWidth: .infinity, maxHeight: .infinity))
   }
 
+  /// Live Grok Build billing state shown on the Grok Build page for an existing
+  /// chat on its own live computer (mirrors Desktop `GrokBillingControl`).
+  private var grokBillingState: WorkGrokBillingState? {
+    guard !isSearching, onSelectGrokBilling != nil,
+          case .providerGroup(let key, _) = effectiveSelection, key == "grok" else { return nil }
+    return payers.grokBillingState()
+  }
+
+  /// Target Grok Build model ID for an immediate billing toggle on an open Grok chat.
+  private var grokBillingTargetModelId: String? {
+    if providerFamilyKey(selectedRuntimeProvider) == "grok", !selectedModelId.isEmpty {
+      return selectedModelId
+    }
+    if let openChat = payers.openChat, openChat.provider == "grok", !openChat.modelId.isEmpty {
+      return openChat.modelId
+    }
+    return visibleModels.first(where: \.isAvailable)?.id
+  }
+
   /// The account or key of the tab on screen, who it bills, and why it can't start a chat.
   @ViewBuilder
   private var payerBar: some View {
@@ -1637,6 +1653,52 @@ struct WorkModelPickerSheet: View {
           let sync = syncService
           dismiss()
           // Settings can't open over a sheet that still closes.
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { sync.settingsPresented = true }
+        }
+      )
+      .padding(.horizontal, 12)
+      .padding(.bottom, 8)
+    } else if let grokState = grokBillingState, let onSelectGrokBilling {
+      let stagedState = grokState.resolveStaged(stagedGrokBilling)
+      let selectedMode: WorkGrokBillingBar.SelectedMode = {
+        switch stagedState {
+        case .account: return .account
+        case .key: return .key
+        case .staleKey: return .none
+        case .none: return grokState.activeKey ? .key : .account
+        }
+      }()
+      let staleNotice: String? = {
+        if case .staleKey(let message) = stagedState { return message }
+        return nil
+      }()
+      WorkGrokBillingBar(
+        selectedMode: selectedMode,
+        staleNotice: staleNotice,
+        keyStatus: grokState.keyStatus,
+        isCloud: grokState.isCloud,
+        isBusy: isBusy,
+        onSelectAccount: {
+          let conn = ChatSessionConnection(id: "account:grok")
+          if payers.openChat?.provider == "grok", let targetModel = grokBillingTargetModelId {
+            stagedGrokBilling = nil
+            onSelectGrokBilling(conn, targetModel, nil)
+          } else {
+            stagedGrokBilling = conn
+          }
+        },
+        onSelectKey: { version in
+          let conn = ChatSessionConnection(id: "key:\(NativeApiKeyProvider.xai.rawValue):default", keyVersion: version)
+          if payers.openChat?.provider == "grok", let targetModel = grokBillingTargetModelId {
+            stagedGrokBilling = nil
+            onSelectGrokBilling(conn, targetModel, nil)
+          } else {
+            stagedGrokBilling = conn
+          }
+        },
+        onSettings: {
+          let sync = syncService
+          dismiss()
           DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { sync.settingsPresented = true }
         }
       )
@@ -1961,7 +2023,7 @@ struct WorkModelPickerSheet: View {
       guard await refreshCatalog(for: key) else { return }
     }
     // The host lists a provider whose models come from its own CLI or a
-    // probe (OpenCode, Cursor, Droid, Pi, the ACP providers…) only once it
+    // probe (OpenCode, Droid, Pi, the ACP providers…) only once it
     // has read them. A group that is not listed has no tile to tap, so its
     // per-group refresh never runs: ask for each missing one here. One at a
     // time, so the last catalog applied is the most complete. An OpenCode
@@ -2230,7 +2292,7 @@ struct WorkModelPickerSheet: View {
   /// Groups whose models the host reads from the provider itself
   /// (`AgentChatModelCatalogRefreshProvider`).
   static let refreshableGroupKeys = [
-    "codex", "opencode", "cursor", "droid", "pi", "muse", "qwen", "kimi", "grok",
+    "codex", "opencode", "droid", "pi", "muse", "qwen", "kimi", "grok",
     "copilot", "devin", "antigravity", "lmstudio", "ollama",
   ]
 
@@ -2262,6 +2324,7 @@ struct WorkModelPickerSheet: View {
     }
   }
 
+
   @MainActor
   private func apply(hostCatalog: AgentChatModelCatalog) {
     setHostGroups(workModelCatalogGroups(
@@ -2276,12 +2339,10 @@ struct WorkModelPickerSheet: View {
     mode: String,
     refreshProvider: String? = nil
   ) async throws -> AgentChatModelCatalog {
-    let cursorSource = cursorCatalogSource(for: refreshProvider)
     if commandScope == .personal {
       return try await syncService.getPersonalChatModelCatalog(
         mode: mode,
         refreshProvider: refreshProvider,
-        cursorSource: cursorSource,
         machineKey: personalMachineKey
       )
     }
@@ -2292,8 +2353,7 @@ struct WorkModelPickerSheet: View {
       guard let catalog = try await workReadModelCatalog(
         on: host,
         mode: mode,
-        refreshProvider: refreshProvider,
-        cursorSource: cursorSource
+        refreshProvider: refreshProvider
       ) else {
         throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "That computer's models could not be read. Try again."])
       }
@@ -2302,7 +2362,6 @@ struct WorkModelPickerSheet: View {
     return try await syncService.getChatModelCatalog(
       mode: mode,
       refreshProvider: refreshProvider,
-      cursorSource: cursorSource,
       project: catalogProject,
       bypassCache: refreshProvider == nil && mode != "cached"
     )
@@ -2433,10 +2492,30 @@ struct WorkModelPickerSheet: View {
       onSelect(model, effort, runtimeProvider(for: model), false)
       return
     }
+    let resolvedRuntimeProvider = runtimeProvider(for: model)
     let normalizedEffort = selectedReasoningEffort
       .trimmingCharacters(in: .whitespacesAndNewlines)
       .lowercased()
     let effortPayload = normalizedEffort.isEmpty ? nil : normalizedEffort
+    if resolvedRuntimeProvider == "grok", let staged = stagedGrokBilling, let onSelectGrokBilling {
+      if let grokState = payers.grokBillingState() {
+        switch grokState.resolveStaged(staged) {
+        case .account(let conn), .key(let conn):
+          stagedGrokBilling = nil
+          onSelectGrokBilling(conn, model.id, effortPayload)
+        case .staleKey:
+          // Fail closed without clearing to account:grok: forward the stale
+          // pinned connection so `applyGrokBillingPick` rejects it explicitly.
+          onSelectGrokBilling(staged, model.id, effortPayload)
+        case .none:
+          stagedGrokBilling = nil
+          onSelectGrokBilling(staged, model.id, effortPayload)
+        }
+      } else {
+        onSelectGrokBilling(staged, model.id, effortPayload)
+      }
+      return
+    }
     // The tiers go out first, so a parent that dismisses on `onSelect` already holds them.
     if providerFamilyKey(runtimeProvider(for: model)) == "copilot" {
       onSelectCopilotTiers?(selectedCopilotContextTier, selectedCopilotAutoTier)
@@ -2451,6 +2530,149 @@ struct WorkModelPickerSheet: View {
 }
 
 // MARK: - Accounts and keys
+
+/// Grok Build billing switcher for an open chat's model picker
+/// (mirrors Desktop `ModelPickerContent.tsx` `grok-billing-switcher`).
+private struct WorkGrokBillingBar: View {
+  enum SelectedMode: Equatable {
+    case account
+    case key
+    /// Staged key became stale/rejected/rotated: highlight neither option so
+    /// the bar never misleads or silently falls back to Grok Build sign-in.
+    case none
+  }
+
+  let selectedMode: SelectedMode
+  let staleNotice: String?
+  let keyStatus: WorkGrokKeyStatus
+  let isCloud: Bool
+  let isBusy: Bool
+  let onSelectAccount: () -> Void
+  let onSelectKey: (String) -> Void
+  let onSettings: () -> Void
+
+  private var availableKeyVersion: String? {
+    if case .available(let version, _) = keyStatus { return version }
+    return nil
+  }
+
+  private var keyTail: String? {
+    if case .available(_, let tail) = keyStatus { return tail }
+    return nil
+  }
+
+  private var notice: (text: String, settingsLabel: String?)? {
+    if let staleNotice {
+      let label: String? = switch keyStatus {
+      case .rejected: "Check key"
+      case .unversioned, .elsewhere, .failed, .unavailable: "Open settings"
+      case .available, .checking: nil
+      }
+      return (staleNotice, label)
+    }
+    switch keyStatus {
+    case .available:
+      return selectedMode == .key
+        ? (isCloud ? "Billed separately to your xAI API key." : "Billed to your xAI API key.", nil)
+        : nil
+    case .rejected:
+      return ("xAI API key rejected. Test or replace it in Settings, or switch to Grok Build.", "Check key")
+    case .checking:
+      return ("Checking your xAI API key…", nil)
+    case .unversioned:
+      return ("Can’t confirm this xAI API key version. Save it again in Settings.", "Open settings")
+    case .elsewhere:
+      return ("This xAI API key isn’t available on this computer.", "Open settings")
+    case .failed(let message):
+      return (message, "Open settings")
+    case .unavailable:
+      return selectedMode == .key ? ("No xAI API key is available here. Switch to Grok Build or check Settings.", "Open settings") : nil
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        Text("Billing")
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+        Spacer(minLength: 4)
+        HStack(spacing: 2) {
+          Button(action: onSelectAccount) {
+            Text("Grok Build")
+              .font(.caption.weight(selectedMode == .account ? .semibold : .medium))
+              .foregroundStyle(selectedMode == .account ? ADEColor.textPrimary : ADEColor.textSecondary)
+              .lineLimit(1)
+              .padding(.horizontal, 10)
+              .frame(minHeight: 32)
+              .background {
+                if selectedMode == .account { ADEKitSegmentThumb() }
+              }
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .disabled(isBusy)
+          .accessibilityAddTraits(selectedMode == .account ? .isSelected : [])
+          .accessibilityLabel("Grok Build sign-in billing")
+          .accessibilityIdentifier("ModelPicker.GrokBilling.Account")
+
+          Button {
+            if let version = availableKeyVersion { onSelectKey(version) }
+          } label: {
+            HStack(spacing: 4) {
+              Text("xAI API key")
+              if case .rejected = keyStatus {
+                Text("Rejected")
+                  .font(.caption2.weight(.semibold))
+                  .foregroundStyle(ADEColor.warningText)
+              } else if let keyTail {
+                Text(keyTail)
+                  .font(.caption2.monospaced())
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+            }
+            .font(.caption.weight(selectedMode == .key ? .semibold : .medium))
+            .foregroundStyle(
+              selectedMode == .key ? ADEColor.textPrimary
+                : availableKeyVersion != nil ? ADEColor.textSecondary : ADEColor.textMuted
+            )
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 32)
+            .background {
+              if selectedMode == .key { ADEKitSegmentThumb() }
+            }
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .disabled(isBusy || availableKeyVersion == nil)
+          .accessibilityAddTraits(selectedMode == .key ? .isSelected : [])
+          .accessibilityLabel(keyTail.map { "xAI API key \($0)" } ?? "xAI API key")
+          .accessibilityIdentifier("ModelPicker.GrokBilling.Key")
+        }
+        .adeKitSegmentTrack()
+      }
+      if let notice {
+        HStack(spacing: 8) {
+          Text(notice.text)
+            .font(.caption)
+            .foregroundStyle(staleNotice != nil ? ADEColor.warningText : ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 4)
+          if let label = notice.settingsLabel {
+            Button(label, action: onSettings)
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(ADEColor.accent)
+              .buttonStyle(.plain)
+          }
+        }
+        .accessibilityIdentifier("ModelPicker.GrokBilling.Notice")
+      }
+    }
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("ModelPicker.GrokBilling")
+  }
+}
 
 /// Under the source tabs: which account or key the rows start on, who it
 /// bills, and why it can't start a chat. Another row of its menu only changes

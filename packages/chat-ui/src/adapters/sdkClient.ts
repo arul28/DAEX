@@ -419,9 +419,9 @@ export function providerStatusesFromSdk(
 }
 
 function describeProvider(entry: SdkProviderStatusRecord): string | undefined {
-  // A probing runtime can say something no rung below could know — "cursor is a
-  // Node package, not a CLI", for instance. Dropping that in favour of a
-  // generic rung would be a step backwards, so it wins.
+  // A probing runtime can say something no rung below could know (such as a
+  // custom install/auth diagnostic). Dropping that in favour of a generic rung
+  // would be a step backwards, so it wins.
   if (entry.detail) return entry.detail;
   if (entry.modelCount === 0) return "DAEX has no models for this provider.";
   if (!entry.authenticated) return "Not signed in.";

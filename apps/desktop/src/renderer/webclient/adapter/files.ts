@@ -1,6 +1,6 @@
 import type { FileChangeEvent, FileContent, FilesReadFileRangeResult, FilesWorkspace, WriteTextAtomicArgs } from "../../../shared/types";
 import type { HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
-import { expectedErrorKind } from "../../../shared/expectedError";
+import { expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { AdeSyncError, type SupportedFileAction } from "../sync";
 import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import type { AdapterInfra, AdeNamespace } from "./types";
@@ -161,9 +161,12 @@ export function createFilesNamespace(infra: AdapterInfra): AdeNamespace<"files">
         projectId,
       });
       if (projectEpoch !== startedEpoch || projectScopeKey() !== startedScopeKey) {
-        throw new AdeSyncError(
-          "The active project changed before the request completed.",
-          "project_changed",
+        throw markExpected(
+          new AdeSyncError(
+            "The active project changed before the request completed.",
+            "project_changed",
+          ),
+          "environment",
         );
       }
       return (result ?? fallback) as T;

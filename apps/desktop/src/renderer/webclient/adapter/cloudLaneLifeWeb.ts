@@ -143,7 +143,7 @@ async function wakeThroughTransition(api: CloudApiClient, instanceId: string): P
   let slowFollowups = 0;
   for (;;) {
     try {
-      return (await api.wake(instanceId)).status;
+      return (await api.wake(instanceId, { wakeReason: "manual_wake", clientSurface: "web" })).status;
     } catch (error) {
       if (!(error instanceof CloudApiError) || !WAKE_TRANSIENT_CODES.has(error.code)) throw error;
       const pastDeadline = Date.now() >= deadline;
@@ -687,7 +687,7 @@ export function createWebCloudResizes(deps: {
         while (status !== "running") {
           if (status === "failed") throw new Error(`${BRAND.CLOUD_NAME} couldn't start the computer again.`);
           // A resize leaves it asleep on some sizes: wake it, as a send would.
-          if (status === "sleeping" || status === "stopped") await api.wake(job.instanceId).catch(() => null);
+          if (status === "sleeping" || status === "stopped") await api.wake(job.instanceId, { wakeReason: "manual_wake", clientSurface: "web" }).catch(() => null);
           if (Date.now() - since > RESTART_WAIT_MS) throw new Error("The computer didn't start again in time.");
           await wait(RESTART_POLL_MS);
           status = (await api.computer(job.instanceId).catch(() => null))?.status ?? status;

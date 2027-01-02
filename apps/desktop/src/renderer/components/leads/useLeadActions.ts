@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { plainErrorText } from "../../lib/plainError";
@@ -10,6 +10,23 @@ import type { NewBotAdopt } from "../bots/NewBotSheet";
 import { collectLeadManagedChildren, promoteSessionToLead, setSessionLead } from "./leadApi";
 
 type LeadTarget = { session: TerminalSessionSummary; binding: OpenProjectBinding | null };
+
+/** Each project's mounted Work page, and the reviews that wait for a page that is not open (any more), one window at a time. */
+const reviewPages = new Map<string, (target: LeadTarget) => void>();
+const waitingReviews = new Map<string, LeadTarget[]>();
+
+function nextWaitingReview(projectKey: string): LeadTarget | null {
+  const next = waitingReviews.get(projectKey)?.shift() ?? null;
+  if (!waitingReviews.get(projectKey)?.length) waitingReviews.delete(projectKey);
+  return next;
+}
+
+/** Opens Delete Lead again on the project's Work page, now or once it is there. */
+function reviewLeadDelete(projectKey: string, target: LeadTarget): void {
+  const open = reviewPages.get(projectKey);
+  if (open) open(target);
+  else waitingReviews.set(projectKey, [...(waitingReviews.get(projectKey) ?? []), target]);
+}
 
 /** What the Work tab's menus do to a Lead, and which of its three surfaces (customizer, delete dialog, scout sheet) is open. */
 export function useLeadActions({
@@ -30,6 +47,16 @@ export function useLeadActions({
   const [customizeTarget, setCustomizeTarget] = useState<(LeadTarget & { anchor: { x: number; y: number } }) | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LeadTarget | null>(null);
   const [adoptAsScout, setAdoptAsScout] = useState<NewBotAdopt | null>(null);
+
+  const projectKey = projectBinding?.key ?? "";
+  useEffect(() => {
+    reviewPages.set(projectKey, setDeleteTarget);
+    const waiting = nextWaitingReview(projectKey);
+    if (waiting) setDeleteTarget(waiting);
+    return () => {
+      if (reviewPages.get(projectKey) === setDeleteTarget) reviewPages.delete(projectKey);
+    };
+  }, [projectKey]);
 
   const promote = useLatestCallback((session: TerminalSessionSummary, pin?: OpenProjectBinding | null) => {
     void promoteSessionToLead(session, pin ?? resolvePin(session));
@@ -96,7 +123,9 @@ export function useLeadActions({
     customizeTarget,
     closeCustomize: () => setCustomizeTarget(null),
     deleteTarget,
-    closeDelete: () => setDeleteTarget(null),
+    closeDelete: () => setDeleteTarget(nextWaitingReview(projectKey)),
+    /** Delete Lead again, for a delete that left something: with nothing left to manage, there is still the window's own check. */
+    reviewDelete: (session: TerminalSessionSummary, binding: OpenProjectBinding | null) => reviewLeadDelete(projectKey, { session, binding }),
     adoptAsScout,
     closeAdoptAsScout: () => setAdoptAsScout(null),
   };

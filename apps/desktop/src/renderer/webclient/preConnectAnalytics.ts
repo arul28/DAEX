@@ -846,8 +846,7 @@ const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
   destination: new Set(HOME_PROMPT_DESTINATIONS),
   checkout_mode: new Set(HOME_CHECKOUT_MODES),
   model_family: new Set([
-    "gpt_5", "openai_reasoning", "claude_sonnet", "claude_opus", "claude_haiku",
-    "cursor", "gemini", "grok", "muse", "local", "other",
+    "gpt_5", "openai_reasoning", "claude_sonnet", "claude_opus", "claude_haiku", "gemini", "grok", "muse", "local", "other",
   ]),
   trigger: new Set([...TOUR_TRIGGERS, ...PUBLISH_TRIGGERS]),
   storage_kind: new Set(PUBLISH_STORAGE_KINDS),

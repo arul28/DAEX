@@ -42,18 +42,21 @@ import type { CloudDb } from "./store";
 //
 // A second rule, for accounts that do ask but whose network never gets an ad:
 // `no_fill_streak` counts the card requests in a row, one a turn and each timed
-// one of a long turn, that Gravity answered with no ad. The server's own request for a call no app asked a card for
-// (`askFreeModelCoverage`) adds none: it says little of the person's network, and only Gravity's models make one.
-// One real ad, for any request of the account, sets it back to 0,
-// so a person who gets ads, on a VPN or not, never gets near the line. At
-// `NO_FILL_PAUSE_STREAK` (10) the models only DAEX's own key runs are refused
-// (`free_models_no_ads`), further `no_fill`/limit responses stop resetting the
-// meter, background prefetches and server coverage calls stop, and Gravity ad
-// requests enter a progressive cooldown (5 min at 11..19, 15 min at 20+) with
-// an atomic 1/min probe gate (`free_models_no_fill_probe`). At
+// one of a long turn, that Gravity answered with no ad. The server's own request
+// for an uncovered call (`askFreeModelCoverage`) also advances it when the client
+// never asked for a card itself (`card_at == null`). One real Free Models ad
+// sets it back to 0, so a person who gets ads, on a VPN or not, never gets near
+// the line. At `NO_FILL_PAUSE_STREAK` (10) the models only DAEX's own key runs
+// are refused (`free_models_no_ads`), further `no_fill`/limit responses stop
+// resetting the meter, background prefetches and server coverage calls stop, and
+// Gravity ad requests enter a progressive cooldown (5 min at 11..19, 15 min at
+// 20+) with an atomic 1/min probe gate (`free_models_no_fill_probe`). On pure
+// VPS/datacenter viewers, unverified Free accounts must connect GitHub or a card
+// after `DATACENTER_UNVERIFIED_ZERO_FILL_STREAK` (5). At
 // `GRAVITY_NO_FILL_PAUSE_STREAK` (25) even Gravity's models move to a smaller
-// daily cap (`GRAVITY_ZERO_FILL_DAILY_CALLS`). Gravity failing to answer counts
-// as nothing.
+// daily cap (`GRAVITY_ZERO_FILL_DAILY_CALLS`, or
+// `GRAVITY_ZERO_FILL_UNVERIFIED_DAILY_CALLS` for unverified Free accounts).
+// Gravity failing to answer counts as nothing.
 
 /**
  * A meter with no call going through for this long starts over by itself: a
@@ -83,8 +86,12 @@ const CARD_COVERS_MS = 45 * 60_000;
 const NO_FILL_PAUSE_STREAK = 10;
 /** Sustained no-fill streak where even Gravity-hosted models move to a tighter daily cap (`GRAVITY_ZERO_FILL_DAILY_CALLS`). */
 export const GRAVITY_NO_FILL_PAUSE_STREAK = 25;
-/** Daily Gravity-hosted calls allowed while an account is in sustained zero-fill (`no_fill_streak >= 25`). */
+/** Daily Gravity-hosted calls allowed while a verified/paid account is in sustained zero-fill (`no_fill_streak >= 25`). */
 export const GRAVITY_ZERO_FILL_DAILY_CALLS = 200;
+/** Tighter daily Gravity-hosted call cap while an unverified Free account is in sustained zero-fill (`no_fill_streak >= 25`). */
+export const GRAVITY_ZERO_FILL_UNVERIFIED_DAILY_CALLS = 40;
+/** Consecutive zero-fill ad requests on a pure VPS/datacenter viewer before an unverified Free account must connect GitHub or a card. */
+export const DATACENTER_UNVERIFIED_ZERO_FILL_STREAK = 5;
 
 /**
  * Progressive cooldown between Gravity ad calls once `no_fill_streak` exceeds `NO_FILL_PAUSE_STREAK` (10).
@@ -108,9 +115,13 @@ export type FreeModelMeter = {
   updated_at: number;
 };
 
-export async function readFreeModelMeter(env: CloudDb, userId: string): Promise<FreeModelMeter | null> {
+export function freeModelMeterStatement(env: CloudDb, userId: string): D1PreparedStatement {
   return env.DB.prepare("select card_at, calls, input_tokens, own_key_micros, no_fill_streak, slowed_at, paused_at, updated_at from cloud_free_model_meters where user_id = ?")
-    .bind(userId).first<FreeModelMeter>();
+    .bind(userId);
+}
+
+export async function readFreeModelMeter(env: CloudDb, userId: string): Promise<FreeModelMeter | null> {
+  return freeModelMeterStatement(env, userId).first<FreeModelMeter>();
 }
 
 /** Where the meter puts the account now, or null while it runs normally. */

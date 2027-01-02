@@ -3,7 +3,7 @@
 Copilot chats run on the official `@microsoft/copilot-sdk` (the 2.x line that
 replaced the deprecated `@github/copilot-sdk`), driving the Copilot runtime
 that SDK ships (pinned and downloaded by DAEX). It is an SDK provider
-like Droid and Cursor, not an ACP provider: DAEX never starts `copilot --acp`.
+like Droid and not an ACP provider: DAEX never starts `copilot --acp`.
 The provider id is `copilot`. Terminals run the separate pinned `copilot-cli`.
 A new terminal passes its first prompt as `-i <prompt>` on every platform
 (`shared/cliLaunch.ts`); Copilot holds it until its MCP servers connect. Text
@@ -29,7 +29,7 @@ renderer or iOS.
 | `apps/desktop/src/main/services/chat/copilotModelsDiscovery.ts` | Model rows, Auto-only fallback, saved catalog, the account's Auto tiers on the Auto row. |
 | `apps/desktop/src/shared/copilotAutoTier.ts` | Fusion tiers and Intelligence: normalizing old values, the account's options, plan refusals. |
 | `apps/desktop/src/shared/copilotShellAuth.ts`, `renderer/components/chat/CopilotShellAuthCard.tsx` | Shell password prompts: types, action names, the person-only card. |
-| `apps/desktop/src/main/services/chat/sdkWorkerProcess.ts` | Hidden worker commands for the SEA runtime (`__ade-copilot-sdk-worker`, also Cursor, Droid, Pi). |
+| `apps/desktop/src/main/services/chat/sdkWorkerProcess.ts` | Hidden worker commands for the SEA runtime (`__ade-copilot-sdk-worker`, also Droid, Pi). |
 | `apps/desktop/src/main/services/ai/acpExecutables.ts` | `resolveCopilotSdkRuntime` (chat runtime) and `resolveCopilotExecutable` (terminal `copilot-cli`). |
 | `apps/desktop/src/main/services/ai/copilotSdkLoader.ts` | Loads the SDK inside the worker only. |
 | `apps/desktop/src/main/services/ai/copilotAccountAuth.ts`, `copilotAccountConfig.ts` | Multi-account GitHub OAuth resolver (`DAEX for Copilot` + 1-click reuse of `DAEX for GitHub`), machine default selection, Fine-Grained PAT fallback. |
@@ -618,5 +618,5 @@ leaves a `copilot` breadcrumb. See `copilotSentry.ts`.
 
 ## Related
 
-[acp-providers-spec.md](acp-providers-spec.md) (Qwen, Kimi, Grok, Devin,
+[acp-providers-spec.md](acp-providers-spec.md) (Qwen, Kimi, Grok Build, Devin,
 Antigravity), [agent-routing.md](agent-routing.md), [README.md](README.md).

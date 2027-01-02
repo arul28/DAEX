@@ -247,7 +247,6 @@ extension WorkNewChatScreen {
       originClientId: syncService.pairingDeviceId,
       isAutoCreateLane: isAutoCreateLane,
       isChatSession: sessionMode == .chat,
-      cursorCloudMode: false,
       // Issue links need a call after the create; the machine's start has none.
       hostCanStartLaunch: phoneLaunchSource.machineMayOwnStart(
         remoteRepo == nil && wakeLane == nil && syncService.canStartChatLaunch && request.issues.isEmpty
@@ -286,7 +285,7 @@ extension WorkNewChatScreen {
 
   /// Check the model and cloud target before starting.
   func settleStartMode() -> Bool {
-    let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
+    let availabilityMode: WorkLaunchAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard payerIsReady() else { return false }
     guard draftPayer?.isApi == true || workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
@@ -496,7 +495,6 @@ func workCliToolType(provider: String) -> String {
   switch providerFamilyKey(provider) {
   case "claude": return "claude"
   case "codex": return "codex"
-  case "cursor": return "cursor-cli"
   case "droid": return "droid"
   case "opencode": return "opencode"
   case "pi": return "pi"

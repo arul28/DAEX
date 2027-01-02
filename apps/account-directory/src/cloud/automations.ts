@@ -27,6 +27,7 @@ import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, rea
 import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { accountTokenStaleResponse } from "../machineGrants";
 import { isCloudBlocked, newWorkRefusal } from "./blocks";
+import { isFreeAccountNetworkBlocked } from "./freeNetworks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
 import { deleteThroughGate } from "./deleteGate";
 import { cleanupBusy } from "./jobs";
@@ -244,7 +245,7 @@ function parseRule(body: Record<string, unknown>): CloudAutomationRegistration |
   const effort = chat?.effort == null ? null : typeof chat.effort === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(chat.effort) ? chat.effort : undefined;
   const prompt = typeof chat?.prompt === "string" ? chat.prompt : null;
   if (!provider || !modelId || !permissions || effort === undefined || !prompt?.trim()) return "A rule on DAEX Cloud needs its model, permissions and prompt.";
-  if (chat?.credentialId != null && (chat.credentialId !== "default" || !["claude", "codex", "antigravity"].includes(provider))) {
+  if (chat?.credentialId != null && (chat.credentialId !== "default" || !["claude", "codex", "antigravity", "grok"].includes(provider))) {
     return "Choose a supported Cloud API key for this automation.";
   }
   // Room for the trigger's own text the server adds.
@@ -534,7 +535,7 @@ async function handleRegister(
     if (refusal) return refusal;
   }
   const selected = registration.spec.chat;
-  if (registration.enabled && selected.credentialId && (selected.provider === "claude" || selected.provider === "codex" || selected.provider === "antigravity")
+  if (registration.enabled && selected.credentialId && (selected.provider === "claude" || selected.provider === "codex" || selected.provider === "antigravity" || selected.provider === "grok")
     && !await hasSavedCloudSignInKey(env, request.headers.get("authorization"), selected.provider, true).catch(() => false)) {
     return fail("key_unavailable", "Make this automation’s API key available on DAEX Cloud and check it in Providers.", 400);
   }
@@ -1081,7 +1082,7 @@ async function fireSchedule(env: RelayEnv, row: CronRow, deps: AutomationDeps): 
   const claimed = await env.DB.prepare("update cloud_automations set next_fire_at = ? where user_id = ? and rule_id = ? and next_fire_at = ?")
     .bind(next, rule.user_id, rule.rule_id, rule.next_fire_at).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return;
-  if (await isCloudBlocked(env, rule.user_id)) return;
+  if (await isCloudBlocked(env, rule.user_id) || await isFreeAccountNetworkBlocked(env, rule.user_id, now)) return;
   const due = rule.next_fire_at;
   if (due < rule.starts_at) return;
   if (now - due >= CATCH_UP_MS) {
@@ -1097,8 +1098,8 @@ async function moveRunOn(env: RelayEnv, row: CronRow, deps: AutomationDeps): Pro
   const run = row.run_id ? await readRun(env, row.run_id) : null;
   if (!run) return;
   const rule = await readRule(env, run.user_id, run.rule_id);
-  // A blocked account's waiting or starting run never makes a computer. No email: the account is blocked.
-  if ((run.state === "queued" || run.state === "starting") && await isCloudBlocked(env, run.user_id)) {
+  // A blocked account's (or owner-IP-blocked Free peer's) waiting or starting run never makes a computer.
+  if ((run.state === "queued" || run.state === "starting") && (await isCloudBlocked(env, run.user_id) || await isFreeAccountNetworkBlocked(env, run.user_id, now))) {
     return failRun(env, { run }, run.run_id, "DAEX Cloud is turned off for this account.", now);
   }
   if (run.state === "queued") {
@@ -1160,9 +1161,13 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
   const ruleId = decodedSegment(segments[0] ?? "");
   const userId = decodedSegment(segments[2] ?? "");
   const hookId = request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.hookId)?.trim() ?? "";
-  const timestamp = Number(request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.timestamp) ?? NaN);
+  const rawTimestamp = request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.timestamp)?.trim() ?? "";
+  const timestamp = rawTimestamp ? Number(rawTimestamp) : NaN;
   const signature = request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.signature)?.trim().toLowerCase() ?? "";
   if (!ruleId || !RULE_ID.test(ruleId) || !userId || userId.length > 200 || !HOOK_ID.test(hookId) || !/^[0-9a-f]{64}$/.test(signature) || !Number.isFinite(timestamp)) return refused();
+  const { now } = deps;
+  // Reject stale timestamps before buffering up to 2 MB or querying D1.
+  if (Math.abs(now - timestamp) > HOOK_MAX_SKEW_MS) return fail("stale_signature", "This delivery's signature is too old. Send it again.", 401);
   const read = await readBoundedBody(request, 2_000_000);
   if (!read.ok) return fail("payload_too_large", "That delivery is too large.", 413);
   const text = read.text;
@@ -1177,9 +1182,7 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
     logCloud("cloud.automation_delivery_refused", { ruleId });
     return refused();
   }
-  const { now } = deps;
-  if (Math.abs(now - timestamp) > HOOK_MAX_SKEW_MS) return fail("stale_signature", "This delivery's signature is too old. Send it again.", 401);
-  if (await isCloudBlocked(env, rule.user_id)) return fail("gone", "This webhook doesn't run on DAEX Cloud any more.", 410);
+  if (await isCloudBlocked(env, rule.user_id) || await isFreeAccountNetworkBlocked(env, rule.user_id, now)) return fail("gone", "This webhook doesn't run on DAEX Cloud any more.", 410);
   let delivery: Record<string, unknown>;
   try {
     const parsed = JSON.parse(text) as unknown;

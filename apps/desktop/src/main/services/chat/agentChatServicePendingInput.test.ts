@@ -665,7 +665,6 @@ describe("createAgentChatService", () => {
       ["claude", "sonnet", undefined],
       ["codex", "gpt-5.4", undefined],
       ["opencode", "", "opencode/anthropic/claude-sonnet-5"],
-      ["cursor", "composer-2", "cursor/composer-2"],
       ["droid", "claude-opus-4-6", "droid/claude-opus-4-6"],
     ] as const)(
       "clears pending input and persisted awaitingInput when a %s session is settled",
@@ -716,7 +715,6 @@ describe("createAgentChatService", () => {
       ["claude", "sonnet", undefined],
       ["codex", "gpt-5.4", undefined],
       ["opencode", "", "opencode/anthropic/claude-sonnet-5"],
-      ["cursor", "composer-2", "cursor/composer-2"],
       ["droid", "claude-opus-4-6", "droid/claude-opus-4-6"],
     ] as const)(
       "clears a restored stale awaitingInput marker for %s without a live provider waiter",

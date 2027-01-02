@@ -53,8 +53,6 @@ describe("fallbackRunSkip", () => {
   it.each([
     // The model that just hit the limit, on the same account (or one-account provider).
     { provider: "claude", instanceId: "a", modelKey: opus, limitedKey: "claude@a", limited: [], expected: "same_account" },
-    { provider: "cursor", instanceId: null, modelKey: "cursor/x", limitedKey: "cursor@", limitedModelKey: "cursor/x", limited: [], expected: "same_account" },
-    { provider: "cursor", instanceId: null, modelKey: "cursor/y", limitedKey: "cursor@", limitedModelKey: "cursor/x", limited: [], expected: null },
     // Another model on that same account may run (Claude limits per model).
     { provider: "claude", instanceId: "a", modelKey: sonnet, limitedKey: "claude@a", limited: [], expected: null },
     // The same model on another account is free.
@@ -66,7 +64,7 @@ describe("fallbackRunSkip", () => {
     { provider: "claude", instanceId: "b", modelKey: sonnet, limitedKey: "codex@work", limited: [{ provider: "claude", instanceId: "b", modelKey: opus, until: later, resetKnown: true }], expected: null },
     { provider: "claude", instanceId: "b", modelKey: sonnet, limitedKey: "codex@work", limited: [{ provider: "claude", instanceId: "b", until: later, resetKnown: true }], expected: "still_limited" },
     // A provider with one account ignores an instance id.
-    { provider: "kimi", instanceId: "stray", modelKey: "kimi/k", limitedKey: "codex@work", limited: [{ provider: "kimi", instanceId: null, modelKey: "kimi/k", until: later, resetKnown: false }], expected: "still_limited" },
+    { limitedModelKey: undefined, provider: "kimi", instanceId: "stray", modelKey: "kimi/k", limitedKey: "codex@work", limited: [{ limitedModelKey: undefined, provider: "kimi", instanceId: null, modelKey: "kimi/k", until: later, resetKnown: false }], expected: "still_limited" },
   ])("$provider/$instanceId $modelKey against $limitedKey -> $expected", ({ provider, instanceId, modelKey, limitedKey, limitedModelKey, limited, expected }) => {
     expect(fallbackRunSkip({
       provider, instanceId, modelKey, limitedKey, limitedModelKey: limitedModelKey ?? opus, limited, nowMs,
@@ -95,10 +93,8 @@ describe("withLimitedRun", () => {
     const next = withLimitedRun([
       { provider: "codex", instanceId: "work", until: "2026-11-30T12:30:00Z", resetKnown: false },
       { provider: "claude", instanceId: "a", until: "2026-11-30T11:00:00Z", resetKnown: true },
-      { provider: "cursor", instanceId: null, until: "2026-11-30T14:00:00Z", resetKnown: true },
     ], { provider: "codex", instanceId: "work", until: "2026-11-30T15:00:00Z", resetKnown: true }, nowMs);
     expect(next).toEqual([
-      { provider: "cursor", instanceId: null, until: "2026-11-30T14:00:00Z", resetKnown: true },
       { provider: "codex", instanceId: "work", until: "2026-11-30T15:00:00Z", resetKnown: true },
     ]);
   });

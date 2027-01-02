@@ -76,9 +76,10 @@ export async function deleteCloudAccount(
   } catch (error) {
     textsFailure = error;
   }
-  await env.DB.prepare("delete from cloud_wakes where user_id = ?").bind(userId).run();
-  // The topics that wake a computer at rest, the Linear workspaces checked for them, their state, and the request counts of the Linear and Jira reads.
+  // Consolidate all independent account-scoped table deletes into one D1 batch (replacing 9 separate write RTTs).
   await env.DB.batch([
+    env.DB.prepare("delete from cloud_wakes where user_id = ?").bind(userId),
+    // The topics that wake a computer at rest, the Linear workspaces checked for them, their state, and the request counts of the Linear and Jira reads.
     env.DB.prepare("delete from cloud_event_wakes where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_idle_email_tries where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_linear_orgs where user_id = ?").bind(userId),
@@ -93,17 +94,14 @@ export async function deleteCloudAccount(
     env.DB.prepare("delete from cloud_instance_events where instance_id in (select instance_id from cloud_computers where user_id = ?)").bind(userId),
     env.DB.prepare("delete from cloud_computer_activity where instance_id in (select instance_id from cloud_computers where user_id = ?)").bind(userId),
     env.DB.prepare("delete from cloud_computer_update_meta where instance_id in (select instance_id from cloud_computers where user_id = ?)").bind(userId),
+    env.DB.prepare("delete from cloud_wake_guards where instance_id in (select instance_id from cloud_computers where user_id = ?)").bind(userId),
     env.DB.prepare("delete from cloud_request_windows where user_id = ?").bind(userId),
     // Sealed Linear grants that wait for their publish.
     env.DB.prepare("delete from cloud_linear_renewals where user_id = ?").bind(userId),
-  ]);
-  // Lane names, repository origins and branches of lanes whose computer is gone.
-  await env.DB.prepare("delete from cloud_lanes_without_computer where user_id = ?").bind(userId).run();
-  await env.DB.batch(["cloud_lane_archives", "cloud_computer_saves", "cloud_delete_asks"].map((table) => env.DB.prepare(`delete from ${table} where user_id = ?`).bind(userId)));
-  // Saved chats, their queued messages, CLI and shell copies, Git summaries and fork capsules, then the key.
-  await deleteAllAccountChats(env, userId);
-  // The account lane index: every machine's lane names, branches and PR numbers.
-  await env.DB.batch([
+    // Lane names, repository origins and branches of lanes whose computer is gone.
+    env.DB.prepare("delete from cloud_lanes_without_computer where user_id = ?").bind(userId),
+    ...["cloud_lane_archives", "cloud_computer_saves", "cloud_delete_asks"].map((table) => env.DB.prepare(`delete from ${table} where user_id = ?`).bind(userId)),
+    // The account lane index: every machine's lane names, branches and PR numbers.
     env.DB.prepare("delete from account_lane_index where user_id = ?").bind(userId),
     env.DB.prepare("delete from account_lane_index_state where user_id = ?").bind(userId),
     // The model picker's favorites (model ids only).
@@ -116,14 +114,15 @@ export async function deleteCloudAccount(
     // The spend cap's counted turns (repository addresses, providers, costs) and day counts.
     env.DB.prepare("delete from account_spend_turns where user_id = ?").bind(userId),
     env.DB.prepare("delete from account_spend_days where user_id = ?").bind(userId),
+    // Project delete jobs and repository setup size/disk overrides.
+    env.DB.prepare("delete from cloud_project_deletes where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_repo_sizes where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_repo_disks where user_id = ?").bind(userId),
   ]);
-  // Launch facts (first messages, lane names) and their files; project delete jobs.
+  // Saved chats, their queued messages, CLI and shell copies, Git summaries and fork capsules, then the key.
+  await deleteAllAccountChats(env, userId);
+  // Launch facts (first messages, lane names) and their files.
   await deleteAccountLaunches(env, userId);
-  await env.DB.prepare("delete from cloud_project_deletes where user_id = ?").bind(userId).run();
-  // Repository origins whose setup needed a bigger size.
-  await env.DB.prepare("delete from cloud_repo_sizes where user_id = ?").bind(userId).run();
-  // And whose setup grew its disk.
-  await env.DB.prepare("delete from cloud_repo_disks where user_id = ?").bind(userId).run();
   // Automations on ADE Cloud (their prompts and names) and their run history.
   await deleteAccountAutomations(env, userId);
   // The invite link stops working and the computers it was seen on go. The free-plan
@@ -153,6 +152,8 @@ export async function deleteCloudAccount(
     `).bind(gone, userId),
     env.DB.prepare("delete from cloud_free_ip_accounts where user_id = ?").bind(userId),
     env.DB.prepare("update or replace cloud_signup_ips set user_id = ? where user_id = ?").bind(gone, userId),
+    env.DB.prepare("update or ignore cloud_signup_email_hashes set user_id = ? where user_id = ?").bind(gone, userId),
+    env.DB.prepare("delete from cloud_signup_email_hashes where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_signup_burst_holds where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_timer_idle where user_id = ?").bind(userId),
     // The addresses its computers joined from (`newDeviceEmail.ts`).
@@ -280,6 +281,11 @@ export async function forgetDeletedAccountComputers(env: Pick<CloudEnv, "DB">, u
     env.DB.prepare("delete from machine_grants where user_id = ?").bind(userId),
     env.DB.prepare("delete from clerk_session_checks where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_jobs where user_id = ?").bind(userId),
+    env.DB.prepare(`
+      insert into jev_bonus_days (day, user_id, count)
+      select day, ?, count from jev_bonus_days where user_id = ?
+      on conflict (day, user_id) do update set count = count + excluded.count
+    `).bind(gone, userId),
     env.DB.prepare("delete from jev_bonus_days where user_id = ?").bind(userId),
     ...voiceAccountDeletionStatements(env.DB, userId),
     env.DB.prepare("delete from cloud_power_log where user_id = ?").bind(userId),

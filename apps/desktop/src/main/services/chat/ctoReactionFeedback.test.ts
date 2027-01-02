@@ -132,7 +132,7 @@ describe("silent reaction wakes", () => {
     ["Claude mcp__", "mcp__daex-cto__noReply", "mcp__daex-cto__spawnChat", undefined, undefined],
     ["Antigravity/Droid mcp_", "mcp_daex-cto_noReply", "mcp_daex-cto_spawnChat", undefined, undefined],
     ["OpenCode single-underscore", "daex-cto_noReply", "daex-cto_spawnChat", undefined, undefined],
-    ["Copilot/Cursor colon", "daex-cto:noReply", "daex-cto:spawnChat", undefined, undefined],
+    ["Copilot colon", "daex-cto:noReply", "daex-cto:spawnChat", undefined, undefined],
     ["Grok double-underscore", "daex-cto__noReply", "daex-cto__spawnChat", undefined, undefined],
     ["Codex dot", "daex_cto.noReply", "daex_cto.spawnChat", undefined, undefined],
     ["ACP server badge title", "noReply (daex-cto MCP Server)", "spawnChat (daex-cto MCP Server)", undefined, undefined],

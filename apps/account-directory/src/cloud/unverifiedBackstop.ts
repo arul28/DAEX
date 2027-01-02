@@ -24,10 +24,14 @@ type Operation = "hosted_create" | "cloud_create" | "free_model_turn";
  */
 const HOURLY_CAP: Record<Operation, number> = { cloud_create: 10, hosted_create: 15, free_model_turn: 1_500 };
 /** More Free accounts than this on one network in a week make it crowded. */
-const CROWDED_NETWORK_ACCOUNTS = 3;
+export const CROWDED_NETWORK_ACCOUNTS = 3;
 /** Max unverified accounts in 24h on a residential/shared IP vs a VPS/datacenter ASN. */
 const UNVERIFIED_DAILY_ACCOUNTS = 20;
-const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 4;
+/**
+ * On pure VPS/cloud/hosting ASNs, allow 1 solo unverified account (e.g. a dev testing from a
+ * personal cloud workstation or private VPN) and require GitHub/card starting at account #2.
+ */
+const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 2;
 
 /**
  * Pure VPS / cloud / hosting AS organizations (via Cloudflare's free `request.cf.asOrganization`).
@@ -36,7 +40,33 @@ const DATACENTER_UNVERIFIED_DAILY_ACCOUNTS = 4;
  * users — only tightens unverified Free limits (`unverifiedLimit` / `isUnverifiedNetworkFull`,
  * grouping IPv6 by `/48`).
  */
-const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star)\b/i;
+const DATACENTER_AS_ORG = /\b(?:digitalocean|hetzner|ovh|vultr|choopa|constant company|amazon data services|google cloud|linode|akamai connected cloud|frantech|buyvm|contabo|leaseweb|scaleway|online s\.a\.s|alibaba|aliyun|tencent cloud|hostinger|kamatera|upcloud|equinix|packet host|stark industries|aeza|colocrossing|racknerd|hyonix|clawcloud|hostwinds|ramnode|it7 networks|bandwagon|dmit|virmach|onlyservers|packet star|oracle cloud|ionos|netcup|peg tech|velia\.net)\b/i;
+
+/**
+ * Pure VPS / cloud / hosting numeric ASNs (Cloudflare `request.cf.asn`) paired with
+ * `DATACENTER_AS_ORG` so org-name rebrands (e.g. Linode -> Akamai) never miss a pure host.
+ * Consumer VPN backbones (e.g. M247/Cloudflare WARP) and residential ISPs are intentionally omitted.
+ */
+const DATACENTER_ASNS = new Set<number>([
+  8560,   // IONOS SE
+  12876,  // Scaleway / Online S.A.S.
+  14061,  // DigitalOcean
+  16276,  // OVH
+  20473,  // Vultr / Choopa
+  24940,  // Hetzner
+  29066,  // velia.net
+  31898,  // Oracle Cloud
+  36352,  // ColoCrossing / RackNerd
+  44477,  // Stark Industries
+  47583,  // Hostinger
+  51167,  // Contabo
+  53667,  // FranTech / BuyVM
+  54600,  // Peg Tech
+  60781,  // LeaseWeb Netherlands
+  63949,  // Linode / Akamai Connected Cloud
+  197540, // netcup
+  210644, // Aeza
+]);
 
 /**
  * Budget single-tenant VPS hosts that routinely allocate an entire routed IPv6 `/48` (65,536 `/64`
@@ -51,8 +81,15 @@ function cfAsOrganization(request: Request): string {
   return typeof cf?.asOrganization === "string" ? cf.asOrganization.trim() : "";
 }
 
+function cfAsn(request: Request): number | null {
+  const cf = (request as Request & { cf?: { asn?: unknown } }).cf;
+  return typeof cf?.asn === "number" && Number.isInteger(cf.asn) && cf.asn > 0 ? cf.asn : null;
+}
+
 /** True when Cloudflare identifies the caller's ASN as a pure VPS/cloud/hosting datacenter. */
 export function isDatacenterAsn(request: Request): boolean {
+  const asn = cfAsn(request);
+  if (asn !== null && DATACENTER_ASNS.has(asn)) return true;
   const org = cfAsOrganization(request);
   return Boolean(org && DATACENTER_AS_ORG.test(org));
 }
@@ -86,6 +123,18 @@ export function normalizeIpPrefixString(raw: string): string | null {
 }
 
 /**
+ * Canonicalizes an IPv4 (or IPv4-mapped IPv6) address to its `/24` prefix (`v4:a.b.c.0/24`) for
+ * pure VPS/datacenter ASN grouping so proxy farms rotating adjacent IPs inside one hosting `/24`
+ * share a single unverified bucket. Returns null for native IPv6 or invalid addresses.
+ */
+export function normalizeIpPrefix24String(raw: string): string | null {
+  const normalized = normalizeIpPrefixString(raw);
+  if (!normalized || !normalized.startsWith("v4:")) return null;
+  const octets = normalized.slice(3).split(".");
+  return octets.length === 4 ? `v4:${octets[0]}.${octets[1]}.${octets[2]}.0/24` : null;
+}
+
+/**
  * Canonicalizes a native IPv6 address to its `/48` prefix (`v6:...::/48`) for VPS/datacenter ASN
  * grouping and blocking (a single VPS typically receives a routed `/48` = 65,536 `/64` subnets).
  * Returns null for IPv4, IPv4-mapped IPv6, or invalid addresses.
@@ -104,12 +153,39 @@ export function normalizeClientIpPrefix(request: Request, env: Pick<CloudEnv, "S
   return normalizeIpPrefixString(rawClientIp(request, env));
 }
 
+export function normalizeClientIpPrefix24(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
+  return normalizeIpPrefix24String(rawClientIp(request, env));
+}
+
 export function normalizeClientIpPrefix48(request: Request, env: Pick<CloudEnv, "SENTRY_ENVIRONMENT" | "CLOUD_ENVIRONMENT">): string | null {
   return normalizeIpPrefix48String(rawClientIp(request, env));
 }
 
+export async function ipPrefixHashOf(
+  env: Pick<CloudEnv, "CLOUD_CHAT_MASTER_KEY">,
+  rawIp: string | null | undefined,
+): Promise<string | null> {
+  if (!rawIp || !env.CLOUD_CHAT_MASTER_KEY?.trim()) return null;
+  const prefix = normalizeIpPrefixString(rawIp);
+  return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
+}
+
+export async function ipPrefix48HashOf(
+  env: Pick<CloudEnv, "CLOUD_CHAT_MASTER_KEY">,
+  rawIp: string | null | undefined,
+): Promise<string | null> {
+  if (!rawIp || !env.CLOUD_CHAT_MASTER_KEY?.trim()) return null;
+  const prefix48 = normalizeIpPrefix48String(rawIp);
+  return prefix48 ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix48) : null;
+}
+
 export async function clientPrefixHash(env: CloudEnv, request: Request) {
   const prefix = normalizeClientIpPrefix(request, env);
+  return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
+}
+
+export async function clientPrefix24Hash(env: CloudEnv, request: Request) {
+  const prefix = normalizeClientIpPrefix24(request, env);
   return prefix ? workerKeyedHash(env, "ade-cloud-unverified-ip-v1", prefix) : null;
 }
 
@@ -119,14 +195,30 @@ export async function clientPrefix48Hash(env: CloudEnv, request: Request) {
 }
 
 /**
- * Keyed hash of the caller's network prefix: IPv6 `/48` when on a pure VPS/datacenter ASN so
- * rotating across `/64` subnets inside one VPS allocation shares one bucket; IPv4 or IPv6 `/64`
- * everywhere else so residential ISPs keep per-household granularity.
+ * Keyed hash of the caller's network prefix for Free-network recording (`freeNetworks.ts`) and
+ * owner network blocks (`blocks.ts`): IPv6 `/48` when on a VPS `/48` ASN, and exact IPv4 `/32` or
+ * IPv6 `/64` everywhere else so `blockIp` always matches `isRequestIpBlocked`.
  */
 export async function effectiveClientPrefixHash(env: CloudEnv, request: Request, datacenter: boolean): Promise<string | null> {
   if (datacenter) {
     const hash48 = await clientPrefix48Hash(env, request);
     if (hash48) return hash48;
+  }
+  return clientPrefixHash(env, request);
+}
+
+/**
+ * Keyed hash of the caller's unverified-quota bucket (`unverifiedLimit` / `isUnverifiedNetworkFull`):
+ * IPv6 `/48` or IPv4 `/24` on pure VPS/datacenter ASNs so proxy/VPS farms rotating adjacent IPs
+ * inside one hosting block share a single unverified bucket; exact IPv4 `/32` or IPv6 `/64`
+ * everywhere else so residential ISPs and consumer VPNs keep per-IP granularity.
+ */
+export async function unverifiedBucketPrefixHash(env: CloudEnv, request: Request, datacenter: boolean): Promise<string | null> {
+  if (datacenter) {
+    const hash48 = await clientPrefix48Hash(env, request);
+    if (hash48) return hash48;
+    const hash24 = await clientPrefix24Hash(env, request);
+    if (hash24) return hash24;
   }
   return clientPrefixHash(env, request);
 }
@@ -147,13 +239,19 @@ export async function unverifiedLimit(
   kind: Operation,
   now: number,
   waitUntil?: CloudWaitUntil,
-  options?: { datacenter?: boolean },
+  options?: { datacenter?: boolean; vpsSlash48?: boolean; precomputedUnverified?: boolean },
 ) {
   const none = { refusal: null, soft: false };
   if (kind !== "free_model_turn") await noteFreeNetwork(env as GravityEnv, request, account, now);
-  if (!(await isUnverifiedFreeAccount(env, account))) return none;
+  const unverified = options?.precomputedUnverified !== undefined
+    ? options.precomputedUnverified
+    : await isUnverifiedFreeAccount(env, account);
+  if (!unverified) return none;
   const datacenter = options?.datacenter ?? isDatacenterAsn(request);
-  let hash = await effectiveClientPrefixHash(env, request, datacenter);
+  const vpsSlash48 = options?.vpsSlash48 ?? isVpsSlash48Asn(request);
+  const exactHash = await clientPrefixHash(env, request);
+  const vps48Hash = vpsSlash48 ? await clientPrefix48Hash(env, request) : null;
+  let hash = await unverifiedBucketPrefixHash(env, request, datacenter);
   if (!hash) {
     logCloud("cloud.unverified_ip_missing", { operation: kind });
     // A single shared bucket bounds missing or malformed IPs even during open enrollment.
@@ -163,7 +261,18 @@ export async function unverifiedLimit(
   // counts use fixed UTC hours and include rejected attempts.
   const hour = Math.floor(now / HOUR);
   const gone = await deletedAccountKey(account.user_id);
-  const [, , , counts, window] = await env.DB.batch<Record<string, number>>([
+  const domainBlockStmt = exactHash && vps48Hash && vps48Hash !== exactHash
+    ? env.DB.prepare(`
+        select 1 as one from cloud_blocks
+        where created_at > ?3 and (
+          (ip_prefix_hash = ?1 and reason like 'blocked_email_domain:%')
+          or (ip_prefix_hash = ?2 and reason like 'blocked_email_domain_v6_48:%')
+        ) limit 1
+      `).bind(exactHash, vps48Hash, now - 7 * DAY)
+    : exactHash
+      ? env.DB.prepare("select 1 as one from cloud_blocks where ip_prefix_hash = ? and reason like 'blocked_email_domain:%' and created_at > ? limit 1").bind(exactHash, now - 7 * DAY)
+      : env.DB.prepare("select 0 as one where 0");
+  const [, , , counts, window, domainBlockedNet] = await env.DB.batch<Record<string, number>>([
     env.DB.prepare(`insert into cloud_unverified_ip_accounts (ip_prefix_hash, user_id, created_at)
       select ?3, case when ${DELETION_RECORDED_SQL} then ?2 else ?1 end, ?4 where true
       on conflict(ip_prefix_hash,user_id) do update set created_at = excluded.created_at`).bind(account.user_id, gone, hash, now),
@@ -175,10 +284,11 @@ export async function unverifiedLimit(
     env.DB.prepare(`select count(*) as week, sum(created_at >= ?) as day from cloud_unverified_ip_accounts
       where ip_prefix_hash = ? and created_at >= ?`).bind(now - DAY, hash, now - 7 * DAY),
     env.DB.prepare("select count from cloud_unverified_ip_windows where ip_prefix_hash = ? and window_hour = ? and kind = ?").bind(hash, hour, kind),
+    domainBlockStmt,
   ]);
   const { week, day } = counts.results[0] as { week: number; day: number };
   const dailyAccountCap = datacenter ? DATACENTER_UNVERIFIED_DAILY_ACCOUNTS : UNVERIFIED_DAILY_ACCOUNTS;
-  const hard = day >= dailyAccountCap || Number(window.results[0].count) > HOURLY_CAP[kind];
+  const hard = day >= dailyAccountCap || Number(window.results[0].count) > HOURLY_CAP[kind] || domainBlockedNet.results.length > 0;
   if (hard) {
     logCloud("cloud.unverified_ip_rate_limited", { operation: kind, ...(datacenter ? { datacenter: true } : {}) });
     captureCloudSafety(env, waitUntil, await deletionRecorded(env, account.user_id) ? gone : account.user_id, "unverified_ip_rate_limited", kind, now, { operation: kind });
@@ -191,7 +301,7 @@ export async function unverifiedLimit(
 
 /**
  * Read-only check of whether this request's network has already hit the unverified hard limit
- * (20+ unverified accounts in 24h on residential IPs, 4+ on datacenter ASNs, or > hourly Free
+ * (20+ unverified accounts in 24h on residential IPs, 2+ on datacenter ASNs, or > hourly Free
  * Models cap on one IP/prefix). Writes nothing.
  */
 export async function isUnverifiedNetworkFull(
@@ -202,16 +312,31 @@ export async function isUnverifiedNetworkFull(
 ): Promise<boolean> {
   if (!(await isUnverifiedFreeAccount(env, account))) return false;
   const datacenter = isDatacenterAsn(request);
-  const hash = (await effectiveClientPrefixHash(env, request, datacenter)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
+  const vpsSlash48 = isVpsSlash48Asn(request);
+  const exactHash = await clientPrefixHash(env, request);
+  const vps48Hash = vpsSlash48 ? await clientPrefix48Hash(env, request) : null;
+  const hash = (await unverifiedBucketPrefixHash(env, request, datacenter)) ?? (await workerKeyedHash(env, "ade-cloud-unverified-ip-v1", "unknown"));
   const hour = Math.floor(now / HOUR);
-  const [counts, window] = await env.DB.batch<Record<string, number>>([
+  const domainBlockStmt = exactHash && vps48Hash && vps48Hash !== exactHash
+    ? env.DB.prepare(`
+        select 1 as one from cloud_blocks
+        where created_at > ?3 and (
+          (ip_prefix_hash = ?1 and reason like 'blocked_email_domain:%')
+          or (ip_prefix_hash = ?2 and reason like 'blocked_email_domain_v6_48:%')
+        ) limit 1
+      `).bind(exactHash, vps48Hash, now - 7 * DAY)
+    : exactHash
+      ? env.DB.prepare("select 1 as one from cloud_blocks where ip_prefix_hash = ? and reason like 'blocked_email_domain:%' and created_at > ? limit 1").bind(exactHash, now - 7 * DAY)
+      : env.DB.prepare("select 0 as one where 0");
+  const [counts, window, domainBlockedNet] = await env.DB.batch<Record<string, number>>([
     env.DB.prepare("select count(*) as day from cloud_unverified_ip_accounts where ip_prefix_hash = ? and created_at >= ?").bind(hash, now - DAY),
     env.DB.prepare("select count from cloud_unverified_ip_windows where ip_prefix_hash = ? and window_hour = ? and kind = 'free_model_turn'").bind(hash, hour),
+    domainBlockStmt,
   ]);
   const day = Number(counts.results[0]?.day ?? 0);
   const hourly = Number(window.results[0]?.count ?? 0);
   const dailyAccountCap = datacenter ? DATACENTER_UNVERIFIED_DAILY_ACCOUNTS : UNVERIFIED_DAILY_ACCOUNTS;
-  return day >= dailyAccountCap || hourly > HOURLY_CAP.free_model_turn;
+  return day >= dailyAccountCap || hourly > HOURLY_CAP.free_model_turn || domainBlockedNet.results.length > 0;
 }
 
 /**
@@ -223,10 +348,12 @@ export async function isUnverifiedNetworkFull(
  * An account the owner exempted is neither, and a paid one never is. A deleted one is held the same while its sign-in token works,
  * by the networks its deletion moved to its hash.
  */
-export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ paid: boolean; unverified: boolean; tight: boolean }> {
+export type FreeAccountLimitsRow = { paid: number; unverified: number; tight: number };
+
+export async function freeAccountLimitsStatement(env: CloudDb, userId: string, now: number): Promise<D1PreparedStatement> {
   const crowded = (table: string, at: string, only = "1") => `exists (select 1 from ${table} mine where mine.user_id in (?1, ?4) and mine.${at} >= ?3
     and (select count(*) from ${table} other where other.ip_prefix_hash = mine.ip_prefix_hash and other.${at} >= ?3 and ${only}) > ${CROWDED_NETWORK_ACCOUNTS})`;
-  const row = await env.DB.prepare(`
+  return env.DB.prepare(`
     select paid, unverified,
       case when paid or free_github_exempt then 0 else
         ${crowded("cloud_free_ip_accounts", "seen_at", `other.counts <> ${NETWORK_COUNTS.copied}`)}
@@ -239,8 +366,16 @@ export async function freeAccountLimits(env: CloudDb, userId: string, now: numbe
       select (${PAID_RULES_SQL}) as paid, free_github_exempt, (${unverifiedSql(true)}) as unverified
       from cloud_accounts where user_id = ?1
     )
-  `).bind(userId, now - DAY, now - 7 * DAY, await deletedAccountKey(userId)).first<{ paid: number; unverified: number; tight: number }>();
+  `).bind(userId, now - DAY, now - 7 * DAY, await deletedAccountKey(userId));
+}
+
+export function parseFreeAccountLimitsRow(row: FreeAccountLimitsRow | null | undefined): { paid: boolean; unverified: boolean; tight: boolean } {
   return { paid: row?.paid === 1, unverified: row?.unverified === 1, tight: row?.tight === 1 };
+}
+
+export async function freeAccountLimits(env: CloudDb, userId: string, now: number): Promise<{ paid: boolean; unverified: boolean; tight: boolean }> {
+  const row = await (await freeAccountLimitsStatement(env, userId, now)).first<FreeAccountLimitsRow>();
+  return parseFreeAccountLimitsRow(row);
 }
 
 /** Whether a new computer of an unverified account gets the least a create offers (`soft`). A verified account is held on DAEX Free Models only (`freeAccountLimits`). */

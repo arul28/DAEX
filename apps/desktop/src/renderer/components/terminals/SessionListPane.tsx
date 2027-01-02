@@ -4073,7 +4073,7 @@ export const SessionListPane = React.memo(function SessionListPane({
      */
     machineMarker?: CrossMachineLaneMarker | null;
     /** The headerless lane lives on a cloud; its card shows the mark. */
-    laneCloud?: "devin" | "cursor" | null;
+    laneCloud?: "devin" | null;
     /** Board cards only: the column states the status, so the card must not. */
     suppressStatusLabel?: boolean;
     /** A board card: shift-ranges walk the board's columns, not the sidebar. */

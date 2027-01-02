@@ -516,10 +516,8 @@ private let syncReadCommandPrefixes = ["get", "list", "read", "search"]
 private let syncReadCommandActions: Set<String> = [
   "lanes.refreshSnapshots",
   "prs.refresh",
-  "ai.cursorCloudFleet",
 ]
 private let syncNonReadOnlyCommandActions: Set<String> = [
-  "ai.getCursorAgentUsage",
 ]
 
 /// Whether a sync remote command only reads (safe to retry after a timeout).
@@ -6118,6 +6116,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// True once the host has answered at least one roster push this launch, so
   /// the hub knows the feed is supported (older hosts never answer → fallback).
   @Published private(set) var rosterSupported = false
+  /// Monotonic generation bumped whenever `workSessionsRefreshedProjectIdOnConnection`
+  /// changes so an off-main local roster read captured before a legacy refresh
+  /// cannot merge under the post-refresh liveness policy.
+  private var workSessionsRefreshGeneration: UInt64 = 0
+  /// Active project whose SQLite `terminal_sessions` rows were refreshed by
+  /// `refreshWorkSessions()` on the current connection (so `runtime_state` is
+  /// fresh on legacy hosts without a live roster feed).
+  private var workSessionsRefreshedProjectIdOnConnection: String? {
+    didSet { workSessionsRefreshGeneration &+= 1 }
+  }
   /// Debounces persistence of the roster snapshot to the App Group cache.
   var rosterPersistTask: Task<Void, Never>?
   private var rosterPersistDirty = false
@@ -6194,7 +6202,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// bound in `ContentView`). Opened from the Work top-bar Linear button and by
   /// `requestedLinearIssueNavigation` deep links.
   @Published var linearPanePresented = false
-  @Published var cursorCloudPanePresented = false
   @Published var githubIssuesPanePresented = false
   /// The provider page (Work ⋯ menu), and whether the account has the provider set up.
   @Published var cloudPanePresented = false
@@ -6216,10 +6223,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Moves with every read that starts, so a read from before a connect,
   /// switch or disconnect cannot land after the one that followed it.
   private var linearWorkspaceTeamKeysGeneration = 0
-  /// Last-known Cursor connection status for the active project. The Work
-  /// toolbar and every mobile Cursor Cloud entry point fail closed until the
-  /// host confirms that a Cursor API key/OAuth credential is available.
-  @Published private(set) var cursorCloudConnectionStatus: CursorCloudConnectionStatus?
   @Published var requestedWorkLaneNavigation: WorkLaneNavigationRequest?
   @Published var requestedWorkSessionNavigation: WorkSessionNavigationRequest? {
     didSet {
@@ -6617,6 +6620,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// The project rows of the last catalog refresh, so a tap can draw from them
   /// without reading the database on the main thread.
   private var cachedProjectRows: [MobileProjectSummary] = []
+  private var projectCatalogDbReadGeneration: UInt64 = 0
+  private var projectCatalogRefreshTask: Task<Void, Never>?
+  private var pendingReconnectPreparationGenerations: [UInt64: Int] = [:]
+  private var hasCurrentReconnectPreparation: Bool {
+    pendingReconnectPreparationGenerations[connectAttemptGeneration, default: 0] > 0
+  }
   private let lastProjectRouteIdKey = "ade.sync.lastProjectRoute.projectId"
   private let lastProjectRouteRestingProjectKey = "ade.sync.lastProjectRoute.restingProject"
   private let lastProjectRouteRestingOriginKey = "ade.sync.lastProjectRoute.restingOrigin"
@@ -7750,7 +7759,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       requestedWorkSessionNavigation = nil
     }
     // Only the Activity drawer closes: it holds nothing the user typed. The
-    // Linear, Cursor Cloud and GitHub Issues panes can hold a draft, and a
+    // Linear and GitHub Issues panes can hold a draft, and a
     // timed-out tap must never throw that away to show a notice.
     attentionDrawerPresented = false
     showProjectHub()
@@ -7759,7 +7768,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// A pane is up over the Hub. A Hub notice waits until it closes.
   var hubIsCoveredBySheet: Bool {
-    linearPanePresented || cursorCloudPanePresented || githubIssuesPanePresented || cloudPanePresented
+    linearPanePresented || githubIssuesPanePresented || cloudPanePresented
   }
 
   /// A request for a scout's own chat (a link, an Activity row) opens the
@@ -8609,7 +8618,19 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// `cachedRows`: the project rows, already read off the main actor (the
   /// post-changeset refresh). Nil reads them here.
-  func refreshProjectCatalog(preferRemoteSelection: Bool = false, cachedRows: [MobileProjectSummary]? = nil) {
+  /// `deferEmptyCatalogClear`: when true on an optimistic in-memory pass, skip
+  /// clearing `activeProjectId` if no remote catalog is present so a pending
+  /// off-main SQLite read can confirm cached rows first.
+  func refreshProjectCatalog(
+    preferRemoteSelection: Bool = false,
+    cachedRows: [MobileProjectSummary]? = nil,
+    deferEmptyCatalogClear: Bool = false
+  ) {
+    // Any catalog publish (whether synchronous SQLite read or an authoritative
+    // off-main hydration/changeset read) supersedes older in-flight reads.
+    projectCatalogDbReadGeneration &+= 1
+    projectCatalogRefreshTask?.cancel()
+    projectCatalogRefreshTask = nil
     cachedProjectRows = cachedRows ?? database.listMobileProjects()
     let cachedProjectIds = Set(cachedProjectRows.map(\.id))
     let cachedProjects = cachedProjectRows.filter { !isCachedProjectHidden($0) }
@@ -8680,6 +8701,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if preferRemoteSelection {
       preferActiveProjectFromRemoteCatalogIfNeeded()
     }
+    if deferEmptyCatalogClear, !hasRemoteCatalog {
+      return
+    }
     // A prefetch may complete before the selected checkout is cached. An
     // incomplete local list cannot revoke the route the user just opened.
     if usesMobileCache, !preferRemoteSelection, !hasRemoteCatalog,
@@ -8730,12 +8754,29 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// Reads the project rows again off the main actor, for a tap that already
   /// changed the screen from the rows in memory.
-  private func refreshProjectCatalogOffMain() {
+  private func refreshProjectCatalogOffMain(preferRemoteSelection: Bool = false) {
     let accountGeneration = accountDataGeneration
-    Task { @MainActor [weak self] in
+    projectCatalogDbReadGeneration &+= 1
+    let dbGeneration = projectCatalogDbReadGeneration
+    projectCatalogRefreshTask?.cancel()
+    projectCatalogRefreshTask = Task { @MainActor [weak self] in
       guard let rows = await self?.readDatabaseOffMain({ $0.listMobileProjects() }) else { return }
-      guard let self, accountGeneration == self.accountDataGeneration else { return }
-      self.refreshProjectCatalog(cachedRows: rows)
+      guard let self,
+            !Task.isCancelled,
+            accountGeneration == self.accountDataGeneration,
+            dbGeneration == self.projectCatalogDbReadGeneration
+      else { return }
+      self.projectCatalogRefreshTask = nil
+      self.refreshProjectCatalog(preferRemoteSelection: preferRemoteSelection, cachedRows: rows)
+    }
+  }
+
+  /// Warms `database.localSiteId()` off the main actor during launch bootstrap
+  /// so the first socket handshake finds the saved site ID already in memory.
+  func warmLocalSiteId() {
+    let db = database
+    Task.detached(priority: .utility) {
+      _ = db.localSiteId()
     }
   }
 
@@ -8903,7 +8944,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   ) {
     forgetRemovedFromHost(listedIn: catalog.projects)
     remoteProjectCatalog = catalog.projects.filter { !isProjectHidden($0) }
-    refreshProjectCatalog(preferRemoteSelection: preferRemoteSelection)
+    refreshProjectCatalog(
+      preferRemoteSelection: preferRemoteSelection,
+      cachedRows: cachedProjectRows,
+      deferEmptyCatalogClear: true
+    )
+    refreshProjectCatalogOffMain(preferRemoteSelection: preferRemoteSelection)
     noteCatalogHostedProject(catalog.projects)
   }
 
@@ -10019,7 +10065,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         restoredWorkSessionId = nil
       }
     }
-    if scopeChanged || openProjectComputer != nextComputer { resetCacheRefreshes() }
+    if scopeChanged || openProjectComputer != nextComputer {
+      resetCacheRefreshes()
+      workSessionsRefreshedProjectIdOnConnection = nil
+    }
     openProjectComputer = nextComputer
     activeProjectId = projectId
     activeProjectRootPath = nextRootPath
@@ -13601,6 +13650,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         beginConnectAttempt()
         teardownSocket(reason: "Reconnect restarted.")
         clearReconnectConnectInFlight()
+      } else if hasCurrentReconnectPreparation {
+        // Invalidate any earlier background reconnect currently suspended on
+        // its off-main Keychain read so this forced reconnect always wins.
+        beginConnectAttempt()
       }
     }
     // Background retries (slow heartbeat, network-path task, discovery
@@ -13626,10 +13679,67 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     refreshPhoneTailnetInterfaceState()
     allowAutoReconnect = true
-    guard let profile = loadProfile(), let token = tokenForProfile(profile) else { return }
-    let automaticAddresses = automaticReconnectAddresses(for: profile)
+    guard let profile = activeHostProfile ?? loadProfile(migrateToken: false) else { return }
+    let storageKey = profileStorageKey(profile)
+    let legacyKeys = legacyProfileStorageKeys(profile)
+    let fallbackToLastPaired = activeHostProfile == profile
+    let keychain = self.keychain
+    let accountGeneration = accountDataGeneration
+    let signOutGeneration = pairingSignOutGeneration
+    let attemptGenerationBeforeAwait = connectAttemptGeneration
+    // Keep `.resuming` protected only during the off-main Keychain read, keyed
+    // by generation so superseded/zombie attempts can never block settling.
+    // Strictly read-only off the main actor (`migrate: false`) so sign-out or
+    // credential clear can never be raced by a background Keychain write.
+    let secretRead: KeychainService.StoredRead
+    do {
+      pendingReconnectPreparationGenerations[attemptGenerationBeforeAwait, default: 0] += 1
+      defer {
+        let next = pendingReconnectPreparationGenerations[attemptGenerationBeforeAwait, default: 0] - 1
+        if next > 0 {
+          pendingReconnectPreparationGenerations[attemptGenerationBeforeAwait] = next
+        } else {
+          pendingReconnectPreparationGenerations.removeValue(forKey: attemptGenerationBeforeAwait)
+        }
+      }
+      secretRead = await Task.detached(priority: .userInitiated) {
+        keychain.readPairedSecret(
+          key: storageKey,
+          legacyKeys: legacyKeys,
+          migrate: false,
+          fallbackToLastPaired: fallbackToLastPaired
+        )
+      }.value
+    }
+    guard !Task.isCancelled,
+          accountGeneration == accountDataGeneration,
+          signOutGeneration == pairingSignOutGeneration,
+          attemptGenerationBeforeAwait == connectAttemptGeneration,
+          let currentProfile = activeHostProfile ?? loadProfile(migrateToken: false),
+          storageKey != nil
+            ? profileStorageKey(currentProfile) == storageKey
+            : currentProfile == profile
+    else { return }
+    guard forcesFreshSession || !canSendLiveRequests() else {
+      syncConnectLog.info("reconnect skipped: already connected")
+      return
+    }
+    guard userInitiated || allowAutoReconnect else {
+      syncConnectLog.info("reconnect skipped: automatic reconnect disabled")
+      automaticReconnectRefused = true
+      return
+    }
+    guard userInitiated || !autoReconnectPausedByUser else {
+      syncConnectLog.info("reconnect skipped: paused by user")
+      return
+    }
+    guard let token = pairedSecret(of: secretRead) else { return }
+    if let storageKey, case .absent = keychain.readToken(hostKey: storageKey, migrate: false) {
+      keychain.saveToken(token, hostKey: storageKey)
+    }
+    let automaticAddresses = automaticReconnectAddresses(for: currentProfile)
     syncConnectLog.info(
-      "ADE_SYNC_TRACE reconnect start userInitiated=\(userInitiated) state=\(self.connectionState.rawValue, privacy: .public) path=\(syncLogPathSummary(self.lastNetworkPathSnapshot), privacy: .public) profile=\(syncLogProfileSummary(profile), privacy: .public) automatic=[\(syncLogAddressList(automaticAddresses), privacy: .public)]"
+      "ADE_SYNC_TRACE reconnect start userInitiated=\(userInitiated) state=\(self.connectionState.rawValue, privacy: .public) path=\(syncLogPathSummary(self.lastNetworkPathSnapshot), privacy: .public) profile=\(syncLogProfileSummary(currentProfile), privacy: .public) automatic=[\(syncLogAddressList(automaticAddresses), privacy: .public)]"
     )
     if !forcesFreshSession && automaticAddresses.isEmpty {
       if !autoReconnectAwaitingLiveDiscovery {
@@ -13649,10 +13759,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     defer {
       clearReconnectConnectInFlight(connectAttemptGeneration)
     }
-    publishReconnectStarted(profile: profile)
+    publishReconnectStarted(profile: currentProfile)
     do {
       let connectedEndpoint = try await connectUsingProfile(
-        profile,
+        currentProfile,
         token: token,
         connectAttemptGeneration: connectAttemptGeneration,
         // A resume sweep is at least as strong as the manual button: the
@@ -13692,7 +13802,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// `.resuming` stands for a running dial, so a return that was refused,
   /// cancelled or found no route ends here instead of staying on it.
   private func settleResumingLink() {
-    guard !hasCurrentDialInFlight, linkHoldTask == nil else { return }
+    guard !hasCurrentDialInFlight, !hasCurrentReconnectPreparation, linkHoldTask == nil else { return }
     // Also off the screen, where `.resuming` itself stays.
     resumingWaiters.releaseAll()
     endResumingLink()
@@ -15988,6 +16098,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         )
       }
       try requireCurrentHydrationProjectScope(scope)
+      workSessionsRefreshedProjectIdOnConnection = scope.projectId
       // The write speaks up only for rows it changed, and these have no column.
       // What shows for the account (`accountSessionEdits`) ends with a read of
       // the rows once their computer is back, also when none of them changed.
@@ -16217,26 +16328,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
   }
 
-  var cursorCloudConnected: Bool { cursorCloudConnectionStatus?.connected == true }
-
-  func fetchCursorCloudConnectionStatus() async throws -> CursorCloudConnectionStatus {
-    try await sendDecodableCommand(action: "ai.getStatus", as: CursorCloudConnectionStatus.self)
-  }
-
-  /// Refreshes the host-owned Cursor credential probe. This is intentionally
-  /// best-effort and fail-closed, matching the Linear entry-point pattern: a
-  /// phone never guesses that a cloud credential exists from an old cache.
-  func refreshCursorCloudConnection() async {
-    guard activeProjectId != nil, isAttached else {
-      cursorCloudConnectionStatus = nil
-      return
-    }
-    do {
-      cursorCloudConnectionStatus = try await fetchCursorCloudConnectionStatus()
-    } catch {
-      cursorCloudConnectionStatus = CursorCloudConnectionStatus(providerConnections: nil)
-    }
-  }
 
   /// Linear issue ids already attached to a lane (primary issue + additional
   /// links) in the active project, read from the local synced DB. Backs the
@@ -16317,140 +16408,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
-  // MARK: - Cursor Cloud fleet (global pane)
-  //
-  // All execution is host-side: the phone renders the fleet the paired
-  // desktop's Cursor connection sees, and every action routes through the
-  // desktop like the Linear pane. No Cursor credentials live on device.
-
-  func fetchCursorCloudRepositories() async throws -> [CursorCloudRepository] {
-    try await sendDecodableCommand(action: "ai.listCursorCloudRepositories", as: [CursorCloudRepository].self)
-  }
-
-  func fetchCursorCloudLaneSecretNames(laneId: String) async throws -> [String] {
-    try await sendDecodableCommand(
-      action: "ai.getCursorCloudLaneSecretNames",
-      args: ["laneId": laneId],
-      as: [String].self
-    )
-  }
-
-  func createCursorCloudRun(
-    promptText: String,
-    repoUrl: String,
-    startingRef: String?,
-    modelId: String?,
-    serviceTier: String?,
-    laneId: String,
-    projectId: String?,
-    autoCreatePR: Bool = false,
-    secretNames: [String] = [],
-    rememberSecretNames: Bool = false,
-    idempotencyKey: String? = nil,
-    sessionId: String? = nil
-  ) async throws -> CursorCloudCreateRunResult {
-    var args: [String: Any] = [
-      "promptText": promptText,
-      "repoUrl": repoUrl,
-      "laneId": laneId,
-      "workOnCurrentBranch": false,
-      "autoCreatePR": autoCreatePR,
-      "skipReviewerRequest": true,
-    ]
-    if let idempotencyKey, !idempotencyKey.isEmpty { args["idempotencyKey"] = idempotencyKey }
-    if let startingRef, !startingRef.isEmpty { args["startingRef"] = startingRef }
-    if let modelId, !modelId.isEmpty { args["modelId"] = modelId }
-    if let serviceTier, !serviceTier.isEmpty { args["serviceTier"] = serviceTier }
-    if let sessionId, !sessionId.isEmpty { args["sessionId"] = sessionId }
-    if let projectId, !projectId.isEmpty { args["projectId"] = projectId }
-    if !secretNames.isEmpty {
-      args["secretNames"] = secretNames
-      if rememberSecretNames { args["rememberSecretNames"] = true }
-    }
-    return try await sendDecodableCommand(
-      action: "ai.createCursorCloudRun",
-      args: args,
-      as: CursorCloudCreateRunResult.self
-    )
-  }
-
-  func fetchCursorCloudFleet() async throws -> CursorCloudFleetResult {
-    try await sendDecodableCommand(action: "ai.cursorCloudFleet", as: CursorCloudFleetResult.self)
-  }
-
-  func fetchCursorCloudRuns(agentId: String) async throws -> CursorCloudRunListResult {
-    guard supportsRemoteAction("ai.listCursorCloudRuns") else {
-      throw NSError(
-        domain: "ADE",
-        code: 17,
-        userInfo: [NSLocalizedDescriptionKey: "Cursor Cloud run details are not available on this machine version."]
-      )
-    }
-    return try await sendDecodableCommand(
-      action: "ai.listCursorCloudRuns",
-      args: ["agentId": agentId, "limit": 1],
-      as: CursorCloudRunListResult.self
-    )
-  }
-
-  func resolveCursorCloudLane(agentId: String) async throws -> CursorCloudResolvedLane {
-    try await sendDecodableCommand(
-      action: "ai.cursorCloudResolveLane",
-      args: ["agentId": agentId],
-      as: CursorCloudResolvedLane.self
-    )
-  }
-
-  func pullCursorCloudAgentIntoLane(agentId: String) async throws -> CursorCloudPullResult {
-    try await sendDecodableCommand(
-      action: "ai.cursorCloudPullIntoLane",
-      args: ["agentId": agentId],
-      as: CursorCloudPullResult.self
-    )
-  }
-
-  func stopCursorCloudAgent(agentId: String) async throws -> [String: Bool] {
-    let response = try await sendCommand(
-      action: "ai.cursorCloudStopRun",
-      args: ["agentId": agentId]
-    )
-    guard let payload = response as? [String: Any] else { return ["stopped": true] }
-    if (payload["queued"] as? Bool) == true { return ["queued": true] }
-    return ["stopped": (payload["stopped"] as? Bool) ?? true]
-  }
-
-  func unarchiveCursorCloudAgent(agentId: String) async throws {
-    _ = try await sendCommand(
-      action: "ai.unarchiveCursorCloudAgent",
-      args: ["agentId": agentId]
-    )
-  }
-
-  func fetchCursorCloudArtifacts(agentId: String) async throws -> [CursorCloudArtifactSummary] {
-    try await sendDecodableCommand(
-      action: "ai.listCursorCloudArtifacts",
-      args: ["agentId": agentId],
-      as: [CursorCloudArtifactSummary].self
-    )
-  }
-
-  func openCursorCloudChat(
-    agentId: String,
-    laneId: String,
-    modelId: String? = nil,
-    serviceTier: String? = nil
-  ) async throws -> CursorCloudOpenChatResult {
-    // The host names the chat from Cursor's own agent record on hydration, so
-    // there is no name to send.
-    var args: [String: Any] = ["cloudAgentId": agentId, "laneId": laneId]
-    if let modelId, !modelId.isEmpty { args["modelId"] = modelId }
-    if let serviceTier, !serviceTier.isEmpty { args["serviceTier"] = serviceTier }
-    return try await sendDecodableCommand(
-      action: "ai.openCursorCloudChat",
-      args: args,
-      as: CursorCloudOpenChatResult.self
-    )
-  }
 
   private struct AttachLinearIssueToSessionPayload: Encodable {
     var chatSessionId: String
@@ -21658,24 +21615,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return isRemoteActionQueueable(chatActionName(projectAction, sessionId: sessionId))
   }
 
-  /// Presence-gated Cursor Cloud inbound sync. The host polls cursor.com only
-  /// while a client is looking at this chat; webhooks are not available yet.
-  func watchCursorCloudMirror(sessionId: String, watching: Bool) async {
-    let action = "ai.watchCursorCloudMirror"
-    let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmedSessionId.isEmpty,
-          canInvokeChatRemoteAction(action, sessionId: trimmedSessionId) else { return }
-    let scope = chatCommandScope(for: trimmedSessionId)
-    _ = try? await sendCommand(
-      action: action,
-      args: [
-        "sessionId": trimmedSessionId,
-        "watching": watching
-      ],
-      targetProjectId: scope.projectId,
-      targetProjectRootPath: scope.rootPath
-    )
-  }
 
   /// Returns true when the requested subscription state is backed by an
   /// envelope dispatched now or, for a full snapshot, a recently dispatched
@@ -23221,17 +23160,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
     let task = Task { @MainActor [weak self] in
       guard let self else { throw CancellationError() }
-      // Cursor/droid model lists are discovered dynamically on the host;
+      // Droid model lists are discovered dynamically on the host;
       // activate the runtime so a fresh key surfaces models on first fetch
       // instead of returning an empty passive cache (mirrors the desktop). Mobile
       // chats run cursor models through the SDK, so only that source is
       // probed synchronously — the CLI flavor revalidates in the background.
       var args: [String: Any] = ["provider": normalizedProvider]
-      if normalizedProvider == "cursor" || normalizedProvider == "droid" || normalizedProvider == "muse" {
+      if normalizedProvider == "droid" || normalizedProvider == "muse" {
         args["activateRuntime"] = true
-      }
-      if normalizedProvider == "cursor" {
-        args["cursorSource"] = "sdk"
       }
       let response = try await self.sendCommand(
         action: "chat.models",
@@ -23296,16 +23232,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   func getChatModelCatalog(
     mode: String = "refresh-stale",
     refreshProvider: String? = nil,
-    cursorSource: String? = nil,
     project: SyncCatalogProject? = nil,
     bypassCache: Bool = false
   ) async throws -> AgentChatModelCatalog {
-    let normalizedCursorSource = cursorSource?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-      .lowercased()
-    let cursorSourceKeySuffix = normalizedCursorSource.map { ":\($0)" } ?? ""
     let cacheKey = chatModelsCacheKey(
-      provider: "catalog:\(mode):\(refreshProvider ?? "")\(cursorSourceKeySuffix)",
+      provider: "catalog:\(mode):\(refreshProvider ?? "")",
       project: project
     )
     let now = Date()
@@ -23338,9 +23269,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if let refreshProvider {
         args["refreshProvider"] = refreshProvider
       }
-      if let normalizedCursorSource, !normalizedCursorSource.isEmpty {
-        args["cursorSource"] = normalizedCursorSource
-      }
       let response = try await self.sendCommand(
         action: "chat.modelCatalog",
         args: args,
@@ -23362,7 +23290,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if mode == "force" {
         let refreshProvider = refreshProvider ?? ""
         let refreshStaleKey = chatModelsCacheKey(
-          provider: "catalog:refresh-stale:\(refreshProvider)\(cursorSourceKeySuffix)",
+          provider: "catalog:refresh-stale:\(refreshProvider)",
           project: project
         )
         chatModelCatalogCache[refreshStaleKey] = ChatModelCatalogCacheEntry(catalog: catalog, fetchedAt: now)
@@ -23533,8 +23461,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String? = nil,
-    cursorConfigValues: [String: RemoteJSONValue]? = nil,
     computerUse: RemoteJSONValue? = nil,
     requestedCwd: String? = nil,
     targetProjectId: String? = nil,
@@ -23574,8 +23500,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       copilotContextTier: copilotContextTier,
       copilotAutoTier: copilotAutoTier,
       devinPermissionMode: devinPermissionMode,
-      cursorModeId: cursorModeId,
-      cursorConfigValues: cursorConfigValues,
       computerUse: computerUse,
       requestedCwd: requestedCwd,
       presetId: presetId,
@@ -23673,8 +23597,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String? = nil,
-    cursorConfigValues: [String: RemoteJSONValue]? = nil,
     computerUse: RemoteJSONValue? = nil,
     requestedCwd: String? = nil,
     targetProjectId: String? = nil,
@@ -23710,8 +23632,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       copilotContextTier: copilotContextTier,
       copilotAutoTier: copilotAutoTier,
       devinPermissionMode: devinPermissionMode,
-      cursorModeId: cursorModeId,
-      cursorConfigValues: cursorConfigValues,
       computerUse: computerUse,
       requestedCwd: requestedCwd,
       presetId: presetId,
@@ -23803,8 +23723,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String?,
-    cursorConfigValues: [String: RemoteJSONValue]?,
     computerUse: RemoteJSONValue?,
     requestedCwd: String?,
     presetId: String?,
@@ -23901,12 +23819,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
     if let devinPermissionMode, !devinPermissionMode.isEmpty {
       args["devinPermissionMode"] = devinPermissionMode
-    }
-    if let cursorModeId, !cursorModeId.isEmpty {
-      args["cursorModeId"] = cursorModeId
-    }
-    if let cursorConfigValues, !cursorConfigValues.isEmpty {
-      args["cursorConfigValues"] = cursorConfigValues.mapValues(syncFoundationObject(from:))
     }
     if let computerUse {
       args["computerUse"] = syncFoundationObject(from: computerUse)
@@ -25671,8 +25583,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Returns true only when the host reports it actually dispatched the row.
   ///
   /// `chat.dispatchSteer` answers `{ dispatchedAt: null }` WITHOUT throwing when
-  /// the running turn refused the message — a Cursor inline dispatch that the
-  /// live run declines leaves the row staged. Treating a non-throwing reply as
+  /// the running turn refused the message. Treating a non-throwing reply as
   /// delivery would mark a still-queued message as sent.
   ///
   /// A durably queued command (no `dispatchedAt` key at all, because the machine
@@ -25861,8 +25772,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String? = nil,
-    cursorConfigValues: [String: RemoteJSONValue]? = nil,
     unifiedPermissionMode: String? = nil,
     computerUse: RemoteJSONValue? = nil,
     manuallyNamed: Bool? = nil,
@@ -25898,8 +25807,6 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       copilotContextTier: copilotContextTier,
       copilotAutoTier: copilotAutoTier,
       devinPermissionMode: devinPermissionMode,
-      cursorModeId: cursorModeId,
-      cursorConfigValues: cursorConfigValues,
       unifiedPermissionMode: unifiedPermissionMode,
       computerUse: computerUse,
       manuallyNamed: manuallyNamed,
@@ -25916,10 +25823,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           targetProjectId: scope.projectId, laneId: nil, workspaceMachineKey: workspaceMachineKey
         ) ?? workspaceMachineKey
         let key = AccountService.shared.accountMachineKey(forFleetKey: fleetKey) ?? fleetKey
+        let cloudVersionProvider = connectionTarget?.rawValue
+          ?? cloudApiKey
+          ?? (connection?.id == "key:xai:default" || connection?.id == "account:grok" ? "grok" : nil)
         try request.validateConnection(
           isCloud: isCloudFleetKey(fleetKey) || isADECloudMachineKey(key) || key == ADECloudMachine.id,
           target: connectionTarget,
-          currentCloudVersion: (connectionTarget?.rawValue ?? cloudApiKey).flatMap { AccountCloudLaunchStore.shared.launchKeyVersion($0) }
+          currentCloudVersion: cloudVersionProvider.flatMap { AccountCloudLaunchStore.shared.launchKeyVersion($0) }
         )
       }
       let session = try await sendDecodableCommand(
@@ -32161,7 +32071,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       }
     } else {
       helloCarriedProjectCatalog = false
-      refreshProjectCatalog()
+      refreshProjectCatalog(cachedRows: cachedProjectRows, deferEmptyCatalogClear: true)
+      refreshProjectCatalogOffMain()
     }
     if activeProjectId != nil, let incomingHostIdentity {
       publishIfChanged(\.activeProjectHostIdentity, incomingHostIdentity)
@@ -34238,6 +34149,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // `reloadRosterForActiveHost` drops the seq when the machine changes.
     rosterSubscribed = false
     rosterLiveOnConnection = false
+    workSessionsRefreshedProjectIdOnConnection = nil
     // Pipelined hello answers belong to the socket that carried them.
     acceptedPipelinedHello = nil
     pipelinedHelloReplies.removeAll()
@@ -37161,12 +37073,6 @@ extension SyncService {
     if let remoteWork {
       summary.remoteWork = remoteWork
     }
-    // `applyModeUpdate` applies an explicit `cursorModeId: null` /
-    // `cursorConfigValues: null` clear directly to the cached summary (nulling
-    // the field), so the cache is authoritative right here at receipt. The open
-    // view's reconcile mirrors the cache's cursor fields — nil included — on the
-    // revision bump, so the clear reaches the live composer without any stateful
-    // marker to go stale if the host later restores the mode.
     if let update, update.hasAnyField {
       summary.applyModeUpdate(update)
     }
@@ -39763,6 +39669,7 @@ extension SyncService {
     rosterSupported = false
     rosterSubscribed = false
     rosterLiveOnConnection = false
+    workSessionsRefreshedProjectIdOnConnection = nil
     rosterProjectRevisions.removeAll()
     rosterRevision &+= 1
     markRosterProjectsChanged(Set(rosterProjects.map(\.projectId)))
@@ -39804,17 +39711,34 @@ extension SyncService {
   /// new one.
   func buildActiveProjectLocalRosterOffMain() async -> RemoteRosterProject? {
     guard let projectId = activeProjectId else { return nil }
-    let retainedIds = retainedWorkSessionIds
-    let rows = await readDatabaseOffMain { database in
-      (lanes: database.fetchLanes(includeArchived: false), sessions: database.fetchSessions(retaining: retainedIds))
+    while true {
+      let retainedIds = retainedWorkSessionIds
+      let refreshGeneration = workSessionsRefreshGeneration
+      let preserveAtRead = preservesRemoteTurnLiveness(forProjectId: projectId)
+      let rows = await readDatabaseOffMain { database in
+        (lanes: database.fetchLanes(includeArchived: false), sessions: database.fetchSessions(retaining: retainedIds))
+      }
+      guard activeProjectId == projectId else { return nil }
+      if workSessionsRefreshGeneration != refreshGeneration {
+        // A legacy refresh or host/scope reset completed while this read was in
+        // flight: drop the pre-refresh snapshot if cancelled, else re-read so
+        // the snapshot and its liveness merge policy always come from the same
+        // refresh generation.
+        if Task.isCancelled { return nil }
+        continue
+      }
+      return buildActiveProjectLocalRoster(
+        lanes: rows.lanes,
+        sessionRows: rows.sessions,
+        preserveRemoteTurnLiveness: preserveAtRead || preservesRemoteTurnLiveness(forProjectId: projectId)
+      )
     }
-    guard activeProjectId == projectId else { return nil }
-    return buildActiveProjectLocalRoster(lanes: rows.lanes, sessionRows: rows.sessions)
   }
 
   private func buildActiveProjectLocalRoster(
     lanes: [LaneSummary],
-    sessionRows: [TerminalSessionSummary]
+    sessionRows: [TerminalSessionSummary],
+    preserveRemoteTurnLiveness: Bool? = nil
   ) -> RemoteRosterProject? {
     guard let projectId = activeProjectId else { return nil }
     let visibleLaneIds = Set(lanes.map(\.id))
@@ -39920,11 +39844,26 @@ extension SyncService {
       lanes: rosterLanes,
       chats: chats
     )
-    upsertLocalRosterProject(roster)
+    upsertLocalRosterProject(roster, preserveRemoteTurnLiveness: preserveRemoteTurnLiveness)
     return roster
   }
 
-  private func upsertLocalRosterProject(_ local: RemoteRosterProject) {
+  /// True when `remote` roster entries must keep their `.running`/`.idle` turn
+  /// liveness instead of letting local SQLite `runtime_state` overwrite them.
+  /// Preserves live host rosters, in-flight `sinceSeq` reconnect baselines, and
+  /// offline disk caches, while still letting an explicit `refreshWorkSessions`
+  /// pull-to-refresh update turn liveness on legacy hosts without roster feeds.
+  func preservesRemoteTurnLiveness(forProjectId projectId: String) -> Bool {
+    rosterLiveOnConnection
+      || rosterSeq != nil
+      || rosterSupported
+      || workSessionsRefreshedProjectIdOnConnection != projectId
+  }
+
+  private func upsertLocalRosterProject(
+    _ local: RemoteRosterProject,
+    preserveRemoteTurnLiveness: Bool? = nil
+  ) {
     var next = rosterProjects
     let localRoot = normalizedProjectRoot(local.rootPath)
     let existingIndex = next.firstIndex { project in
@@ -39934,7 +39873,11 @@ extension SyncService {
 
     let stored: RemoteRosterProject
     if let existingIndex {
-      stored = mergedRosterProject(remote: next[existingIndex], local: local)
+      stored = mergedRosterProject(
+        remote: next[existingIndex],
+        local: local,
+        preserveRemoteTurnLiveness: preserveRemoteTurnLiveness ?? preservesRemoteTurnLiveness(forProjectId: local.projectId)
+      )
       guard next[existingIndex] != stored else { return }
       next[existingIndex] = stored
     } else {
@@ -39974,29 +39917,18 @@ extension SyncService {
     return true
   }
 
-  private func mergedRosterProject(remote: RemoteRosterProject, local: RemoteRosterProject) -> RemoteRosterProject {
-    var merged = remote
-
-    var laneIds = Set(merged.lanes.map(\.id))
-    for lane in local.lanes where laneIds.insert(lane.id).inserted {
-      merged.lanes.append(lane)
-    }
-
-    var chatIndexById = Dictionary(uniqueKeysWithValues: merged.chats.enumerated().map { ($0.element.id, $0.offset) })
-    for localChat in local.chats {
-      if let index = chatIndexById[localChat.id] {
-        merged.chats[index] = merged.chats[index].merging(local: localChat)
-      } else {
-        chatIndexById[localChat.id] = merged.chats.count
-        merged.chats.append(localChat)
-      }
-    }
-
-    merged.booted = remote.booted || local.booted
-    merged.runningCount = merged.chats.filter(\.countsTowardRunning).count
-    merged.attentionCount = merged.chats.filter(\.needsAttention).count
+  private func mergedRosterProject(
+    remote: RemoteRosterProject,
+    local: RemoteRosterProject,
+    preserveRemoteTurnLiveness: Bool
+  ) -> RemoteRosterProject {
+    var merged = hubMergedRoster(
+      remote: remote,
+      local: local,
+      preserveRemoteTurnLiveness: preserveRemoteTurnLiveness
+    )
     merged.chats.sort { ($0.lastActivityAt ?? "") > ($1.lastActivityAt ?? "") }
-    return merged.excludingIdentityChats()
+    return merged
   }
 
   private func isRosterTopLevelToolType(_ toolType: String?) -> Bool {
@@ -40211,7 +40143,6 @@ extension SyncService {
     copilotContextTier: String? = nil,
     copilotAutoTier: String? = nil,
     devinPermissionMode: String? = nil,
-    cursorModeId: String? = nil,
     machineKey: String? = nil
   ) async throws -> AgentChatSessionSummary {
     var args: [String: Any] = [
@@ -40243,7 +40174,6 @@ extension SyncService {
     if let copilotContextTier, !copilotContextTier.isEmpty { args["copilotContextTier"] = copilotContextTier }
     if let copilotAutoTier, !copilotAutoTier.isEmpty { args["copilotAutoTier"] = copilotAutoTier }
     if let devinPermissionMode, !devinPermissionMode.isEmpty { args["devinPermissionMode"] = devinPermissionMode }
-    if let cursorModeId, !cursorModeId.isEmpty { args["cursorModeId"] = cursorModeId }
 
     let summary: AgentChatSessionSummary
     if let machineKey, machineKey != workspaceMachineKey {
@@ -40284,12 +40214,10 @@ extension SyncService {
   func getPersonalChatModelCatalog(
     mode: String = "cached",
     refreshProvider: String? = nil,
-    cursorSource: String? = "sdk",
     machineKey: String? = nil
   ) async throws -> AgentChatModelCatalog {
     var args: [String: Any] = ["mode": mode]
     if let refreshProvider, !refreshProvider.isEmpty { args["refreshProvider"] = refreshProvider }
-    if let cursorSource, !cursorSource.isEmpty { args["cursorSource"] = cursorSource }
     if let machineKey, machineKey != workspaceMachineKey {
       guard let connection = machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive,
             connection.supportsAction("personalChats.modelCatalog") else {
