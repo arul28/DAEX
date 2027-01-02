@@ -140,7 +140,7 @@ export function CloudSignIns() {
     const now = Date.now();
     return descriptors.map((descriptor) => ({
       descriptor,
-      tile: adeCloudTile({ provider: descriptor.id, account, cloud, saved, now }),
+      tile: adeCloudTile({ provider: descriptor.id, account, cloud, saved, plan: isPlanProvider(descriptor.id) ? plans[descriptor.id] : undefined, now }),
     }));
   }, [account, cloud, descriptors, saved]);
   const plans = useProviderPlans();

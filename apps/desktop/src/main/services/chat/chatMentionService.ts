@@ -193,7 +193,7 @@ export type ChatMentionServiceDeps = {
   describeModel?: ((modelId: string) => ModelMentionModelInfo | null) | null;
   /**
    * Optional: dynamically check whether a DAEX Cloud Claude/Codex subscription
-   * chat launch is currently refused by the host (CLI-only on Cloud). When
+   * chat launch is refused by the host (only while that plan's switch is off). When
    * omitted, the mention service evaluates the same API-route check as
    * `agentChatService.cloudSubscriptionRefusal`.
    */

@@ -39,9 +39,10 @@ import { codexConfigApprovalPolicy } from "../../../shared/codexApprovalPolicy";
 import type { AgentChatCodexApprovalPolicy } from "../../../shared/types/chat";
 import { codexReasoningEffortFlags, resolveCodexCliModelForLaunch } from "../../../shared/cliLaunch";
 import { getModelById } from "../../../shared/modelRegistry";
-import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, type AutomationSourceLookup } from "./automationModelRoute";
+import { automationChatAction, cloudAutomationPlan, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, type AutomationSourceLookup } from "./automationModelRoute";
 import type { CloudAccountSignIn } from "../../../../../account-directory/src/cloud/contract";
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { providerPlanRow } from "../../../shared/providerPlans";
 import {
   normalizeAutomationAgentLimits,
   normalizeRunCommandTimeoutMs,
@@ -731,7 +732,7 @@ async function runClaudeHeadless(args: {
   return { jsonText: direct, commandPreview };
 }
 
-type CloudKeyStatus = Pick<CloudAccountSignIn, "id" | "saved" | "method" | "eligibleForExplicitUse" | "rejectedAt">;
+type CloudKeyStatus = Pick<CloudAccountSignIn, "id" | "saved" | "method" | "eligibleForExplicitUse" | "rejectedAt" | "enabled">;
 type ReadCloudKeys = () => Promise<{ unknown: boolean; signIns: CloudKeyStatus[] } | null>;
 
 async function normalizeDraft(args: {
@@ -1167,13 +1168,20 @@ async function normalizeDraft(args: {
   let cloudKeys: ReturnType<ReadCloudKeys> | undefined;
   const checkCloudModel = async (config: AutomationRuleDraft["modelConfig"], path: string, destination: "home" | "lane", launchProvider?: string, cli = false) => {
     try {
-      const provider = resolveCloudAutomationModelRoute(config, destination, launchProvider, cli)?.keyProvider;
-      // A missing key must not stop someone pausing a rule.
-      if (!provider || args.draft.enabled === false) return;
+      const provider = resolveCloudAutomationModelRoute(config, destination, launchProvider)?.keyProvider;
+      // A CLI launch runs on the subscription there, whatever its switch says.
+      const plan = provider || cli ? null : cloudAutomationPlan(config, launchProvider);
+      // A missing key or sign-in must not stop someone pausing a rule.
+      if ((!provider && !plan) || args.draft.enabled === false) return;
       cloudKeys ??= args.readCloudKeys?.().catch(() => null);
       const answer = await cloudKeys;
       if (!answer || answer.unknown !== false || !Array.isArray(answer.signIns)) {
-        throw new AdeExpectedError("Couldn't confirm the API key on DAEX Cloud. Try again.", "network");
+        throw new AdeExpectedError(`Couldn't confirm the ${plan ? "sign-in" : "API key"} on DAEX Cloud. Try again.`, "network");
+      }
+      if (plan) {
+        // Saved or not, the chat can sign in there. Only a switched-off plan can't run it (`providerPlans.ts`).
+        if (providerPlanRow(answer.signIns, plan)?.enabled === true) return;
+        throw new AdeExpectedError(`${plan === "claude" ? "Claude" : "ChatGPT"} plans only work in CLI sessions on DAEX Cloud right now. Choose Use key for this automation or pick another model.`, "user");
       }
       const matches = answer.signIns.filter(entry => entry?.id === provider);
       const key = matches.length === 1 ? matches[0] : null;

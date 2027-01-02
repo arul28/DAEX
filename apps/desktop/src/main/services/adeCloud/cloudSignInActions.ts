@@ -1,5 +1,6 @@
 /** Account-wide API keys and removal of retired Claude passes. */
 import {
+  CLAUDE_PASS_RETIRED,
   cleanCloudCloudKey,
   cloudSignInSpec,
   type CloudSignInId,
@@ -80,7 +81,7 @@ export function buildCloudSignInActions(deps: {
     cloud_sign_in_save_key: async (args: unknown) => {
       const id = signInId(args);
       const spec = cloudSignInSpec(id);
-      if (spec?.method !== "key") throw new AdeExpectedError("Sign in to Claude Code on each computer.", "user");
+      if (spec?.method !== "key") throw new AdeExpectedError(CLAUDE_PASS_RETIRED, "user");
       const cleaned = cleanCloudCloudKey(args && typeof args === "object" ? (args as { key?: unknown }).key : undefined, id);
       if (!cleaned.ok) throw new AdeExpectedError(cleaned.message, "user");
       if (!(await save(requireVaults(), id, cleaned.key))) {

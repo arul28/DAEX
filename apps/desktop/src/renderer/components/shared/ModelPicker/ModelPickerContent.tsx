@@ -1422,7 +1422,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       || (copilotContextEnabled && m.family === "github-copilot" && m.supportedContextTiers?.includes("long_context") === true));
   }, [onCopilotContextTierChange, onFastModeChange, onFastModeLocked, visibleModels]);
 
-  // The keys of an automation on DAEX Cloud, where its chat can't use a plan.
+  // The keys of an automation on DAEX Cloud. While a subscription is off there, its models need one.
   const automationKeyOptions = (provider: NativeKeyProvider) => ({
     using: automationKeys?.keysInUse.includes(provider) ?? false,
     enabled: forAutomation,

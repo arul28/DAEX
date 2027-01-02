@@ -9,11 +9,13 @@ import type {
 } from "../../../../../shared/accountCloudLaunches";
 import type { CloudMachine } from "../../../../../shared/adeCloud";
 import { isOpenCodeApiConnectionProviderId } from "../../../../../shared/apiConnections";
+import { isPlanProvider, PLAN_PROVIDERS, savedPlanRuns } from "../../../../../shared/providerPlans";
 import { refreshConnectionPreferences } from "../../../../hooks/useConnectionPreferences";
 import { useCloudModelCatalog } from "../../../../state/cloudModelCatalog";
 import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
 import { useAppStore } from "../../../../state/appStore";
 import { extractError } from "../../../../lib/format";
+import { useProviderPlans, type ProviderPlanState } from "../../../../lib/providerPlanSwitch";
 import { Banner } from "../../../ui/notice";
 import { availableProviderDescriptors } from "../descriptors";
 import { ONLY_CLOUD, ProviderApiKeySheet } from "../keys/ProviderApiKeySheet";
@@ -216,11 +218,12 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
     const on = signIns.carriedOn;
     return !on || (on.enabled && on.providers[provider] === true);
   };
+  const plans = useProviderPlans();
   const sharingOff = signIns?.carriedOn?.enabled === false;
   const tiles = availableProviderDescriptors().map((descriptor) => {
     const provider = catalog?.providers.find((entry) => entry.provider === descriptor.id);
     const saved = provider ? signInFor(provider.provider) : null;
-    const tile = !provider ? unlistedTile(catalog !== null, catalogError !== null) : accountTile(provider, { signIn: saved, carried: carried(provider.provider), signedInOn: signedInOn[provider.provider]?.machine ?? null, read: signIns !== null, vaultUnknown: signIns?.unknown === true, sharingOff });
+    const tile = !provider ? unlistedTile(catalog !== null, catalogError !== null) : accountTile(provider, { signIn: saved, plan: isPlanProvider(provider.provider) ? plans[provider.provider] : null, carried: carried(provider.provider), signedInOn: signedInOn[provider.provider]?.machine ?? null, read: signIns !== null, vaultUnknown: signIns?.unknown === true, sharingOff });
     return { descriptor, provider, signIn: saved, tile: onOpenAccounts ? connectedTile(descriptor.id, tile) : tile };
   });
   const retryAll = () => {
@@ -237,13 +240,15 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
     refreshConnectionPreferences();
   };
 
+  // A subscription saved for every Cloud computer doesn't use the computers' own sign-ins there.
+  const onEach = PLAN_PROVIDERS.filter((entry) => !savedPlanRuns(plans[entry])).map((entry) => (entry === "claude" ? "Claude Code, " : "Codex, ")).join("");
   return (
     <div className="ade-pv-page">
       <section className="ade-pvl" id="ai-providers" data-settings-anchor="ai-providers" data-place="ade-cloud">
         <header className="ade-pvl-head">
           <span className="ade-pvl-summary">
             {onOpenAccounts
-              ? `Claude Code, Codex, Antigravity and OpenCode use the sign-ins on your computers. GitHub Copilot accounts work on your computers and ${BRAND.CLOUD_NAME}. API keys saved here are available on ${BRAND.CLOUD_NAME}.`
+              ? `${onEach}Antigravity and OpenCode use the sign-ins on your computers. GitHub Copilot accounts work on your computers and ${BRAND.CLOUD_NAME}. API keys saved here are available on ${BRAND.CLOUD_NAME}.`
               : sharingOff
                 ? `Sign-in sharing with ${BRAND.CLOUD_NAME} is off, so provider sign-ins stay on each computer. Saved API keys still work.`
                 : "Sign in once here, or when you start a chat. Your next cloud chats use the same account."}
@@ -407,7 +412,7 @@ function connectedTile(provider: string, tile: AccountTile): AccountTile {
 /** What a provider's tile says, for how it signs in on ADE Cloud. `key`: it takes an API key here. `signsIn`: its own sign-in runs from here. */
 function accountTile(
   provider: CloudCatalogProvider,
-  facts: { signIn: CloudAccountSignIn | null; carried: boolean; signedInOn: string | null; read: boolean; vaultUnknown: boolean; sharingOff: boolean },
+  facts: { signIn: CloudAccountSignIn | null; plan: ProviderPlanState | null; carried: boolean; signedInOn: string | null; read: boolean; vaultUnknown: boolean; sharingOff: boolean },
 ): AccountTile {
   const kind = provider.remoteSignIn;
   const ownKey = hasOwnKey(provider.provider);
@@ -427,18 +432,15 @@ function accountTile(
       signsIn: false,
     };
   }
+  if (savedPlanRuns(facts.plan)) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: "On all your cloud computers", key, signsIn: false };
   if (facts.signIn?.saved && (key || !facts.sharingOff)) {
     return { state: "connected", chipLabel: ownKey ? (provider.provider === "copilot" ? "Token saved" : "Key saved") : SIGNED_IN_LABEL, chipTone: "ok", fact: ownKey ? `${facts.signIn.keyName} available for Cloud chats` : key ? `${facts.signIn.keyName} saved` : "Sign-in saved to your account", key, signsIn: false };
   }
-  if (provider.provider === "codex") {
-    return {
-      state: "unknown",
-      chipLabel: null,
-      chipTone: undefined,
-      fact: "Signs in on each cloud computer, or save an OpenAI API key",
-      key: true,
-      signsIn: false,
-    };
+  const codex = provider.provider === "codex";
+  if (facts.plan?.enabled || codex) {
+    const words = !facts.plan?.enabled ? "Signs in on each cloud computer"
+      : facts.plan.needsSignIn ? "Sign-in ended. Connect it again" : "Sign in once for every cloud computer";
+    return { state: "unknown", chipLabel: null, chipTone: undefined, fact: codex ? `${words}, or save an OpenAI API key` : words, key: codex, signsIn: false };
   }
   if (provider.provider === "antigravity") {
     return {

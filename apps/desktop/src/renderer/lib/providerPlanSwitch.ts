@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { isPlanProvider, PLAN_PROVIDERS, planAccountProvider, providerPlanMainId, providerPlanRow, type PlanAccount, type PlanProvider, type ProviderPlanRow } from "../../shared/providerPlans";
+import { isPlanProvider, PLAN_PROVIDERS, planAccountProvider, providerPlanMainId, providerPlanRow, savedPlanRuns, type PlanAccount, type PlanProvider, type ProviderPlanRow } from "../../shared/providerPlans";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../state/accountScopedStorage";
 import { isWebClientMode } from "./webClientMode";
 
@@ -73,6 +73,11 @@ export function planAccountIdFor(provider: string | null | undefined, instanceId
 /** For code outside a component. */
 export function providerPlanOnNow(provider: string | null | undefined): boolean {
   return isPlanProvider(provider) && states[provider].enabled;
+}
+
+/** Whether this provider's saved subscription can start a Cloud chat now. */
+export function savedPlanNow(provider: string | null | undefined): boolean {
+  return isPlanProvider(provider) && savedPlanRuns(states[provider]);
 }
 
 const load = () => {

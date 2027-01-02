@@ -169,7 +169,7 @@ export const CLAUDE_PASS_VAULT_KIND = "provider_login";
 /** The single Claude item of older versions (kind `integration`); removed on request. */
 export const LEGACY_CLAUDE_SIGN_IN_KEY = "cloud-claude-token";
 
-export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Sign in to Claude Code on each computer.";
+export const CLAUDE_PASS_RETIRED = "Claude passes are retired. Update DAEX, then sign in to Claude again.";
 export const CODEX_LOGIN_CARRY_RETIRED = "Codex logins are no longer shared across computers. Sign in to Codex on each computer.";
 export const OPENCODE_LOGIN_CARRY_RETIRED = "OpenCode logins are no longer shared across computers. Sign in to OpenCode on each computer.";
 export const ANTIGRAVITY_LOGIN_CARRY_RETIRED = "Antigravity logins are no longer shared across computers. Sign in to Antigravity on each computer.";

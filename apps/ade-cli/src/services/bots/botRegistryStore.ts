@@ -207,7 +207,7 @@ export function createBotRegistryStore(args: {
       ? [entry.botId]
       : []);
     // Every row of the batch is planned and checked first (the cap, the tombstone,
-    // the project CTO's mirror, the Cloud subscription rule): a refusal throws here,
+    // the project CTO's mirror, the Cloud plan switch): a refusal throws here,
     // before the first row is set, so nothing of a refused batch is written.
     const snapshot = rowsOf(settings);
     const plan = planBotRegistryBatch(writes, snapshot, {

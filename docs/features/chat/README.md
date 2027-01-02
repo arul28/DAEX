@@ -252,14 +252,13 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   `parseAgentChatCreateFields`, `cloudAgentActions.ts`, `withCloudParentGrant`,
   `cloudBootLaunch.ts`). The role grants nothing: access, spending and approvals are held to
   the maker as for any chat an agent starts.
-- **CLI workers on DAEX Cloud (for a Lead).** A Claude Code or Codex worker there runs
-  only as a CLI session: `daex new cli --machine cloud --provider <claude|codex> --model <id> --prompt "…"`
-  (or `daex new chat --mode cli --machine cloud …`). Start one only with the person's
-  consent, and say which billing applies first: the subscription's limits, or a saved
-  key on that computer. A chat or Scout is never started on a subscription there. For a
-  chat, use a key the person chose for that work or another model. The default
-  for new personal Cloud chats does not apply to workers.
-  Read `cloudChat` in `daex providers status --text` first (`cli_only` means CLI only).
+- **Workers on DAEX Cloud (for a Lead).** Read `cloudWorker` in
+  `daex providers status --json` first. `chat_or_cli`: a Claude or ChatGPT subscription
+  runs the worker in Chat or the CLI. `cli_only` (that plan's switch is off): start
+  `daex new cli --machine cloud --provider <claude|codex> --model <id> --prompt "…"`, or
+  use a key the person chose for that work, or another model. Start one only with the
+  person's consent, and say which billing applies first: the subscription's limits, or a
+  saved key. The key default for new personal Cloud chats does not apply to workers.
   Never copy a sign-in to a cloud computer. Antigravity's Google sign-in is separate and
   works in its own Chat.
 
@@ -2211,8 +2210,8 @@ has four ways. The source chat is never changed; the CLI is a new chat.
   to 12, within 8,000 characters) in front of the first message the person writes.
 - **Brief** starts from a short prompt the person can edit in full, from any source
   provider.
-- On DAEX Cloud, the subscription rule in [DAEX Cloud](../ade-cloud/README.md) applies
-  to the CLI as well.
+- On DAEX Cloud, [subscriptions](../ade-cloud/README.md#claude-and-chatgpt-subscriptions-on-daex-cloud)
+  follow the same switch here.
 
 #### Talking to an agent CLI session
 
@@ -3143,7 +3142,8 @@ switcher. The following rules apply to Claude and Codex.
 A **harness preset** pairs a harness with a source of intelligence (account,
 stored key, or supported proxy subscription) plus model, effort and subagent
 pins. Claude accounts work only in Claude Code. An account preset on
-DAEX Cloud requires a CLI session. Presets carry no permission mode. See
+DAEX Cloud runs in Chat only while that
+[plan's switch](../ade-cloud/README.md#claude-and-chatgpt-subscriptions-on-daex-cloud) is on. Presets carry no permission mode. See
 [harness presets](../onboarding-and-settings/harness-presets.md).
 
 - `presetId` (or `credentialId`) travels on create args, session, summary and

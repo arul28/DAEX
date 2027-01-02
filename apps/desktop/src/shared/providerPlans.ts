@@ -86,6 +86,12 @@ export function providerPlanRow<T extends { id: string }>(rows: readonly T[] | n
   return rows?.find((row) => row.id === MAIN_ID[provider]) ?? null;
 }
 
+/** Whether a saved subscription can start a chat on a new Cloud computer: its switch is on and a saved sign-in still works. */
+export function savedPlanRuns(row: Omit<ProviderPlanRow, "id"> | null | undefined): boolean {
+  return row?.enabled === true
+    && ((row.saved === true && !row.needsSignIn) || row.accounts?.some((account) => !account.needsSignIn) === true);
+}
+
 /** Whether a sign-in list has this account: a main id or an added account. Undefined from a server that doesn't say. */
 export function providerPlanSaved(rows: readonly ProviderPlanRow[], id: string): boolean | undefined {
   const added = planAccountProvider(id);

@@ -4,11 +4,12 @@
  */
 import type { CloudSignInStatus } from "../../../../../shared/cloudSignIns";
 import { expectedErrorKind } from "../../../../../shared/expectedError";
+import { isPlanProvider } from "../../../../../shared/providerPlans";
 import { isProviderLoginProvider, type ProviderLoginProvider, type ProviderLoginStatus } from "../../../../../shared/types/providerLogins";
 import {
-  ANTIGRAVITY_CLOUD_SIGN_IN,
-  CLAUDE_CLOUD_SIGN_IN,
-  CODEX_CLOUD_SIGN_IN,
+  PER_COMPUTER_SIGN_IN,
+  PLAN_CLOUD_OFFER,
+  PLAN_CLOUD_SAVED,
   adeCloudTile,
   type AdeCloudAccountPart,
   type AdeCloudCloudPart,
@@ -26,29 +27,32 @@ export type AdeCloudProviderSignIn =
 
 /**
  * `cloud` is the status reported by a specific cloud computer, when available.
- * Claude uses native sign-in on the target, so the account cannot gate Send.
+ * Claude and Codex sign in from the launch itself, so the account cannot gate Send.
  */
 export function adeCloudProviderSignIn(
   provider: string,
   parts: {
     account: AdeCloudAccountPart;
     saved: CloudSignInStatus["saved"] | null;
+    plans?: CloudSignInStatus["plans"];
     cloud?: AdeCloudCloudPart;
     now?: number;
   },
 ): AdeCloudProviderSignIn {
-  if (provider === "claude") return { state: "unknown", provider, line: CLAUDE_CLOUD_SIGN_IN };
-  if (provider === "codex") {
-    const hasKey = parts.saved?.some((entry) => entry.id === "codex" && entry.saved) === true;
+  // The launch asks for the sign-in when nothing is saved, so these two never hold Send.
+  if (isPlanProvider(provider)) {
+    const plan = parts.plans?.find((entry) => entry.provider === provider);
+    if (plan?.enabled && plan.accounts.some((account) => !account.needsSignIn)) return { state: "signed_in", provider, via: "sign_in", line: PLAN_CLOUD_SAVED };
+    const hasKey = provider === "codex" && parts.saved?.some((entry) => entry.id === "codex" && entry.saved) === true;
     return hasKey
-      ? { state: "signed_in", provider: "codex", via: "saved_key", line: "Copied key" }
-      : { state: "unknown", provider, line: CODEX_CLOUD_SIGN_IN };
+      ? { state: "signed_in", provider, via: "saved_key", line: "Copied key" }
+      : { state: "unknown", provider, line: plan?.enabled ? PLAN_CLOUD_OFFER : PER_COMPUTER_SIGN_IN };
   }
   if (provider === "antigravity") {
     const hasKey = parts.saved?.some((entry) => entry.id === "antigravity" && entry.saved) === true;
     return hasKey
       ? { state: "signed_in", provider: "antigravity", via: "saved_key", line: "Copied key" }
-      : { state: "unknown", provider, line: ANTIGRAVITY_CLOUD_SIGN_IN };
+      : { state: "unknown", provider, line: PER_COMPUTER_SIGN_IN };
   }
   if (!isProviderLoginProvider(provider)) {
     return { state: "unknown", provider, line: `${BRAND.CLOUD_NAME} doesn't keep a sign-in for this provider.` };
@@ -75,6 +79,8 @@ export function adeCloudProviderSignIn(
 export type AdeCloudSignInParts = {
   account: AdeCloudAccountPart;
   saved: CloudSignInStatus["saved"] | null;
+  /** The subscriptions saved for every Cloud computer. */
+  plans?: CloudSignInStatus["plans"];
 };
 
 /**
@@ -103,5 +109,6 @@ export async function readAdeCloudSignInParts(): Promise<AdeCloudSignInParts> {
       ? { state: "ok", status }
       : account.status === "rejected" || status != null ? { state: "failed" } : { state: "loading" },
     saved: saved && !saved.unknown ? saved.saved : null,
+    ...(saved?.plans ? { plans: saved.plans } : {}),
   };
 }

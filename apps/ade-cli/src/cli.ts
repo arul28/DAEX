@@ -5919,7 +5919,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     --json includes authMethod, apiKey, cloudChat, cloudWorker and cloudPlan.
     $ daex new cli --machine "<computer>" --lane <lane-id> --provider codex --model <id> --prompt "…"
                                                     Start a CLI session in an existing lane on that computer.
-                                                    Claude and ChatGPT subscriptions require CLI sessions on DAEX Cloud.
+                                                    Needed on DAEX Cloud only when cloudWorker is cli_only.
     $ daex new cli --machine cloud --provider codex --model <id> --prompt "…"
                                                     Create a new Cloud computer and lane for the CLI session.
     $ daex providers accounts list --text           All accounts, both providers

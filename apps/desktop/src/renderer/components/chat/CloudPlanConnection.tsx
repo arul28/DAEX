@@ -164,20 +164,20 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
       <small>Personal computers keep their own sign-ins.</small>
       <button type="button" className="ccc-back" onClick={() => void openExternalUrl(words.signUp)}>New to {words.name}? Create an account ↗</button>
     </> : <>
-      <div className="ccc-row">
+      <div className="ccc-head">
         <ProviderLogo family={provider} size={22} />
-        <div><b>{words.plan}</b>
-          <small>{!plan.enabled ? words.off : saved || accounts.length ? "Signed in on all your Cloud computers" : onboarding ? "Connect once, or decide in your first Cloud chat." : "Sign in once for current and future Cloud computers."}</small></div>
+        <div className="ccc-text"><b>{words.plan}</b>
+          <small>{!plan.enabled ? words.off : saved || accounts.length ? "On all your Cloud computers" : onboarding ? "Connect once, or decide in your first Cloud chat." : "Sign in once for every Cloud computer."}</small></div>
         {onboarding && saved ? <span className="ccc-done" role="status"><CheckCircle weight="fill" />Connected</span>
         : !listed && <>
-          {plan.enabled && <button type="button" className="kit-btn" onClick={() => go("setup")}>{saved ? words.replace : "Connect"}</button>}
+          {plan.enabled && <button type="button" className={saved ? "ccc-back" : "kit-btn"} onClick={() => go("setup")}>{saved ? words.replace : "Connect"}</button>}
           {saved && <button type="button" className="ccc-back" onClick={() => go("remove")}>Disconnect</button>}
         </>}
       </div>
       {listed && !onboarding && <ul className="ccc-accounts">
         {rows.map(row => (
-          <li key={row.id}><span><span className="ccc-name" data-ph-mask="">{row.name}</span>
-            {row.needsSignIn ? <small className="ccc-ended">Sign-in ended</small> : row.id === main.id && rows.length > 1 ? <small>Default</small> : null}</span>
+          <li key={row.id}><div className="ccc-text"><span className="ccc-name" title={row.name} data-ph-mask="">{row.name}</span>
+            {row.needsSignIn ? <small className="ccc-ended">Sign-in ended</small> : row.id === main.id && rows.length > 1 ? <small>Default</small> : null}</div>
             {plan.enabled && <button type="button" className="ccc-back" onClick={() => go("setup", row)}>{words.replace}</button>}
             <button type="button" className="ccc-back" onClick={() => go("remove", row)}>Disconnect</button></li>))}
       </ul>}

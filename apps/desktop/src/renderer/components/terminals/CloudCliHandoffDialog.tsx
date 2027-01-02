@@ -211,7 +211,7 @@ function CloudCliHandoffDialog(props: Handoff & { close: () => void }) {
     <Dialog
       open title={action} size="sm" dismissible={!busy} hideClose={busy}
       onOpenChange={(open) => { if (!open && !submitting.current) close(); }}
-      description={`Claude and ChatGPT subscriptions run in the CLI on ${BRAND.CLOUD_NAME}. Choose a model for the new chat. Your CLI stays as it is.`}
+      description="Choose a model for the new chat. Your CLI stays as it is."
       actions={[
         { label: action, disabled: !target || busy, busy, onClick: () => void confirm() },
         { label: "Cancel", disabled: busy, onClick: close },

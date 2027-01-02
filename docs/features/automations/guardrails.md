@@ -14,11 +14,13 @@ sign-in it may use, and no check reads it.
 
 Two things still differ:
 
-- **DAEX Cloud** runs a Claude or ChatGPT plan only in a CLI session, for
-  everyone. An automation homed there, or one that starts a Cloud chat, needs an
-  API key its rule names or another provider's model. A rule step can start a
-  Cloud CLI session on the plan. See
-  [DAEX Cloud](../ade-cloud/README.md#claude-and-codex-subscriptions-on-daex-cloud-cli-only).
+- **On DAEX Cloud nobody is there to sign in.** An automation homed there, or one
+  that starts a Cloud chat, runs on a Claude or ChatGPT plan that the person
+  connected for every Cloud computer. Without one it waits for a sign-in, so the
+  rule's model line asks the person to connect it. While that plan's switch is
+  off, the rule needs an API key it names or another provider's model, and saving
+  it on a plan is refused. See
+  [DAEX Cloud](../ade-cloud/README.md#claude-and-chatgpt-subscriptions-on-daex-cloud).
 - **A saved API key is never picked up silently.** Keys cost money per use, so an
   automation, its child chats and a Scout use one only when the rule or Scout
   names it. **Use this key for new Cloud chats** (off by default) applies only to

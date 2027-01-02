@@ -11,6 +11,8 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { CaretDown, Check } from "@phosphor-icons/react";
 import type { ProviderLoginProvider, ProviderLoginStatus } from "../../../../../shared/types/providerLogins";
 import { isProviderLoginProvider } from "../../../../../shared/types/providerLogins";
+import { isPlanProvider } from "../../../../../shared/providerPlans";
+import { useProviderPlans } from "../../../../lib/providerPlanSwitch";
 import { AnchoredMenu } from "../../../ui/AnchoredMenu";
 import { Banner } from "../../../ui/notice";
 import { availableProviderDescriptors } from "../descriptors";
@@ -70,6 +72,7 @@ export function AdeCloudProvidersView({
   const heldWrites = useHeldWrites();
   const signIns = useMemo(() => withoutHeld(readSignIns, heldWrites.held), [heldWrites.held, readSignIns]);
   const { account, cloud, saved, candidates, reporting, accountPin } = signIns;
+  const plans = useProviderPlans();
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -98,12 +101,13 @@ export function AdeCloudProvidersView({
         account,
         cloud,
         saved,
+        plan: isPlanProvider(descriptor.id) ? plans[descriptor.id] : undefined,
         now,
       }),
     })),
     // `now` changes every render; the tiles only need it when a read lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [account, cloud, descriptors, saved],
+    [account, cloud, descriptors, plans, saved],
   );
 
   // ── The order: set while the place opens and on Re-check, never by a switch or a change event ──

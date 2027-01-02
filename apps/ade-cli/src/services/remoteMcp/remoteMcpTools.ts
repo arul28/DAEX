@@ -1406,7 +1406,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
   {
     name: "chat_start",
     title: "Start a chat",
-    description: "Starts a chat on a new lane, `lane` or `machine: \"cloud\"`. Defaults to full-auto. DAEX Cloud limits Claude and ChatGPT/Codex subscriptions to CLI sessions. For Chat, choose another model.",
+    description: "Starts a chat on a new lane, `lane` or `machine: \"cloud\"`. Defaults to full-auto. On DAEX Cloud a Claude or ChatGPT subscription the person connected for all Cloud computers starts by itself. Otherwise the chat waits for them to sign in.",
     view: true,
     write: true,
     explicitTarget: true,
