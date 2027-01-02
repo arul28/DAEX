@@ -9,8 +9,9 @@ export function nativeKeyedProviderOf(modelId: string): "claude" | "codex" | nul
 
 /**
  * The model a new automation or Scout starts on when nobody picked one: the
- * app's default, like any chat. Chats on DAEX Cloud can't use a Claude or
- * ChatGPT plan, so a job that runs there starts on another agent.
+ * app's default, like any chat. Nobody is there to sign in on DAEX
+ * Cloud and a Claude or ChatGPT plan may not be connected, so a job that runs
+ * there starts on another agent.
  */
 export function defaultBackgroundModelId(onCloud = false): string {
   const preferred = getAppDefaultModelDescriptor();

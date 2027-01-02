@@ -33,7 +33,7 @@ const LOST_LAUNCH_MESSAGE =
  */
 export function useChatLaunchCliDriver(
   launchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>,
-  loadStartedCli: (sessionId: string, binding: OpenProjectBinding | null) => void,
+  loadStartedCli: (sessionId: string, binding: OpenProjectBinding | null, launchId: string) => void,
   projectCliLaunchIds: ReadonlySet<string>,
 ): void {
   const launchRef = useRef(launchPtySession);
@@ -51,7 +51,7 @@ export function useChatLaunchCliDriver(
       const entry = getChatLaunchEntry(id);
       if (!entry?.snapshot.sessionId || loaded.current.has(id)) continue;
       loaded.current.add(id);
-      loadStartedCli(entry.snapshot.sessionId, entry.snapshot.cloud ? entry.snapshot.cloud.binding : entry.binding);
+      loadStartedCli(entry.snapshot.sessionId, entry.snapshot.cloud ? entry.snapshot.cloud.binding : entry.binding, id);
     }
   }, [loadStartedCli, ready]);
 

@@ -127,6 +127,8 @@ export function selectKnownLaunchSessionIds(
   for (const { snapshot, hidden } of selectProjectChatLaunches(sources, activeBindingKey, sameProjectBindingKeys)) {
     if (snapshot.kind === "lane" || snapshot.phase === "cancelled" || hidden) continue;
     ids.add(chatLaunchRowId(snapshot));
+    // An older computer names the CLI itself: its tab keeps the launch's id until `loadStartedCli` moves it.
+    if (snapshot.kind === "cli") ids.add(snapshot.launchId);
   }
   return ids;
 }
@@ -144,7 +146,8 @@ export function buildChatLaunchSessionRow(
   const failed = snapshot.phase === "failed";
   const parentId = snapshot.orchestrationParentSessionId?.trim() || null;
   const subject = snapshot.kind === "cli" ? "session" : "chat";
-  const asks = !parentId || failed ? null
+  // A CLI that waits at its own sign-in asks for the person, and so does its row before the terminal starts.
+  const asks = (!parentId && snapshot.kind !== "cli") || failed ? null
     : snapshot.cloud?.signIn ? `Setup waits for a sign-in. Open the ${subject} to finish it.`
     : snapshot.cloud?.approvalUrl ? `Setup waits for your approval. Open the ${subject} to approve it.`
     : null;

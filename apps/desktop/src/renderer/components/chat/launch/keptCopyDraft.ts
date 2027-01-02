@@ -1,4 +1,5 @@
 import { captureError } from "../../../../shared/sentry/capture";
+import type { ChatLaunchKind } from "../../../../shared/types/chatLaunch";
 import type { DraftLaunchSnapshot } from "../../../lib/draftLaunchJobs";
 import { storageErrorCategory } from "../../../lib/storageErrorCategory";
 import { isWebClientMode } from "../../../lib/webClientMode";
@@ -39,6 +40,8 @@ const SIGNED_OUT_OWNER = "signed-out";
 
 type KeptCopyDraft = ChatLaunchProjectScope & {
   launchId: string;
+  /** The composer it goes back to. An older build saved none, for a chat. */
+  kind?: ChatLaunchKind;
   draftSnapshot: DraftLaunchSnapshot;
   /** The copy: which repository goes to which folder on which computer. */
   copy: Pick<StartCopyJobInput, "repoKey" | "machine" | "destination">;
@@ -198,6 +201,7 @@ export function dropCopyDraft(launchId: string): void {
  * again once the account is known: before that it restores nothing.
  */
 export function recoverCopyDrafts(
+  kind: ChatLaunchKind,
   scope: ChatLaunchProjectScope,
   onRecovered: (copy: KeptCopyDraft["copy"]) => void,
 ): () => void {
@@ -215,7 +219,7 @@ export function recoverCopyDrafts(
   for (const key of keys) {
     const launchId = key.slice(KEY_PREFIX.length);
     const waiting = readFor(key, owner);
-    if (!waiting || heldHere.has(launchId) || !matchesChatLaunchProjectScope(waiting, scope)) continue;
+    if (!waiting || (waiting.kind ?? "chat") !== kind || heldHere.has(launchId) || !matchesChatLaunchProjectScope(waiting, scope)) continue;
     const recover = () => {
       // The wait for the lock can outlast the account: the owner is checked again here.
       if (stop.signal.aborted || !isAccountReadCurrent(account) || ownerOf(accountScope()) !== owner) return;
@@ -229,7 +233,7 @@ export function recoverCopyDrafts(
       recoveredHere.add(launchId);
       queueChatLaunchDraftRestore({
         launchId,
-        kind: "chat",
+        kind,
         bindingKey: kept.bindingKey,
         projectRoot: kept.projectRoot,
         draftSnapshot: kept.draftSnapshot,

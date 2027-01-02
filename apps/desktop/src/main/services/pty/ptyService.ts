@@ -148,6 +148,7 @@ import {
 } from "../../../shared/types";
 import { isProviderSlashCommandInput } from "../../../shared/chatSlashCommands";
 import type { JevAnswer } from "../../../shared/types/jev";
+import { planAccountProvider } from "../../../shared/providerPlans";
 import {
   claudeAccountPromptCacheEnv,
   getMachineProviderInstanceStore,
@@ -10548,6 +10549,11 @@ export function createPtyService({
         }
       }
       const selection = runtimeCliLaunch ? trackedCliSelection(runtimeCliLaunch) : null;
+      // An account added for every Cloud computer and disconnected since: a launch never spends another one in its place.
+      const planAccount = selection && planAccountProvider(selection.instanceId);
+      if (planAccount && getMachineProviderInstanceStore().resolve(planAccount, selection.instanceId).fellBack) {
+        throw new AdeExpectedError("The selected account is no longer available here. Choose another account.", "user");
+      }
       const requestedGithubUserId = savedCopilotAccount(runtimeCliLaunch);
       if (requestedGithubUserId !== undefined && runtimeCliLaunch?.provider !== "copilot") {
         throw new AdeExpectedError("Choose a GitHub account only for Copilot.", "user");
@@ -12119,7 +12125,7 @@ export function createPtyService({
           }
         }
         if (cloudLogin && pinnedCliProvider === "codex") {
-          await readyCodexPlan(codexConfigHome({ env: launchEnv, homeDir: os.homedir() }));
+          await readyCodexPlan(codexConfigHome({ env: launchEnv, homeDir: os.homedir() }), { starting: true });
           const { cloudCodexKeyFileRefusal } = await import("../ai/providerConnectionStatus");
           const reason = await cloudCodexKeyFileRefusal(launchEnv);
           if (reason) throw new AdeExpectedError(reason, "user");

@@ -291,6 +291,8 @@ type RequestOptions = {
   rawResponse?: boolean;
   /** The retry after a `401 account_token_stale`: asks for a renewed token. */
   renewedToken?: boolean;
+  /** The account the first attempt went out for. Its retry never goes out for another one. */
+  subject?: string | null;
   /** Opt in to `If-None-Match` / `304 Not Modified` caching scoped by account subject. */
   conditional?: boolean;
 };
@@ -363,6 +365,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     const combinedWriteEpoch = () => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
     const startWriteEpoch = combinedWriteEpoch();
     let conditionalLookup: ConditionalEtagLookup<unknown> | null = null;
+    let subject: string | null = null;
     if (!init.anonymous) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const late = new Promise<never>((_resolve, reject) => {
@@ -374,9 +377,13 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       tokenWait.catch(() => undefined);
       const token = await Promise.race([tokenWait, late]).finally(() => clearTimeout(timer));
       if (!token) throw markExpected(new CloudApiError(`Sign in to ${BRAND.NAME} to use ${BRAND.CLOUD_NAME}.`, "unauthorized", 401), "user");
+      subject = jwtSubjectScope(token);
+      if (init.subject && subject !== init.subject) {
+        throw markExpected(new CloudApiError(`You switched ${BRAND.NAME} accounts, so this did not go through. Try again.`, "account_changed", 401), "user");
+      }
       headers.authorization = `Bearer ${token}`;
       if (conditionalRead) {
-        conditionalSubject = jwtSubjectScope(token);
+        conditionalSubject = subject;
         if (conditionalSubject && !headers["if-none-match"]) {
           conditionalLookup = etagCache.lookup(conditionalSubject, requestUrl);
           if (conditionalLookup) headers["if-none-match"] = conditionalLookup.etag;
@@ -436,7 +443,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
           response.status === 401 && !init.anonymous && !init.raw && !init.renewedToken
           && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "account_token_stale"
         ) {
-          return await request<T>(method, path, { ...init, renewedToken: true });
+          return await request<T>(method, path, { ...init, renewedToken: true, subject });
         }
         if (response.status === 401 && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "account_token_stale") {
           throw new CloudApiError(`A computer was removed from your account, so ${BRAND.NAME} has to refresh your sign-in. Try again in a few minutes.`, "account_token_stale", 401);

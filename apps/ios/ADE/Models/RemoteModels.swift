@@ -8210,7 +8210,10 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
 
   /// Existing chats are exempt from the new-chat switches. A payer change
   /// still needs an unambiguous identity and a live answer from this chat.
-  func validateConnection(isCloud: Bool, target: ConnectionHarness?, currentCloudVersion: CloudKeyVersion?) throws {
+  /// `cloudPlanOn`: the target's subscription runs in Cloud Chat.
+  func validateConnection(
+    isCloud: Bool, target: ConnectionHarness?, currentCloudVersion: CloudKeyVersion?, cloudPlanOn: Bool = false
+  ) throws {
     let invalid = NSError(domain: "ADE", code: 46, userInfo: [
       NSLocalizedDescriptionKey: "Choose the account or API key and model again before sending."
     ])
@@ -8250,7 +8253,7 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
                 !isCloud || currentCloudVersion?.value == revision else { throw invalid }
         } else {
           switch target {
-          case .claude, .codex: guard !isCloud else { throw invalid }
+          case .claude, .codex: guard !isCloud || cloudPlanOn else { throw invalid }
           case .antigravity, .copilot: guard connection.id == "account:\(target.accountSource)" else { throw invalid }
           case .opencode: throw invalid
           }

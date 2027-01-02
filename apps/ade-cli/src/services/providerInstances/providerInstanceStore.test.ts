@@ -79,10 +79,12 @@ describe("providerInstanceStore", () => {
       { id: home.id, label: "Home", cloudToken: true, signedIn: false },
     ]);
     expect(new Set(claude().map((row) => row.configHome)).size, "each account has its own folder").toBe(3);
+    const usual = () => claude().find((row) => row.isDefault)?.id;
+    expect(usual(), "nothing signs the main account in, so an added one runs a job that names none").toBe(work.id);
     expect(() => store.remove(work.id)).toThrow("comes from your");
     const folder = store.get(work.id)!.configHome;
     changes.length = 0;
-    store.syncSavedPlans("claude", { main: null, accounts: [{ ...work, savedAt: 9 }, home] });
+    expect(store.syncSavedPlans("claude", { main: null, accounts: [{ ...work, savedAt: 9 }, home] }), "a new token under the same name").toEqual([work.id]);
     expect(changes, "the same accounts change nothing").toEqual([]);
 
     // The switch is off, or both were disconnected.
@@ -95,6 +97,7 @@ describe("providerInstanceStore", () => {
     store.syncSavedPlans("claude", { main: { id: "claude-setup", name: "", savedAt: 1 }, accounts: [work] });
     expect(store.get(work.id)).toMatchObject({ configHome: folder, cloudToken: true });
     expect(store.get("claude")).toMatchObject({ cloudToken: true });
+    expect(usual()).toBe("claude");
   });
 
   it("synthesizes one default account per provider with no file on disk", () => {

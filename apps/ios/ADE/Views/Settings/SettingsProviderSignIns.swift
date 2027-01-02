@@ -170,7 +170,7 @@ struct ProviderCloudPlace: View {
           ADESettingsRows {
             ADESettingsRow(
               title: "Share my sign-ins with \(Brand.cloudName)",
-              hint: status.cloud.enabled ? "Cloud computers use the accounts you're signed in to." : "Off: you sign in on each cloud computer yourself."
+              hint: status.cloud.enabled ? "Cloud computers use the accounts you're signed in to." : CloudPlan.sharingOff("Off: you sign in on each cloud computer yourself.")
             ) {
               Toggle("", isOn: Binding(
                 get: { model.pendingAll ?? status.cloud.enabled },

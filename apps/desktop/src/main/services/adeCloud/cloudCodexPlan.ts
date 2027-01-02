@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { CodexPlanToken } from "../../../shared/providerPlans";
+import { codexCustomProviderRouteConfiguredSync } from "../ai/codexCustomProviderRoute";
 import { codexCredentialsStore } from "../ai/codexKeyringAuth";
 import { pathsEqual } from "../shared/pathCompare";
 import { writeTextAtomic } from "../shared/utils";
@@ -66,13 +67,16 @@ export function setCloudCodexPlans(plans: CloudCodexPlans | null): void {
   active = plans;
 }
 
-/** Before Codex starts or takes a turn in this home. Waits only when the sign-in there is missing or about to end. */
-export async function readyCodexPlan(home: string): Promise<void> {
+/**
+ * Before Codex starts or takes a turn in this home. Waits when the sign-in there is missing or about to
+ * end, and for a new process (`starting`), so a CLI never opens on an account that was disconnected.
+ */
+export async function readyCodexPlan(home: string, { starting = false } = {}): Promise<void> {
   const plans = active;
   if (!plans) return;
-  const usable = plans.usable(home);
+  const usable = !starting && plans.usable(home);
   // With no sign-in here, the person may have saved one a moment ago.
-  const ready = refreshProviderPlan("codex", undefined, usable ? undefined : 3_000).then(() => plans.renewDue()).catch(() => undefined);
+  const ready = refreshProviderPlan("codex", undefined, usable || starting ? undefined : 3_000).then(() => plans.renewDue()).catch(() => undefined);
   if (!usable) await ready;
 }
 
@@ -86,8 +90,8 @@ export function createCloudCodexPlans({ fetchToken, now = Date.now, onError, onS
   fetchToken: (accountId: string, rejectedSha256?: string) => Promise<CodexPlanToken | null>;
   now?: () => number;
   onError?: (error: unknown) => void;
-  /** ChatGPT or the person ended a sign-in, so its home is signed out now. */
-  onSignedOut?: () => void;
+  /** ChatGPT or the person ended this sign-in, so its home is signed out now. */
+  onSignedOut?: (accountId: string) => void;
 }) {
   let wanted: readonly CodexPlanHome[] = [];
   const retryAt = new Map<string, number>();
@@ -103,6 +107,8 @@ export function createCloudCodexPlans({ fetchToken, now = Date.now, onError, onS
   async function install(account: CodexPlanHome, rejected = false): Promise<boolean> {
     // Codex set to the system keyring never reads this file.
     if (codexCredentialsStore(account.home) === "keyring") return false;
+    // Codex set to another provider or endpoint here goes on as it is: a ChatGPT token must never go there.
+    if (codexCustomProviderRouteConfiguredSync({ ...process.env, CODEX_HOME: account.home })) return uninstall(account.home);
     const auth = readAuth(account.home);
     if (auth.kind === "own") return false;
     const held = auth.kind === "ours" ? auth.held : null;
@@ -115,7 +121,7 @@ export function createCloudCodexPlans({ fetchToken, now = Date.now, onError, onS
       // 404, 409 and 410: disconnected, ended by ChatGPT, or switched off. Anything else can pass.
       if ([404, 409, 410].includes((error as { status?: number }).status ?? 0)) {
         if (!uninstall(account.home)) return false;
-        onSignedOut?.();
+        onSignedOut?.(account.id);
         return true;
       }
       retryAt.set(account.home, now() + RETRY_MS);
@@ -169,8 +175,8 @@ export function createCloudCodexPlans({ fetchToken, now = Date.now, onError, onS
   };
 }
 
-/** What is saved, with the home each account signs in to. An account ChatGPT ended signs in nothing. */
+/** What is saved, with the home each account signs in to. One ChatGPT ended stays: its last token can work for a while, and the server says when it can't. */
 export function codexPlanHomes(saved: SavedPlans, mainHome: string, homeOf: (accountId: string) => string | null): CodexPlanHome[] {
   return [...(saved.main ? [{ ...saved.main, home: mainHome as string | null }] : []), ...saved.accounts.map((account) => ({ ...account, home: homeOf(account.id) }))]
-    .flatMap(({ id, home, savedAt, needsSignIn }) => (home && !needsSignIn ? [{ id, home, savedAt }] : []));
+    .flatMap(({ id, home, savedAt }) => (home ? [{ id, home, savedAt }] : []));
 }

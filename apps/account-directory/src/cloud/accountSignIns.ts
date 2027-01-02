@@ -298,7 +298,7 @@ async function statusOf(env: RelayEnv, authorization: string, userId: string, no
     id: "claude", label: "Claude Code", providers: ["claude"], method: "key", keyName: "Anthropic API key",
     keyUrl: null, saved: true, savedAt: null, ...eligibility("claude", true),
   });
-  return { signIns, unknown: items === null || codex === null || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
+  return { signIns, unknown: items === null || (codex === null && codexPlansOn(env)) || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
 }
 
 /** One write of one item through the relay. True when it landed. */

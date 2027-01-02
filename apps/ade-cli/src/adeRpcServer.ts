@@ -1986,7 +1986,7 @@ const CTO_OPERATOR_TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: "updateBot",
-    description: "Change scouts the person asked you to change, several in one call: rename, main model and effort, project (empty clears it), mute. Only when the person asked in this chat. Never deletes a scout. A model must be one the scout's home can run; a refusal lists them. On a scout whose home is DAEX Cloud, a Claude or ChatGPT/Codex subscription model is refused: a scout there is Chat only, not a CLI session.",
+    description: "Change scouts the person asked you to change, several in one call: rename, main model and effort, project (empty clears it), mute. Only when the person asked in this chat. Never deletes a scout. A model must be one the scout's home can run; a refusal lists them. On DAEX Cloud, a Claude or ChatGPT model runs on the subscription the person connected for every Cloud computer, or on a key they picked. If subscriptions are CLI only there, it is refused.",
     inputSchema: {
       type: "object",
       required: ["changes"],

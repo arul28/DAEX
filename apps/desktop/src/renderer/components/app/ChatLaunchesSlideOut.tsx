@@ -21,6 +21,7 @@ import { cn } from "../ui/cn";
 import { chatLaunchRowId } from "../chat/launch/chatLaunchSynthetic";
 import { LaneSetupCard } from "../chat/launch/LaneSetupCard";
 import { LaunchAgentMark, launchProviderId } from "../chat/launch/LaneSetupHeader";
+import { hideChatLaunch } from "../chat/launch/chatLaunchActions";
 import { CloudCliLaunchCard } from "../chat/launch/CloudCliLaunchCard";
 import { LaunchStageGlyph, StepCardCloudMark, StepCardHeader, StepCardWarningBadge } from "../chat/launch/stepCardParts";
 import { LaunchProgressRail, launchRailStages } from "../chat/launch/LaunchProgressRail";
@@ -199,7 +200,7 @@ const LaunchRow = React.memo(function LaunchRow({ launch, alone }: { launch: Cha
           >
             <div className="pt-3">
               {cliSetup && failed ? (
-                <CloudCliLaunchCard compact snapshot={launch} onDismiss={() => dismissChatLaunches([launch.launchId])} />
+                <CloudCliLaunchCard compact snapshot={launch} onDismiss={() => hideChatLaunch(launch.launchId)} />
               ) : (
                 <LaneSetupCard snapshot={launch} variant="compact" showTitle={false} onOpen={open} />
               )}

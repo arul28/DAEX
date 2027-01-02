@@ -11,23 +11,30 @@ import { isAdeCloudComputer } from "./cloudComputerRules";
 type ReadSignIns = () => Promise<{ signIns: readonly ProviderPlanRow[]; unknown?: boolean } | null | undefined>;
 /** What is saved for one provider now. Empty while its switch is off. */
 export type SavedPlans = { main: PlanAccount | null; accounts: readonly PlanAccount[] };
-type PlansChanged = (provider: PlanProvider, saved: SavedPlans) => void | Promise<void>;
+type PlansChanged = (provider: PlanProvider, saved: SavedPlans) => unknown;
 
 const FRESH_MS = 30_000;
 const READ_TIMEOUT_MS = 8_000;
+/** After a read that failed, a start goes on with the last answer for this long instead of waiting again. */
+const RETRY_MS = 20_000;
 
 let reader: ReadSignIns | null = null;
 let onPlans: PlansChanged | null = null;
 const enabled = new Set<PlanProvider>();
 let readAt = 0;
+let failedAt = 0;
 let inFlight: Promise<void> | null = null;
+/** The last answer on its way into place, per provider: one provider's start never waits for the other's. */
+const applying = new Map<PlanProvider, Promise<unknown>>();
 
 export function setProviderPlanReader(next: ReadSignIns | null, plansChanged: PlansChanged | null = null): void {
   reader = next;
   onPlans = plansChanged;
   enabled.clear();
   readAt = 0;
+  failedAt = 0;
   inFlight = null;
+  applying.clear();
 }
 
 /** The last answer. Call `refreshProviderPlan` first wherever a start can wait. */
@@ -42,7 +49,13 @@ export function providerPlanMayBeOn(provider: PlanProvider): boolean {
 
 export async function refreshProviderPlan(provider: PlanProvider, onError?: (error: unknown) => void, maxAgeMs = FRESH_MS): Promise<boolean> {
   if (!reader || !isAdeCloudComputer()) return false;
-  if (readAt && Date.now() - readAt < maxAgeMs) return providerPlanOn(provider);
+  const report = onError ?? ((error: unknown) =>
+    console.warn(`[provider_plan] read failed, the last answer stays: ${error instanceof Error ? error.message : String(error)}`));
+  const now = Date.now();
+  if ((readAt && now - readAt < maxAgeMs) || (maxAgeMs > 0 && now - failedAt < RETRY_MS)) {
+    await applying.get(provider);
+    return providerPlanOn(provider);
+  }
   const read = reader;
   inFlight ??= (async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -54,7 +67,6 @@ export async function refreshProviderPlan(provider: PlanProvider, onError?: (err
         }),
       ]);
       if (!answer || read !== reader) return;
-      const applied: (void | Promise<void>)[] = [];
       for (const each of PLAN_PROVIDERS) {
         const row = providerPlanRow(answer.signIns, each);
         const on = row?.enabled === true;
@@ -62,21 +74,25 @@ export async function refreshProviderPlan(provider: PlanProvider, onError?: (err
         else enabled.delete(each);
         // A list that could not be read in full says nothing about what is saved.
         if (on && answer.unknown) continue;
-        applied.push(onPlans?.(each, {
+        const saved: SavedPlans = {
           main: on && row.saved ? { id: row.id, name: row.name ?? "", savedAt: row.savedAt ?? null, ...(row.needsSignIn ? { needsSignIn: true } : {}) } : null,
           accounts: on ? row.accounts ?? [] : [],
-        }));
+        };
+        // One at a time, oldest first, so a later answer always has the last word.
+        applying.set(each, Promise.resolve(applying.get(each)).then(() => onPlans?.(each, saved)).catch(report));
       }
       readAt = Date.now();
-      // A start that waited for the read finds the sign-in in place.
-      await Promise.all(applied);
+      failedAt = 0;
     } catch (error) {
-      onError?.(error);
+      failedAt = Date.now();
+      report(error);
     } finally {
       clearTimeout(timer);
       if (read === reader) inFlight = null;
     }
   })();
   await inFlight;
+  // A start that waited for the read finds the sign-in in place.
+  await applying.get(provider);
   return providerPlanOn(provider);
 }

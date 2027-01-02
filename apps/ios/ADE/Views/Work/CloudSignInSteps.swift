@@ -4,18 +4,29 @@ import UIKit
 /// The account's Claude and ChatGPT subscriptions for every Cloud computer
 /// (`CloudPlanProvider`), as the screens read them. The account server decides.
 @MainActor enum CloudPlan {
-  private static var saved: CloudAccountSignIns? { AccountCloudLaunchStore.shared.currentAccountSignIns }
+  private static var saved: CloudAccountSignIns? { AccountCloudLaunchStore.shared.planSignIns }
 
   /// Whether this provider's subscription runs in Cloud Chat, and one sign-in can serve every Cloud computer.
   static func isOn(_ provider: String?) -> Bool { AccountCloudLaunchStore.shared.accountSignIns?.planOn(provider) == true }
   /// Whether a saved sign-in can start a Cloud chat now.
-  static func runs(_ plan: CloudPlanProvider) -> Bool { saved?.planRuns(plan) == true }
+  static func runs(_ plan: CloudPlanProvider) -> Bool { isOn(plan.rawValue) && saved?.planRuns(plan) == true }
   /// Whether ChatGPT ended the only sign-ins saved.
   static func ended(_ plan: CloudPlanProvider) -> Bool { holds(plan) && !runs(plan) && isOn(plan.rawValue) }
   /// Whether anything is saved, also while the switch is off.
   static func holds(_ plan: CloudPlanProvider) -> Bool { saved?.planRow(plan)?.saved == true || !accounts(plan).isEmpty }
   /// The accounts added next to the main one.
   static func accounts(_ plan: CloudPlanProvider) -> [CloudPlanAccount] { saved?.planRow(plan)?.accounts ?? [] }
+  /// The account a chat moves to for "Use subscription": the main one while it works, else an added one.
+  static func chatAccount(_ plan: CloudPlanProvider) -> String {
+    guard let row = saved?.planRow(plan), !row.saved || row.needsSignIn else { return plan.rawValue }
+    return row.accounts.first { !$0.needsSignIn }?.id ?? plan.rawValue
+  }
+  /// The sharing switch does not cover a subscription saved for every Cloud computer, so its Off line says what does.
+  static func sharingOff(_ line: String) -> String {
+    let names = CloudPlanProvider.allCases.filter { runs($0) }.map(\.accountName)
+    return names.isEmpty ? line
+      : "\(line) Your \(names.joined(separator: " and ")) sign-in saved for all Cloud computers still works there until you disconnect it."
+  }
   /// Settings keeps Disconnect for a saved sign-in while the switch is off.
   static func showsInSettings(_ plan: CloudPlanProvider) -> Bool { isOn(plan.rawValue) || holds(plan) }
 
@@ -41,10 +52,14 @@ struct CloudPlanConnections: View {
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
 
   var body: some View {
-    ForEach(CloudPlanProvider.allCases.filter { CloudPlan.showsInSettings($0) }) { plan in
-      CloudPlanConnection(plan: plan, syncService: syncService).padding(14)
-      ADESettingsHairline()
+    // The stack is there with no rows too, so the first open reads whether there are any.
+    VStack(alignment: .leading, spacing: 0) {
+      ForEach(CloudPlanProvider.allCases.filter { CloudPlan.showsInSettings($0) }) { plan in
+        CloudPlanConnection(plan: plan, syncService: syncService).padding(14)
+        ADESettingsHairline()
+      }
     }
+    .task { await launches.loadCatalogIfNeeded(using: syncService) }
   }
 }
 
@@ -99,7 +114,7 @@ struct CloudPlanConnection: View {
   }
 
   private var isCodex: Bool { plan == .codex }
-  private var row: CloudAccountSignIn? { launches.currentAccountSignIns?.planRow(plan) }
+  private var row: CloudAccountSignIn? { launches.planSignIns?.planRow(plan) }
   private var main: Target { Target(id: plan.mainId, name: row?.name ?? plan.accountName, needsSignIn: row?.needsSignIn == true) }
   private var target: Target { picked ?? main }
   private var saved: Bool { row?.saved == true }
@@ -392,6 +407,15 @@ private struct CodexPlanCodeStep: View {
     .task(id: attempt) { await run() }
   }
 
+  /// Only a refusal of this sign-in ends it, not a busy server or an old session.
+  private static func canAskAgain(_ failure: CloudServerClient.Failure) -> Bool {
+    switch failure {
+    case .unauthorized, .unreadable, .transport: true
+    case .server(let status, _): ![403, 404, 409, 410].contains(status)
+    default: false
+    }
+  }
+
   @MainActor private func run() async {
     code = nil
     problem = nil
@@ -411,7 +435,7 @@ private struct CodexPlanCodeStep: View {
         let status: CodexPlanSignInStatus
         do {
           status = try await client.readCodexPlanSignIn(accountId, signInId: started.signInId)
-        } catch let failure as CloudServerClient.Failure where failure.isLostAnswer {
+        } catch let failure as CloudServerClient.Failure where Self.canAskAgain(failure) {
           // No answer yet, as after the phone slept: the next read may have it.
           continue
         }

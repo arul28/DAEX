@@ -66935,10 +66935,7 @@ export function createAgentChatService(args: {
       && !managed.session.credentialId && !managed.session.presetId && !isLightweightSession(managed.session)) {
       const instanceId = runtime.quotaInstanceId || defaultProviderInstanceId("claude");
       const token = await cloudClaudeSetupToken(options.env, managed.laneWorktreePath, args.cloudClaudeVault, {
-        instanceId, loginRejected: () => {
-          const account = getMachineProviderInstanceStore().get(instanceId);
-          return account?.loginBroken === true || account?.cloudToken === true;
-        },
+        instanceId, loginRejected: () => getMachineProviderInstanceStore().ownLoginDead(instanceId),
       });
       assertCurrentStart();
       if (token) {

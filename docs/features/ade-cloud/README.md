@@ -804,6 +804,12 @@ Clients read each switch and what is saved from `GET /cloud/sign-ins` (rows
 A Cloud computer reads the same rows before a start (`providerPlanSwitch.ts`,
 kept 30 s; a failed read keeps the last answer). No row, or no answer yet, is off.
 
+**Release order.** An app or Cloud image from before the switches refuses the
+subscription chats that a newer account server accepts. Ship the app and the
+Cloud image first, then deploy the account directory (migration 0180) and the
+push relay. To deploy the server earlier, set both vars to `0` and remove them
+after the app and image are out.
+
 **Signing in.** The launch's sign-in step, a chat's sign-in card, the product
 tour, Settings › DAEX Cloud and each provider's DAEX Cloud page
 offer the same two ways (`CloudPlanConnection.tsx`, iPhone `CloudSignInSteps.swift`):
@@ -2984,8 +2990,8 @@ A blocked account (`POST /cloud/owner/block`) is read-only: GET routes in
   (`url_paste`, advertised with `antigravityRemote=1`), or save a Gemini API
   key. Checking status leaves sleeping computers asleep. Waking a computer
   to sign in requires a separate action.
-  Claude and Codex sign in through the private terminal sheet at CLI launch
-  (Codex can also use a saved OpenAI API key). Muse signs in on the computer
+  Claude and Codex connect once for every Cloud computer, or sign in on one
+  through the private terminal sheet (both can also use a saved API key). Muse signs in on the computer
   itself. For Copilot, choose a GitHub account enabled for DAEX Cloud or a
   fine-grained PAT. A custom provider route uses its own credentials.
 - A card per account picks the freshest usable copy (`cloudPlacePicks`).

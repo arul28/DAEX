@@ -525,6 +525,7 @@ export function createProviderReady(
         configHome: target.configHome,
         isBase: target.id === defaultProviderInstanceId("codex"),
       };
+      if (!instanceId && !useKey && !options?.presetId && !codexTarget.isBase) options?.onResolvedInstance?.(target.id);
     }
     const isBaseTarget = provider === "codex"
       ? codexTarget!.isBase
@@ -562,9 +563,11 @@ export function createProviderReady(
       const loginEnv = { ...env };
       if (provider === "claude") {
         const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
-        // A chat that names no account starts on the default one, which may be a named account.
-        if (!instanceId && !options?.presetId && options?.cli === false) {
+        // A launch that names no account starts on the default one, which may be a named account.
+        if (!instanceId && !options?.presetId && await refreshProviderPlan("claude")) {
           instanceId = getMachineProviderInstanceStore(env).getDefault("claude").id;
+          // The sign-in step then asks for that account, not the computer's own.
+          if (instanceId !== "claude") options?.onResolvedInstance?.(instanceId);
         }
         if (instanceId && instanceId !== "claude") {
           // An added account exists here only once its saved token was read.
@@ -959,6 +962,22 @@ export async function waitForSignIn(
     if (!signIn.jobId || !remoteSignIn?.cancel) return;
     await remoteSignIn.cancel(signIn.jobId, waiterId).catch((error: unknown) => logger.warn("cloud_boot_launch.sign_in_cancel_failed", { ...meta, provider, error: errorText(error) }));
   };
+  /** The person took another model on the step: this provider's wait ends. */
+  const takeSwitch = async () => {
+    const switched = hooks.switchedTo?.() ?? null;
+    if (!switched) return null;
+    logger.info("cloud_boot_launch.sign_in_switched_model", {
+      ...meta,
+      provider,
+      toProvider: switched.provider,
+      toModel: switched.model,
+    });
+    await stopSignIn();
+    // Do NOT call `hooks.ready` here: the new provider may still require
+    // sign-in (calling `ready` would prematurely bill the wait and exit
+    // `waiting_for_sign_in`). `cloudBootLaunch` re-verifies readiness next.
+    return { kind: "switched" as const, ...switched };
+  };
   let restarts = 0;
   // Claude and Codex check their local login every two seconds. Only the
   // slower refresh reads cancellation and model changes from the account server.
@@ -1013,20 +1032,8 @@ export async function waitForSignIn(
         await stopSignIn();
         return { kind: "cancelled" };
       }
-      const switched = hooks.switchedTo?.() ?? null;
-      if (switched) {
-        logger.info("cloud_boot_launch.sign_in_switched_model", {
-          ...meta,
-          provider,
-          toProvider: switched.provider,
-          toModel: switched.model,
-        });
-        await stopSignIn();
-        // Do NOT call `hooks.ready` here: the new provider may still require
-        // sign-in (calling `ready` would prematurely bill the wait and exit
-        // `waiting_for_sign_in`). `cloudBootLaunch` re-verifies readiness next.
-        return { kind: "switched", ...switched };
-      }
+      const switched = await takeSwitch();
+      if (switched) return switched;
     }
     if (checkingGoogle) continue;
     // The agy session probe succeeded even if the keyring cannot be read.
@@ -1043,6 +1050,9 @@ export async function waitForSignIn(
         await stopSignIn();
         return { kind: "cancelled" };
       }
+      // That read may have brought a model change: the old provider must not start.
+      const switched = await takeSwitch();
+      if (switched) return switched;
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

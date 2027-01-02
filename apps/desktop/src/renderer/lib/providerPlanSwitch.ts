@@ -87,9 +87,24 @@ export function planConnection(provider: PlanProvider): { harness: PlanProvider;
   return { harness: provider, id: `account:${added?.id ?? provider}`, source: provider === "claude" ? "claude" : "chatgpt" };
 }
 
+const RETRY_MS = 3_000;
+const RETRY_MAX_MS = 60_000;
+let retryIn = RETRY_MS;
+let retry: number | undefined;
+
 const load = () => {
+  window.clearTimeout(retry);
   void refreshProviderPlans().catch((error: unknown) => {
     console.warn("[provider-plans] switch read failed", error);
+  }).finally(() => {
+    window.clearTimeout(retry);
+    // Until one read lands, every screen shows the CLI-only rule.
+    if (!scope || !stop || states.claude.known) {
+      retryIn = RETRY_MS;
+      return;
+    }
+    retry = window.setTimeout(load, retryIn);
+    retryIn = Math.min(retryIn * 2, RETRY_MAX_MS);
   });
 };
 
@@ -100,7 +115,9 @@ function subscribe(listener: () => void): () => void {
   if (!stop) {
     window.addEventListener("focus", load);
     const off = window.ade?.cloud?.onCloudSignInChanged?.(load);
+    if (scope && !states.claude.known) load();
     stop = () => {
+      window.clearTimeout(retry);
       window.removeEventListener("focus", load);
       off?.();
     };
@@ -120,6 +137,8 @@ export function useProviderPlans(): Readonly<Record<PlanProvider, ProviderPlanSt
     if (scope === account) return;
     scope = account;
     read++;
+    retryIn = RETRY_MS;
+    window.clearTimeout(retry);
     set(ALL_UNKNOWN);
     if (account) load();
   }, [account]);

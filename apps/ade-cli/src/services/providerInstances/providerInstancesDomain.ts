@@ -71,8 +71,13 @@ export function buildProviderInstancesDomainService(
           // list below still returns them, marked not signed in.
         });
       }
-      // A sign-in saved or removed elsewhere reaches this Cloud computer's list; a change is pushed to readers. One read covers both providers.
-      void refreshProviderPlan("claude");
+      // A sign-in saved or removed elsewhere shows in this Cloud computer's list. One read covers
+      // both providers and is kept for 30 seconds. A slow one shows on the next list.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        refreshProviderPlan("claude"),
+        new Promise((resolve) => { timer = setTimeout(resolve, 2_500); }),
+      ]).finally(() => clearTimeout(timer));
       return { instances: withAccountUsage(store.list(provider)) };
     },
     create(args: unknown) {

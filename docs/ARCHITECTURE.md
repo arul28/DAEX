@@ -165,7 +165,8 @@ OAuth app still needs a computer. See
 **Account sync.** The vault and account settings sync Passwords and secrets,
 eligible provider sign-ins, launch defaults, quick slots and DAEX Cloud
 always-allow rules (`/cloud/limits`). Claude Code, Codex and Antigravity sign
-in per computer. Native provider keys (`provider_api_key`) and account API
+in per computer. A Claude setup token or ChatGPT sign-in saved for DAEX Cloud is
+separate and reaches Cloud computers only. Native provider keys (`provider_api_key`) and account API
 connections (`integration`) follow their saved computer scope.
 [Connection preferences](./features/onboarding-and-settings/README.md#account-api-connections)
 choose which agents can start new chats with them on each target. The

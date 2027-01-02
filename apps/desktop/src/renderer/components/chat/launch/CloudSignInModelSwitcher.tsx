@@ -1,4 +1,4 @@
-import { isPlanProvider } from "../../../../shared/providerPlans";
+import { isPlanProvider, savedPlanRuns } from "../../../../shared/providerPlans";
 import { useProviderPlans } from "../../../lib/providerPlanSwitch";
 import { useMemo, useState } from "react";
 import { ArrowsLeftRight } from "@phosphor-icons/react";
@@ -87,7 +87,9 @@ export function CloudSignInModelSwitcher({
       const switchCall = window.ade?.cloud?.launchSwitchModel;
       const freeCall = window.ade?.cloud?.launchFreeModel;
       const provider = providerForModel(trimmed);
-      const useKey = !cli && isPlanProvider(provider) && !plans[provider].enabled;
+      // With no plan connected, the saved key runs it now instead of asking for another sign-in.
+      const useKey = !cli && isPlanProvider(provider) && (!plans[provider].enabled
+        || (!savedPlanRuns(plans[provider]) && (keys[provider] === "saved" || keys[provider] === "manual")));
       const expectedCloudKeyVersion = useKey ? keys.versions?.[provider] : undefined;
       if (useKey) {
         if (!expectedCloudKeyVersion) {

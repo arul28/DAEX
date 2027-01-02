@@ -32,6 +32,8 @@ export type CloudChatRecoveryProps = {
   onAccount?: (id: string) => void;
   /** Goes on here with the plan instead of the key. Only while the plan runs in Cloud Chat. */
   onPlan?: () => void;
+  /** In place of `onPlan` while no plan is signed in for this chat: opens where it is connected. */
+  onConnectPlan?: () => void;
   /** Opens the CLI choices (resume, fork or handoff). It starts nothing by itself. */
   onCli?: () => void;
   onKey?: () => void;
@@ -57,10 +59,12 @@ function cliOnlyWords(provider: CloudChatRecoveryProvider): { title: string; why
   };
 }
 
-function planWay(provider: CloudChatRecoveryProvider, run: (() => void) | undefined): CloudWay | null {
-  return run ? {
-    id: "plan", label: "Use subscription", hint: `Stay in this chat with your ${PROVIDERS[provider].plan} plan.`,
-    icon: <UserSwitch aria-hidden />, run,
+function planWay(provider: CloudChatRecoveryProvider, run: (() => void) | undefined, connect?: () => void): CloudWay | null {
+  const { plan } = PROVIDERS[provider];
+  if (run) return { id: "plan", label: "Use subscription", hint: `Stay in this chat with your ${plan} plan.`, icon: <UserSwitch aria-hidden />, run };
+  return connect ? {
+    id: "plan", label: "Connect subscription", hint: `Connect your ${plan} plan for every Cloud computer, then use it in this chat.`,
+    icon: <UserSwitch aria-hidden />, run: connect,
   } : null;
 }
 
@@ -259,7 +263,7 @@ const KEY_LABEL: Record<CloudChatRecoveryKeyAction, string> = {
  * without a callback does not show), places it, and removes it.
  */
 export function CloudChatRecovery({
-  provider, reason, keyAction, accounts, onAccount, onPlan, onCli, onKey, onLocal, onSwitchModel, onDismiss, busy = false, error = null,
+  provider, reason, keyAction, accounts, onAccount, onPlan, onConnectPlan, onCli, onKey, onLocal, onSwitchModel, onDismiss, busy = false, error = null,
 }: CloudChatRecoveryProps) {
   const { cli } = PROVIDERS[provider];
   const onKeyNow = keyAction === "replace" || keyAction === "review";
@@ -298,7 +302,7 @@ export function CloudChatRecovery({
     run: onSwitchModel,
   };
   // With the plan in Chat, the CLI is no way out of a bad key.
-  const plan = planWay(provider, onPlan) ?? cliWay;
+  const plan = planWay(provider, onPlan, onConnectPlan) ?? cliWay;
   // A chat on an API key that failed is fixed at the key.
   const ways = (onKeyNow && reason !== "cli-only" ? [keyWay, plan, localWay, modelWay]
     : [plan, keyWay, localWay, modelWay]).filter((way) => way !== null);

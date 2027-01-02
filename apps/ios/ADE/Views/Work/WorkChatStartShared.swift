@@ -1209,7 +1209,7 @@ final class WorkPayerModel: ObservableObject {
     if let signIn {
       let planBlock = place.isCloud && !cli && (harness == .claude || harness == .codex) && !CloudPlan.isOn(harness.rawValue)
         ? WorkPayerBlock(kind: openChat == nil ? .mode : .cliOnly,
-                         reason: "On \(Brand.cloudName), \(signIn.plan) only work in the CLI right now. Chat needs an API key, billed separately.")
+                         reason: "On \(Brand.cloudName), \(signIn.plan) work in the CLI. Chat needs an API key, billed separately.")
         : nil
       func account(_ id: String, _ label: String, detail: String? = nil, isDefault: Bool = false, signedOut: Bool = false) -> WorkPayerOption {
         let selection = ConnectionSelection.account(harness, instanceId: id)

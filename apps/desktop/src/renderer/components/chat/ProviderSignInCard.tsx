@@ -934,7 +934,7 @@ export function ProviderSignInComposer({
         ) : null}
 
         {cloudChoice && stage === "form" ? (
-          <CloudPlanConnection provider={terminalProvider} account={instanceId} computer={computerName} signIn={begin} busy={terminalOpen} onSaved={onSignedIn} />
+          <CloudPlanConnection provider={terminalProvider} account={instanceId} computer={computerName} place={pin?.key} signIn={begin} busy={terminalOpen} onSaved={onSignedIn} />
         ) : stage === "form" || stage === "failed" ? (
           <div className="ade-psc-footer">
             {/* A provider set up in Settings has that as its main button. */}

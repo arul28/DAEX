@@ -646,6 +646,8 @@ struct WorkDestinationAccountInputs: Equatable {
   var heldMessages: [CloudChatQueuedMessage]
   var laneState: CloudLaneState?
   var sendBlockedReason: String?
+  /// The providers whose subscription runs in Cloud Chat (`CloudPlan.isOn`).
+  var cloudPlans: [CloudPlanProvider]
 
   @MainActor
   static func capture(
@@ -667,7 +669,8 @@ struct WorkDestinationAccountInputs: Equatable {
       laneState: cloudLaneState(fleetKey: fleetKey, sync: syncService, store: store),
       sendBlockedReason: personalChat
         ? nil
-        : cloudSendBlockedReason(fleetKey: fleetKey, sync: syncService, store: store)
+        : cloudSendBlockedReason(fleetKey: fleetKey, sync: syncService, store: store),
+      cloudPlans: fleetKey == nil ? [] : CloudPlanProvider.allCases.filter { CloudPlan.isOn($0.rawValue) }
     )
   }
 }
@@ -891,6 +894,7 @@ struct WorkSessionDestinationView: View {
   // Read by `WorkDestinationAccountInputs.capture`.
   @ObservedObject private var pushNotificationService = PushNotificationService.shared
   @ObservedObject private var accountCloud = AccountCloudStore.shared
+  @ObservedObject private var cloudLaunches = AccountCloudLaunchStore.shared
   // The saved pull requests of a resting chat's lane (`cloudLanePrsRevision`).
   @ObservedObject private var cloudAtRest = CloudAtRestStore.shared
   // "Sign in again" on the chat's computer, from any screen (`cloudLaneState`).
@@ -5274,6 +5278,7 @@ struct WorkSessionDestinationContent: View {
     actions.onUndoHeldModel = nil
     actions.onOpenCloudCliDraft = nil
     actions.onUseGrokSignIn = nil
+    actions.onUsePlan = nil
     if billingHold?.failureId == "held-model", let held = heldModelPick(for: sessionId) {
       actions.onUndoHeldModel = {
         guard heldModelPick(for: sessionId) == held, cloudBillingHold == billingHold else { return }
@@ -5304,6 +5309,32 @@ struct WorkSessionDestinationContent: View {
           targetModelId,
           provider: "grok",
           payer: .grokConnection(ChatSessionConnection(id: "account:grok"))
+        )
+      }
+    } else if let billingHold, billingHold.onKey, billingHold.reason != .subscription,
+              let plan = CloudPlanProvider(rawValue: billingHold.provider), CloudPlan.runs(plan),
+              let harness = ConnectionHarness(rawValue: plan.rawValue),
+              !isRetiredCursorChat, !personalChat, !summaryContext.isSideChat,
+              !holdsModelPicks, !picksRideCloudSend,
+              providerSignInHost?.providerAccountsConnected == true,
+              let chat = composerChatSummary, chat.sessionId == sessionId, chat.provider == plan.rawValue,
+              let targetModelId = nonEmptyTrimmed(chat.modelId ?? chat.model) {
+      actions.onUsePlan = {
+        guard cloudBillingHold == billingHold, CloudPlan.runs(plan),
+              !holdsModelPicks, !picksRideCloudSend,
+              providerSignInHost?.providerAccountsConnected == true,
+              composerChatSummary?.sessionId == sessionId,
+              composerChatSummary?.provider == chat.provider,
+              composerChatSummary?.credentialId == chat.credentialId,
+              composerChatSummary?.modelId == chat.modelId,
+              composerChatSummary?.model == chat.model else {
+          errorMessage = "Chat changed. Check its computer and account."
+          return
+        }
+        _ = await selectModel(
+          targetModelId,
+          provider: plan.rawValue,
+          payer: .connection(ChatSessionConnection(id: "account:\(CloudPlan.chatAccount(plan))"), target: harness)
         )
       }
     } else if let openCloudCliDraft, let billingHold, billingHold.reason == .subscription, !billingHold.onKey,
@@ -5486,6 +5517,7 @@ struct WorkSessionDestinationContent: View {
       }
       chatView.cloudBillingFailure = billingHold.reason
     }
+    chatView.cloudPlans = syncInputs.account.cloudPlans
     chatView.cloudLaneState = sessionCloudLaneState
     chatView.scoutTextedAt = syncInputs.scoutTextedAt
     chatView.cloudComputerWords = sessionCloudComputerWords

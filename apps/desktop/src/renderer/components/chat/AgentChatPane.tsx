@@ -1,6 +1,6 @@
 import { runtimeCatalogModelIds } from "./runtimeCatalogModelIds";
 import { isPlanProvider } from "../../../shared/providerPlans";
-import { planConnection, useProviderPlans } from "../../lib/providerPlanSwitch";
+import { planConnection, savedPlanNow, useProviderPlans } from "../../lib/providerPlanSwitch";
 import { isProviderSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
@@ -20346,6 +20346,7 @@ function AgentChatPaneContent({
         const { repoKey, machine, destination } = copyFirst.start.job;
         const saved = keepCopyDraft({
           launchId,
+          kind: args.kind,
           bindingKey: launchBinding.key,
           projectRoot: projectRoot ?? null,
           draftSnapshot: snapshot,
@@ -26374,13 +26375,13 @@ function AgentChatPaneContent({
   // A picked computer that gets its copy with the send stands in for the tab's machine.
   const { pick: draftCopyPick, setPick: setDraftCopyPick } = useDraftCopyPick(workDraftProjectStateKey ?? "");
   // A window that closed in the middle of a copy leaves its draft here, with the computer it was for.
-  const recoversCopyDrafts = isWorkDraftComposer && workDraftKind === "chat";
+  const recoversCopyDrafts = isWorkDraftComposer && (workDraftKind === "chat" || workDraftKind === "cli") ? workDraftKind : null;
   const recoverBindingKey = projectBinding?.key ?? null;
   const recoverAccount = accountScopeValue;
   useEffect(() => {
     // A kept draft names its account: nothing comes back before the account is known.
     if (!recoversCopyDrafts || recoverAccount === undefined || (!recoverBindingKey && !projectRoot)) return;
-    return recoverCopyDrafts({ bindingKey: recoverBindingKey, projectRoot }, ({ machine }) => {
+    return recoverCopyDrafts(recoversCopyDrafts, { bindingKey: recoverBindingKey, projectRoot }, ({ machine }) => {
       if (machine.targetId) setDraftCopyPick({ targetId: machine.targetId, name: machine.name });
     });
   }, [projectRoot, recoverAccount, recoverBindingKey, recoversCopyDrafts, setDraftCopyPick]);
@@ -27801,10 +27802,15 @@ function AgentChatPaneContent({
   const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
   const grokUnsettledBlock = grokDraft && !draftPayer.grokAccount && !requestedCloudKey && !draftPayer.automaticCloudKey
     && !isFreeModelId(modelId) && (draftKeyStatus === "loading" || draftKeyStatus === "unknown");
-  const cloudClaudeBlock = grokUnsettledBlock
+  // A saved key pays by default, so an unread one could bill without showing it.
+  const planUnsettledBlock = nativeCloudDraft !== null && planRunsInCloudChat(nativeCloudDraft) && !requestedCloudKey
+    && !draftPayer.chosen?.connection && !draftAccountId && !activeHarnessPresetId && !directMachineRoute
+    && (draftKeyStatus === "loading" || draftKeyStatus === "unknown");
+  const cloudClaudeBlock = grokUnsettledBlock || planUnsettledBlock
     ? (draftKeyStatus === "loading"
       ? "Checking saved API keys…"
-      : "Couldn’t check your Cloud xAI API key. Retry or choose Grok Build sign-in in the model picker.")
+      : grokUnsettledBlock ? "Couldn’t check your Cloud xAI API key. Retry or choose Grok Build sign-in in the model picker."
+        : `Couldn’t check your Cloud ${nativeCloudDraft === "codex" ? "OpenAI" : "Anthropic"} API key. Retry or choose your subscription in the model picker.`)
     : !cloudClaudeCli && !nativeSignInKeyBlocked ? null : draftKeyStatus === "loading"
       ? "Checking saved API keys…" : "Choose how to continue above.";
   cloudDraftBlocked.current = Boolean(cloudClaudeBlock);
@@ -28554,6 +28560,9 @@ function AgentChatPaneContent({
       const keyOff = recovery.ready && !recovery.onKey && connectionPicker?.harnesses[provider]?.sources
         .find(source => source.id === key.source)?.connections
         .some(entry => entry.id === key.id && entry.blocked?.kind === "off");
+      // A plan nobody signed in here would only swap one block for another.
+      const planPick = savedPlanNow(provider) ? planConnection(provider) : connectionPicker?.harnesses[provider]?.sources
+        .flatMap(source => source.connections).find(entry => entry.id.startsWith("account:") && !entry.blocked);
       return (
         <CloudChatRecovery
           provider={provider}
@@ -28570,9 +28579,10 @@ function AgentChatPaneContent({
               setCloudKeySheet({ provider, scope: keySheetScope });
             }
           }}
-          onPlan={planRunsInCloudChat(provider) ? () => setSessionRoutePick({
-            sessionId: cloudWorkChat.sessionId, presetId: null, connection: planConnection(provider),
+          onPlan={planRunsInCloudChat(provider) && planPick ? () => setSessionRoutePick({
+            sessionId: cloudWorkChat.sessionId, presetId: null, connection: planPick,
           }) : undefined}
+          onConnectPlan={planRunsInCloudChat(provider) ? () => navigate(settingsRouteFor("integrations.ade-cloud-sign-ins")) : undefined}
           onCli={ready && !cloudWorkChat.orchestrationParentSessionId && !cloudWorkChat.launchedBySessionId && !cloudWorkChat.automationId ? () => {
             cliPickRequest.current++;
             setCliHandoff({ sessionId: cloudWorkChat.sessionId, provider, modelId });

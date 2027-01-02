@@ -100,9 +100,10 @@ struct ProviderAccount: Codable, Equatable, Identifiable {
   var hasLogin: Bool { signedIn || loginBroken == true }
   /// The machine's own login, signed in to an email: "Remove login" can take
   /// it out of DAEX there without signing it out (desktop `AccountCard`).
-  var canRemoveLogin: Bool { isMachineLogin && email != nil && hasLogin }
-  /// The host refuses sign-out on the default account.
-  var canSignOut: Bool { !isDefault && hasLogin }
+  /// A login the DAEX account put there is disconnected in Cloud sign-ins instead.
+  var canRemoveLogin: Bool { isMachineLogin && email != nil && hasLogin && cloudToken != true }
+  /// The host refuses sign-out on the default account and on a login the DAEX account put there.
+  var canSignOut: Bool { !isDefault && hasLogin && cloudToken != true }
   /// The host refuses Remove on the default, on the machine's own login and on
   /// an account the DAEX account put here.
   var canRemove: Bool { !isDefault && !isMachineLogin && cloudToken != true }

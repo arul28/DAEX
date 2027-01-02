@@ -204,19 +204,21 @@ async function saveLogin(
       if (!rows.some((row) => row.account_id === accountId) && rows.length >= MAX_PLAN_ACCOUNTS) {
         return { ok: false, message: `You can save up to ${MAX_PLAN_ACCOUNTS} ChatGPT accounts. Disconnect one first.` };
       }
-      await env.DB.batch([
+      // A disconnect deletes the sign-in's own row, so an answer that lands after it saves nothing.
+      const [written] = await env.DB.batch([
         env.DB.prepare(`
           insert into codex_plans (user_id, account_id, identity_hash, login_sealed, access_expires_at, renew_at, issued_at, saved_at, created_at)
-          values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          select ?, ?, ?, ?, ?, ?, ?, ?, ? where exists (select 1 from codex_plan_sign_ins where id = ?)
           on conflict(user_id, account_id) do update set
             identity_hash = excluded.identity_hash, login_sealed = excluded.login_sealed,
             access_expires_at = excluded.access_expires_at, renew_at = excluded.renew_at,
             issued_at = excluded.issued_at, saved_at = excluded.saved_at,
             state = 'active', generation = codex_plans.generation + 1,
             lease_id = null, lease_until = null, refresh_not_before = null, refresh_failures = 0
-        `).bind(userId, accountId, identity, await sealJson(keys, loginAad(userId, accountId), login), login.accessExpiresAt, renewAtOf(login, now), now, now, now),
+        `).bind(userId, accountId, identity, await sealJson(keys, loginAad(userId, accountId), login), login.accessExpiresAt, renewAtOf(login, now), now, now, now, signIn.id),
         env.DB.prepare("update codex_plan_sign_ins set state = 'done', code_sealed = null, saved_account_id = ? where id = ?").bind(accountId, signIn.id),
       ]);
+      if (written?.meta.changes === 0) return { ok: false, message: `This account was disconnected. ${START_AGAIN}` };
       logCloud("codex_plan.signed_in", { userId, added: accountId !== CODEX_PLAN_ID });
       // Another ChatGPT account took this place: nothing uses the old sign-in any more.
       const replaced = rows.find((row) => row.account_id === accountId && row.identity_hash !== identity);
@@ -272,17 +274,28 @@ const tokenOf = (row: Pick<PlanRow, "renew_at" | "issued_at">, login: CodexLogin
   },
 });
 
+/** ChatGPT no longer renews this sign-in, but its last token works until it ends or ChatGPT refuses it. */
+const lastTokenOf = (row: PlanRow, login: CodexLogin): CodexTokenOutcome =>
+  tokenOf({ renew_at: row.access_expires_at - MIN_USE_MS, issued_at: row.issued_at }, login);
+
 /** The account's current access token, renewed first when it is due or `rejectedSha256` says ChatGPT refused it. */
 export async function serveCodexToken(
   env: CodexPlanEnv, userId: string, accountId: string, rejectedSha256: string | null, now = Date.now(),
 ): Promise<CodexTokenOutcome> {
   const row = await rowOf(env.DB, userId, accountId);
   if (!row) return { kind: "not_connected" };
-  if (row.state === "needs_sign_in") return { kind: "needs_sign_in" };
+  const ended = row.state === "needs_sign_in";
+  if (ended && row.access_expires_at - now <= MIN_USE_MS) return { kind: "needs_sign_in" };
   const keys = await userKeys(env, userId, now);
   const login = keys ? await openLogin(keys, row) : undefined;
   // A wrong master key reads like this too, so the sign-in is not called dead.
   if (!keys || !login) return { kind: "unavailable", retryAfterSec: 60 };
+  if (ended) {
+    if (rejectedSha256 === null || await sha256Hex(login.accessToken) !== rejectedSha256) return lastTokenOf(row, login);
+    await env.DB.prepare("update codex_plans set access_expires_at = 0 where user_id = ? and account_id = ? and generation = ?")
+      .bind(userId, accountId, row.generation).run();
+    return { kind: "needs_sign_in" };
+  }
   const rejected = rejectedSha256 !== null && now - row.issued_at >= REJECTED_RENEW_MS && await sha256Hex(login.accessToken) === rejectedSha256;
   return rejected || now >= row.renew_at ? renew(env, keys, row, login, rejected, now) : tokenOf(row, login);
 }
@@ -292,11 +305,13 @@ async function renew(env: CodexPlanEnv, keys: UserKeys, row: PlanRow, login: Cod
   const current = (retryAt: number): CodexTokenOutcome =>
     !rejected && row.access_expires_at - Date.now() > MIN_USE_MS ? tokenOf(row, login)
       : { kind: "unavailable", retryAfterSec: Math.min(3600, Math.max(3, Math.ceil((retryAt - Date.now()) / 1000))) };
+  const endedOutcome = (): CodexTokenOutcome =>
+    !rejected && row.access_expires_at - Date.now() > MIN_USE_MS ? lastTokenOf(row, login) : { kind: "needs_sign_in" };
   /** What the row says after another request, or another sign-in, changed it. */
   const settled = async (): Promise<CodexTokenOutcome | null> => {
     const fresh = await rowOf(env.DB, row.user_id, row.account_id);
     if (!fresh) return { kind: "not_connected" };
-    if (fresh.generation === row.generation) return fresh.state === "needs_sign_in" ? { kind: "needs_sign_in" } : null;
+    if (fresh.generation === row.generation) return fresh.state === "needs_sign_in" ? endedOutcome() : null;
     const next = await openLogin(keys, fresh);
     return next ? tokenOf(fresh, next) : { kind: "unavailable", retryAfterSec: 60 };
   };
@@ -322,10 +337,10 @@ async function renew(env: CodexPlanEnv, keys: UserKeys, row: PlanRow, login: Cod
     logCloud("codex_plan.renew_failed", { userId: row.user_id, status: renewed.status, refused: renewed.kind === "refused" });
     if (renewed.kind === "refused") {
       const ended = await env.DB.prepare(`
-        update codex_plans set state = 'needs_sign_in', lease_id = null, lease_until = null
+        update codex_plans set state = 'needs_sign_in', access_expires_at = ?, lease_id = null, lease_until = null
         where user_id = ? and account_id = ? and generation = ? and lease_id = ?
-      `).bind(row.user_id, row.account_id, row.generation, leaseId).run();
-      return ended.meta.changes === 1 ? { kind: "needs_sign_in" } : await settled() ?? { kind: "needs_sign_in" };
+      `).bind(rejected ? 0 : row.access_expires_at, row.user_id, row.account_id, row.generation, leaseId).run();
+      return ended.meta.changes === 1 ? endedOutcome() : await settled() ?? { kind: "needs_sign_in" };
     }
     const retryAt = doneAt + Math.min(BACKOFF_MAX_MS, BACKOFF_MIN_MS * 2 ** Math.min(row.refresh_failures, 7));
     await env.DB.prepare(`

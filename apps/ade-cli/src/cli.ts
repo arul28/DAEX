@@ -6509,8 +6509,9 @@ ${ASC_HELP}`,
 
   An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
   plan included. Check a plan's limits with daex usage limits --text. On DAEX Cloud
-  an automation runs in a chat, and plans work only in CLI sessions there, so
-  give a rule run with --cloud an API key or another provider's model.
+  nobody is there to sign in, so the person connects the plan for every Cloud
+  computer first. Where daex providers status says cli_only, give the rule an
+  API key or another provider's model.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -38302,7 +38303,13 @@ async function runServe(
     });
   };
   if (isAdeCloudComputer()) {
-    const { setProviderPlanReader } = await import("../../desktop/src/main/services/adeCloud/providerPlanSwitch");
+    const { refreshProviderPlan, setProviderPlanReader } = await import("../../desktop/src/main/services/adeCloud/providerPlanSwitch");
+    const { noteProviderLoginChanged } = await import("../../desktop/src/main/services/ai/providerLoginChanged");
+    const { CODEX_PLAN_ID } = await import("../../desktop/src/shared/providerPlans");
+    // An agent that runs on an account whose sign-in changed starts again when it is idle, as after a login made here.
+    const restartOn = (provider: "claude" | "codex", instanceIds: string[]) => {
+      if (instanceIds.length) noteProviderLoginChanged(provider, { restart: { instanceIds } });
+    };
     const { createCloudCodexPlans, setCloudCodexPlans } = await import("../../desktop/src/main/services/adeCloud/cloudCodexPlan");
     const { getMachineProviderInstanceStore } = await import("./services/providerInstances/providerInstanceStore");
     const codexPlans = createCloudCodexPlans({
@@ -38310,16 +38317,21 @@ async function runServe(
         ? await (await accountCloudApi())?.codexPlanToken(accountId, cloudInstanceId, rejectedSha256) ?? null
         : null),
       onError: (error) => headlessProjectLogger.warn("cloud_codex_plan.token_unread", { error: error instanceof Error ? error.message : String(error) }),
-      onSignedOut: () => void getMachineProviderInstanceStore().refreshAccounts("codex"),
+      onSignedOut: (accountId) => void getMachineProviderInstanceStore().refreshAccounts("codex").then(() => restartOn("codex", [accountId === CODEX_PLAN_ID ? "codex" : accountId])),
     });
     setCloudCodexPlans(codexPlans);
     setProviderPlanReader(async () => await (await accountCloudApi())?.accountSignIns(), async (provider, saved) => {
       const store = getMachineProviderInstanceStore();
-      if (provider === "codex") await store.syncCodexPlans(saved, codexPlans);
-      else store.syncSavedPlans(provider, saved);
+      restartOn(provider, provider === "codex" ? await store.syncCodexPlans(saved, codexPlans) : store.syncSavedPlans(provider, saved));
     });
-    // A long turn outlives the check before it, so the file is renewed under a running Codex. Reads local files unless one is due.
-    setInterval(() => void codexPlans.renewDue(), 5 * 60_000).unref();
+    // A long turn outlives the check before it, so the file is renewed under a running Codex. A computer that
+    // nobody uses asks too while it holds a saved sign-in, so one disconnected elsewhere leaves it.
+    const keepPlans = async () => {
+      if (getMachineProviderInstanceStore().holdsSavedPlans()) await refreshProviderPlan("codex");
+      await codexPlans.renewDue();
+    };
+    void keepPlans();
+    setInterval(() => void keepPlans(), 5 * 60_000).unref();
   }
   if (readCloudBusy && cloudInstanceId) {
     const { createCloudActivityReporter, createSystemResourceReader, readDriveSpace } = await import("./services/account/cloudActivityReporter");

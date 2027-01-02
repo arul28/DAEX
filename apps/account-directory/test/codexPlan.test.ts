@@ -18,6 +18,8 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
   let person: { email: string; account: string } | null;
   let renewal: "ok" | "refused" | "down";
   let issued: number;
+  /** Runs while ChatGPT hands out a new login. */
+  let duringExchange: (() => Promise<unknown>) | null;
 
   const jwt = (claims: object) => `h.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.s`;
   const tokens = (who: { email: string; account: string }) => ({
@@ -32,7 +34,10 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     if (path === "/api/accounts/deviceauth/usercode") return Response.json({ device_auth_id: `device-${asked.length}`, user_code: `CODE-${asked.length}`, interval: "5" });
     if (path === "/api/accounts/deviceauth/token") return person ? Response.json({ authorization_code: "grant", code_verifier: "verifier" }) : new Response("{}", { status: 403 });
     if (path === "/oauth/revoke") return new Response(null, { status: 200 });
-    if (body.grant_type === "authorization_code") return Response.json(tokens(person!));
+    if (body.grant_type === "authorization_code") {
+      await duringExchange?.();
+      return Response.json(tokens(person!));
+    }
     if (renewal === "down") return new Response("<html>blocked</html>", { status: 401 });
     return renewal === "refused" ? Response.json({ error: { code: "refresh_token_reused" } }, { status: 401 }) : Response.json(tokens({ email: "me@example.com", account: "personal" }));
   }
@@ -43,6 +48,7 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     person = null;
     renewal = "ok";
     issued = 0;
+    duringExchange = null;
     const token = await mintToken({ sub: OWNER });
     vi.spyOn(Date, "now").mockImplementation(() => clock);
     harness = buildCloudHarness({ getToken: () => token, getClock: () => clock });
@@ -106,6 +112,12 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     // The main account signed in again under another id stays the main account.
     expect(await signIn(me, "codex-cloud-other123")).toEqual({ state: "done", accountId: "codex-plan" });
     expect(await row()).toMatchObject({ saved: true, accounts: [{ id: WORK, name: "work@example.com" }] });
+
+    // A disconnect that lands while ChatGPT answers wins, and the new login is signed out there.
+    duringExchange = () => harness.send(OWNER, "DELETE", "/cloud/sign-ins/codex-plan");
+    expect(await signIn(me)).not.toMatchObject({ state: "done" });
+    expect(await row()).toMatchObject({ saved: false });
+    expect(asked.at(-1)).toMatchObject({ path: "/oauth/revoke", body: { token: `refresh-${issued}` } });
   });
 
   it("gives the access token to the person's own Cloud computer only, and never the refresh token", async () => {
@@ -146,8 +158,12 @@ describe("ChatGPT sign-in for every Cloud computer", () => {
     expect(refreshes()).toHaveLength(3);
     renewal = "refused";
     clock += 2 * MINUTE;
-    expect((await post(TOKEN, {}, computer)).status).toBe(409);
+    // The last token works until it ends or ChatGPT refuses it too. The person is asked to sign in at once.
+    const last = await post(TOKEN, {}, computer);
+    expect(last.status).toBe(200);
     expect(await row()).toMatchObject({ saved: true, needsSignIn: true });
+    expect((await post(TOKEN, { rejectedSha256: await sha256Hex(String(last.body.accessToken)) }, computer)).status).toBe(409);
+    expect((await post(TOKEN, {}, computer)).status).toBe(409);
     await signIn(me);
     expect(await row()).not.toHaveProperty("needsSignIn");
   });

@@ -39,8 +39,9 @@ export const ADE_CLOUD_REACH_LINE = "Sign-ins from your computers reach each clo
 /** The sharing switch does not cover a plan saved for every Cloud computer, so this names the ones that still work. */
 export function adeCloudOffBanner(plans: Readonly<Record<PlanProvider, Omit<ProviderPlanRow, "id">>>): string {
   const names = PLAN_PROVIDERS.filter((provider) => savedPlanRuns(plans[provider])).map((provider) => (provider === "claude" ? "Claude" : "ChatGPT"));
-  return `Sign-ins from your computers are off for ${BRAND.CLOUD_NAME}. ${names.length
-    ? `Only the ${names.join(" and ")} sign-in saved for all Cloud computers still works there.` : "Cloud chats sign in on each cloud computer."}`;
+  return names.length
+    ? `Sign-ins from your computers are off for ${BRAND.CLOUD_NAME}. Only the ${names.join(" and ")} sign-in saved for all Cloud computers still works there.`
+    : `Sign-ins are off for ${BRAND.CLOUD_NAME}. Cloud chats sign in on each cloud computer.`;
 }
 
 /** A sign-in that ends within this many days warns on its tile (T12). */

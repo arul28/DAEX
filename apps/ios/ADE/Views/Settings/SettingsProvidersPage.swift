@@ -601,12 +601,14 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
       var provider = one(id: entry.id, label: entry.label, computers: computers, model: model, cloudStatus: cloudStatus)
       if let item = catalog.first(where: { $0.provider == entry.id }) {
         provider.catalog = item
-        let saved = signIns?.signIns.contains { $0.saved && $0.providers.contains(entry.id) } == true
+        let plan = CloudPlanProvider(rawValue: entry.id)
+        let saved = signIns?.signIns.contains { $0.saved && $0.providers.contains(entry.id) && $0.id != plan?.mainId } == true
         let connected = provider.isOpenCode && (hasConnection ?? item.models.contains { $0.id.hasPrefix("opencode/daex-") })
         let count = item.models.count
         let models = count > 0 ? "\(count) model\(count == 1 ? "" : "s")" : nil
         let fact: String?
         if connected { fact = "API connected" }
+        else if let plan, signIns?.planRuns(plan) == true { fact = "All Cloud computers" }
         else if saved { fact = entry.id == "copilot" ? "Token saved" : "Key saved" }
         else if entry.id == "copilot" { fact = "GitHub sign-in" }
         else if item.remoteSignIn == "terminal" || item.remoteSignIn == "url_paste" || provider.isPerComputer { fact = "Per computer" }

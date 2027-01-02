@@ -352,7 +352,8 @@ function KeyRow({ provider, home, selected, disabled, compact = false, onChange 
   const [rechecking, setRechecking] = useState(false);
   const { status, reload } = useHomeKey(provider, home);
   const connect = useConnectPlan();
-  const plan = cloudPlanOf(useProviderPlan(provider));
+  const saved = useProviderPlan(provider);
+  const plan = cloudPlanOf(saved);
   const name = KEY_VENDOR[provider];
   const unsaved = !selected && (plan === "missing" || plan === "ended");
   // The Scout is set to a key it can't run on, or has no sign-in to run on: it needs the person.
@@ -380,7 +381,8 @@ function KeyRow({ provider, home, selected, disabled, compact = false, onChange 
               ? selectedText(status, name, home ? placeOf(home) : null)
               : plan === "ready" ? `Runs on your ${SUBSCRIPTION[provider]} subscription.`
                 : plan === "missing" || plan === "ended" ? connectPlanText(provider, plan)
-                  : `${SUBSCRIPTION[provider]} subscriptions are off for Scouts on ${BRAND.CLOUD_NAME}. Use an API key.${status === "unknown" ? " Couldn’t check for one." : ""}`}
+                  : !saved.known ? "Checking your sign-ins…"
+                  : `On ${BRAND.CLOUD_NAME}, ${SUBSCRIPTION[provider]} sign-in works in the CLI. Scouts run in Chat.${status === "unknown" ? " Couldn’t check for an API key." : ""}`}
           </span>
         </span>
       </span>

@@ -235,7 +235,11 @@ describe("ChatGPT sign-ins on a Cloud computer", () => {
     const { plans, asked, home, read } = fixture();
     const own = home("own");
     fs.writeFileSync(path.join(own, "auth.json"), JSON.stringify({ tokens: { access_token: "mine", refresh_token: "my-refresh" } }));
-    await plans.signIn([{ id: "codex-plan", home: own, savedAt: 1 }]);
+    // A ChatGPT token must never reach another provider's endpoint.
+    const routed = home("routed");
+    fs.writeFileSync(path.join(routed, "config.toml"), 'model_provider = "proxy"\n[model_providers.proxy]\nbase_url = "https://proxy.example/v1"\n');
+    await plans.signIn([{ id: "codex-plan", home: own, savedAt: 1 }, { id: "codex-cloud-aaaaaaaa", home: routed, savedAt: 1 }]);
+    expect(read(routed)).toBeNull();
     await plans.replaceRejected(own);
     await plans.signOut([own]);
     expect(read(own)?.tokens).toEqual({ access_token: "mine", refresh_token: "my-refresh" });
@@ -247,8 +251,8 @@ describe("ChatGPT sign-ins on a Cloud computer", () => {
     const [main, added] = [home("main"), home("added")];
     const homes = codexPlanHomes({
       main: { id: "codex-plan", name: "", savedAt: 1 },
-      accounts: [{ id: "codex-cloud-aaaaaaaa", name: "", savedAt: 1 }, { id: "codex-cloud-bbbbbbbb", name: "", savedAt: 1, needsSignIn: true }],
-    }, main, (id) => (id === "codex-cloud-aaaaaaaa" ? added : home("ended")));
+      accounts: [{ id: "codex-cloud-aaaaaaaa", name: "", savedAt: 1 }],
+    }, main, () => added);
     await plans.signIn(homes);
     expect(read(main)?.tokens.access_token).toBe("codex-plan-access-1");
     expect(read(added)?.tokens.access_token).toBe("codex-cloud-aaaaaaaa-access-2");
@@ -275,7 +279,7 @@ describe("ChatGPT sign-ins on a Cloud computer", () => {
     refuseWith(410);
     expect(await plans.renewDue()).toBe(true);
     expect(read(main)).toBeNull();
-    expect(signedOut).toHaveBeenCalledOnce();
+    expect(signedOut.mock.calls).toEqual([["codex-plan"]]);
   });
 
   it("names the token ChatGPT refused when it asks for another", async () => {

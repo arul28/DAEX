@@ -1,7 +1,9 @@
 import type { MouseEvent } from "react";
 import { isCloudCliSignInLaunch } from "../../../shared/cloudLaunchCard";
 import type { LaneSummary, TerminalSessionSummary } from "../../../shared/types";
-import { dismissChatLaunches, useChatLaunchSnapshot } from "../../state/chatLaunchStore";
+import { getChatLaunchEntry, useChatLaunchSnapshot } from "../../state/chatLaunchStore";
+import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
+import { hideChatLaunch } from "../chat/launch/chatLaunchActions";
 import { CloudCliLaunchCard } from "../chat/launch/CloudCliLaunchCard";
 import { LaneSetupCard } from "../chat/launch/LaneSetupCard";
 import { useWatchChatLaunch } from "../chat/launch/useChatLaunchPaneState";
@@ -34,6 +36,8 @@ export function CliLaunchSetupSurface({
   const snapshot = useChatLaunchSnapshot(session.id);
   useWatchChatLaunch(snapshot, onScreen);
   if (!snapshot) return null;
+  // The computer this launch runs on, for what its card saves there ("Add secrets").
+  const host = snapshot.cloud ? snapshot.cloud.binding : getChatLaunchEntry(snapshot.launchId)?.binding ?? null;
   const prompt = snapshot.prompt.displayText?.trim() || snapshot.prompt.text.trim();
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
@@ -53,8 +57,10 @@ export function CliLaunchSetupSurface({
             <p className="ml-auto line-clamp-6 max-w-[85%] whitespace-pre-wrap break-words rounded-2xl bg-fg/[0.06] px-3.5 py-2 text-[13px] text-fg/90">{prompt}</p>
           ) : null}
           {isCloudCliSignInLaunch(snapshot)
-            ? <CloudCliLaunchCard snapshot={snapshot} onDismiss={() => dismissChatLaunches([snapshot.launchId])} />
-            : <LaneSetupCard variant="thread" snapshot={snapshot} inlineTerminalSignIn />}
+            ? <CloudCliLaunchCard snapshot={snapshot} onDismiss={() => hideChatLaunch(snapshot.launchId)} />
+            : <ChatRuntimeScopeProvider pin={host} binding={host} laneId={snapshot.laneId} sessionId={null}>
+                <LaneSetupCard variant="thread" snapshot={snapshot} inlineTerminalSignIn />
+              </ChatRuntimeScopeProvider>}
         </div>
       </div>
     </div>

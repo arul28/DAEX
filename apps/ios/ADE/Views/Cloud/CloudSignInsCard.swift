@@ -158,7 +158,7 @@ struct CloudSignInsCard: View {
             title: "Share my sign-ins with \(Brand.cloudName)",
             hint: status.cloud.enabled
               ? "AI provider sign-ins from your computers. GitHub is managed in Integrations."
-              : sharingOffHint
+              : CloudPlan.sharingOff("Off: sign in to AI providers on each cloud computer. GitHub is in Integrations.")
           ) {
             Toggle("", isOn: Binding(
               get: { status.cloud.enabled },
@@ -181,13 +181,6 @@ struct CloudSignInsCard: View {
       }
     }
     .id("cloud-sign-ins")
-  }
-
-  /// The sharing switch does not cover a subscription saved for every Cloud computer, so its Off line says what does.
-  private var sharingOffHint: String {
-    let names = CloudPlanProvider.allCases.filter { CloudPlan.isOn($0.rawValue) && CloudPlan.holds($0) }.map(\.accountName)
-    guard !names.isEmpty else { return "Off: sign in to AI providers on each cloud computer. GitHub is in Integrations." }
-    return "Off: sign in to AI providers on each cloud computer. Your \(names.joined(separator: " and ")) sign-in saved for all Cloud computers still works there until you disconnect it."
   }
 
   private func note(_ text: String) -> some View {

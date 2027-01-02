@@ -202,7 +202,7 @@ enum BotCloudRoute: Equatable {
     switch self {
     case .open, .onPlan, .onKey: return nil
     case .offersKey(let provider):
-      return "\(provider.subscription) subscriptions are off for \(Brand.botsTabLabel) on \(Brand.cloudName) right now. Use your \(provider.keyVendor) API key, billed separately, or pick another model."
+      return "\(Brand.botsTabLabel) on \(Brand.cloudName) can't use a \(provider.subscription) subscription. Use your \(provider.keyVendor) API key, billed separately, or pick another model."
     case .blocked(let provider, .rejected):
       return "\(provider.keyVendor) rejected your API key. Replace it in Provider settings or pick another model."
     case .blocked(let provider, .unknown):

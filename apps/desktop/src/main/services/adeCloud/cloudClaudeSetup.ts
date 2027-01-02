@@ -53,6 +53,12 @@ export async function cloudClaudeSetupToken(
   return parseCloudSignIn(vault.get("all", "integration", key), isClaudeSetupToken)?.token ?? null;
 }
 
+/** The CLI then shows its own first screens. The file's text stays out of the log: a JSON error can quote it. */
+function unreadable(error: unknown): void {
+  const reason = (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : "unknown");
+  console.warn(`[cloud_claude] first-run settings left as they are: ${reason}`);
+}
+
 /**
  * Claude Code opens with its theme and login screens until its own config says
  * the first run is done, also when its environment has a token. A saved token
@@ -60,17 +66,24 @@ export async function cloudClaudeSetupToken(
  * without the token asks for a sign-in as it always did.
  */
 export function setCloudClaudeFirstRun(env: NodeJS.ProcessEnv, done: boolean): void {
-  const file = path.join(env.CLAUDE_CONFIG_DIR?.trim() || env.HOME?.trim() || os.homedir(), ".claude.json");
+  let file = path.join(env.CLAUDE_CONFIG_DIR?.trim() || env.HOME?.trim() || os.homedir(), ".claude.json");
+  // A Cloud Mac links it to its saved drive. Written there, so the link stays.
+  try {
+    file = fs.realpathSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return unreadable(error);
+  }
   const mark = `${file}.daex-first-run`;
   if (!done && !fs.existsSync(mark)) return;
   let config: unknown = {};
   try {
-    config = JSON.parse(fs.readFileSync(file, "utf8"));
+    // A new Cloud Mac starts with an empty one.
+    config = JSON.parse(fs.readFileSync(file, "utf8").trim() || "{}");
   } catch (error) {
     // Claude's history lives in this file too: one that can't be read is never replaced.
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return unreadable(error);
   }
-  if (!config || typeof config !== "object" || Array.isArray(config)) return;
+  if (!config || typeof config !== "object" || Array.isArray(config)) return unreadable(new Error("not a settings object"));
   if (done) {
     if ((config as { hasCompletedOnboarding?: unknown }).hasCompletedOnboarding === true) return;
     writeTextAtomic(mark, "");

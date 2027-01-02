@@ -1142,6 +1142,8 @@ func workChatTranscriptRowRevision(
 final class WorkChatSessionActions {
   var onReviewCloudKey: (() -> Void)?
   var onUseGrokSignIn: (@MainActor () async -> Void)?
+  /// Moves a Cloud chat from an API key that failed to the Claude or ChatGPT subscription.
+  var onUsePlan: (@MainActor () async -> Void)?
   var onUndoHeldModel: (() -> Void)?
   var onOpenCloudCliDraft: (() -> Void)?
   var onOpenLane: (() -> Void)?
@@ -1432,6 +1434,7 @@ final class WorkChatSessionActions {
     if onUndoHeldModel != nil { mask |= 1 << 54 }
     if openCodeKey != nil { mask |= 1 << 55 }
     if onUseGrokSignIn != nil { mask |= 1 << 56 }
+    if onUsePlan != nil { mask |= 1 << 57 }
     return mask
   }
 }
@@ -1578,6 +1581,8 @@ struct WorkChatSessionView: View, Equatable {
   /// send and says this; the same sentence is the line above the chat.
   var sendBlockedReason: String? = nil
   var cloudBillingFailure: WorkBillingFailure? = nil
+  /// Read through `CloudPlan`; here so the sign-in offers follow the account's switches.
+  var cloudPlans: [CloudPlanProvider] = []
   /// Stable reference box for action closures so `WorkChatSessionView: Equatable`
   /// skips `body` when parent re-evaluates with identical data and capabilities.
   let actions: WorkChatSessionActions
@@ -2192,6 +2197,7 @@ struct WorkChatSessionView: View, Equatable {
           lhs.inputLockMessage == rhs.inputLockMessage,
           lhs.sendBlockedReason == rhs.sendBlockedReason,
           lhs.cloudBillingFailure == rhs.cloudBillingFailure,
+          lhs.cloudPlans == rhs.cloudPlans,
           lhs.resolvedSessionStatus == rhs.resolvedSessionStatus,
           lhs.modelPickerCloudCatalog == rhs.modelPickerCloudCatalog,
           lhs.modelPickerTargetKey == rhs.modelPickerTargetKey,
@@ -5316,16 +5322,16 @@ struct WorkChatSessionView: View, Equatable {
         Text("Wake computer").frame(minHeight: 44).contentShape(Rectangle())
       }
     }
-    if reason != .subscription, let useGrok = actions.onUseGrokSignIn {
+    if reason != .subscription, let useSignIn = actions.onUseGrokSignIn ?? actions.onUsePlan {
       Button {
         guard !modelUpdateInFlight else { return }
         modelUpdateInFlight = true
         Task { @MainActor in
           defer { modelUpdateInFlight = false }
-          await useGrok()
+          await useSignIn()
         }
       } label: {
-        Text("Use Grok Build sign-in").frame(minHeight: 44).contentShape(Rectangle())
+        Text(actions.onUseGrokSignIn == nil ? "Use subscription" : "Use Grok Build sign-in").frame(minHeight: 44).contentShape(Rectangle())
       }
       .disabled(modelUpdateInFlight)
       .accessibilityIdentifier("Work.Chat.Billing.UseGrokSignIn")

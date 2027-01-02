@@ -1,5 +1,5 @@
 import { CloudPlanConnections, CloudPlanSharingNote } from "../../chat/CloudPlanConnection";
-import { isPlanProvider, PLAN_PROVIDERS } from "../../../../shared/providerPlans";
+import { isPlanProvider, PLAN_PROVIDERS, savedPlanRuns } from "../../../../shared/providerPlans";
 import { useProviderPlans } from "../../../lib/providerPlanSwitch";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -149,7 +149,7 @@ export function CloudSignIns() {
   const perComputer = rows.filter((row) => isPerComputerTile(row.tile) && !(isPlanProvider(row.descriptor.id) && plans[row.descriptor.id].enabled));
   const rest = rows.filter((row) => row.tile.state !== "connected" && !isPerComputerTile(row.tile));
   const on = cloudSignInsOn(account);
-  const everywhere = PLAN_PROVIDERS.filter((provider) => plans[provider].enabled && plans[provider].saved);
+  const everywhere = PLAN_PROVIDERS.filter((provider) => savedPlanRuns(plans[provider]));
   const githubSummary = useMemo(() => {
     const vaultStatus = account.state === "ok" ? account.status : null;
     const ghCli = vaultStatus?.gitHub?.ghCli
@@ -208,7 +208,7 @@ export function CloudSignIns() {
       </button>
     </li>
   );
-  const readyCount = ready.length + everywhere.length + (githubSummary.ready ? 1 : 0);
+  const readyCount = ready.length + (githubSummary.ready ? 1 : 0);
   return (
     <section id="cloud-sign-ins" className="kit-card adecd-card" aria-label={`Sign-ins on ${BRAND.CLOUD_NAME}`}>
       <header className="kit-card-head">

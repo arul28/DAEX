@@ -412,7 +412,7 @@ struct ProviderAccountDefaultNotices: View {
         Link("Manage \(account) for all \(Brand.cloudName) computers", destination: destination)
       } else if connections.onCloud {
         ADESettingsNotice(
-          message: "On \(Brand.cloudName), \(account) subscriptions run in the CLI only right now. Chats need an API key. A switch here applies to every cloud computer.",
+          message: "On \(Brand.cloudName), \(account) subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.",
           tone: .neutral
         )
       }

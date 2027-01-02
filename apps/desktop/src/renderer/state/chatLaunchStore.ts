@@ -1366,8 +1366,9 @@ export async function noteChatLaunchSourceRead(
       // actual status from the single-session read instead of a running stub.
       const updated = { ...current, unlistedCheck: { ...entry.unlistedCheck, row } };
       chatLaunchStore.setState({ entries: { ...state.entries, [launchId]: updated } });
-    } catch {
+    } catch (error) {
       // A later successful roster refresh can retry the lookup.
+      console.warn("[chat-launch] session lookup failed", error);
     }
   }));
 }
@@ -1592,7 +1593,7 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.lead ? JSON.stringify(s.lead) : "",
     s.orchestrationParentSessionId ?? "",
     s.spawnKind ?? "",
-    s.orchestrationParentSessionId && (s.cloud?.signIn || s.cloud?.approvalUrl) ? "asks" : "",
+    (s.orchestrationParentSessionId || s.kind === "cli") && (s.cloud?.signIn || s.cloud?.approvalUrl) ? "asks" : "",
     s.startedAt,
     // What decides whether the roster lists a stand-in row (`shouldListChatLaunchRow`,
     // `chatLaunchAwaitsHostRow`) and its failed vs running status.

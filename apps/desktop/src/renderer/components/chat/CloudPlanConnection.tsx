@@ -4,7 +4,7 @@ import { BRAND } from "../../../shared/brand";
 import { cloudClaudeAccountName, isClaudeSetupToken } from "../../../shared/cloudClaude";
 import type { CloudSignInId } from "../../../shared/cloudSignIns";
 import {
-  MAX_PLAN_ACCOUNTS, newPlanAccountId, PLAN_PROVIDERS, providerPlanMainId, providerPlanSaved, type CodexPlanSignIn, type PlanProvider,
+  MAX_PLAN_ACCOUNTS, newPlanAccountId, PLAN_PROVIDERS, providerPlanMainId, providerPlanSaved, savedPlanRuns, type CodexPlanSignIn, type PlanProvider,
 } from "../../../shared/providerPlans";
 import { captureError } from "../../../shared/sentry/capture";
 import { runAccountCall } from "../../lib/adeCloudAccountRead";
@@ -22,8 +22,10 @@ import "./cloudPlanConnection.css";
 async function change(id: CloudSignInId, token: string | null, name?: string): Promise<boolean | undefined> {
   const web = window.ade.cloudLaunches;
   if (isWebClientMode() && web) {
+    const stamp = accountReadStamp();
     const status = token === null ? await web.removeSignIn(id) : await web.saveSignIn(id, token, name);
-    if (!status || status.unknown) return undefined;
+    // An answer that lands after an account switch is the earlier account's.
+    if (!status || status.unknown || !isAccountReadCurrent(stamp)) return undefined;
     noteProviderPlans(status.signIns);
     return providerPlanSaved(status.signIns, id);
   }
@@ -51,8 +53,8 @@ const WORDS = {
 
 type Props = {
   provider: PlanProvider; onboarding?: boolean; onSaved?: () => void;
-  /** In a chat or a launch: the computer it runs on, the account it uses there, and its own sign-in. */
-  computer?: string; account?: string | null; signIn?: () => void; busy?: boolean;
+  /** In a chat or a launch: the computer it runs on (`place` stays the same when it is renamed), the account it uses there, and its own sign-in. */
+  computer?: string; place?: string | null; account?: string | null; signIn?: () => void; busy?: boolean;
 };
 
 /** Signs a Claude or ChatGPT subscription in for every Cloud computer, and lists what is saved. */
@@ -61,19 +63,26 @@ export function CloudPlanConnection(props: Props) {
   const plan = useProviderPlan(props.provider);
   // While the switch is off, Settings still lets a person disconnect what is saved.
   if (!plan.enabled && (!(plan.saved || plan.accounts.length) || props.onboarding || props.signIn)) return null;
-  return <Connection key={JSON.stringify([owner, props.computer, props.account])} {...props} plan={plan} />;
+  return <Connection key={JSON.stringify([owner, props.place, props.account])} {...props} plan={plan} />;
 }
 
 export function CloudPlanConnections({ onboarding }: { onboarding?: boolean }) {
-  return <>{PLAN_PROVIDERS.map(provider => <CloudPlanConnection key={provider} provider={provider} onboarding={onboarding} />)}</>;
+  const plans = useProviderPlans();
+  return <>
+    {onboarding && PLAN_PROVIDERS.some(provider => plans[provider].enabled)
+      && <p className="ccc-intro">Connect your plan once, or decide in your first Cloud chat.</p>}
+    {PLAN_PROVIDERS.map(provider => <CloudPlanConnection key={provider} provider={provider} onboarding={onboarding} />)}
+  </>;
 }
 
 /** The sharing switch does not cover these sign-ins, so its Off text says what does. */
 export function CloudPlanSharingNote() {
   const plans = useProviderPlans();
-  const names = PLAN_PROVIDERS.filter(provider => plans[provider].enabled && (plans[provider].saved || plans[provider].accounts.length)).map(provider => WORDS[provider].name);
+  const names = PLAN_PROVIDERS.filter(provider => savedPlanRuns(plans[provider])).map(provider => WORDS[provider].name);
   return names.length ? <> Your {names.join(" and ")} sign-in saved for all Cloud computers still works there. Use Disconnect to stop it.</> : null;
 }
+
+const refreshed = () => refreshProviderPlans().catch((cause: unknown) => console.warn("[cloud-plan] refresh failed", cause));
 
 type Target = { id: CloudSignInId; name?: string; adding?: boolean };
 
@@ -101,8 +110,9 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
   }
   function finish(savedAs: string) {
     if (savedAs === newId) setNewId(newPlanAccountId(provider));
-    go(chat ? "saved" : "start");
-    if (provider === "codex" && savedAs !== target.id) setNotice("This ChatGPT account was already connected. Its sign-in is renewed.");
+    const already = provider === "codex" && savedAs !== target.id;
+    go(chat && !already ? "saved" : "start");
+    if (already) setNotice(`This ChatGPT account was already connected. Its sign-in is renewed.${chat ? " To use it here, choose it in the model picker." : ""}`);
     onSaved?.();
   }
   /** Saves a token or, with null, disconnects. */
@@ -116,7 +126,8 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
       const next = await change(target.id, token, name);
       if (!isAccountReadCurrent(stamp)) return;
       if (next !== (token !== null)) throw new Error("The account did not confirm the sign-in change.");
-      await refreshProviderPlans();
+      // The change is confirmed. A read that fails now shows it on the next one.
+      await refreshed();
       if (!isAccountReadCurrent(stamp)) return;
       if (token === null) go("start");
       else finish(target.id);
@@ -131,7 +142,8 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
   }
   const back = <button type="button" className="ccc-back" disabled={saving} onClick={() => go("start")}><ArrowLeft /> Back</button>;
   // A single Claude token has no name to list. A ChatGPT account has its email.
-  const listed = accounts.length > 0 || (provider === "codex" && saved);
+  // The tour only connects; Settings lists and manages.
+  const listed = !onboarding && (accounts.length > 0 || (provider === "codex" && saved));
   const rows: (Target & { name: string; needsSignIn?: boolean })[] = [
     ...(saved ? [{ ...main, name: plan.name ?? words.name, needsSignIn: plan.needsSignIn }] : []),
     ...accounts.map(({ id, name, needsSignIn }) => ({ id: id as CloudSignInId, name, needsSignIn })),
@@ -146,7 +158,7 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
       <div className="ccc-row">{back}<b>{target.adding ? "Add a ChatGPT account" : target.name || saved ? words.again.title : "Connect all Cloud computers"}</b></div>
       <CodexCode accountId={target.id} onDone={async savedAs => {
         const stamp = accountReadStamp();
-        await refreshProviderPlans().catch(() => undefined);
+        await refreshed();
         if (isAccountReadCurrent(stamp)) finish(savedAs);
       }} />
     </> : step === "setup" ? <>
@@ -166,22 +178,22 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
     </> : <>
       <div className="ccc-head">
         <ProviderLogo family={provider} size={22} />
-        <div className="ccc-text"><b>{words.plan}</b>
-          <small>{!plan.enabled ? words.off : saved || accounts.length ? "On all your Cloud computers" : onboarding ? "Connect once, or decide in your first Cloud chat." : "Sign in once for every Cloud computer."}</small></div>
-        {onboarding && saved ? <span className="ccc-done" role="status"><CheckCircle weight="fill" />Connected</span>
+        <div className="ccc-text"><b>{onboarding ? words.name : words.plan}</b>
+          {!onboarding && <small>{!plan.enabled ? words.off : saved || accounts.length ? "On all your Cloud computers" : "Sign in once for every Cloud computer."}</small>}</div>
+        {onboarding && saved && !plan.needsSignIn ? <span className="ccc-done" role="status"><CheckCircle weight="fill" />Connected</span>
         : !listed && <>
           {plan.enabled && <button type="button" className={saved ? "ccc-back" : "kit-btn"} onClick={() => go("setup")}>{saved ? words.replace : "Connect"}</button>}
-          {saved && <button type="button" className="ccc-back" onClick={() => go("remove")}>Disconnect</button>}
+          {saved && !onboarding && <button type="button" className="ccc-back" onClick={() => go("remove")}>Disconnect</button>}
         </>}
       </div>
-      {listed && !onboarding && <ul className="ccc-accounts">
+      {listed && <ul className="ccc-accounts">
         {rows.map(row => (
           <li key={row.id}><div className="ccc-text"><span className="ccc-name" title={row.name} data-ph-mask="">{row.name}</span>
             {row.needsSignIn ? <small className="ccc-ended">Sign-in ended</small> : row.id === main.id && rows.length > 1 ? <small>Default</small> : null}</div>
             {plan.enabled && <button type="button" className="ccc-back" onClick={() => go("setup", row)}>{words.replace}</button>}
             <button type="button" className="ccc-back" onClick={() => go("remove", row)}>Disconnect</button></li>))}
       </ul>}
-      {plan.enabled && !onboarding && (accounts.length > 0 || saved) && accounts.length < MAX_PLAN_ACCOUNTS - 1
+      {plan.enabled && !onboarding && (saved ? accounts.length < MAX_PLAN_ACCOUNTS - 1 : accounts.length > 0)
         && <button type="button" className="ccc-back" onClick={() => go("setup", saved ? { id: newId, adding: true } : main)}>
           <Plus />{saved ? "Add another account" : "Connect your main account"}</button>}
     </>}

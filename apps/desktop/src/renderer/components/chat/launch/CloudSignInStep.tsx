@@ -642,9 +642,8 @@ function FreeModelWayOut({
 }
 
 /** Saving a key only changes future defaults. This launch needs its own confirmation. */
-function CloudLaunchKeyOption({ provider, className, launchId, modelId, onSwitched }: {
+function CloudLaunchKeyOption({ provider, launchId, modelId, onSwitched }: {
   provider: AuthTerminalProvider;
-  className?: string;
   launchId: string;
   modelId: string;
   onSwitched: (choice: CloudSignInModelChoice) => void;
@@ -652,7 +651,6 @@ function CloudLaunchKeyOption({ provider, className, launchId, modelId, onSwitch
   const keys = useCloudKeyStatus(launchId);
   const status = keys[provider];
   const vendor = provider === "codex" ? "OpenAI" : "Anthropic";
-  const label = vendor;
   const usable = status === "saved" || status === "manual";
   const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -664,7 +662,7 @@ function CloudLaunchKeyOption({ provider, className, launchId, modelId, onSwitch
     setBusy(true);
     try {
       if (!await confirmDialog({
-        title: `Use your ${label} API key?`,
+        title: `Use your ${vendor} API key?`,
         message: `This sends the waiting prompt now. ${vendor} bills API usage separately from your subscription.`,
         confirmLabel: "Switch and send",
       }) || !isAccountReadCurrent(stamp)) return;
@@ -673,11 +671,11 @@ function CloudLaunchKeyOption({ provider, className, launchId, modelId, onSwitch
       });
       if (!isAccountReadCurrent(stamp)) return;
       if (!reply?.ok) {
-        setError(reply?.message ?? `Update ${BRAND.NAME} to switch this chat to your ${label} key.`);
+        setError(reply?.message ?? `Update ${BRAND.NAME} to switch this chat to your ${vendor} key.`);
         keys.refresh();
         return;
       }
-      onSwitched({ modelId, label: `${label} API key`, declined: false });
+      onSwitched({ modelId, label: `${vendor} API key`, declined: false });
     } catch (cause) {
       captureError(cause, { level: "warning", handled: true, fingerprint: ["cloud-launch", "key-switch", provider] });
       if (isAccountReadCurrent(stamp)) setError(extractError(cause));
@@ -686,7 +684,7 @@ function CloudLaunchKeyOption({ provider, className, launchId, modelId, onSwitch
     }
   };
   return (
-    <div className={cn("flex flex-col items-start gap-1.5", className)}>
+    <div className="flex flex-col items-start gap-1.5">
       <button type="button" data-testid={`cloud-sign-in-${provider}-key-toggle`}
         aria-haspopup={status === "unknown" ? undefined : "dialog"}
         disabled={busy || status === "loading"}
@@ -697,8 +695,8 @@ function CloudLaunchKeyOption({ provider, className, launchId, modelId, onSwitch
         }}
         className="inline-flex items-center gap-1 text-muted-fg underline-offset-2 hover:text-fg hover:underline">
         <Key size={12} aria-hidden />
-        {busy ? "Switching…" : status === "loading" ? `Checking ${label} key…` : usable ? `Use ${label} API key · Billed separately`
-          : status === "unknown" ? `Check for ${label} key again` : status === "absent" ? `Add ${label} API key` : `Manage ${label} API key`}
+        {busy ? "Switching…" : status === "loading" ? `Checking ${vendor} key…` : usable ? `Use ${vendor} API key · Billed separately`
+          : status === "unknown" ? `Check for ${vendor} key again` : status === "absent" ? `Add ${vendor} API key` : `Manage ${vendor} API key`}
       </button>
       {status === "rejected" && <p role="status">{vendor} rejected the key. Test or replace it in Providers.</p>}
       {error && <p role="alert">{error}</p>}
@@ -806,7 +804,7 @@ export function CloudClaudeSignIn({ launchId, offerCloudSignIn = Boolean(launchI
     <div className={className}>
       <ProviderCardFrame brandId={provider} heading={`Sign in to ${label}`} provider={provider} signInCard
         testId={testId ?? `${provider}-cloud-sign-in`} tools={<span className="ade-psc-place"><span>on {computerName}</span></span>}>
-        {showChoice && <CloudPlanConnection provider={provider} account={accountId} computer={computerName} signIn={() => void connect()}
+        {showChoice && <CloudPlanConnection provider={provider} account={accountId} computer={computerName} place={instanceId ?? launchKey} signIn={() => void connect()}
           busy={waitingForComputer || (!machineKey && !target && !instanceId)} onSaved={onKeySaved} />}
         {(!showChoice || description) && <p className={cn("ade-icc-reason", metaClassName)}>{description || `${label} signs in once on each cloud computer.`}</p>}
         <div className="flex flex-wrap items-center gap-2">

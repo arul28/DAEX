@@ -1703,8 +1703,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const map = new Map(localSessionsById);
     for (const [sessionId, session] of crossMachineSessionsById) {
       const local = map.get(sessionId);
-      // A launching CLI's stand-in yields to its live terminal, also before that machine lists the lane.
-      if (!local || (session.ptyId && isCliLaunchStandIn(local, getChatLaunchEntry(sessionId)?.snapshot))) map.set(sessionId, session);
+      // A launching CLI's stand-in yields to its real row, live or already ended, also before that machine lists the lane.
+      const launch = getChatLaunchEntry(sessionId)?.snapshot;
+      if (!local || (isCliLaunchStandIn(local, launch) && !isCliLaunchStandIn(session, launch))) map.set(sessionId, session);
     }
     return map;
   }, [crossMachineSessionsById, localSessionsById]);
@@ -5056,10 +5057,12 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   );
 
   /** A launched CLI's terminal started: read its row, so its open tab shows the terminal. It opens and focuses nothing. */
-  const loadStartedCli = useCallback((sessionId: string, binding: OpenProjectBinding | null) => {
+  const loadStartedCli = useCallback((sessionId: string, binding: OpenProjectBinding | null, launchId: string) => {
     if (binding) machineRouter.rememberSessionPin({ sessionId }, binding);
+    // Only an older computer gives the terminal an id of its own.
+    if (sessionId !== launchId) setProjectViewState((prev) => remapTerminalTabs(prev, new Map([[launchId, sessionId]])));
     void ensureSessionLoaded(sessionId, binding);
-  }, [ensureSessionLoaded, machineRouter]);
+  }, [ensureSessionLoaded, machineRouter, setProjectViewState]);
 
   const loadMoreSettled = useCallback(async () => {
     const tasks: Array<Promise<void>> = [];

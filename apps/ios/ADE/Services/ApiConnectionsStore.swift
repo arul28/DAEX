@@ -852,7 +852,7 @@ struct NewChatConnectionLaunch: Equatable {
   func issue(
     machineKey: String?, keptSeparate: Bool, connections: [ApiConnectionItem],
     preferences: ConnectionPreferences, loaded: Bool, cloudSignIns: CloudAccountSignIns?,
-    signedIn: Bool = false, nativeKeys: [NativeKeySource] = []
+    cloudPlanOn: Bool? = nil, signedIn: Bool = false, nativeKeys: [NativeKeySource] = []
   ) -> String? {
     let mismatch = "The selected account, key or computer changed. Choose the connection again."
     let direct = ConnectionRoute.isConnectionRoute(presetId)
@@ -1009,8 +1009,9 @@ struct NewChatConnectionLaunch: Equatable {
     // Antigravity signs in to Google on the destination computer, including
     // a Cloud computer. Gemini key launches pass the separate checks above.
     if target.isCloud && !cli && harness == .antigravity && !disableAutomaticApiKey { return mismatch }
-    if target.isCloud && !cli && (harness == .codex || harness == .claude) && cloudSignIns?.planOn(harness.rawValue) != true {
-      return "Subscriptions on \(Brand.cloudName) need a CLI session right now. Choose an API key for chat."
+    if target.isCloud && !cli && (harness == .codex || harness == .claude),
+       !(cloudPlanOn ?? (cloudSignIns?.planOn(harness.rawValue) == true)) {
+      return "Subscriptions on \(Brand.cloudName) require a CLI session. Choose an API key for chat."
     }
     return nil
   }
