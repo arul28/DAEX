@@ -455,7 +455,13 @@ export async function extractZip(zipPath: string, destination: string, options: 
       // Windows needs a privilege for symlinks; Google's Windows archives have none. Copy the target instead.
       const source = resolvePhysically(realParent, link.target);
       if (!isInside(realRoot, source)) throw outside(link.linkPath);
-      if (fs.existsSync(source) && fs.statSync(source).isFile()) fs.copyFileSync(source, link.linkPath);
+      const sourceStats = fs.existsSync(source) ? fs.statSync(source) : null;
+      if (sourceStats?.isFile()) {
+        // The copy is real bytes on disk, so charge it to the output budget too.
+        outputBytes += sourceStats.size;
+        if (outputBytes > outputCap) throw tooMuchOutput;
+        fs.copyFileSync(source, link.linkPath);
+      }
       continue;
     }
     fs.symlinkSync(link.target, link.linkPath);

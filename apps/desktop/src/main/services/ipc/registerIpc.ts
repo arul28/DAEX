@@ -4088,7 +4088,8 @@ export function registerIpc({
       if (matched) {
         try {
           target = fs.realpathSync(matched);
-        } catch {
+        } catch (error) {
+          getCtx().logger.warn("app.open_path_realpath_failed", { error: getErrorMessage(error) });
           target = matched;
         }
       }
