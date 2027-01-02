@@ -171,8 +171,11 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
     lastAttemptAtMs = 0;
   };
 
+  /** A reading may come without a reset time; that one is not past it. */
+  const pastReset = (window: UsageWindow, now: number): boolean => Date.parse(window.resetsAt) <= now;
+
   const due = (byPerson: boolean, now: number): boolean =>
-    now - lastAttemptAtMs >= (byPerson ? USER_MIN_AGE_MS : CACHE_MS);
+    now - lastAttemptAtMs >= (byPerson || reading?.windows.some((window) => pastReset(window, now)) ? USER_MIN_AGE_MS : CACHE_MS);
 
   const wantsRead = (now: number): boolean => !inFlight && (forceNextRead || due(false, now));
 
@@ -250,8 +253,10 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
     const readGeneration = generation;
     const task = readUsage(current, env)
       .catch((): Outcome => failed("the usage read stopped", "unknown"))
-      .then((next) => {
-        if (readGeneration !== generation) return;
+      .then(async (next) => {
+        // Another login saved while Grok ran: whose numbers these are is unknown. The next poll reads again.
+        const saved = await readLogin(env);
+        if (readGeneration !== generation || (saved !== "unreadable" && saved?.id !== current.id)) return;
         lastAttemptAtMs = Date.now();
         if (!next) return;
         outcome = next;
@@ -274,9 +279,6 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
     return (context.previousSnapshot?.windows ?? []).flatMap(({ provider, accountId }) =>
       provider === "grok" && accountId && accountId !== own && (unverified || (own && accountId !== unnamed)) ? [accountId] : []);
   };
-
-  /** A reading may come without a reset time; that one is not past it. */
-  const pastReset = (window: UsageWindow, now: number): boolean => Date.parse(window.resetsAt) <= now;
 
   const absent: UsageProviderPollResult = { disposition: "not_signed_in", windows: [], errors: [] };
   const preserve: UsageProviderPollResult = { disposition: "preserve_previous", windows: [], errors: [] };
@@ -320,12 +322,12 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
         || byPerson
         || context.onScreen === true
         || now - lastActivityAtMs < ACTIVE_TURN_WINDOW_MS;
-      // The limit reset and nobody is looking: the old percent is no longer true.
-      // No card until the next look reads the new one, never an empty ring.
-      const shown = (context.previousSnapshot?.windows ?? []).filter((window) => window.provider === "grok");
-      if (!asked && shown.length && shown.every((window) => pastReset(window, now))) return absent;
       if (asked && !inFlight && (forceNextRead || due(byPerson, now))) void startRead(login, env);
       if (asked && inFlight) await inFlight;
+      // The limit reset and there is no newer reading: the old percent is no
+      // longer true. No card until the next read, never an empty ring.
+      const shown = (context.previousSnapshot?.windows ?? []).filter((window) => window.provider === "grok");
+      if (!unpublished && shown.length && shown.every((window) => pastReset(window, now))) return absent;
       const latest = outcome as Outcome | null;
       if (latest?.kind === "absent") return absent;
       const others = otherAccounts(context);

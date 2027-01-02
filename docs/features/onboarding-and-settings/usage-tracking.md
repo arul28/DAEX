@@ -143,7 +143,9 @@ of a Grok chat turn, at most every 5 min (1 min for a Refresh). The card shows o
 with a reading or a failed read, never for the sign-in alone: a team, API-key or
 custom-endpoint login has no plan limit. Only a `cursor::` entry in Grok's
 `auth.json` is a sign-in (`shared/grokAuthFile.ts`); a Grok 1.x login
-(`auth.x.ai`) left in the file is refused by 2.x and counts as signed out.
+(`auth.x.ai`) left in the file is refused by 2.x and counts as signed out. Sign-in
+sync copies, writes and removes only the `cursor::` entries, so a terminal Grok 1.x keeps
+its login in the same file (checked with 1.0.92).
 
 Grok is read in the background only when this computer uses it: a chat, a
 terminal, a one-shot task or a sign-in made in DAEX, or another agent launched

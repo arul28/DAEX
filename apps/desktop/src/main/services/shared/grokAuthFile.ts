@@ -14,16 +14,17 @@ export function grokBuildLogins(auth: unknown): Array<{ scope: string; entry: Re
     scope.startsWith("cursor::") && isRecord(entry) ? [{ scope, entry }] : []);
 }
 
-/** Holds only logins Grok Build refuses (1.x). The person's own terminal Grok 1.x may still use them. */
-export function hasOnlyOldGrokLogins(auth: unknown): boolean {
-  return isRecord(auth) && Object.values(auth).some(isRecord) && grokBuildLogins(auth).length === 0;
-}
-
-/** The file's text with only Grok Build's logins, when it also holds others (1.x); null when there is nothing to leave out. */
-export function grokBuildAuthOnly(auth: unknown): string | null {
-  const logins = grokBuildLogins(auth);
-  if (!isRecord(auth) || !logins.length || Object.keys(auth).length === logins.length) return null;
-  return `${JSON.stringify(Object.fromEntries(logins.map(({ scope, entry }) => [scope, entry])), null, 2)}\n`;
+/**
+ * The same file in two parts: Grok Build's logins, and the rest (a 1.x login
+ * the person's terminal Grok may still use). DAEX copies, writes and removes
+ * only the first part; the rest stays on its computer.
+ */
+export function splitGrokAuth(auth: Record<string, unknown>): { build: Record<string, unknown>; rest: Record<string, unknown> } {
+  const entries = Object.entries(auth);
+  return {
+    build: Object.fromEntries(entries.filter(([scope]) => scope.startsWith("cursor::"))),
+    rest: Object.fromEntries(entries.filter(([scope]) => !scope.startsWith("cursor::"))),
+  };
 }
 
 /** 2.x writes the account's `user_id` as text or as a number. */

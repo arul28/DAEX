@@ -34,7 +34,7 @@ import {
 } from "../shared/providerConfigHomes";
 import { kimiCodeLoginInKeyring, parseProviderConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { parseQwenUserSettings } from "../ai/qwenUserSettings";
-import { grokBuildAuthOnly, grokBuildLogins, grokBuildSession, grokBuildUserId, hasOnlyOldGrokLogins } from "../shared/grokAuthFile";
+import { grokBuildLogins, grokBuildSession, grokBuildUserId, splitGrokAuth } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import { OPENCODE_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
 import { BRAND } from "../../../shared/brand";
@@ -306,7 +306,8 @@ const ROWS: CarryRow[] = [
       const data = json(contents, "auth.json");
       if (!data) return { unreadable: true };
       // A 1.x login in the same file is the terminal Grok's: it stays on this computer.
-      const own = grokBuildAuthOnly(data);
+      const { build, rest } = splitGrokAuth(data);
+      const own = Object.keys(rest).length ? new Map([["auth.json", Buffer.from(`${JSON.stringify(build, null, 2)}\n`, "utf8")]]) : contents;
       // The account first: a file can also hold a saved key.
       const session = grokBuildSession(data);
       for (const entry of [...(session ? [session] : []), ...grokBuildLogins(data).map((login) => login.entry)]) {
@@ -324,14 +325,12 @@ const ROWS: CarryRow[] = [
             familySecret: (refresh?.[1] as string | undefined) ?? key,
             account: email || id ? { email, id } : null,
             expiresAt: Number.isNaN(expires) ? null : expires,
-            files: carriedFiles(bundle, own ? new Map([["auth.json", Buffer.from(own, "utf8")]]) : contents),
+            files: carriedFiles(bundle, own),
           }],
           skipped: [],
         };
       }
-      // Only a Grok 1.x login, which Grok Build refuses: no sign-in to copy, and
-      // no "signed out here" either, so the sync down never writes over it.
-      if (hasOnlyOldGrokLogins(data)) return { logins: [], skipped: [] };
+      // Only a Grok 1.x login, which Grok Build refuses, is not signed in.
       return grokBuildLogins(data).length
         ? { unreadable: true }
         : { logins: [], skipped: [{ slot: "base", state: "not_signed_in" }] };

@@ -40,7 +40,7 @@ import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, inspectAntigravityCredentials, storedAntigravityGeminiKey } from "../ai/antigravityAuth";
 import { writeFileAtomic } from "../state/durableFile";
 import { pathsEqual } from "../shared/pathCompare";
-import { grokBuildAuthOnly, hasOnlyOldGrokLogins } from "../shared/grokAuthFile";
+import { splitGrokAuth } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import {
   accessOnlyFile,
@@ -216,11 +216,50 @@ function readBytes(file: string): Buffer | null {
   return Buffer.isBuffer(result) ? result : null;
 }
 
-/** Remove a file only while it is still the one ADE wrote. */
-function removeIfOurs(file: AppliedFile, current = readBytes(file.abs)): "removed" | "changed" | "gone" {
+/** A Grok `auth.json` in its two parts (`splitGrokAuth`); null for any other content. */
+function grokAuthParts(bytes: Buffer): ReturnType<typeof splitGrokAuth> | null {
+  try {
+    const parsed = JSON.parse(bytes.toString("utf8")) as unknown;
+    return isRecord(parsed) ? splitGrokAuth(parsed) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The hash of the Grok Build part, as capture reads it; null when the file holds none. */
+function grokBuildHash(bytes: Buffer): string | null {
+  const build = grokAuthParts(bytes)?.build;
+  return build && Object.keys(build).length ? shortHash(encodeJson(build)) : null;
+}
+
+/** `bytes` (a Grok Build login) plus the other logins the file here holds; null when either can't be read. */
+function withLocalGrokLogins(abs: string, bytes: Buffer): Buffer | null {
+  const incoming = grokAuthParts(bytes);
+  const current = readBytesChecked(abs);
+  if (!incoming || current === "unreadable") return null;
+  const rest = current === "missing" ? {} : grokAuthParts(current)?.rest;
+  if (!rest) return null;
+  // A copy an older DAEX made can hold the other computer's 1.x login: that part is never written.
+  return Object.keys({ ...rest, ...incoming.rest }).length ? encodeJson({ ...rest, ...incoming.build }) : bytes;
+}
+
+/** What `current` is to an applied file: what DAEX wrote, something else, or (Grok) a file whose Grok Build part is gone. */
+function compareApplied(provider: ProviderLoginProvider, file: AppliedFile, current: Buffer): "same" | "changed" | "missing" {
+  if (shortHash(current) === file.hash) return "same";
+  if (provider !== "grok") return "changed";
+  const parts = grokAuthParts(current);
+  if (parts && !Object.keys(parts.build).length) return "missing";
+  return grokBuildHash(current) === file.hash ? "same" : "changed";
+}
+
+/** Remove a file only while it is still the one ADE wrote. From a Grok file, only the Grok Build part goes. */
+function removeIfOurs(provider: ProviderLoginProvider, file: AppliedFile, current = readBytes(file.abs)): "removed" | "changed" | "gone" {
   if (!current) return "gone";
-  if (shortHash(current) !== file.hash) return "changed";
-  fs.rmSync(file.abs, { force: true });
+  const state = compareApplied(provider, file, current);
+  if (state !== "same") return state === "missing" ? "gone" : "changed";
+  const rest = provider === "grok" ? grokAuthParts(current)?.rest : null;
+  if (rest && Object.keys(rest).length) writePrivateFileAtomic(file.abs, encodeJson(rest));
+  else fs.rmSync(file.abs, { force: true });
   return "removed";
 }
 
@@ -245,7 +284,11 @@ export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
     const current = readBytesChecked(file.abs);
     if (current === "unreadable") return "unreadable";
     if (current === "missing") missing = true;
-    else if (shortHash(current) !== file.hash) return "changed";
+    else {
+      const state = compareApplied(entry.provider, file, current);
+      if (state === "changed") return "changed";
+      if (state === "missing") missing = true;
+    }
   }
   if (entry.pi) {
     const current = readJsonObject(entry.pi.authPath);
@@ -445,23 +488,12 @@ export function entryOfLocalLogin(provider: ProviderLoginProvider, key: string, 
     const dir = carryRootDir(file.root, ctx);
     if (!dir) return null;
     const abs = path.join(dir, ...file.rel.split("/"));
-    const read = carriedFileBytes(file);
-    // A Grok file that also holds a 1.x login was read without it: the same login there, the file as it is.
-    const whole = provider === "grok" ? readBytes(abs) : null;
-    const mixed = whole && grokBuildAuthOnly(readJsonObject(abs)) === read.toString("utf8");
-    entry.files.push({ abs, hash: shortHash(mixed ? whole : read) });
+    entry.files.push({ abs, hash: shortHash(carriedFileBytes(file)) });
   }
   if (provider === "pi" && isRecord(login.parts?.piEntry)) {
     entry.pi = { authPath: path.join(carryRootDir("piAgent", ctx)!, "auth.json"), slot: login.slot, entryHash: shortHash(JSON.stringify(login.parts.piEntry)) };
   }
   return entry.files.length || entry.pi ? entry : null;
-}
-
-/** A Grok `auth.json` with only 1.x logins: no sign-in for DAEX, but a file a copy would replace. */
-export function oldGrokLoginFile(provider: ProviderLoginProvider, ctx: CarryContext): string | null {
-  if (provider !== "grok") return null;
-  const file = path.join(carryRootDir("grokHome", ctx)!, "auth.json");
-  return hasOnlyOldGrokLogins(readJsonObject(file)) ? file : null;
 }
 
 export type LocalLoginFileBackup = ReadonlyArray<
@@ -486,8 +518,6 @@ export function snapshotLocalLoginFiles(provider: ProviderLoginProvider, slot: s
     for (const file of entry.files) paths.add(file.abs);
     if (entry.qwen) paths.add(entry.qwen.path);
   }
-  const oldGrok = oldGrokLoginFile(provider, ctx);
-  if (oldGrok) paths.add(oldGrok);
   const backup: Array<{ kind: "file"; path: string; bytes: Buffer; mode: number }> = [];
   for (const filePath of paths) {
     try {
@@ -540,11 +570,6 @@ export async function removeLocalLogins(provider: ProviderLoginProvider, slot: s
       pi: { authPath, slot, entryHash: shortHash(JSON.stringify(current[slot])) },
     }];
   } else {
-    const oldGrok = oldGrokLoginFile(provider, ctx);
-    if (oldGrok) {
-      fs.rmSync(oldGrok, { force: true });
-      return "removed";
-    }
     entries = readBackLogins(provider, null, ctx).map((login) => entryOfLocalLogin(provider, "", login, ctx, now));
   }
   if (!entries.length) return "none";
@@ -628,8 +653,16 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
         bytes = cut.data;
         renewalSafe &&= cut.renewalSafe;
       }
+      let hash = shortHash(bytes);
+      if (want.provider === "grok") {
+        if (!grokBuildHash(bytes)) return { ok: false, reason: "nothing_to_write" };
+        const merged = withLocalGrokLogins(abs, bytes);
+        if (!merged) return { ok: false, reason: "unreadable_target" };
+        bytes = merged;
+        hash = grokBuildHash(bytes) ?? hash;
+      }
       writePrivateFileAtomic(abs, bytes);
-      if (!entry.qwen || entry.qwen.path !== abs) files.push({ abs, hash: shortHash(bytes) });
+      if (!entry.qwen || entry.qwen.path !== abs) files.push({ abs, hash });
     }
 
     const piEntry = want.provider === "pi" && isRecord(want.parts?.piEntry) ? want.parts!.piEntry as Record<string, unknown> : null;
@@ -667,7 +700,7 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
 
   // A file the previous copy wrote that this one does not (a Kimi slot that moved) goes, if still ADE's.
   for (const old of previous?.files ?? []) {
-    if (!files.some((file) => file.abs === old.abs)) removeIfOurs(old);
+    if (!files.some((file) => file.abs === old.abs)) removeIfOurs(want.provider, old);
   }
   entry.renewalSafe = renewalSafe;
   entry.loginHashes = readBackLoginHashes(want.provider, want.provider === "pi" ? want.slot : null, ctx);
@@ -694,7 +727,7 @@ export type WriteBack = {
 
 export type WriteBackResult =
   | { ok: true; loginHashes: string[] }
-  | { ok: false; reason: "local_changed" | "refused_path" | "unreadable_target" | "nothing_to_write" | "write_failed"; code?: string | null };
+  | { ok: false; reason: "local_changed" | "refused_path" | "unreadable_target" | "unreadable_copy" | "nothing_to_write" | "write_failed"; code?: string | null };
 
 function modeOf(abs: string): number {
   try {
@@ -702,22 +735,6 @@ function modeOf(abs: string): number {
   } catch {
     return 0o600;
   }
-}
-
-/** The renewed Grok Build login plus the 1.x logins the file here holds, which are never copied; null when either can't be read. */
-function withOldGrokLogins(abs: string, renewed: Buffer): Buffer | null {
-  const current = readJsonObject(abs);
-  if (!isRecord(current)) return null;
-  if (!grokBuildAuthOnly(current)) return renewed;
-  let incoming: unknown;
-  try {
-    incoming = JSON.parse(renewed.toString("utf8"));
-  } catch {
-    return null;
-  }
-  if (!isRecord(incoming)) return null;
-  const old = Object.entries(current).filter(([scope]) => !scope.startsWith("cursor::"));
-  return encodeJson({ ...Object.fromEntries(old), ...incoming });
 }
 
 /**
@@ -768,8 +785,8 @@ export async function writeBackSignIn(back: WriteBack, ctx: CarryContext): Promi
       // Only over the login file that is there: a sign-out here is never undone.
       if (!fs.existsSync(target.abs)) return { ok: false, reason: "local_changed" };
       if (!stillOurs()) return { ok: false, reason: "local_changed" };
-      const bytes = back.provider === "grok" ? withOldGrokLogins(target.abs, target.bytes) : target.bytes;
-      if (!bytes) return { ok: false, reason: "unreadable_target" };
+      const bytes = back.provider === "grok" ? withLocalGrokLogins(target.abs, target.bytes) : target.bytes;
+      if (!bytes) return { ok: false, reason: "unreadable_copy" };
       writePrivateFileAtomic(target.abs, bytes, modeOf(target.abs));
     }
   } catch (error) {
@@ -868,7 +885,7 @@ export function applyQwenKey(
   } catch (error) {
     return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
   }
-  for (const old of previous?.files ?? []) removeIfOurs(old);
+  for (const old of previous?.files ?? []) removeIfOurs("qwen", old);
   return {
     ok: true,
     entry: {
@@ -948,7 +965,7 @@ export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDi
         const bytes = readBytesChecked(target);
         if (bytes === "missing") continue;
         if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
-        const result = removeIfOurs({ abs: target, hash: file.hash }, bytes);
+        const result = removeIfOurs(entry.provider, { abs: target, hash: file.hash }, bytes);
         if (result === "changed") kept += 1;
         if (result === "removed") taken.push({ abs: target, bytes });
       }
@@ -987,7 +1004,7 @@ export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDi
     }
     const bytes = readBytesChecked(token);
     if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
-    return { kept: bytes !== "missing" && removeIfOurs(file, bytes) === "changed" ? 1 : 0 };
+    return { kept: bytes !== "missing" && removeIfOurs(entry.provider, file, bytes) === "changed" ? 1 : 0 };
   }
   let kept = 0;
   const taken: Array<{ abs: string; bytes: Buffer }> = [];
@@ -997,7 +1014,7 @@ export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDi
       const bytes = readBytesChecked(file.abs);
       if (bytes === "missing") continue;
       if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
-      const result = removeIfOurs(file, bytes);
+      const result = removeIfOurs(entry.provider, file, bytes);
       if (result === "changed") kept += 1;
       if (result === "removed") taken.push({ abs: file.abs, bytes });
     }

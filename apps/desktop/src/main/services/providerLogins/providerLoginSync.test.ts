@@ -1364,10 +1364,10 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     expect(fs.readFileSync(grokFile(target.home), "utf8")).toContain("live-key");
   });
 
-  it("keeps a Grok 1.x login until the person replaces it, and never copies it", async () => {
+  it("writes and removes only the Grok Build login, and never touches or copies a Grok 1.x one", async () => {
     const [relay, settings, expires_at] = [makeRelay(), new Map<string, unknown>(), "2099-01-01T00:00:00.000Z"];
     const old = (key: string) => ({ "https://auth.x.ai::client": { key, refresh_token: `${key}-refresh`, expires_at, email: "ada@example.test" } });
-    const held = (computer: { home: string }) => fs.readFileSync(path.join(computer.home, ".grok", "auth.json"), "utf8");
+    const held = (computer: { home: string }) => JSON.parse(fs.readFileSync(path.join(computer.home, ".grok", "auth.json"), "utf8"));
     const passOf = async (computer: Awaited<ReturnType<typeof makeComputer>>) => { await computer.vault.sync(); await computer.sync.pass(); await computer.vault.sync(); };
     const target = await makeComputer("target", { relay, device: "device-target", machineKey: "machine-target", cloud: false, settings });
     const cloud = await makeComputer("cloud", { relay, device: "device-cloud", machineKey: "machine-cloud", cloud: true, settings });
@@ -1377,14 +1377,15 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false, settings });
     owner.writeGrok(JSON.stringify({ ...old("owner-old"), "cursor::session": { key: "live-key", expires_at, email: null, user_id: 42 } }));
     for (const computer of [owner, target, cloud]) await passOf(computer);
-    expect(held(cloud)).toContain("old-key");
+    for (const computer of [target, cloud]) {
+      expect(held(computer)).toMatchObject({ ...old("old-key"), "cursor::session": { key: "live-key" } });
+    }
+    // The terminal's Grok renews its own login: the Grok Build one is still DAEX's, and leaves alone.
+    target.writeGrok(JSON.stringify({ ...held(target), ...old("old-renewed") }));
     const key = [...relay.rows.values()].find((row) => row.key.startsWith("grok/"))!.key;
-    const turnOn = async (replace: boolean) => (await target.sync.setOnComputer({ provider: "grok", key, machineKey: "machine-target", on: true, replace })).change?.result;
-    expect(await turnOn(false)).toBe("other_account");
-    expect(held(target)).toContain("old-key");
-    expect(await turnOn(true)).toBe("done");
-    expect(held(target)).toContain("live-key");
-    expect(held(target)).not.toContain("owner-old");
+    const turnedOff = await target.sync.setOnComputer({ provider: "grok", key, machineKey: "machine-target", on: false });
+    expect(turnedOff.change?.result).toBe("done");
+    expect(held(target)).toEqual(old("old-renewed"));
   });
 
   it.each([

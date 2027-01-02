@@ -104,6 +104,23 @@ describe("Grok Build usage reader", () => {
     expect((await reader.poll({ reason: "automatic" })).disposition).toBe("preserve_previous");
   });
 
+  it("drops a percent past its reset, and one read while the login changed", async () => {
+    signIn(LOGIN);
+    const reader = createGrokQuotaReader();
+    usage.stdout = JSON.stringify({ ...USAGE, resetsAt: new Date(Date.now() + 30_000).toISOString() });
+    const first = await reader.poll({ reason: "user" });
+    vi.setSystemTime(Date.now() + 45_000);
+    const previousSnapshot = { ...snapshotOf("grok:ada@example.test"), windows: first.windows };
+    expect((await reader.poll({ reason: "automatic", onScreen: true, previousSnapshot })).disposition).toBe("not_signed_in");
+    const answer = runReapedCommand.getMockImplementation()!;
+    runReapedCommand.mockImplementation(async (command: string, args: string[]) => {
+      if (args.includes("usage")) signIn({ "cursor::session": { ...LOGIN["cursor::session"], user_id: "user-2" } });
+      return answer(command, args);
+    });
+    vi.setSystemTime(Date.now() + 60_000);
+    expect((await reader.poll({ reason: "automatic", onScreen: true, previousSnapshot })).windows).toEqual([]);
+  });
+
   it("reads on a phone's Refresh, and restores a reading the snapshot lost", async () => {
     signIn(LOGIN);
     const reader = createGrokQuotaReader();

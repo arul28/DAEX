@@ -322,6 +322,7 @@ export function createTakeover(s: SyncShared) {
     // Under ADE's machine lock, so ADE's own keeper never renews this file at the same moment.
     const result = deps.renewer?.withLock ? await deps.renewer.withLock(write) : await write();
     if (!result) return refused("lock_busy");
+    if (!result.ok && result.reason === "unreadable_copy") deps.logger.warn("provider_login.write_back_unreadable", { provider, slot: memo.slot });
     if (!result.ok) return refused(result.reason === "write_failed" && result.code === "ELOCKED" ? "lock_busy" : result.reason);
     const readBack = result.loginHashes[0] ?? payload.contentHash;
     const renewedBy = payload.renewedBy.label || "another computer";
