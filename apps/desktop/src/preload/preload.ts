@@ -10174,7 +10174,7 @@ const adeBridge = {
         return snapshot;
       }
       const snapshot = await callChatLaunchAction<ChatLaunchSnapshot>(pin, "startLaunch", {
-        args: args.kind === "cli" ? { ...withPreset, inputOrigin: await sessionInputOriginFor(pin) } : withPreset,
+        args: { ...withPreset, inputOrigin: await sessionInputOriginFor(pin) },
       });
       // Not a cloud start: later calls by its id go straight to the runtime.
       if (snapshot?.launchId && !snapshot.cloud) rememberRuntimeLaunch(snapshot.launchId);

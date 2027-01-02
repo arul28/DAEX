@@ -423,7 +423,8 @@ import {
 import { chatIdleStateUnknownHere } from "../../../shared/chatWait";
 import { isUserOnlyConsentCard, USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
 import { isCloudUseQuestionCard } from "../../../shared/cloudLaneApprovalCard";
-import { recordCloudMentionPreApprovals } from "../adeCloud/cloudRunnerMentionApproval";
+import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
+import { expectTypedCloudTags, recordCloudMentionPreApprovals, recordTypedCloudTags } from "../adeCloud/cloudRunnerMentionApproval";
 import { CONNECT_METHOD_QUESTION_ID, connectMethod, connectProviderSpec, isSelfRunConnectMethod, readIntegrationConnectRequestCard } from "../../../shared/integrationConnect";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
 import { personalHostPathContext, validatePersonalAttachmentRoots } from "./personalHostPaths";
@@ -34941,12 +34942,9 @@ export function createAgentChatService(args: {
     ) {
       noteRealHumanMessage(managed.session.id);
       if (!isDroppedSteerDeliveryState(decoratedEvent.deliveryState)) {
-        noteCloudTags(
-          managed.session.id,
-          managed.session.laneId ?? null,
-          decoratedEvent.displayText ?? decoratedEvent.text,
-          decoratedEvent.metadata,
-        );
+        noteCloudTags(recordTypedCloudTags, managed.session.id, managed.session.laneId ?? null, decoratedEvent.displayText ?? decoratedEvent.text, {
+          metadata: decoratedEvent.metadata,
+        });
       }
     }
     if (!options.historicalReceipt && decoratedEvent.type === "user_message" && isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
@@ -90750,8 +90748,10 @@ export function createAgentChatService(args: {
     return { steerId, queued: false };
   };
 
-  const steer = async (args: AgentChatSteerArgs): Promise<AgentChatSteerResult> =>
-    await steerWithOptions(args);
+  const steer = async (args: AgentChatSteerArgs): Promise<AgentChatSteerResult> => {
+    expectCloudTags(args, args.sentByUser);
+    return await steerWithOptions(args);
+  };
 
   const steerUserMessage = async (
     args: AgentChatSteerArgs,
@@ -90759,6 +90759,7 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatSteerResult> => {
     // @-mention expansion happens inside steerWithOptions (the single steer
     // funnel), not here: this wrapper only owns the turn-marker bookkeeping.
+    if (!releasingHeldSteer) expectCloudTags(args, args.sentByUser);
     // Read once the shown turn's start settles (`steerWithOptions` waits for
     // it too), so `waitsForProviderDispatch` sees the turn that will take it.
     const queueClearsAtStart = queueClearsOf(args.sessionId);
@@ -91241,7 +91242,7 @@ export function createAgentChatService(args: {
   ): Promise<AgentChatMessageSessionResult> => messageWhenDriveAnswers({ ...args, clientSendId }, () => clientSends.run(
     args.sessionId,
     clientSendId,
-    () => messageSessionOnce({ ...args, clientSendId }, options),
+    () => (expectCloudTags({ ...args, clientSendId }, options?.sentByUser), messageSessionOnce)({ ...args, clientSendId }, options),
     () => ({
       sessionId: args.sessionId,
       kind: normalizeMessageSessionKind(args.kind),
@@ -115571,9 +115572,25 @@ ${schedule.prompt}`
   };
 
   /** A `@cloud:` tag the person sent is their yes to that computer. */
-  const noteCloudTags = (chatSessionId: string, laneId: string | null, text: string, metadata?: AgentChatEventMetadata | null): void => {
-    const tags = recordCloudMentionPreApprovals({ chatSessionId, laneId, projectRoot, account: cloudUseHost?.account() || null, text, metadata });
+  const noteCloudTags = (
+    keep: typeof recordCloudMentionPreApprovals,
+    chatSessionId: string,
+    laneId: string | null,
+    text: string,
+    message: { metadata?: AgentChatEventMetadata | null; messageId?: string | null } = {},
+  ): void => {
+    if (!text.includes("@cloud:")) return;
+    const tags = keep({ chatSessionId, laneId, projectRoot, account: cloudUseHost?.account() || null, text, ...message });
     if (tags.some((tag) => tag.os === "linux")) cloudUseHost?.onCloudTag(chatSessionId);
+  };
+  /** A message the host says a person typed (`sentByUser`): its tags count once it reaches the chat. */
+  const expectCloudTags = (args: { sessionId: string; text: string; displayText?: string | null; clientSendId?: string | null }, typed: boolean | undefined): void => {
+    if (typed === true) expectTypedCloudTags({ chatSessionId: args.sessionId, text: args.displayText ?? args.text, sendId: args.clientSendId });
+  };
+  /** A person's text for a CLI session, as the host verified it. */
+  const noteCliPersonText = ({ sessionId, text, messageId }: { sessionId: string; text: string; messageId?: string | null }): void => {
+    noteCloudTags(recordCloudMentionPreApprovals, sessionId, sessionService.get(sessionId)?.laneId ?? null, text, { messageId });
+    cloudUseHost?.onPersonMessage(sessionId, text);
   };
 
   /** A new turn from the person: it may end a dismissed device card. */
@@ -116395,8 +116412,10 @@ ${schedule.prompt}`
     // sets one (`withHostMessageAuthor`). Internal sends keep what they carry.
     // A lane share move's chat makes its first send a plain prompt
     // (`withLaneShareMoveFirstSend`), after the caller's author is removed.
-    sendMessage: ((sendArgs: AgentChatSendArgs, options?: SendMessageOptions) =>
-      sendWhenDriveAnswers(withHostMessageAuthor(sendArgs, options?.author), options)) as typeof sendMessage,
+    sendMessage: ((sendArgs: AgentChatSendArgs, options?: SendMessageOptions) => {
+      expectCloudTags(sendArgs, sendArgs.sentByUser);
+      return sendWhenDriveAnswers(withHostMessageAuthor(sendArgs, options?.author), options);
+    }) as typeof sendMessage,
     waitForStorage,
     getClaudePluginUi,
     actOnClaudePluginUi: claudePluginUi.act,
@@ -116430,6 +116449,9 @@ ${schedule.prompt}`
       if (result.outcome === "delivered" || result.outcome === "held") {
         // Held input counts when accepted, before the host submits it later.
         noteCliPersonInput(args.sessionId);
+        if (options?.trustedOrigin || parseSessionInputOrigin(args.inputOrigin)) {
+          noteCliPersonText({ sessionId: args.sessionId, text: args.text, messageId: args.clientMessageId });
+        }
       }
       return result;
     },
@@ -116446,11 +116468,10 @@ ${schedule.prompt}`
       if (!text?.includes("@") || !isTrackedAgentCliSession(sessionId)) return text;
       return (await chatMentionService.applyChatMentionExpansion({ sessionId, text })).text;
     },
-    /** Commit `@cloud:` pre-approvals only after a host-verified human CLI message is accepted. */
-    recordCliPersonCloudMentions: ({ sessionId, text }: { sessionId: string; text: string }) => {
-      if (!text?.includes("@cloud:") || !isTrackedAgentCliSession(sessionId)) return;
-      noteCloudTags(sessionId, sessionService.get(sessionId)?.laneId ?? null, text);
-    },
+    /** After a CLI session took a person's text, or opened with it. Only for a caller the host verified. */
+    noteCliPersonText,
+    /** A new chat's first message that a person typed; the same, before it is sent. */
+    expectPersonCloudTags: (args: { sessionId: string; text: string; clientSendId?: string }) => expectCloudTags(args, true),
     // Args only: a check never comes from outside this service.
     createScheduledWork: (args: AgentChatCreateScheduledWorkArgs) => createScheduledWork(args),
     listInterruptedChats,

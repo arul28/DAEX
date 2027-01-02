@@ -1405,8 +1405,7 @@ describe("daex new chat --machine cloud", () => {
     const run = await runCli(["--socket", socketPath, "--project-root", repo, "--json", ...command, "--machine", "cloud", "--no-wait", "--launch-id", LAUNCH, ...(command.includes("start-cli") ? chat.slice(2) : chat)]);
     expect(sent.map((call) => call.action)).toEqual(["lane_launch_status", "lane_launch"]);
     const { launch, why } = sent[1]!.args;
-    expect(launch).toMatchObject({ launchId: LAUNCH, cloud, prompt: "Fix it" });
-    expect(why).toBe(command.includes("--why") ? command.at(-1) : undefined);
+    expect({ ...launch, why }).toMatchObject({ launchId: LAUNCH, cloud, prompt: "Fix it", why: command.includes("--why") ? command.at(-1) : undefined });
     const cli = command.includes("cli") || command.includes("start-cli");
     if (cli) expect(launch).toMatchObject({ kind: "cli", provider: "codex", modelId: chat[3], cli: { orchestrationParentSessionId: "lead-1", spawnKind: "subagent" } });
     else expect(launch.chat.create).toMatchObject({ orchestrationParentSessionId: "lead-1", spawnKind: "subagent" });

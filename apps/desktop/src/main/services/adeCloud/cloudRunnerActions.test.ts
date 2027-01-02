@@ -623,9 +623,8 @@ describe("@cloud: mention pre-approval for borrowed runners", () => {
     const notices: string[] = [];
     const ran: string[] = [];
     let nextId = 0;
-    const scope = `mention-preapprove-${Math.random()}`;
     const deps = {
-      accountScope: () => scope,
+      accountScope: () => "mention-account",
       machines: {
         list: async () => ({ state: "ok", machines: boxes, account }),
         account: async () => account,
@@ -685,7 +684,7 @@ describe("@cloud: mention pre-approval for borrowed runners", () => {
   it("pre-approves runner creation and subsequent idle re-wakes for explicit human @cloud:linux?size=medium and @cloud:mac mentions across a lane", async () => {
     clearCloudRunnerMentionPreApprovals();
     try {
-      const recorded = recordCloudMentionPreApprovals({
+      const recorded = recordCloudMentionPreApprovals({ account: "mention-account",
         chatSessionId: "chat_lead",
         laneId: "lane_1",
         text: "Run the build on @cloud:linux?size=medium and verify on @cloud:mac",
@@ -738,7 +737,7 @@ describe("@cloud: mention pre-approval for borrowed runners", () => {
         { plainPrompt: true as const },
         { remoteMcp: { appName: "ext" } },
       ]) {
-        expect(recordCloudMentionPreApprovals({
+        expect(recordCloudMentionPreApprovals({ account: "mention-account",
           chatSessionId: "chat_relayed",
           laneId: "lane_relayed",
           text: "Use @cloud:linux?size=medium and @cloud:mac",
@@ -746,14 +745,14 @@ describe("@cloud: mention pre-approval for borrowed runners", () => {
         })).toEqual([]);
       }
       // A size DAEX doesn't know asks for nothing.
-      expect(recordCloudMentionPreApprovals({
+      expect(recordCloudMentionPreApprovals({ account: "mention-account",
         chatSessionId: "chat_auto",
         laneId: "lane_auto",
         text: "Run on @cloud:linux?size=huge",
       })).toEqual([]);
 
       // Human @cloud:linux?size=medium does NOT pre-approve large, mac, or another lane.
-      recordCloudMentionPreApprovals({
+      recordCloudMentionPreApprovals({ account: "mention-account",
         chatSessionId: "chat_med",
         laneId: "lane_med",
         text: "Use @cloud:linux?size=medium",

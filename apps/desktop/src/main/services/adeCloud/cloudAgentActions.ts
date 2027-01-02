@@ -690,6 +690,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     saved: CloudAlwaysAllow | null,
     scope: string,
     notice: (message: string) => void,
+    tagged: () => boolean,
   ): Promise<CloudSizeId | null> => {
     const { chatSessionId, approvals, caller } = asker;
     const laneStart = card.laneStart!;
@@ -788,6 +789,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         current: saved,
         read: readFor(scope),
         sameAccount: () => accountNow() === scope,
+        tagged,
         save: async (answer, seen) => {
           const kept = await saveCloudUse(scope)(answer, seen);
           if (kept === "failed") notice(`${BRAND.NAME} couldn't save your answer to your account, so it counts for this start only. You can set it in Settings › ${BRAND.CLOUD_NAME}.`);
@@ -1006,16 +1008,20 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     // A "no" the account couldn't tell about counts as one: then the one question decides.
     const noSince = (value: CloudAlwaysAllow | null, since: number): boolean =>
       card.tagTarget?.os === "linux" && (!value || value.fallback === true || (cloudLinuxLastNoAt(value) ?? -1) >= since);
-    const tag = !matchedAlwaysAllow && !noSince(saved, Infinity) && card.action === "spend" && card.tagTarget && chatSessionId && approvals && !externalCaller && !automation
+    const tagChats = !matchedAlwaysAllow && card.action === "spend" && card.tagTarget && chatSessionId && approvals && !externalCaller && !automation
+      ? [chatSessionId, await (approvals.cloudUse ?? NO_CLOUD_USE_CHATS).rootOf(chatSessionId)]
+      : null;
+    const findTag = () => (tagChats && card.tagTarget && !noSince(saved, Infinity)
       ? takeCloudTagGrant({
-          chatSessionIds: [chatSessionId, await (approvals.cloudUse ?? NO_CLOUD_USE_CHATS).rootOf(chatSessionId)],
+          chatSessionIds: tagChats,
           target: card.tagTarget,
           account: scope,
           defaultShape: cloudShapeOfSizeId(readDefaultTier() ?? "small"),
           after: card.tagTarget.os === "linux" ? cloudLinuxLastNoAt(saved) : null,
           newMac: card.macStart && card.newMachine ? card.launchId ?? randomUUID() : null,
         })
-      : null;
+      : null);
+    const tag = findTag();
     const refusedAt = laneStart?.os === "linux" && !viaCli && !matchedAlwaysAllow && !tag ? normalizeCloudLinuxRefusedAt(saved?.linuxRefusedAt) : null;
     if (refusedAt != null) {
       // Where the person said this kind of device work runs is their own, narrower answer.
@@ -1046,7 +1052,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         throw new CloudDeclined(`${card.title}: ${CLOUD_USE_UNCHECKED_MESSAGE}`);
       }
     }
-    if (oneQuestion && !matchedAlwaysAllow && !tag) return { maker, choice: "confirm", size: await askCloudUse(card, oneQuestion, current, scope, notice) };
+    if (oneQuestion && !matchedAlwaysAllow && !tag) return { maker, choice: "confirm", size: await askCloudUse(card, oneQuestion, current, scope, notice, () => findTag() != null) };
     // Agents that act without a card for what doesn't need the person: a
     // full-auto chat, an automation, the terminal CLI, an outside app.
     const actsAlone = externalCaller || automation || level === "full-auto";

@@ -82,9 +82,8 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
 - `cloudAgentActions.ts`, `cloudRunnerActions.ts`, `cloudRunnerCards.ts` (their
-  approval card texts), `cloudRunnerMentionApproval.ts` (in-memory 24 h
-  pre-approvals from a person's own `@cloud:mac` or `@cloud:linux?size=<tier>`
-  mention), `cloudRunnerRelease.ts` (borrowed computers go with their
+  approval card texts), `cloudRunnerMentionApproval.ts` (a `@cloud:` tag the
+  person typed is their yes, in memory for 24 h), `cloudRunnerRelease.ts` (borrowed computers go with their
   chat), `cloudDesktopActions.ts`,
   `cloudExternalApprovalBroker.ts`, `cloudTierRequestActions.ts`,
   `cloudActionArgs.ts` - CLI and agent verbs, approval cards (in-chat cards, plus
@@ -3134,7 +3133,7 @@ already in use or DAEX couldn't confirm that it stopped.
 A chat can keep its agent where it runs while offloading heavy tools (`app-control`, `screen`, `android`, `shell`, or `apple`/`expo --os mac`) to a DAEX Cloud runner. Each lane can share one Linux runner and one Mac runner across its Lead, subagents and tracked CLI sessions. Personal and other non-lane sessions retain chat ownership. A chat on a DAEX Cloud computer borrows only the other OS: Linux borrows a Mac, a Mac borrows Linux (`cloudComputerRules.ts`; the brain's check in `cloudRunnerActions.ts` decides, the CLI only answers sooner):
 
 - **Targeting & `@DAEX Cloud` chip:** In the chat composer's `@` menu, one `DAEX Cloud` row inserts a segmented inline chip (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`) that expands on send into `<ade-mention kind="cloud">`. Individual per-lane cloud computers are hidden from `@` mentions, `daex devices`, and cross-machine `--machine` targeting (enforced both in CLI and on the brain in `agentMachineBridge.ts`).
-- **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). A person's own typed `@cloud:mac` or `@cloud:linux?size=<tier>` pre-approves starting, waking, or using that runner for 24 hours in that chat and its lane, up to the named size. Plain `@cloud:linux`, relayed, automation, and MCP text never do. Deletes, resizes, plan mode, and credit limits still apply. Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
+- **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). A `@cloud:` tag the person typed starts or wakes it with no card ("The person's tag is a yes" below). Deletes, resizes, plan mode, and credit limits still apply. Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
 - **Server & D1:** `POST /cloud/launches` with `kind: "runner"` reserves a runner for an account, lane and OS in `cloud_chat_runners` (migrations 0144, 0167 and 0168). The brain resolves the lane from the caller. For shared runners the public computer record carries `runnerLaneId` and `runnerGeneration`. A move fences both ends until completion or rollback. It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), starts at the largest disk that a setup of its repository needed before (`cloud_repo_disks`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
 - **Settings › DAEX Cloud lists computers by what uses them.** One line says how many of the plan's places are in use, how many run and what that costs an hour; a strip draws one block for each place. Rows are grouped by Lead, then other lanes, then "Borrowed by a chat" (one a Lead's chat borrowed is under that Lead). A lane still in setup is there too, under the Lead in its launch's `parentChatId` when it has one. The facts come from what the window already holds (the account's newest 50 saved chats, the connected computers' lists, the front project's own chats): no poll, and nothing wakes a computer. A Lead those lists don't have can't head a group, so its lanes show under "Lanes". Links open a chat from its saved copy (`account-project` with `savedCopy`), else through the app's `work` route, which looks the copy up; a chat of the person's own computer goes through that computer. A chat or a pull request belongs to a row only when the computer's machine key (or the key of the computer a move replaced), the lane id and the repository all agree; a chat whose computer isn't known is looked up on the click, never assumed to be here. Stop now on a Mac asks first while a chat runs there, and while no connected computer can say.
 - **"Safe to delete" needs proof (`provenSafe`, `cloudDashboardModel.ts`).** The row and "Free up space" say it only for a computer that rests, whose own checks from this very rest (not older than its last save report, `backups.savedAt`) say that every lane is saved and on GitHub, that no file git ignores would be lost, that Docker holds no container or volume (`CloudLaneWork.dockerData`), and that the pull request of the lane's current branch is merged (`CloudLaneWork.prs`, one for each lane; the pull request of an earlier branch never counts). Anything unread, older or incomplete gives no advice: the button is then "Open". Older computers and servers leave these fields out, so they give none either. The checks don't read files outside the lanes' folders.
@@ -3198,6 +3197,21 @@ containing edits is never a source for a new repository snapshot.
   starts. Credits and the plan's computers are its caps. It is still refused a
   size change and a delete of a computer it didn't make. Agents are told to
   save an automation only when the person asks for one.
+- **The person's tag is a yes** (`cloudRunnerMentionApproval.ts`): `@cloud:linux`,
+  `@cloud:linux?size=<size>` or `@cloud:mac` in a message the person wrote starts
+  or wakes that computer, lane or borrowed, with no card. It holds for 24 hours,
+  for the signed-in account, that chat, the helpers under it, and the computer
+  its lane shares. Linux goes up to the tagged size, or the account's default
+  size when the tag names none; a bigger one asks. One Mac tag starts one new
+  Mac. It counts only when the host itself saw a person send the
+  text (the desktop, or a paired phone or browser), once for each message and
+  from when they typed it, because an agent's shell can send a message with no
+  mark. Quotes, code, and text from an agent, an automation, a guest or an
+  outside app never count. It beats an older "no" for
+  that chat and leaves the "no" saved; a newer "no" beats it, and so does an
+  answer the account can't confirm. It closes an open question whose
+  start it covers, and the agent runs its command again. Plan mode and credit limits still
+  stop a start, and a delete or resize still asks.
 - **One question for Linux** (`cloudUseQuestion.ts`): the first time a chat or
   scout starts a Linux lane or runner and the account has no answer, one card
   asks "Can agents use DAEX Cloud?", with the agent's reason (`--why`), the size

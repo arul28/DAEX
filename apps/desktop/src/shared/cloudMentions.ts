@@ -161,13 +161,22 @@ export type CloudTagAsk = { os: CloudMentionOs; size: CloudSizeId | null; token:
 
 /**
  * The person's own words in a message: without what they quoted (an earlier
- * answer, a review comment's quote, `>` lines) and without code blocks.
+ * answer, a review comment's quote, `>` lines), what an `@` mention brought in,
+ * and code. In doubt it is a quote: then DAEX asks.
  */
 function withoutQuotes(text: string): string {
-  return text
-    .replace(/<(ade-chat-context|quote)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, "\n")
-    .replace(/^ {0,3}(```|~~~)[\s\S]*?(?:^ {0,3}\1|$(?![\s\S]))/gm, "\n")
-    .replace(/^ {0,3}>.*$/gm, "");
+  const lines: string[] = [];
+  let fence = "";
+  for (const line of text.replace(/<(ade-chat-context|ade-mention|quote)\b[^>]{0,2000}>[\s\S]*?(?:<\/\1>|$)/gi, "\n").split(/\r?\n/)) {
+    const lead = /^(?:\s|>|[-*+]\s|\d{1,9}[.)]\s)*/.exec(line)![0];
+    const rest = line.slice(lead.length);
+    const mark = /^(?:`{3,}|~{3,})/.exec(rest)?.[0] ?? "";
+    if (fence) {
+      if (mark[0] === fence[0] && mark.length >= fence.length && !rest.slice(mark.length).trim()) fence = "";
+    } else if (mark) fence = mark;
+    else if (!lead.includes(">") && !/^(?: {4}|\t)/.test(line)) lines.push(line);
+  }
+  return lines.join("\n").replace(/`+[^`]*`+/g, " ");
 }
 
 /** The cloud computers the person tagged in their own words. A tag with a size DAEX doesn't know asks for nothing. */

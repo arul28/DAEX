@@ -277,6 +277,7 @@ import {
   type LaneDependencyStatusDeps,
 } from "../lanes/laneDependencyStatus";
 import {
+  notePersonLaunchPrompt,
   parseAgentChatFileRefs,
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
@@ -1449,7 +1450,10 @@ function buildChatDomainService(
     // commands (chat/chatLaunchArgs.ts), and the service auto-picks an empty model.
     startLaunch: (args?: unknown) => {
       const { inputOrigin, ...launch } = readObjectActionArg(args, "chat.startLaunch");
-      return launches().start(parseChatLaunchArgs(launch), undefined, parseSessionInputOrigin(inputOrigin) ? { origin: "desktop" } : undefined);
+      const parsed = parseChatLaunchArgs(launch);
+      const typed = parseSessionInputOrigin(inputOrigin) != null;
+      if (typed) notePersonLaunchPrompt(agentChatService, parsed);
+      return launches().start(parsed, undefined, typed ? { origin: "desktop" } : undefined);
     },
     getLaunch: (args?: unknown) =>
       runtime.chatLaunchService?.get(parseChatLaunchIdArgs(args, "chat.getLaunch")) ?? null,
@@ -1719,6 +1723,9 @@ function buildChatDomainService(
             : null,
         };
         noteSessionInputOrigin(sessionId, inputOrigin);
+        if (parseSessionInputOrigin(inputOrigin)) {
+          agentChatService.expectPersonCloudTags?.({ sessionId, text: typeof message.displayText === "string" ? message.displayText : readSendText(record) });
+        }
         void onHumanMessageSend?.(sessionId).catch(() => undefined);
         await agentChatService.sendMessage({
           ...withoutHostOnlyChatMetadata(record),
@@ -7907,8 +7914,8 @@ export function getAdeActionDomainServices(
           ? await runtime.agentChatService.expandCliContinuation(args)
           : args.text;
         const result = await runtime.ptyService.sendToSession({ ...args, text }, undefined, trustedInputOrigin ? "desktop" : undefined);
-        if (trustedInputOrigin && (args.expandMentions || args.attachments?.length) && args.text.includes("@cloud:")) {
-          runtime.agentChatService?.recordCliPersonCloudMentions?.({ sessionId: args.sessionId, text: args.text });
+        if (trustedInputOrigin && (args.expandMentions || args.attachments?.length)) {
+          runtime.agentChatService?.noteCliPersonText?.({ sessionId: args.sessionId, text: args.text });
         }
         return result;
       },

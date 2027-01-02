@@ -497,6 +497,7 @@ import {
   requireCloudKeyVersion,
   excludedThreadCommentsField,
   guestCommentsField,
+  notePersonLaunchPrompt,
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
   parseChatLaunchIdArgs,
@@ -5739,6 +5740,9 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     } finally {
       if (!accountCommitted) accountReservation?.release();
     }
+    if (provider !== "shell" && parsed.initialInput && trustedCliOpening(context)) {
+      args.agentChatService?.noteCliPersonText?.({ sessionId: result.sessionId, text: parsed.initialInput });
+    }
 
     // A title the caller named is the person's: no automatic title replaces it.
     const explicitTitle = Boolean(parsed.title?.trim())
@@ -5839,8 +5843,8 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(parsed.codexSandbox != null ? { codexSandbox: parsed.codexSandbox } : {}),
       ...(parsed.codexConfigSource != null ? { codexConfigSource: parsed.codexConfigSource } : {}),
     }, undefined, trustedOpening?.openingSubmit.origin);
-    if (trustedOpening && (parsed.attachments?.length || payload.expandMentions === true) && parsed.text.includes("@cloud:")) {
-      args.agentChatService?.recordCliPersonCloudMentions?.({ sessionId: parsed.sessionId, text: parsed.text });
+    if (trustedOpening && (parsed.attachments?.length || payload.expandMentions === true)) {
+      args.agentChatService?.noteCliPersonText?.({ sessionId: parsed.sessionId, text: parsed.text });
     }
     if (result.resumed) {
       try {
@@ -6763,9 +6767,13 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
   // minutes later from an offline outbox would surprise everyone.
   const requireChatLaunchService = () => requireService(args.chatLaunchService, "New-lane launches are not available on this host.");
   // The lane it makes is the person's, as for `lanes.create`.
-  register("chat.startLaunch", { viewerAllowed: true }, async (payload, context) =>
-    requireChatLaunchService().start(parseChatLaunchArgs({ ...withoutClientRuntimeActor(payload), createdBy: { kind: "person" } }),
-      undefined, trustedCliOpening(context)?.openingSubmit));
+  register("chat.startLaunch", { viewerAllowed: true }, async (payload, context) => {
+    const launches = requireChatLaunchService();
+    const launch = parseChatLaunchArgs({ ...withoutClientRuntimeActor(payload), createdBy: { kind: "person" } });
+    const opening = trustedCliOpening(context)?.openingSubmit;
+    if (opening) notePersonLaunchPrompt(args.agentChatService, launch);
+    return launches.start(launch, undefined, opening);
+  });
   register("chat.getLaunch", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().get(parseChatLaunchIdArgs(payload, "chat.getLaunch")));
   register("chat.listLaunches", { viewerAllowed: true }, async () => args.chatLaunchService?.list() ?? []);

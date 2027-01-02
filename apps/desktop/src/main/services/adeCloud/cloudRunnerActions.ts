@@ -49,6 +49,7 @@ import type { CloudLogger } from "./cloudProvider";
 import type { createCloudMachines } from "./cloudMachines";
 import { cancelPendingWakes, hasPendingWake, trackPendingWake } from "./cloudPendingWakes";
 import { adeCloudComputerOs, cloudRunnerSameOsRefusal } from "./cloudComputerRules";
+import { releaseCloudTagGrant } from "./cloudRunnerMentionApproval";
 import { deleteRunnerCard, startLinuxRunnerCard, startMacRunnerCard, wakeRunnerCard, type CloudRunnerCard } from "./cloudRunnerCards";
 import { resolveCloudRunnerOwner, runnerFlightOwnerKey, runnerFactsMatchOwner, runnerOwnedBy, type CloudRunnerLaneResolver, type CloudRunnerOwner } from "./cloudRunnerOwner";
 import { ANDROID_CLOUD_SIZE } from "../devicePicks/devicePlaces";
@@ -574,7 +575,10 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       launchId,
       deviceWork: deviceWorkOf(args, os, shape, cloudCatalogOf(account)),
       tagTarget: tagTargetOf(shape),
-    }, checkStart);
+    }, checkStart).catch((error: unknown) => {
+      releaseCloudTagGrant(launchId);
+      throw error;
+    });
     checkStart();
     if (yes.size) effectiveSize = yes.size;
 
@@ -649,6 +653,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         throw chatEndedError();
       }
       if (recordNow.state === "failed" || recordNow.state === "cancelled") {
+        if (!recordNow.instanceId) releaseCloudTagGrant(launchId);
         throw new Error(recordNow.error || `${BRAND.CLOUD_NAME} runner failed to start.`);
       }
       // Sleep may have reached the server before the start returned. Reapply
@@ -681,6 +686,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
             const cancelResult = await api.cancelLaunch(recordNow.launchId, { beforeSend: beforeCancel });
             cancelled = true;
             keptComputerId = cancelResult?.keptComputerId ?? null;
+            if (!keptComputerId) releaseCloudTagGrant(launchId);
           } catch (error: unknown) {
             if (attempt.stopped && (error === superseded || (error instanceof CloudApiError && error.code === "launch_started"))) {
               // The server may have finished between the last read and Cancel.

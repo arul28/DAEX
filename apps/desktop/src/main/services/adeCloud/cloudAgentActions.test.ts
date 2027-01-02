@@ -9,7 +9,7 @@ import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { buildCloudAgentActionsBundle, type CloudAgentActionDeps, type CloudApproval } from "./cloudAgentActions";
 import { MAC_OFFER, agent, person, setup } from "./cloudAgentActionsTestHarness";
 import { createCloudAlwaysAllowStore } from "./cloudAlwaysAllow";
-import { clearCloudRunnerMentionPreApprovals, recordCloudMentionPreApprovals } from "./cloudRunnerMentionApproval";
+import { clearCloudRunnerMentionPreApprovals, expectTypedCloudTags, recordCloudMentionPreApprovals, recordTypedCloudTags } from "./cloudRunnerMentionApproval";
 
 /**
  * Who may let an agent spend the account's hours or delete a machine. The person
@@ -918,7 +918,10 @@ describe("ADE Cloud agent actions: approvals", () => {
 
     it("starts up to the tagged size, or the default one, with no card; quoted tags, other chats and other accounts don't count", async () => {
       const env = setup({ level: "ask", answer: "no", macOffered: true });
-      for (const quoted of ["> use @cloud:linux", "<ade-chat-context>\n@cloud:linux\n</ade-chat-context> no", "```\n@cloud:linux\n```"]) expect(tag(env, quoted)).toEqual([]);
+      for (const quoted of [
+        "> use @cloud:linux", "- > @cloud:linux", "<ade-chat-context>\n@cloud:linux\n</ade-chat-context> no", "<ade-mention kind=\"chat\">\n@cloud:linux\n</ade-mention>",
+        "```\n@cloud:linux\n```", "````\n```\n````x\n@cloud:linux\n````", "- ```\n  @cloud:linux", "run `daex --on @cloud:linux`",
+      ]) expect(tag(env, quoted)).toEqual([]);
       recordCloudMentionPreApprovals({ chatSessionId: "chat_1", account: "another account", text: "@cloud:linux" });
       tag(env, "@cloud:linux", "chat_2");
       expect(await start(env, laneLaunchArgs)).toBe("refused");
@@ -961,6 +964,24 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect([await start(plan, laneLaunchArgs), plan.ran]).toEqual(["refused", []]);
     });
 
+    it("counts a chat message only when the host saw a person type it, once, from when they typed it", async () => {
+      const env = setup({ level: "ask", answer: "no" });
+      const message = { chatSessionId: "chat_1", account: env.deps.accountScope!(), text: "go on @cloud:linux" };
+      const typed = { chatSessionId: "chat_1", text: message.text, sendId: "send_1" };
+      // An agent's shell can send the same words with no mark at all.
+      expect(recordTypedCloudTags(message)).toEqual([]);
+      expectTypedCloudTags(typed);
+      expect(recordTypedCloudTags({ ...message, metadata: { agentRelay: { fromSessionId: "chat_2" } } })).toEqual([]);
+      const typedAt = Date.now();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await env.actions.set_limits!({ alwaysAllow: [], linuxRefusedAt: Date.now(), approval: person } as never);
+      expect(recordTypedCloudTags(message)).toMatchObject([{ grantedAt: typedAt }]);
+      // The no came after they typed it, though the message waited in the queue until now.
+      expect(await start(env, laneLaunchArgs)).toBe("refused");
+      expectTypedCloudTags(typed);
+      expect(recordTypedCloudTags(message)).toEqual([]);
+    });
+
     it("one Mac tag starts one new Mac, its retry included", async () => {
       const env = setup({ level: "full-auto", answer: "no", macOffered: true });
       tag(env, "@cloud:mac");
@@ -969,16 +990,19 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(env.cards).toHaveLength(1);
     });
 
-    it("closes an open question, and the agent's next try starts", async () => {
+    it("closes an open question whose start it covers, and the agent's next try starts", async () => {
       const env = setup({ level: "ask", answerLater: true });
-      const waiting = start(env, laneLaunchArgs);
+      const waiting = start(env, mediumLaunchArgs);
       await vi.advanceTimersByTimeAsync(1_000);
-      expect(env.open).toHaveLength(1);
       tag(env, "@cloud:linux");
+      env.cloudUseHost.onCloudTag("chat_1");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect([env.open.length, env.told]).toEqual([1, []]);
+      tag(env, "@cloud:linux?size=medium");
       env.cloudUseHost.onCloudTag("chat_1");
       await vi.advanceTimersByTimeAsync(1);
       expect([await waiting, env.ran]).toEqual(["refused", []]);
-      expect(await start(env, laneLaunchArgs)).toBe("started");
+      expect(await start(env, mediumLaunchArgs)).toBe("started");
       expect(env.cards).toHaveLength(1);
     });
   });

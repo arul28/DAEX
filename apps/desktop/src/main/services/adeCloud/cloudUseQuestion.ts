@@ -113,11 +113,13 @@ type Open = {
   askers: Map<string, Map<string, Start>>;
   chats: CloudUseChats;
   result: Promise<Settled>;
+  /** Whether a tag the person typed since covers the start on the card. */
+  tagged: () => boolean;
   /** Closes the card: the account's answer came from somewhere else. */
   close: ((answer: CloudUseNewer | "tagged") => void) | null;
 };
 /** A card a restart left open with nobody behind it, by its chat. */
-type Restored = { openedAt: number; lastNoAt: number | null; isOpen: () => boolean; close: (answer: CloudUseNewer | "tagged") => void };
+type Restored = { openedAt: number; lastNoAt: number | null; isOpen: () => boolean; close: (answer: CloudUseNewer) => void };
 type Account = {
   open: Map<string, Open>;
   restored: Map<string, Restored>;
@@ -354,6 +356,7 @@ export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | n
     samePrice: (size: string | null) => Promise<boolean | null>;
     /** False once another account is signed in: an answer to this one's card then counts for nobody. */
     sameAccount: () => boolean;
+    tagged: () => boolean;
   }): Promise<CloudUseOutcome> => {
     const { chatSessionId, key, chats, priceOf } = input;
     const [root, turn, told] = await Promise.all([chats.rootOf(chatSessionId), chats.turnOf(chatSessionId), chats.canTell(chatSessionId)]);
@@ -376,6 +379,7 @@ export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | n
         owner: { chatSessionId, key },
         askers: new Map(),
         chats,
+        tagged: input.tagged,
         result: Promise.resolve({ answer: "closed", size: null }),
         close: (answer) => {
           elsewhere = answer;
@@ -537,10 +541,10 @@ export function cloudUseQuestionOf(scope: string, store: CloudUseAnswerStore | n
     if (/\bcloud\b/i.test(text)) remember(account.mentioned, root, now());
   };
 
-  /** The person tagged a cloud computer here: an open question has its answer, and the tag lets the start go (`cloudRunnerMentionApproval.ts`). */
+  /** The person tagged a cloud computer: a question whose start the tag covers has its answer (`cloudRunnerMentionApproval.ts`). */
   const onTag = (root: string): void => {
-    account.open.get(root)?.close?.("tagged");
-    account.restored.get(root)?.close("tagged");
+    const entry = account.open.get(root);
+    if (entry?.tagged()) entry.close?.("tagged");
   };
 
   /** The person asked for the cloud in this conversation after their no. */
