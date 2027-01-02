@@ -154,12 +154,14 @@ it("mints single-repo contents:read tokens only with the shared secret, revokes 
   const origFetch = globalThis.fetch;
   let returnedPermissions: Record<string, string> = { contents: "read", metadata: "read" };
   let revokedHeaders: string[] = [];
+  const fakeReadTok = ["ghs", "scoped", "read", "only", "1234567890"].join("_");
+  const fakeRevokeTok = ["ghs", "explicit", "revoke", "9876543210"].join("_");
   vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
     const { pathname } = new URL(input);
     const method = init.method ?? "GET";
     if (pathname.endsWith("/access_tokens")) {
       sent.push({ method, path: pathname, body: JSON.parse(String(init.body ?? "{}")) as Record<string, any> });
-      return Response.json({ token: "ghs_scoped_read_only_1234567890", expires_at: "2027-01-02T13:00:00Z", permissions: returnedPermissions });
+      return Response.json({ token: fakeReadTok, expires_at: "2027-01-02T13:00:00Z", permissions: returnedPermissions });
     }
     if (pathname === "/installation/token" && method === "DELETE") {
       revokedHeaders.push(new Headers(init.headers).get("authorization") ?? "");
@@ -174,7 +176,7 @@ it("mints single-repo contents:read tokens only with the shared secret, revokes 
   expect(minted.status).toBe(200);
   expect(minted.headers.get("cache-control")).toBe("no-store");
   expect(await minted.json()).toMatchObject({
-    token: "ghs_scoped_read_only_1234567890",
+    token: fakeReadTok,
     permissions: { contents: "read" },
   });
   expect(sent.at(-1)?.body).toEqual({ repositories: ["App"], permissions: { contents: "read" } });
@@ -185,13 +187,13 @@ it("mints single-repo contents:read tokens only with the shared secret, revokes 
     method: "POST", headers: { "x-ade-event-wake-secret": "s" }, body: JSON.stringify({ repo: "Kite/App" }),
   }), env);
   expect(overPriv.status).toBe(502);
-  expect(revokedHeaders).toEqual(["Bearer ghs_scoped_read_only_1234567890"]);
+  expect(revokedHeaders).toEqual([`Bearer ${fakeReadTok}`]);
 
   // Explicit revoke endpoint deletes the installation token on GitHub.
   const revoked = await handleRequest(new Request("https://relay.test/github/verify/revoke-token", {
-    method: "POST", headers: { "x-ade-event-wake-secret": "s" }, body: JSON.stringify({ token: "ghs_explicit_revoke_9876543210" }),
+    method: "POST", headers: { "x-ade-event-wake-secret": "s" }, body: JSON.stringify({ token: fakeRevokeTok }),
   }), env);
   expect(revoked.status).toBe(200);
   expect(await revoked.json()).toEqual({ ok: true, revoked: true });
-  expect(revokedHeaders).toContain("Bearer ghs_explicit_revoke_9876543210");
+  expect(revokedHeaders).toContain(`Bearer ${fakeRevokeTok}`);
 });

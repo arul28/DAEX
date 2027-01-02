@@ -18,7 +18,7 @@ import { verifyIsIncomplete } from "../../../desktop/src/shared/verify/verifyGit
 import { verifyComputeRefusal, verifyNeedsPaths, verifyRunDecision, verifySandboxPolicy, verifyTargetFor } from "../../../desktop/src/shared/verify/verifyPolicy";
 import {
   VERIFY_FEEDBACK, VERIFY_ID, VERIFY_LIMITS, VERIFY_SHA, VERIFY_SNAPSHOT_HEALTH,
-  defaultVerifyRepoConfig, finalizeVerifySteps, isVerifyRunLive, parseVerifyFinding, parseVerifyRepoConfig, parseVerifySteps, pendingVerifySteps,
+  defaultVerifyRepoConfig, finalizeVerifySteps, parseVerifyFinding, parseVerifyRepoConfig, parseVerifySteps, pendingVerifySteps,
   type VerifyClaim, type VerifyCloudShape, type VerifyFeedback, type VerifyFinding, type VerifyHome, type VerifyIngressEvent, type VerifyIngressResult, type VerifyMachineTarget, type VerifyMemoryRule,
   type VerifyPublishRequest, type VerifyPublishResult, type VerifyRecheck, type VerifyRepoConfig, type VerifyRepoSummary, type VerifyRun, type VerifyRunChat, type VerifyRunDetail,
   type VerifyRunStatus, type VerifyRunTrigger, type VerifySnapshotHealth, type VerifySnapshotPiggyback, type VerifyStats,
@@ -89,9 +89,11 @@ type RuleRow = { repo_key: string; rule_id: string; text: string; source_run_id:
 
 const runOf = (row: RunRow): VerifyRun => {
   const rawSteps = JSON.parse(row.steps_json) as VerifyRun["steps"];
-  const steps = isVerifyRunLive(row.status)
-    ? rawSteps
-    : finalizeVerifySteps(rawSteps, row.ended_at ?? row.updated_at, row.status === "failed" ? "failed" : "cancelled");
+  // Only heal stopped/failed/skipped runs — NEVER rewrite a `completed` run's `pending` steps
+  // into `skipped` (which would falsely satisfy `verifyIsIncomplete`) or `running` into `cancelled`.
+  const steps = row.status === "cancelled" || row.status === "failed" || row.status === "skipped"
+    ? finalizeVerifySteps(rawSteps, row.ended_at ?? row.updated_at, row.status === "failed" ? "failed" : "cancelled")
+    : rawSteps;
   return {
     id: row.run_id, repo: row.repo, prNumber: row.pr_number, prTitle: row.pr_title, prUrl: `https://github.com/${row.repo}/pull/${row.pr_number}`,
     author: row.author, isFork: row.is_fork === 1, headSha: row.head_sha, baseSha: row.base_sha, headRef: row.head_ref, baseRef: row.base_ref,
@@ -201,6 +203,9 @@ async function routeRun(
     if (what === "update") return updateRun(env, userId, runId, await readJson(request), now, cloudDeps);
     if (what === "publish") return publishRun(env, userId, runId, now, cloudDeps);
     if (what === "cancel") {
+      // Verify caller owns the run BEFORE modifying or destroying any Cloud job/sandbox!
+      const owned = await runRow(env, userId, runId);
+      if (!owned) return noRun();
       await env.DB.batch([
         env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', ${finalizeVerifyStepsSql("?1", "cancelled")}, ${CHARGE_ENDED_RUN_SQL.replace("?", "?1")}, ended_at = ?1, updated_at = ?1 where run_id = ?2 and user_id = ?3 and status in ('queued', 'running')`).bind(now, runId, userId),
         ...settleVerifyRunCreditsStatements(env, userId, runId, now),
@@ -312,6 +317,7 @@ async function saveRepo(env: VerifyEnv, userId: string, asked: string, body: Rec
   let accessAt = was?.row.access_checked_at ?? 0;
   const allTargets = [config.computeConfig.target, ...config.computeConfig.pathBasedMachines.map((entry) => entry.target)];
   const keys = new Set(allTargets.flatMap((target) => (target.kind === "own_machine" ? [target.machineKey] : [])));
+  const fallbackKeys = new Set(allTargets.flatMap((target) => (target.kind === "own_machine" && target.cloudFallback ? [target.machineKey] : [])));
   const cloudShapes = cloudShapesOf(config);
   const hasCloud = cloudShapes.length > 0;
   if (config.enabled) {
@@ -347,10 +353,20 @@ async function saveRepo(env: VerifyEnv, userId: string, asked: string, body: Rec
       // A review that waits for a computer Verify no longer uses would wait for nothing. One that runs goes on.
       // Separate own_machine vs cloud targets so NULL machineKey on Cloud runs is never falsely cancelled.
       ...(config.enabled
-        ? [env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = 'Verify now uses another computer. Start the review again.', ${finalizeVerifyStepsSql("?1", "cancelled")}, ended_at = ?1, updated_at = ?1
+        ? [
+          env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = 'Verify now uses another computer. Start the review again.', ${finalizeVerifyStepsSql("?1", "cancelled")}, ended_at = ?1, updated_at = ?1
             where user_id = ?2 and repo_key = ?3 and status = 'queued'
               and ((json_extract(target_json, '$.kind') = 'own_machine' and json_extract(target_json, '$.machineKey') not in (select value from json_each(?4)))
-                or (json_extract(target_json, '$.kind') = 'cloud' and ?5 = 0))`).bind(now, userId, key, JSON.stringify([...keys]), hasCloud ? 1 : 0)]
+                or (json_extract(target_json, '$.kind') = 'cloud' and ?5 = 0))`).bind(now, userId, key, JSON.stringify([...keys]), hasCloud ? 1 : 0),
+          // Strip stale `cloudFallback` from queued own_machine runs whose machine no longer authorizes Cloud fallback.
+          env.DB.prepare(`update cloud_verify_runs
+            set target_json = json_remove(target_json, '$.cloudFallback'), updated_at = ?1
+            where user_id = ?2 and repo_key = ?3 and status = 'queued'
+              and json_extract(target_json, '$.kind') = 'own_machine'
+              and json_extract(target_json, '$.cloudFallback') is not null
+              and json_extract(target_json, '$.machineKey') not in (select value from json_each(?4))`)
+            .bind(now, userId, key, JSON.stringify([...fallbackKeys])),
+        ]
         : [endAll(env, userId, key, "Verify was turned off.", now), ...settleUserVerifyCreditsStatements(env, userId, now)]),
     ]);
   } catch (error) {
@@ -381,11 +397,11 @@ const endAll = (env: Db, userId: string, key: string, why: string, now: number, 
  */
 async function pushAccess(
   env: VerifyEnv,
-  { user_id: userId, repo_key: key, repo, access_checked_at: checkedAt }: Pick<RepoRow, "user_id" | "repo_key" | "repo" | "access_checked_at">,
+  { user_id: userId, repo_key: key, repo, access_checked_at: checkedAt, default_branch: defaultBranch }: Pick<RepoRow, "user_id" | "repo_key" | "repo" | "access_checked_at" | "default_branch">,
   now: number,
   cloudDeps?: VerifyCloudRunnerDeps,
 ): Promise<"ok" | "lost" | "not_connected" | "unavailable"> {
-  if (now - checkedAt <= ACCESS_MS) return "ok";
+  if (now - checkedAt <= ACCESS_MS && Boolean(defaultBranch?.trim())) return "ok";
   const access = await verifyPushAccess(env, userId, repo);
   if (access.state === "missing" || (access.state === "ok" && !access.value.push)) {
     await env.DB.batch([
@@ -459,17 +475,38 @@ async function startRun(
       fallbackToCloud = 1;
     }
   }
-  const { rateMilli, reservedMilli, capMilli } = verifyReservation(config.computeConfig, target);
+  let { rateMilli, reservedMilli, capMilli } = verifyReservation(config.computeConfig, target);
   if (target.kind === "cloud") {
-    const cloudWrong = await cloudTargetRefusal(env, userId, target.shape);
-    if (cloudWrong) return refused(cloudWrong.code, cloudWrong.message, cloudWrong.status);
-    if (env.CLOUD_CREATES_PAUSED?.trim() === "1") {
-      return refused("creates_paused", "DAEX Cloud isn't making new computers right now. Try again later.", 503);
+    let cloudRefusal: { code: string; message: string; status: number } | null = await cloudTargetRefusal(env, userId, target.shape);
+    if (!cloudRefusal && env.CLOUD_CREATES_PAUSED?.trim() === "1") {
+      cloudRefusal = { code: "creates_paused", message: "DAEX Cloud isn't making new computers right now. Try again later.", status: 503 };
     }
-    const eligible = await checkVerifyCloudEligibility(env, userId, now, { waitUntil: cloudDeps?.waitUntil });
-    if (!eligible.ok) return refused(eligible.code, eligible.message, eligible.status);
-    const creditCheck = await checkVerifyAccountCredits(env, userId, reservedMilli, now);
-    if (!creditCheck.ok) return refused("out_of_hours", creditCheck.message, 402);
+    if (!cloudRefusal) {
+      const eligible = await checkVerifyCloudEligibility(env, userId, now, { waitUntil: cloudDeps?.waitUntil });
+      if (!eligible.ok) cloudRefusal = { code: eligible.code, message: eligible.message, status: eligible.status };
+    }
+    if (!cloudRefusal) {
+      const creditCheck = await checkVerifyAccountCredits(
+        env,
+        userId,
+        reservedMilli,
+        now,
+        undefined,
+        undefined,
+        config.cancelStaleOnPush ? { repoKey: key, prNumber: facts.prNumber, headSha: facts.headSha } : undefined,
+      );
+      if (!creditCheck.ok) cloudRefusal = { code: "out_of_hours", message: creditCheck.message, status: 402 };
+    }
+    if (cloudRefusal) {
+      if (fallbackToCloud === 1) {
+        // Offline personal machine with unavailable Cloud fallback: keep queued for the personal computer instead of dropping the review!
+        target = chosen;
+        fallbackToCloud = 0;
+        ({ rateMilli, reservedMilli, capMilli } = verifyReservation(config.computeConfig, target));
+      } else {
+        return refused(cloudRefusal.code, cloudRefusal.message, cloudRefusal.status);
+      }
+    }
   }
   const use = await env.DB.prepare("select count(*) as waiting from cloud_verify_runs where user_id = ? and status = 'queued'").bind(userId).first<{ waiting: number }>();
   if ((use?.waiting ?? 0) >= MAX_WAITING) return refused("verify_busy", "Too many reviews are waiting already.", 429);
@@ -633,7 +670,10 @@ async function updateRun(env: VerifyEnv, userId: string, runId: string, body: Re
     }
   }
   const baseSteps = steps ?? (JSON.parse(row.steps_json) as VerifyRun["steps"]);
-  const nextStepsJson = ends
+  // Only rewrite running/pending steps on failure/cancellation/skip — NEVER turn a completed run's
+  // `pending` steps into `skipped` or `running` into `cancelled` (preserves `verifyIsIncomplete`).
+  const shouldFinalizeStopped = body.status === "failed" || body.status === "cancelled" || body.status === "skipped";
+  const nextStepsJson = shouldFinalizeStopped
     ? JSON.stringify(finalizeVerifySteps(baseSteps, now, body.status === "failed" ? "failed" : "cancelled"))
     : (steps ? JSON.stringify(steps) : row.steps_json);
   statements.push(

@@ -208,10 +208,16 @@ export async function checkVerifyAccountCredits(
   now: number,
   excludeRunId?: string,
   admitBefore?: { createdAt: number; runId: string },
+  superseding?: { repoKey: string; prNumber: number; headSha: string },
 ): Promise<{ ok: true } | { ok: false; message: string }> {
   if (neededMilli <= 0) return { ok: true };
   // Ensure the account row exists and any due billing period has rolled before reading balance.
   await loadAccount(env, userId, now);
+  // When replacing an older run on the same PR (`cancelStaleOnPush`), discount the older run's
+  // unbilled future reservation down to what it actually accrued so far (matching `startRun`'s cap SQL).
+  const reservationExpr = superseding
+    ? `max(0, case when (repo_key = ?3 and pr_number = ?4 and head_sha <> ?5) then max(credits_milli, case when status = 'running' then ${accruedCreditsSql("?6")} else 0 end) else reserved_milli end - billed_milli)`
+    : "max(0, reserved_milli - billed_milli)";
   const [{ account, liveUsedMilli, liveVerifyReservedMilli }, relevantVerify] = await Promise.all([
     accountWithUnsettledPhones(env, userId, now),
     admitBefore
@@ -222,10 +228,14 @@ export async function checkVerifyAccountCredits(
             and (status = 'running' or (status = 'queued' and (created_at < ?3 or (created_at = ?3 and run_id < ?4))))
         `).bind(userId, excludeRunId ?? null, admitBefore.createdAt, admitBefore.runId).first<{ reserved: number }>()
       : env.DB.prepare(`
-          select coalesce(sum(max(0, reserved_milli - billed_milli)), 0) as reserved
+          select coalesce(sum(${reservationExpr}), 0) as reserved
           from cloud_verify_runs
           where user_id = ?1 and status in ('queued', 'running') and reserved_milli > 0 and (?2 is null or run_id <> ?2)
-        `).bind(userId, excludeRunId ?? null).first<{ reserved: number }>(),
+        `).bind(
+          userId,
+          excludeRunId ?? null,
+          ...(superseding ? [superseding.repoKey, superseding.prNumber, superseding.headSha, now] : []),
+        ).first<{ reserved: number }>(),
   ]);
   if (!account || liveUsedMilli == null) {
     return { ok: false, message: "DAEX Cloud couldn't check your credit balance right now. Try again in a moment." };

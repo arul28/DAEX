@@ -883,7 +883,22 @@ export async function executeRepoSnapshotForkNow(
     update cloud_jobs set lease_id = ?, lease_until = ?
     where job_id = ? and kind = ? and step = 'fork' and state = 'running' and (lease_until is null or lease_until <= ?)
   `).bind(leaseId, now + 90_000, jobId, REPO_SNAPSHOT_JOB_KIND, now).run();
-  if ((claimed.meta?.changes ?? 0) !== 1) return { forked: false, reason: "claim_lost" };
+  if ((claimed.meta?.changes ?? 0) !== 1) {
+    // Another worker may have already claimed `step='fork'` (or moved past it).
+    // Check current step so Verify NEVER races an active `forkInstance` into PR checkout!
+    const current = await env.DB.prepare("select state, step from cloud_jobs where job_id = ?")
+      .bind(jobId).first<{ state: string; step: string }>();
+    if (current && current.state === "running" && current.step !== "fork" && current.step !== UNDO_STEP) {
+      return { forked: true };
+    }
+    if (current && current.step === "fork" && current.state === "running") {
+      // Request cancel on the other worker's in-flight fork and signal caller to wait before PR checkout.
+      await env.DB.prepare("update cloud_jobs set cancel_requested_at = coalesce(cancel_requested_at, ?1), updated_at = ?1 where job_id = ?2 and step = 'fork'")
+        .bind(now, jobId).run();
+      return { forked: false, reason: "fork_in_flight" };
+    }
+    return { forked: false, reason: "claim_lost" };
+  }
 
   try {
     const job = await env.DB.prepare("select * from cloud_jobs where job_id = ? and lease_id = ?")

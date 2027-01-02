@@ -641,6 +641,7 @@ export async function refreshSnapshotFromVerify(
     select vr.instance_id, vr.user_id, vr.repo_key, vr.instance_type, vr.base_template_version,
            vr.channel, vr.disk_gb, vr.state, vr.untrusted_code_seen, vr.destroyed_at,
            r.base_ref as run_base_ref,
+           r.is_fork as run_is_fork,
            rp.default_branch as repo_default_branch
     from cloud_verify_runners vr
     left join cloud_verify_runs r on r.run_id = vr.run_id
@@ -659,6 +660,7 @@ export async function refreshSnapshotFromVerify(
     untrusted_code_seen: number;
     destroyed_at: number | null;
     run_base_ref: string | null;
+    run_is_fork: number | null;
     repo_default_branch: string | null;
   }>();
   if (runner) {
@@ -666,6 +668,9 @@ export async function refreshSnapshotFromVerify(
     if (runner.instance_type === "mac") return { queued: false, reason: "mac_unsupported" };
     if (runner.destroyed_at != null || runner.state === "destroyed" || runner.state === "destroying") {
       return { queued: false, reason: "computer_not_found" };
+    }
+    if (runner.run_is_fork !== 0) {
+      return { queued: false, reason: "fork_not_eligible" };
     }
     const authoritativeDefault = runner.repo_default_branch?.trim() || null;
     if (!authoritativeDefault || runner.run_base_ref !== authoritativeDefault || at.branch !== authoritativeDefault) {

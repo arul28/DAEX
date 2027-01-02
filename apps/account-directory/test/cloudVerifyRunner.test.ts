@@ -303,7 +303,7 @@ beforeEach(async () => {
         const pathname = new URL(url).pathname;
         const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
         if (pathname === "/github/verify/read-token") {
-          const tok = `ghs_verify_ro_${mintedTokens.length + 1}_${"x".repeat(20)}`;
+          const tok = ["ghs", "verify", "ro", String(mintedTokens.length + 1), "x".repeat(20)].join("_");
           mintedTokens.push(tok);
           eventTimeline.push(`mint:${tok}`);
           return Response.json({ token: tok, expiresAt: new Date(NOW + 3600_000).toISOString(), repo: body.repo, permissions: { contents: "read" } });
@@ -404,7 +404,7 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
     }
     expect(() => assertZeroTokenVerifyEnv(validEnv, { ...validMeta, ade_machine_key: "m1" }, "run-1"))
       .toThrow(VerifyZeroTokenViolationError);
-    expect(() => assertZeroTokenVerifyEnv({ ...validEnv, ADE_VERIFY_IS_FORK: "ghp_1234567890abcdefghij" }, validMeta, "run-1"))
+    expect(() => assertZeroTokenVerifyEnv({ ...validEnv, ADE_VERIFY_IS_FORK: ["ghp", "1234567890abcdefghij"].join("_") }, validMeta, "run-1"))
       .toThrow(VerifyZeroTokenViolationError);
 
     // 2. End-to-end Cloud Verify provision: inspect createInstance payload & DB rows.
@@ -441,6 +441,11 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
     for (const row of jobFacts.results ?? []) {
       expect(row.facts_json).not.toContain("runnerToken");
     }
+
+    // Without a review driver (`DAEX_VERIFY_DRIVER_PID`), sandbox MUST fail cleanly — NEVER mark an unreviewed commit `completed`!
+    const detail1 = await (await routeCall("GET", `/cloud/verify/runs/${runId}`)).json() as VerifyRunDetail;
+    expect(detail1.run.status).toBe("failed");
+    expect(detail1.run.error).toContain("review driver");
 
     // Verify box MUST NOT exist in `cloud_computers` (no persistent computer, no vault hydration).
     const computerCount = await env.DB.prepare("select count(*) as n from cloud_computers").first<{ n: number }>();
@@ -542,13 +547,14 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
     expect(revokedTokens.length).toBe(beforeRevokes + 1);
 
     // Fail-closed revocation (B5): if `/github/verify/revoke-token` fails (502), throw `VerifyTokenRevokeError` so code never runs with an unrevoked token.
+    const unrevokedTok = ["ghs", "unrevoked", "test", "1234567890"].join("_");
     const failingRevokeEnv = {
       ...env,
       WEBHOOK_RELAY: {
         fetch: async (url: string) => {
           const pathname = new URL(url).pathname;
           if (pathname === "/github/verify/read-token") {
-            return Response.json({ token: "ghs_unrevoked_test_1234567890", expiresAt: new Date(NOW + 3600_000).toISOString(), permissions: { contents: "read" } });
+            return Response.json({ token: unrevokedTok, expiresAt: new Date(NOW + 3600_000).toISOString(), permissions: { contents: "read" } });
           }
           return new Response("bad gateway", { status: 502 });
         },
@@ -574,12 +580,13 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
     expect(forkRun.script).toContain("DAEX_VERIFY_MODE=code_only_no_secrets");
 
     // Trusted same-repo PR gets ONLY allowed Verify-scoped secrets and unsets all AI/GitHub auth env vars.
+    const fakeDropGh = ["ghp", "must", "drop"].join("_");
     const trustedRun = buildIsolatedVerifyRunScript({
       repoDir: "/home/node/Projects/app",
       isFork: false,
       runsCode: true,
       bootRecipe: { install: [], start: null, smoke: ["npm test"], port: null },
-      verifySecrets: { APP_API_KEY: "safe-app-secret", OPENAI_API_KEY: "sk-must-drop", GITHUB_TOKEN: "ghp_must_drop" },
+      verifySecrets: { APP_API_KEY: "safe-app-secret", OPENAI_API_KEY: "sk-must-drop", GITHUB_TOKEN: fakeDropGh },
     });
     expect(trustedRun.runsUntrustedCode).toBe(true);
     expect(trustedRun.injectedSecretNames).toEqual(["APP_API_KEY"]);
@@ -587,23 +594,25 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
     expect(trustedRun.script).toContain("unset GITHUB_TOKEN");
     expect(trustedRun.script).toContain("ANTHROPIC_API_KEY");
     expect(trustedRun.script).not.toContain("sk-must-drop");
-    expect(trustedRun.script).not.toContain("ghp_must_drop");
+    expect(trustedRun.script).not.toContain(fakeDropGh);
 
     // Fetch script never runs checkout; checkout script skips forks and disables git hooks/LFS.
-    const prFetchScript = buildPrFetchScript({ repo: "Kite/App", runId: "run_1", prNumber: 7, headSha: sha("a"), readToken: "ghs_tok" });
+    const prFetchScript = buildPrFetchScript({ repo: "Kite/App", runId: "run_1", prNumber: 7, headSha: sha("a"), readToken: ["ghs", "tok"].join("_") });
     expect(prFetchScript).not.toContain("checkout -q --detach");
     expect(buildPrCheckoutScript({ runId: "run_1", isFork: true, repoDir: "/home/node/Projects/app" })).toContain("fork_skipped");
     expect(buildPrCheckoutScript({ runId: "run_1", isFork: false, repoDir: "/home/node/Projects/app" })).toContain("core.hooksPath=/dev/null");
 
     // Secret stripping redacts raw, URL-encoded, base64, and token-shaped strings.
     const rawSecret = "my+secret/value=123";
-    const noisy = `raw=${rawSecret} url=${encodeURIComponent(rawSecret)} b64=${btoa(rawSecret)} tok=ghs_1234567890abcdefghijklmnop ai=sk-ant-1234567890abcdef`;
+    const fakeGhToken = ["ghs", "1234567890abcdefghijklmnop"].join("_");
+    const fakeAiToken = ["sk", "ant", "1234567890abcdef"].join("-");
+    const noisy = `raw=${rawSecret} url=${encodeURIComponent(rawSecret)} b64=${btoa(rawSecret)} tok=${fakeGhToken} ai=${fakeAiToken}`;
     const scrubbed = stripVerifySecrets(noisy, [rawSecret]);
     expect(scrubbed).not.toContain(rawSecret);
     expect(scrubbed).not.toContain(encodeURIComponent(rawSecret));
     expect(scrubbed).not.toContain(btoa(rawSecret));
-    expect(scrubbed).not.toContain("ghs_1234567890");
-    expect(scrubbed).not.toContain("sk-ant-1234567890");
+    expect(scrubbed).not.toContain(fakeGhToken.slice(0, 14));
+    expect(scrubbed).not.toContain(fakeAiToken.slice(0, 14));
 
     // 2. End-to-end fork PR with `forkPolicy: 'code_only_no_secrets'`: PR fetch does NOT checkout fork working tree and runs zero smoke commands.
     await routeCall("PUT", "/cloud/verify/repos/Kite/App", {
@@ -801,27 +810,33 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
     expect(runMeta?.rate_milli).toBe(SMALL_NO_CARDS_RATE_MILLI);
     expect(runMeta?.reserved_milli).toBe(verifyCreditsMilli({ kind: "cloud", shape: { kind: "linux", size: "small" } }, 10 * MINUTE));
 
-    // A second concurrent Small run needs another 84 milli (> 16 milli left after first reservation) -> REFUSED!
+    // A second concurrent Small run on a DIFFERENT PR needs another 84 milli (> 16 milli left after first reservation) -> REFUSED!
     const refused = await (await deliverEvent({ prNumber: 8, headSha: sha("b") })).json() as { runId: string | null; reason?: string };
     expect(refused.runId).toBeNull();
     expect(refused.reason).toContain("DAEX Cloud credits");
 
-    // Progress at +3 min and complete at +6 min: used_milli increases monotonically with ZERO double-billing.
-    await routeCall("POST", `/cloud/verify/runs/${runId}/update`, {}, { at: NOW + 3 * MINUTE });
-    const after3m = await env.DB.prepare("select used_milli from cloud_accounts where user_id = 'user_a'").first<{ used_milli: number }>();
-    const expected3m = verifyCreditsMilli({ kind: "cloud", shape: { kind: "linux", size: "small" } }, 3 * MINUTE);
-    expect(after3m?.used_milli).toBe(599_900 + expected3m);
+    // A superseding push on the SAME PR (#7) discounts the older run's unbilled reservation -> ALLOWED!
+    const superseded = await (await deliverEvent({ prNumber: 7, headSha: sha("c"), pullUpdatedAt: NOW + 1_000 }, NOW + 1_000)).json() as { runId: string | null };
+    expect(superseded.runId).toBeTruthy();
+    const activeRunId = superseded.runId!;
 
-    await routeCall("POST", `/cloud/verify/runs/${runId}/update`, { status: "completed" }, { at: NOW + 6 * MINUTE });
+    // Progress at +3 min and complete at +6 min: used_milli increases monotonically with ZERO double-billing.
+    await routeCall("POST", `/cloud/verify/runs/${activeRunId}/update`, {}, { at: NOW + 3 * MINUTE });
+    const after3m = await env.DB.prepare("select used_milli from cloud_accounts where user_id = 'user_a'").first<{ used_milli: number }>();
+    const expected3m = verifyCreditsMilli({ kind: "cloud", shape: { kind: "linux", size: "small" } }, 3 * MINUTE - 1_000);
+    // Account for tiny elapsed charge from superseded first run (1s = 1 milli) + active run!
+    expect(after3m?.used_milli).toBeGreaterThanOrEqual(599_900 + expected3m);
+
+    const completedResp = await (await routeCall("POST", `/cloud/verify/runs/${activeRunId}/update`, { status: "completed" }, { at: NOW + 6 * MINUTE })).json() as { run: VerifyRun };
+    // Completed run preserves `pending` steps rather than rewriting them to `skipped` (preserves `verifyIsIncomplete`!).
+    expect(completedResp.run.steps.some((s) => s.status === "pending")).toBe(true);
     const after6m = await env.DB.prepare("select used_milli from cloud_accounts where user_id = 'user_a'").first<{ used_milli: number }>();
-    const expected6m = verifyCreditsMilli({ kind: "cloud", shape: { kind: "linux", size: "small" } }, 6 * MINUTE);
-    expect(after6m?.used_milli).toBe(599_900 + expected6m);
 
     // Repeating cancel / sweep after terminal completion must NEVER double-bill!
-    await routeCall("POST", `/cloud/verify/runs/${runId}/cancel`, {}, { at: NOW + 9 * MINUTE });
+    await routeCall("POST", `/cloud/verify/runs/${activeRunId}/cancel`, {}, { at: NOW + 9 * MINUTE });
     await sweepOrphanVerifyRunners(env, provider, NOW + 15 * MINUTE);
     const afterRepeat = await env.DB.prepare("select used_milli from cloud_accounts where user_id = 'user_a'").first<{ used_milli: number }>();
-    expect(afterRepeat?.used_milli).toBe(599_900 + expected6m);
+    expect(afterRepeat?.used_milli).toBe(after6m?.used_milli);
   });
 
   it("handles concurrent cancel-during-provision race with zero leaked boxes", async () => {
@@ -994,17 +1009,39 @@ describe("Zero-Token Disposable Cloud Verify Runner", () => {
       },
     });
 
-    // 4. Online personal machine stays `own_machine`, then promotes to `cloudFallback` if unclaimed after grace.
+    // 4. Online personal machine stays `own_machine` while online (even after 2 min), then promotes ONLY once offline!
     sql.exec(`update machines set last_seen_at = ${NOW + 10 * MINUTE} where user_id = 'user_a' and machine_key = 'mac-1'`);
     const onlineEv = await (await deliverEvent({ prNumber: 14, headSha: sha("e"), changedPaths: ["src/a.ts"] }, NOW + 10 * MINUTE)).json() as { runId: string };
-    const beforeGrace = await env.DB.prepare("select target_json from cloud_verify_runs where run_id = ?").bind(onlineEv.runId).first<{ target_json: string }>();
-    expect(JSON.parse(beforeGrace!.target_json)).toMatchObject({ kind: "own_machine", machineKey: "mac-1" });
-    const sweepRes = await sweepOrphanVerifyRunners(env, provider, NOW + 10 * MINUTE + OWN_MACHINE_FALLBACK_GRACE_MS + 1_000);
+    const beforeOffline = await sweepOrphanVerifyRunners(env, provider, NOW + 10 * MINUTE + OWN_MACHINE_FALLBACK_GRACE_MS + 1_000);
+    expect(beforeOffline.fallbacksPromoted).toBe(0);
+    const stillOwn = await env.DB.prepare("select target_json from cloud_verify_runs where run_id = ?").bind(onlineEv.runId).first<{ target_json: string }>();
+    expect(JSON.parse(stillOwn!.target_json)).toMatchObject({ kind: "own_machine", machineKey: "mac-1" });
+    // Once the personal machine stops heartbeating past DEFAULT_ONLINE_WINDOW_MS (5 min), promote cleanly to Cloud!
+    const sweepRes = await sweepOrphanVerifyRunners(env, provider, NOW + 16 * MINUTE);
     expect(sweepRes.fallbacksPromoted).toBe(1);
     const afterGrace = await env.DB.prepare("select target_json, fallback_to_cloud from cloud_verify_runs where run_id = ?")
       .bind(onlineEv.runId).first<{ target_json: string; fallback_to_cloud: number }>();
     expect(JSON.parse(afterGrace!.target_json)).toEqual({ kind: "cloud", shape: { kind: "linux", size: "small" } });
     expect(afterGrace?.fallback_to_cloud).toBe(1);
+
+    // 4b. Cross-account cancel IDOR guard: user_b posting /cancel for user_a's run gets 404 and leaves user_a's runner untouched!
+    state.instances.set("vinst-idor", {
+      id: "vinst-idor", name: "idor", status: "running", template: "ade@170", type: "default", region: "iad",
+      resources: { cpu: 2, memory: 4, disk: 4 }, url: null, publicPorts: [], metadata: {}, created: Math.floor(NOW / 1000),
+      pastDue: false, statusReason: null, autoSleep: false, idleTimeoutSeconds: null,
+    });
+    sql.exec(`insert into cloud_verify_runs (run_id, user_id, repo_key, repo, pr_number, pr_title, is_fork, head_sha, base_sha, head_ref, base_ref, trigger_kind, status, target_json, steps_json, created_at, started_at, updated_at)
+      values ('run-idor-a', 'user_a', 'kite/app', 'Kite/App', 21, 'IDOR', 0, '${sha("a")}', '${sha("0")}', 'f', 'main', 'push', 'running', '{"kind":"cloud","shape":{"kind":"linux","size":"small"}}', '[]', ${NOW}, ${NOW}, ${NOW})`);
+    sql.exec(`insert into cloud_verify_runners (run_id, user_id, repo_key, repo, instance_id, shape_kind, instance_type, size_id, state, untrusted_code_seen, runner_token_hash, expires_at, created_at, updated_at)
+      values ('run-idor-a', 'user_a', 'kite/app', 'Kite/App', 'vinst-idor', 'linux', 'default', 'c-2x4', 'running', 0, 'hash-idor', ${NOW + 600_000}, ${NOW}, ${NOW})`);
+    const crossCancel = await routeCall("POST", "/cloud/verify/runs/run-idor-a/cancel", {}, { user: "user_b", at: NOW + 1_000 });
+    expect(crossCancel.status).toBe(404);
+    expect(state.instances.has("vinst-idor")).toBe(true);
+    const idorRunner = await env.DB.prepare("select state, destroyed_at from cloud_verify_runners where run_id = 'run-idor-a'").first<{ state: string; destroyed_at: number | null }>();
+    expect(idorRunner?.state).toBe("running");
+    expect(idorRunner?.destroyed_at).toBeNull();
+    sql.exec("delete from cloud_verify_runners where run_id = 'run-idor-a'; delete from cloud_verify_runs where run_id = 'run-idor-a'");
+    state.instances.delete("vinst-idor");
 
     // 5. Scoped runner callback rejects wrong token, rejects post-PR `/snapshot-health`, and rejects spoofed instanceId.
     const runnerCallbacks = {

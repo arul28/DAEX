@@ -37,7 +37,6 @@ import { verifySandboxPolicy } from "../../../desktop/src/shared/verify/verifyPo
 import {
   VERIFY_ID,
   VERIFY_SHA,
-  finalizeVerifySteps,
   parseVerifyRepoConfig,
   parseVerifySteps,
   type VerifyBootRecipe,
@@ -101,11 +100,16 @@ import {
   checkVerifyAccountCredits,
   checkVerifyCloudEligibility,
   finalizeVerifyStepsSql,
+  settleUserVerifyCreditsStatements,
   settleVerifyRunCreditsStatements,
   verifyCloudSizeOf,
   verifyCreditsMilli,
   verifyReservation,
 } from "./verifyCredits";
+import { verifyPushAccess } from "./verifyGithubAccess";
+import type { GithubAppEnv } from "../githubApp/grants";
+
+const VERIFY_PUSH_ACCESS_MS = 24 * 60 * 60_000;
 
 export const VERIFY_CLOUD_JOB_KIND = "verify_cloud_run";
 export const VERIFY_RUNNER_METADATA_KEY = "ade_verify_runner";
@@ -351,9 +355,14 @@ export function buildCleanMainFetchScript(args: {
     "else",
     `  git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} remote set-url origin "$ORIGIN_URL"`,
     "fi",
+    `git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} config --local --unset-all remote.origin.partialclonefilter 2>/dev/null || true`,
     `git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} fetch --no-tags --no-write-fetch-head --prune origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"`,
+    "# Prefetch missing blobs on partial-clone snapshots while the read-only token is valid (zero checkout/hooks).",
+    `if [ "$(git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} config --local --get remote.origin.promisor 2>/dev/null || true)" = "true" ]; then`,
+    `  git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} ls-tree -r --object-only "refs/remotes/origin/$BASE_REF" | git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} cat-file --batch-check >/dev/null 2>&1 || true`,
+    "fi",
     'rm -f "$REPO_DIR/.git/FETCH_HEAD"',
-    "# Wipe ephemeral auth config IMMEDIATELY after fetch, BEFORE checkout/reset/inspection.",
+    "# Wipe ephemeral auth config IMMEDIATELY after fetch & blob prefetch, BEFORE checkout/reset/inspection.",
     'rm -rf "$TMP_DIR"; unset GIT_CONFIG_GLOBAL',
     `git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$BASE_REF"`,
     `if [ "$(git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} config --local --get daex.leanPrimary 2>/dev/null || true)" = "true" ]; then`,
@@ -365,8 +374,10 @@ export function buildCleanMainFetchScript(args: {
     'if [ "$(id -u)" -eq 0 ] && id -u node >/dev/null 2>&1; then chown -R node:node "$REPO_DIR" 2>/dev/null || true; fi',
     `CLEAN_HEAD=$(git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} rev-parse HEAD)`,
     'COMMITS_BEHIND=0',
+    'LOCKFILE_DIFF=""',
     `if [ -n "$SNAP_SHA" ] && git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} cat-file -e "$SNAP_SHA^{commit}" 2>/dev/null; then`,
     `  COMMITS_BEHIND=$(git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} rev-list --count "$SNAP_SHA..HEAD" 2>/dev/null || echo 0)`,
+    `  if [ -n "$(git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} diff --name-only "$SNAP_SHA" HEAD -- ${lockfileList} 2>/dev/null || true)" ]; then LOCKFILE_DIFF=1; else LOCKFILE_DIFF=0; fi`,
     "fi",
     "# Exact match with repoSnapshotScrub.ts:lockhash() (semicolon-delimited lf:sha256;).",
     '_lh_in=""',
@@ -378,10 +389,14 @@ export function buildCleanMainFetchScript(args: {
     "done",
     'LOCK_HASH=""',
     'if [ -n "$_lh_in" ]; then LOCK_HASH=$(printf "%s" "$_lh_in" | (sha256sum 2>/dev/null || shasum -a 256) | awk \'{print $1}\'); fi',
+    'DEPS_PRESENT=1',
+    'if [ -f "$REPO_DIR/package.json" ] && [ ! -d "$REPO_DIR/node_modules" ]; then DEPS_PRESENT=0; fi',
     `if [ -z "$(git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} status --porcelain --untracked-files=no)" ]; then CLEAN_TREE=1; else CLEAN_TREE=0; fi`,
     'echo "DAEX_VERIFY_CLEAN_HEAD=$CLEAN_HEAD"',
     'echo "DAEX_VERIFY_COMMITS_BEHIND=$COMMITS_BEHIND"',
     'echo "DAEX_VERIFY_LOCKFILE_HASH=$LOCK_HASH"',
+    'echo "DAEX_VERIFY_LOCKFILE_DIFF=$LOCKFILE_DIFF"',
+    'echo "DAEX_VERIFY_DEPS_PRESENT=$DEPS_PRESENT"',
     'echo "DAEX_VERIFY_CLEAN_TREE=$CLEAN_TREE"',
   ].join("\n");
 }
@@ -452,7 +467,15 @@ export function buildPrFetchScript(args: {
       : '(umask 077; printf \'[http "https://github.com/"]\\n\\textraHeader = AUTHORIZATION: Basic %s\\n\' "${DAEX_VERIFY_GIT_AUTH_B64:?}" > "$TMP_CFG"); unset DAEX_VERIFY_GIT_AUTH_B64',
     'export GIT_CONFIG_GLOBAL="$TMP_CFG"',
     'export GIT_TERMINAL_PROMPT=0',
-    `git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} fetch --no-tags --no-write-fetch-head origin "+refs/pull/${args.prNumber}/head:$PR_REF"`,
+    `git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} config --local --unset-all remote.origin.partialclonefilter 2>/dev/null || true`,
+    `git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} fetch --no-tags --no-write-fetch-head origin "+refs/pull/${args.prNumber}/head:$PR_REF" || true`,
+    `if [ "$(git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} rev-parse "$PR_REF" 2>/dev/null || true)" != "$EXPECTED_SHA" ]; then`,
+    `  git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} fetch --no-tags --no-write-fetch-head origin "$EXPECTED_SHA"`,
+    `  git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} update-ref "$PR_REF" "$EXPECTED_SHA"`,
+    "fi",
+    `if [ "$(git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} config --local --get remote.origin.promisor 2>/dev/null || true)" = "true" ]; then`,
+    `  git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} ls-tree -r --object-only "$PR_REF" | git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} cat-file --batch-check >/dev/null 2>&1 || true`,
+    "fi",
     'rm -f "$REPO_DIR/.git/FETCH_HEAD"',
     'rm -rf "$TMP_DIR"; unset GIT_CONFIG_GLOBAL',
     `ACTUAL_SHA=$(git -C "$REPO_DIR" ${SAFE_GIT_FLAGS} rev-parse "$PR_REF")`,
@@ -505,6 +528,8 @@ export function buildIsolatedVerifyRunScript(args: {
   runsCode: boolean;
   bootRecipe: VerifyBootRecipe | null;
   verifySecrets: Record<string, string>;
+  runId?: string;
+  callbackToken?: string;
 }): { script: string; injectedSecretNames: string[]; runsUntrustedCode: boolean } {
   const effectiveRunsCode = !args.isFork && args.runsCode;
   const effectiveSecrets: Record<string, string> = {};
@@ -519,18 +544,41 @@ export function buildIsolatedVerifyRunScript(args: {
     "set -eu",
     `cd ${shQuote(args.repoDir)}`,
     "# Strip any AI subscription/API keys, personal GitHub tokens, or DAEX launch/vault vars before untrusted code.",
-    "unset GITHUB_TOKEN GH_TOKEN GITHUB_OAUTH_TOKEN GITHUB_PAT ADE_GITHUB_TOKEN GIT_ASKPASS ADE_ACCOUNT_TOKEN ADE_CLERK_TOKEN ADE_LAUNCH_ID ADE_LAUNCH_JOIN ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY XAI_API_KEY CLAUDE_CODE_OAUTH_TOKEN DAEX_VERIFY_GIT_AUTH_B64",
+    "unset GITHUB_TOKEN GH_TOKEN GITHUB_OAUTH_TOKEN GITHUB_PAT ADE_GITHUB_TOKEN GIT_ASKPASS ADE_ACCOUNT_TOKEN ADE_CLERK_TOKEN ADE_LAUNCH_ID ADE_LAUNCH_JOIN ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY XAI_API_KEY CLAUDE_CODE_OAUTH_TOKEN DAEX_VERIFY_GIT_AUTH_B64 DAEX_VERIFY_CALLBACK_TOKEN",
   ];
   if (!effectiveRunsCode) {
+    if (args.runId && args.callbackToken) {
+      inner.push(
+        `if command -v daex-verify-driver >/dev/null 2>&1; then env DAEX_VERIFY_RUN_ID=${shQuote(args.runId)} DAEX_VERIFY_CALLBACK_TOKEN=${shQuote(args.callbackToken)} daex-verify-driver --read-only & echo "DAEX_VERIFY_DRIVER_PID=$!"; fi`,
+      );
+    }
     inner.push('echo "DAEX_VERIFY_MODE=code_only_no_secrets"');
     return { script: runUnprivilegedShell(inner), injectedSecretNames: [], runsUntrustedCode: false };
   }
   const envPrefix = Object.entries(effectiveSecrets)
     .map(([k, v]) => `${k}=${shQuote(v)}`)
     .join(" ");
-  const smokeCommands = args.bootRecipe?.smoke ?? [];
+  const lockfileList = SNAPSHOT_LOCKFILE_NAMES.map((name) => shQuote(name)).join(" ");
+  // Only run standalone smoke commands when no app start command is required (smoke commands
+  // paired with `bootRecipe.start` require the full review driver to boot the app and port).
+  const smokeCommands = args.bootRecipe?.start ? [] : (args.bootRecipe?.smoke ?? []);
+  const installCommands = args.bootRecipe?.install ?? [];
+  if (smokeCommands.length > 0 && installCommands.length > 0) {
+    // Re-run install on the PR checkout if PR changed a lockfile or node_modules is missing,
+    // strictly after token revocation and outside the shared snapshot.
+    inner.push(
+      `if [ -f package.json ] && [ ! -d node_modules ] || [ -n "$(git ${SAFE_GIT_FLAGS} diff --name-only HEAD~1 HEAD -- ${lockfileList} 2>/dev/null || true)" ]; then`,
+      ...installCommands.map((cmd) => `  sh -eu -c ${shQuote(cmd)}`),
+      "fi",
+    );
+  }
   for (const cmd of smokeCommands) {
     inner.push(envPrefix ? `env ${envPrefix} sh -eu -c ${shQuote(cmd)}` : `sh -eu -c ${shQuote(cmd)}`);
+  }
+  if (args.runId && args.callbackToken) {
+    inner.push(
+      `if command -v daex-verify-driver >/dev/null 2>&1; then env DAEX_VERIFY_RUN_ID=${shQuote(args.runId)} DAEX_VERIFY_CALLBACK_TOKEN=${shQuote(args.callbackToken)} daex-verify-driver & echo "DAEX_VERIFY_DRIVER_PID=$!"; fi`,
+    );
   }
   inner.push('echo "DAEX_VERIFY_ISOLATED_RUN_OK=1"');
   return {
@@ -683,6 +731,8 @@ type VerifyCloudJobFacts = {
   cleanHeadSha?: string | null;
   commitsBehind?: number;
   lockfileHash?: string | null;
+  lockfileDiff?: boolean | null;
+  depsPresent?: boolean;
   cleanTree?: boolean;
 };
 
@@ -724,6 +774,7 @@ type VerifyRepoRowLite = {
   enabled: number;
   config_json: string;
   default_branch: string | null;
+  access_checked_at: number;
   snapshot_refreshed_at: number | null;
 };
 
@@ -1045,6 +1096,32 @@ export async function enqueueCloudVerifyRun(
   if (target.shape.kind === "mac" && !(await macReaches(env, run.user_id))) {
     return { started: false, reason: "mac_unavailable" };
   }
+  // Verify GitHub push access freshness (and backfill missing `default_branch`) BEFORE
+  // Cloud admission so expired/revoked accounts can never fetch private repos via installation token!
+  if (now - repoRow.access_checked_at > VERIFY_PUSH_ACCESS_MS || !repoRow.default_branch?.trim()) {
+    const access = await verifyPushAccess(env as unknown as GithubAppEnv, run.user_id, repoRow.repo);
+    if (access.state === "missing" || (access.state === "ok" && !access.value.push)) {
+      await env.DB.batch([
+        env.DB.prepare("update cloud_verify_repos set enabled = 0, updated_at = ? where user_id = ? and repo_key = ?")
+          .bind(now, run.user_id, run.repo_key),
+        env.DB.prepare(`
+          update cloud_verify_runs
+          set status = 'cancelled', error = 'You can no longer push to this repository.', ${finalizeVerifyStepsSql("?1", "cancelled")}, ${CHARGE_ENDED_RUN_SQL.replace("?", "?1")}, ended_at = ?1, updated_at = ?1
+          where user_id = ?2 and repo_key = ?3 and status in ('queued', 'running')
+        `).bind(now, run.user_id, run.repo_key),
+        ...settleUserVerifyCreditsStatements(env, run.user_id, now),
+      ]);
+      await destroyVerifyRunnersForRepo(env, deps.provider ?? null, run.user_id, run.repo_key, now, "push_access_lost");
+      logCloud("cloud.verify_access_lost");
+      return { started: false, reason: "push_access_lost" };
+    }
+    if (access.state !== "ok") {
+      return { started: false, reason: access.state === "not_connected" ? "github_not_connected" : "push_access_unavailable" };
+    }
+    await env.DB.prepare(
+      "update cloud_verify_repos set access_checked_at = ?, default_branch = coalesce(?, default_branch) where user_id = ? and repo_key = ?",
+    ).bind(now, access.value.defaultBranch, run.user_id, run.repo_key).run();
+  }
   const eligible = await checkVerifyCloudEligibility(env, run.user_id, now, { waitUntil: deps.waitUntil, checkConcurrency: true });
   if (!eligible.ok) {
     if (eligible.status === 403) {
@@ -1067,24 +1144,6 @@ export async function enqueueCloudVerifyRun(
   }
   const scope = JSON.stringify([config.filters.pathInclude, config.filters.pathExclude]);
   const steps = updateRunStepList(run.steps_json, "snapshot_boot", "running", now, "Provisioning zero-token Verify sandbox…");
-  // Atomically enforce BOTH per-repo maxConcurrentRuns AND account-wide Cloud sandbox cap (H1).
-  const claimed = await env.DB.prepare(`
-    update cloud_verify_runs
-    set status = 'running', started_at = ?1, updated_at = ?1, scope_json = ?2, steps_json = ?3
-    where run_id = ?4 and status = 'queued'
-      and (select count(*) from cloud_verify_runs where user_id = ?5 and repo_key = ?6 and status = 'running') < ?7
-      and (
-        select count(*) from (
-          select run_id from cloud_verify_runs
-          where user_id = ?5 and status = 'running' and json_extract(target_json, '$.kind') = 'cloud'
-          union
-          select run_id from cloud_verify_runners
-          where user_id = ?5 and destroyed_at is null and state <> 'destroying'
-        )
-      ) < ?8
-  `).bind(now, scope, steps, run.run_id, run.user_id, run.repo_key, config.computeConfig.maxConcurrentRuns, MAX_CONCURRENT_VERIFY_RUNNERS_PER_ACCOUNT).run();
-  if ((claimed.meta?.changes ?? 0) !== 1) return { started: false, reason: "concurrency_limit" };
-
   const jobId = crypto.randomUUID();
   const params: VerifyCloudJobParams = {
     runId: run.run_id,
@@ -1094,25 +1153,47 @@ export async function enqueueCloudVerifyRun(
     shape: target.shape,
     timeCapMinutes: config.computeConfig.timeCapMinutes,
   };
-  await env.DB.prepare(`
-    insert into cloud_jobs (
-      job_id, kind, user_id, source_instance_id, source_name, params_json,
-      state, step, message, next_at, step_started_at, created_at, updated_at, expires_at
-    ) values (?, ?, ?, ?, ?, ?, 'running', 'provision', ?, ?, ?, ?, ?, ?)
-  `).bind(
-    jobId,
-    VERIFY_CLOUD_JOB_KIND,
-    run.user_id,
-    run.run_id,
-    run.repo,
-    JSON.stringify(params),
-    `Running Verify on DAEX Cloud for ${run.repo}#${run.pr_number}…`,
-    now,
-    now,
-    now,
-    now,
-    now + JOB_RECORD_TTL_MS,
-  ).run();
+  // Atomically claim the run AND insert its `cloud_jobs` row in ONE D1 batch so a failed
+  // job insert can never orphan a `running` run without a job!
+  const [claimed] = await env.DB.batch([
+    env.DB.prepare(`
+      update cloud_verify_runs
+      set status = 'running', started_at = ?1, updated_at = ?1, scope_json = ?2, steps_json = ?3
+      where run_id = ?4 and status = 'queued'
+        and (select count(*) from cloud_verify_runs where user_id = ?5 and repo_key = ?6 and status = 'running') < ?7
+        and (
+          select count(*) from (
+            select run_id from cloud_verify_runs
+            where user_id = ?5 and status = 'running' and json_extract(target_json, '$.kind') = 'cloud'
+            union
+            select run_id from cloud_verify_runners
+            where user_id = ?5 and destroyed_at is null and state <> 'destroying'
+          )
+        ) < ?8
+    `).bind(now, scope, steps, run.run_id, run.user_id, run.repo_key, config.computeConfig.maxConcurrentRuns, MAX_CONCURRENT_VERIFY_RUNNERS_PER_ACCOUNT),
+    env.DB.prepare(`
+      insert into cloud_jobs (
+        job_id, kind, user_id, source_instance_id, source_name, params_json,
+        state, step, message, next_at, step_started_at, created_at, updated_at, expires_at
+      )
+      select ?1, ?2, ?3, ?4, ?5, ?6, 'running', 'provision', ?7, ?8, ?8, ?8, ?8, ?9
+      where exists (
+        select 1 from cloud_verify_runs
+        where run_id = ?4 and status = 'running' and started_at = ?8
+      )
+    `).bind(
+      jobId,
+      VERIFY_CLOUD_JOB_KIND,
+      run.user_id,
+      run.run_id,
+      run.repo,
+      JSON.stringify(params),
+      `Running Verify on DAEX Cloud for ${run.repo}#${run.pr_number}…`,
+      now,
+      now + JOB_RECORD_TTL_MS,
+    ),
+  ]);
+  if ((claimed?.meta?.changes ?? 0) !== 1) return { started: false, reason: "concurrency_limit" };
 
   const jobDeps = makeMinimalJobDeps(deps.provider, deps.jobDeps);
   if (jobDeps.provider && deps.waitUntil) {
@@ -1127,21 +1208,36 @@ export async function enqueueCloudVerifyRun(
   return { started: true, jobId };
 }
 
-/** Dispatches queued Cloud Verify runs that now have concurrency capacity. */
+/** Dispatches queued Cloud Verify runs fairly across accounts/repos so blocked rows can never starve others. */
 export async function dispatchQueuedCloudVerifyRuns(
   env: CloudEnv,
   deps: VerifyCloudRunnerDeps,
   now: number,
   limit = 10,
 ): Promise<number> {
+  const scanLimit = Math.max(limit * 5, 50);
   const rows = (await env.DB.prepare(`
-    select run_id from cloud_verify_runs
-    where status = 'queued' and json_extract(target_json, '$.kind') = 'cloud'
-    order by created_at asc
-    limit ?
-  `).bind(limit).all<{ run_id: string }>()).results ?? [];
+    select run_id from (
+      select r.run_id, r.created_at,
+             row_number() over (partition by r.user_id, r.repo_key order by r.created_at asc, r.run_id asc) as rn
+      from cloud_verify_runs r
+      where r.status = 'queued' and json_extract(r.target_json, '$.kind') = 'cloud'
+        and (
+          select count(*) from (
+            select run_id from cloud_verify_runs
+            where user_id = r.user_id and status = 'running' and json_extract(target_json, '$.kind') = 'cloud'
+            union
+            select run_id from cloud_verify_runners
+            where user_id = r.user_id and destroyed_at is null and state <> 'destroying'
+          )
+        ) < ?1
+    )
+    order by rn asc, created_at asc
+    limit ?2
+  `).bind(MAX_CONCURRENT_VERIFY_RUNNERS_PER_ACCOUNT, scanLimit).all<{ run_id: string }>()).results ?? [];
   let started = 0;
   for (const row of rows) {
+    if (started >= limit) break;
     const res = await enqueueCloudVerifyRun(env, row.run_id, deps, now);
     if (res.started) started += 1;
   }
@@ -1221,6 +1317,12 @@ async function stepProvision(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
     await failVerifyRunInDb(env, params.userId, params.runId, "DAEX Cloud isn't making new computers right now. Try again later.", ctx.now);
     return { kind: "next", step: "destroy" };
   }
+  const startedAt = loaded.run.started_at ?? ctx.now;
+  // Enforce run time cap during provisioning retries so repeated 429/5xx never spin past the deadline.
+  if (ctx.now >= startedAt + params.timeCapMinutes * 60_000) {
+    await failVerifyRunInDb(env, params.userId, params.runId, "Verify reached its time cap before the sandbox became ready.", ctx.now);
+    return { kind: "next", step: "destroy" };
+  }
   const existingRunner = await env.DB.prepare("select * from cloud_verify_runners where run_id = ?")
     .bind(params.runId).first<VerifyRunnerRow>();
   if (existingRunner && existingRunner.destroyed_at == null) {
@@ -1250,7 +1352,6 @@ async function stepProvision(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
   }
   // Never store plaintext runnerToken in D1; keep only its SHA-256 hash in `cloud_verify_runners` (H5).
   const runnerTokenHash = await sha256Hex(randomTokenHex());
-  const startedAt = loaded.run.started_at ?? ctx.now;
   const expiresAt = startedAt + params.timeCapMinutes * 60_000 + VERIFY_RUNNER_GRACE_MS;
   const channel: CloudUpdateChannel = (await accountOnBeta(env, params.userId, ctx.now)) ? "beta" : "stable";
 
@@ -1566,6 +1667,10 @@ async function stepWaitBoot(env: CloudEnv, job: JobRow, params: VerifyCloudJobPa
   if (!loaded || loaded.run.status !== "running" || !facts.instanceId || !facts.instanceType) {
     return { kind: "next", step: "destroy" };
   }
+  if (loaded.run.started_at != null && ctx.now >= loaded.run.started_at + params.timeCapMinutes * 60_000) {
+    await failVerifyRunInDb(env, params.userId, params.runId, "Verify reached its time cap while waiting for the sandbox to boot.", ctx.now);
+    return { kind: "next", step: "destroy" };
+  }
   const elapsedStep = ctx.now - (job.step_started_at ?? job.created_at);
   if (facts.instanceType === "mac") {
     const session = await readSession(env, macSessionIdOfRunnerInstance(facts.instanceId));
@@ -1692,6 +1797,10 @@ async function stepCleanBase(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
   const cleanHeadSha = parseStepMarker(fetchResult.stdout, "DAEX_VERIFY_CLEAN_HEAD");
   const commitsBehind = Number(parseStepMarker(fetchResult.stdout, "DAEX_VERIFY_COMMITS_BEHIND") ?? "0") || 0;
   const lockfileHash = parseStepMarker(fetchResult.stdout, "DAEX_VERIFY_LOCKFILE_HASH") || null;
+  const rawLockfileDiff = parseStepMarker(fetchResult.stdout, "DAEX_VERIFY_LOCKFILE_DIFF");
+  const lockfileDiff = rawLockfileDiff === "1" ? true : rawLockfileDiff === "0" ? false : null;
+  const rawDepsPresent = parseStepMarker(fetchResult.stdout, "DAEX_VERIFY_DEPS_PRESENT");
+  const depsPresent = rawDepsPresent !== "0";
   const cleanTree = parseStepMarker(fetchResult.stdout, "DAEX_VERIFY_CLEAN_TREE") === "1";
   const validCleanSha = cleanHeadSha && VERIFY_SHA.test(cleanHeadSha) ? cleanHeadSha : loaded.run.base_sha;
 
@@ -1703,6 +1812,8 @@ async function stepCleanBase(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
         cleanHeadSha: validCleanSha,
         commitsBehind,
         lockfileHash,
+        lockfileDiff,
+        depsPresent,
         cleanTree,
       }),
     },
@@ -1711,9 +1822,9 @@ async function stepCleanBase(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
 
 /**
  * Step 4 (`install_and_snapshot`): Strictly bounded step while `untrusted_code_seen === 0`.
- * 1. Runs clean-default-branch dependency install as unprivileged `node` with ZERO secrets/tokens.
+ * 1. For non-fork runs, runs clean-default-branch dependency install as unprivileged `node` with ZERO secrets/tokens.
  * 2. Re-verifies working tree cleanliness AFTER install.
- * 3. ONLY when `base_ref === repoRow.default_branch` (B2) and clean, triggers synchronous
+ * 3. ONLY for non-fork runs when `base_ref === repoRow.default_branch` (B2) and clean, triggers synchronous
  *    `refreshSnapshotFromVerify(..., { eagerFork: true })` BEFORE `prepare_pr` flips `untrusted_code_seen = 1`!
  */
 async function stepInstallAndSnapshot(env: CloudEnv, job: JobRow, params: VerifyCloudJobParams, ctx: JobContext): Promise<StepResult> {
@@ -1731,14 +1842,23 @@ async function stepInstallAndSnapshot(env: CloudEnv, job: JobRow, params: Verify
   const validCleanSha = facts.cleanHeadSha ?? loaded.run.base_sha;
   const commitsBehind = facts.commitsBehind ?? 0;
   const lockfileHash = facts.lockfileHash ?? null;
+  const depsPresent = facts.depsPresent !== false;
   let cleanTree = facts.cleanTree === true;
 
-  // Enforce authoritative GitHub default_branch (B2): stacked PRs targeting non-default branches NEVER refresh the shared snapshot!
+  // Enforce authoritative GitHub default_branch (B2) AND non-fork exclusion: stacked PRs and
+  // external forks NEVER refresh the shared snapshot!
   const authoritativeDefaultBranch = loaded.repoRow.default_branch?.trim() || null;
   const isOnAuthoritativeDefaultBranch = authoritativeDefaultBranch !== null && loaded.run.base_ref === authoritativeDefaultBranch;
+  const isFork = loaded.run.is_fork === 1;
 
+  // Compare via git lockfile diff when snapshot SHA is reachable (handles both normal-launch
+  // verified-deps inventory hashes and Verify root-lockfile hashes without false drift);
+  // otherwise compare normalized nullable lockfile hashes symmetrically in both directions.
+  const storedLockfile = runner.snapshot_lockfile_fingerprint?.trim() || null;
   const lockfileChanged = !runner.snapshot_id
-    || (lockfileHash !== null && lockfileHash !== (runner.snapshot_lockfile_fingerprint ?? ""));
+    || (facts.lockfileDiff !== null && facts.lockfileDiff !== undefined
+      ? facts.lockfileDiff
+      : lockfileHash !== storedLockfile);
   const hasDrift = !runner.snapshot_id || lockfileChanged || commitsBehind >= SNAPSHOT_REFRESH_COMMIT_DRIFT;
 
   let snapshotHealth: VerifySnapshotHealth = "fresh";
@@ -1746,7 +1866,7 @@ async function stepInstallAndSnapshot(env: CloudEnv, job: JobRow, params: Verify
   let refreshOutcome: CloudRepoSnapshotRefreshResult | null = null;
   const installCommands = loaded.config.environmentConfig.bootRecipe?.install ?? [];
 
-  if (hasDrift && installCommands.length > 0) {
+  if (!isFork && (hasDrift || !depsPresent) && installCommands.length > 0) {
     const installResult = await execOnRunner(
       env,
       ctx.provider,
@@ -1769,7 +1889,7 @@ async function stepInstallAndSnapshot(env: CloudEnv, job: JobRow, params: Verify
     }
   }
 
-  if (snapshotHealth !== "boot_failed" && facts.instanceType !== "mac" && isOnAuthoritativeDefaultBranch && cleanTree) {
+  if (!isFork && snapshotHealth !== "boot_failed" && facts.instanceType !== "mac" && isOnAuthoritativeDefaultBranch && cleanTree) {
     const piggyback: VerifySnapshotPiggyback = {
       instanceId: facts.instanceId,
       branch: loaded.run.base_ref,
@@ -1795,6 +1915,10 @@ async function stepInstallAndSnapshot(env: CloudEnv, job: JobRow, params: Verify
         eagerFork: true,
       },
     );
+    // If another worker already leased `step='fork'`, wait before advancing to PR checkout!
+    if (!refreshOutcome.queued && refreshOutcome.reason === "fork_in_flight") {
+      return { kind: "wait", delayMs: 5_000 };
+    }
     if (hasDrift && !refreshOutcome.queued) {
       const policy = loaded.config.environmentConfig.snapshotRefreshPolicy;
       if (policy === "manual" || refreshOutcome.reason !== "already_in_flight") {
@@ -1804,37 +1928,38 @@ async function stepInstallAndSnapshot(env: CloudEnv, job: JobRow, params: Verify
           : `Default branch drifted (${refreshOutcome.reason ?? "refresh_deferred"}).`;
       }
     }
-  } else if (snapshotHealth !== "boot_failed" && hasDrift && facts.instanceType !== "mac" && isOnAuthoritativeDefaultBranch) {
+  } else if (!isFork && snapshotHealth !== "boot_failed" && hasDrift && facts.instanceType !== "mac" && isOnAuthoritativeDefaultBranch) {
     snapshotHealth = "stale";
     snapshotDetail = "Clean default-branch checkout was not eligible for snapshot refresh.";
   }
 
+  const stepDoneAt = (ctx.deps.clock ?? Date.now)();
   const bootDetail = snapshotHealth === "boot_failed"
     ? `Clean ${loaded.run.base_ref} install failed`
     : runner.snapshot_id
       ? (refreshOutcome?.queued ? "Booted shared snapshot · refreshing in background" : "Booted shared snapshot")
       : (refreshOutcome?.queued ? "Booted clean template · saving shared snapshot" : "Booted clean template");
-  const nextSteps = updateRunStepList(loaded.run.steps_json, "snapshot_boot", "done", ctx.now, bootDetail);
+  const nextSteps = updateRunStepList(loaded.run.steps_json, "snapshot_boot", "done", stepDoneAt, bootDetail);
   const accrued = verifyCreditsMilli(
     JSON.parse(loaded.run.target_json) as VerifyMachineTarget,
-    ctx.now - (loaded.run.started_at ?? ctx.now),
+    stepDoneAt - (loaded.run.started_at ?? stepDoneAt),
   );
 
   await env.DB.batch([
-    ...(isOnAuthoritativeDefaultBranch
+    ...(isOnAuthoritativeDefaultBranch && !isFork
       ? [env.DB.prepare(`
           update cloud_verify_repos
           set snapshot_health = ?1, snapshot_sha = ?2, snapshot_detail = ?3, snapshot_checked_at = ?4,
               snapshot_refreshed_at = case when ?5 = 1 then ?4 else snapshot_refreshed_at end
           where user_id = ?6 and repo_key = ?7
-        `).bind(snapshotHealth, validCleanSha, snapshotDetail, ctx.now, refreshOutcome?.queued ? 1 : 0, params.userId, params.repoKey)]
+        `).bind(snapshotHealth, validCleanSha, snapshotDetail, stepDoneAt, refreshOutcome?.queued ? 1 : 0, params.userId, params.repoKey)]
       : []),
     env.DB.prepare(`
       update cloud_verify_runs
       set base_sha = ?1, steps_json = ?2, credits_milli = max(credits_milli, min(reserved_milli, ?3)), updated_at = ?4
       where run_id = ?5 and user_id = ?6 and status = 'running'
-    `).bind(validCleanSha, nextSteps, accrued, ctx.now, params.runId, params.userId),
-    ...settleVerifyRunCreditsStatements(env, params.userId, params.runId, ctx.now),
+    `).bind(validCleanSha, nextSteps, accrued, stepDoneAt, params.runId, params.userId),
+    ...settleVerifyRunCreditsStatements(env, params.userId, params.runId, stepDoneAt),
   ]);
 
   return { kind: "next", step: "prepare_pr" };
@@ -1892,6 +2017,7 @@ async function stepPreparePr(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
   }
 
   // Fetch PR head SHA ONLY (NO checkout while token exists!) under short-lived read-only token, fail-closed revoke in finally (B5).
+  const clockNow = () => (ctx.deps.clock ?? Date.now)();
   let prFetch: { exitCode: number; stdout: string; stderr: string };
   try {
     const isMac = facts.instanceType === "mac";
@@ -1921,12 +2047,12 @@ async function stepPreparePr(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
       };
     });
   } catch (error) {
-    await failVerifyRunInDb(env, params.userId, params.runId, error instanceof Error ? error.message : "Could not fetch pull request commits.", ctx.now);
+    await failVerifyRunInDb(env, params.userId, params.runId, error instanceof Error ? error.message : "Could not fetch pull request commits.", clockNow());
     return { kind: "next", step: "destroy" };
   }
 
   if (prFetch.exitCode !== 0 || !prFetch.stdout.includes(`DAEX_VERIFY_PR_FETCHED=${loaded.run.head_sha}`)) {
-    await failVerifyRunInDb(env, params.userId, params.runId, `Pull request fetch failed: ${stripVerifySecrets(prFetch.stderr).slice(0, 200)}`, ctx.now);
+    await failVerifyRunInDb(env, params.userId, params.runId, `Pull request fetch failed: ${stripVerifySecrets(prFetch.stderr).slice(0, 200)}`, clockNow());
     return { kind: "next", step: "destroy" };
   }
 
@@ -1941,9 +2067,15 @@ async function stepPreparePr(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
     `verify-pr-checkout-${params.runId}`,
   );
   if (checkoutRes.exitCode !== 0) {
-    await failVerifyRunInDb(env, params.userId, params.runId, `Pull request checkout failed: ${stripVerifySecrets(checkoutRes.stderr).slice(0, 200)}`, ctx.now);
+    await failVerifyRunInDb(env, params.userId, params.runId, `Pull request checkout failed: ${stripVerifySecrets(checkoutRes.stderr).slice(0, 200)}`, clockNow());
     return { kind: "next", step: "destroy" };
   }
+
+  // Mint fresh single-use callback token ONLY for the trusted review driver (NEVER persisted in D1/facts_json, NEVER exposed to PR smoke scripts).
+  const callbackToken = randomTokenHex();
+  const callbackTokenHash = await sha256Hex(callbackToken);
+  await env.DB.prepare("update cloud_verify_runners set runner_token_hash = ?, updated_at = ? where run_id = ? and destroyed_at is null")
+    .bind(callbackTokenHash, clockNow(), params.runId).run();
 
   // Enforce sandbox policy (fork => zero secrets, runsCode: false).
   const sandbox = verifySandboxPolicy(loaded.config, { isFork: loaded.run.is_fork === 1 });
@@ -1953,6 +2085,8 @@ async function stepPreparePr(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
     runsCode: sandbox.runsCode,
     bootRecipe: loaded.config.environmentConfig.bootRecipe,
     verifySecrets: {},
+    runId: params.runId,
+    callbackToken,
   });
 
   const runExec = await execOnRunner(
@@ -1964,13 +2098,14 @@ async function stepPreparePr(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
     RUN_EXEC_TIMEOUT_MS,
     `verify-exec-${params.runId}`,
   );
+  const doneNow = clockNow();
   if (runExec.exitCode !== 0) {
     await failVerifyRunInDb(
       env,
       params.userId,
       params.runId,
-      `Isolated verification command failed: ${stripVerifySecrets(runExec.stderr || runExec.stdout).slice(0, 240)}`,
-      ctx.now,
+      `Isolated verification command failed: ${stripVerifySecrets(runExec.stderr || runExec.stdout, [callbackToken]).slice(0, 240)}`,
+      doneNow,
     );
     return { kind: "next", step: "destroy" };
   }
@@ -1978,41 +2113,36 @@ async function stepPreparePr(env: CloudEnv, job: JobRow, params: VerifyCloudJobP
   const hasAsyncDriver = parseStepMarker(runExec.stdout, "DAEX_VERIFY_DRIVER_PID") !== null;
   const accrued = verifyCreditsMilli(
     JSON.parse(loaded.run.target_json) as VerifyMachineTarget,
-    ctx.now - (loaded.run.started_at ?? ctx.now),
+    doneNow - (loaded.run.started_at ?? doneNow),
   );
 
   if (hasAsyncDriver) {
     // Live async sandbox review driver started: hand monitoring off to `sweepOrphanVerifyRunners`
     // (minute cron) so `cloud_jobs` never starves `JOBS_PER_TICK` (B7).
-    const nextSteps = updateRunStepList(loaded.run.steps_json, "detectives", "running", ctx.now, null);
+    const nextSteps = updateRunStepList(loaded.run.steps_json, "detectives", "running", doneNow, null);
     await env.DB.batch([
       env.DB.prepare("update cloud_verify_runners set async_driver = 1, updated_at = ? where run_id = ? and destroyed_at is null")
-        .bind(ctx.now, params.runId),
+        .bind(doneNow, params.runId),
       env.DB.prepare(`
         update cloud_verify_runs
         set steps_json = ?1, credits_milli = max(credits_milli, min(reserved_milli, ?2)), updated_at = ?3
         where run_id = ?4 and user_id = ?5 and status = 'running'
-      `).bind(nextSteps, accrued, ctx.now, params.runId, params.userId),
-      ...settleVerifyRunCreditsStatements(env, params.userId, params.runId, ctx.now),
+      `).bind(nextSteps, accrued, doneNow, params.runId, params.userId),
+      ...settleVerifyRunCreditsStatements(env, params.userId, params.runId, doneNow),
     ]);
     return { kind: "end", patch: { state: "done" } };
   }
 
-  // Synchronous isolated verification finished cleanly: complete immediately and destroy the
-  // disposable sandbox right away — NEVER sit idle burning credits until `timeCapMinutes` (B4)!
-  const doneSteps = finalizeVerifySteps(
-    parseVerifySteps(JSON.parse(loaded.run.steps_json)) ?? [],
-    ctx.now,
-    "cancelled",
+  // No review driver started in the sandbox: NEVER mark an unreviewed run `completed`
+  // (which would hide prior open findings or advance `lastReviewedSha`). Fail cleanly with
+  // full elapsed billing and destroy the disposable sandbox immediately!
+  await failVerifyRunInDb(
+    env,
+    params.userId,
+    params.runId,
+    "The DAEX Cloud Verify review driver did not start in this sandbox image.",
+    doneNow,
   );
-  await env.DB.batch([
-    env.DB.prepare(`
-      update cloud_verify_runs
-      set status = 'completed', steps_json = ?1, credits_milli = max(credits_milli, min(reserved_milli, ?2)), ended_at = ?3, updated_at = ?3
-      where run_id = ?4 and user_id = ?5 and status = 'running'
-    `).bind(JSON.stringify(doneSteps), accrued, ctx.now, params.runId, params.userId),
-    ...settleVerifyRunCreditsStatements(env, params.userId, params.runId, ctx.now),
-  ]);
   return { kind: "next", step: "destroy" };
 }
 
@@ -2344,7 +2474,45 @@ export async function sweepOrphanVerifyRunners(
     }
   }
 
-  // 4. Promote queued `own_machine` runs with `cloudFallback` when personal computer is offline or unresponsive.
+  // 1b. Reap stuck pre-provision Cloud runs (running with no runner row past timeCapMinutes or silent window).
+  const stuckPreProvision = (await env.DB.prepare(`
+    select r.run_id, r.user_id, r.started_at, r.updated_at, repo.config_json as repo_config_json
+    from cloud_verify_runs r
+    left join cloud_verify_runners vr on vr.run_id = r.run_id
+    left join cloud_verify_repos repo on repo.user_id = r.user_id and repo.repo_key = r.repo_key
+    where r.status = 'running'
+      and json_extract(r.target_json, '$.kind') = 'cloud'
+      and vr.run_id is null
+    limit ?
+  `).bind(SWEEP_BATCH_LIMIT).all<{
+    run_id: string;
+    user_id: string;
+    started_at: number | null;
+    updated_at: number;
+    repo_config_json: string | null;
+  }>()).results ?? [];
+  for (const stuck of stuckPreProvision) {
+    let timeCapMs = 15 * 60_000;
+    if (stuck.repo_config_json) {
+      const parsed = parseVerifyRepoConfig(JSON.parse(stuck.repo_config_json));
+      if (parsed.ok) timeCapMs = parsed.value.computeConfig.timeCapMinutes * 60_000;
+    }
+    const overCap = stuck.started_at != null && now - stuck.started_at >= timeCapMs;
+    const silent = now - stuck.updated_at >= SILENT_RUNNER_MAX_MS;
+    if (overCap || silent) {
+      await failVerifyRunInDb(
+        env,
+        stuck.user_id,
+        stuck.run_id,
+        overCap ? "Verify reached its time cap before the sandbox became ready." : "The Verify sandbox stopped answering.",
+        now,
+      );
+      await destroyVerifyRunnerForRun(env, provider, stuck.run_id, now, "pre_provision_timeout");
+      d1Reaped += 1;
+    }
+  }
+
+  // 4. Promote queued `own_machine` runs with `cloudFallback` when personal computer is offline.
   fallbacksPromoted = await promoteOfflineCloudFallbacks(env, now, options.onlineWindowMs ?? DEFAULT_ONLINE_WINDOW_MS, options.waitUntil);
 
   // 5. Dispatch queued Cloud Verify runs if provider is available.
@@ -2373,17 +2541,22 @@ async function promoteOfflineCloudFallbacks(
   waitUntil?: CloudWaitUntil,
 ): Promise<number> {
   if (env.CLOUD_CREATES_PAUSED?.trim() === "1") return 0;
+  // Promote ONLY when the target personal machine is actually offline (never promote an online
+  // machine that is merely waiting on concurrency capacity), and iterate fairly across accounts/repos.
   const candidates = (await env.DB.prepare(`
-    select r.run_id, r.user_id, r.repo_key, r.target_json, r.created_at, m.last_seen_at
-    from cloud_verify_runs r
-    left join machines m on m.user_id = r.user_id and m.machine_key = json_extract(r.target_json, '$.machineKey')
-    where r.status = 'queued'
-      and json_extract(r.target_json, '$.kind') = 'own_machine'
-      and json_extract(r.target_json, '$.cloudFallback') is not null
-      and (m.last_seen_at is null or m.last_seen_at < ?1 or r.created_at <= ?2)
-    order by r.created_at asc
-    limit 10
-  `).bind(now - onlineWindowMs, now - OWN_MACHINE_FALLBACK_GRACE_MS).all<{
+    select run_id, user_id, repo_key, target_json, created_at, last_seen_at from (
+      select r.run_id, r.user_id, r.repo_key, r.target_json, r.created_at, m.last_seen_at,
+             row_number() over (partition by r.user_id, r.repo_key order by r.created_at asc, r.run_id asc) as rn
+      from cloud_verify_runs r
+      left join machines m on m.user_id = r.user_id and m.machine_key = json_extract(r.target_json, '$.machineKey')
+      where r.status = 'queued'
+        and json_extract(r.target_json, '$.kind') = 'own_machine'
+        and json_extract(r.target_json, '$.cloudFallback') is not null
+        and (m.last_seen_at is null or m.last_seen_at < ?1)
+    )
+    order by rn asc, created_at asc
+    limit 50
+  `).bind(now - onlineWindowMs).all<{
     run_id: string;
     user_id: string;
     repo_key: string;
@@ -2395,6 +2568,7 @@ async function promoteOfflineCloudFallbacks(
   let promoted = 0;
   const monthStart = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), 1);
   for (const row of candidates) {
+    if (promoted >= 10) break;
     let target: VerifyMachineTarget;
     try {
       target = JSON.parse(row.target_json) as VerifyMachineTarget;
@@ -2402,17 +2576,22 @@ async function promoteOfflineCloudFallbacks(
       continue;
     }
     if (target.kind !== "own_machine" || !target.cloudFallback) continue;
-    const cloudTarget: VerifyMachineTarget = { kind: "cloud", shape: target.cloudFallback };
-    if (!verifyCloudSizeOf(cloudTarget.shape)) continue;
-    if (await isCloudBlocked(env, row.user_id)) continue;
-    if (cloudTarget.shape.kind === "mac" && !(await macReaches(env, row.user_id))) continue;
-    const eligible = await checkVerifyCloudEligibility(env, row.user_id, now, { waitUntil });
-    if (!eligible.ok) continue;
     const repoRow = await env.DB.prepare("select config_json, enabled from cloud_verify_repos where user_id = ? and repo_key = ?")
       .bind(row.user_id, row.repo_key).first<{ config_json: string; enabled: number }>();
     if (!repoRow || repoRow.enabled !== 1) continue;
     const parsed = parseVerifyRepoConfig(JSON.parse(repoRow.config_json));
     if (!parsed.ok) continue;
+    // Re-check CURRENT saved repo settings: if the owner removed `cloudFallback` for this machine,
+    // NEVER promote to paid Cloud using a stale queued `target_json`!
+    const currentTargets = [parsed.value.computeConfig.target, ...parsed.value.computeConfig.pathBasedMachines.map((p) => p.target)];
+    const authorized = currentTargets.find((t) => t.kind === "own_machine" && t.machineKey === target.machineKey && t.cloudFallback != null);
+    if (!authorized || authorized.kind !== "own_machine" || !authorized.cloudFallback) continue;
+    const cloudTarget: VerifyMachineTarget = { kind: "cloud", shape: authorized.cloudFallback };
+    if (!verifyCloudSizeOf(cloudTarget.shape)) continue;
+    if (await isCloudBlocked(env, row.user_id)) continue;
+    if (cloudTarget.shape.kind === "mac" && !(await macReaches(env, row.user_id))) continue;
+    const eligible = await checkVerifyCloudEligibility(env, row.user_id, now, { waitUntil });
+    if (!eligible.ok) continue;
     const { rateMilli, reservedMilli, capMilli } = verifyReservation(parsed.value.computeConfig, cloudTarget);
     const creditsOk = await checkVerifyAccountCredits(env, row.user_id, reservedMilli, now, row.run_id);
     if (!creditsOk.ok) continue;
