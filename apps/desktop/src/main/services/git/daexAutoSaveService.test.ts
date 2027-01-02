@@ -9,7 +9,8 @@ import { connectSentry, type SentryApi } from "../../../shared/sentry/capture";
 import { createSentryEventHooks } from "../../../shared/sentry/eventFilter";
 import { createDaexAutoSaveService, reportTerminalAutoSave } from "./daexAutoSaveService";
 import * as transport from "./gitTransportAuth";
-import { runGit } from "./git";
+import * as gitMod from "./git";
+const { runGit } = gitMod;
 import { containsSecretContent, containsSecretContentAsync, forEachGitObject } from "./gitHistorySafety";
 
 let root: string;
@@ -208,4 +209,129 @@ it("preserves skipped content secrets and the saved tree when an autosave scan y
     "config",
   ]);
   expect(network.mock.calls.some(([args]) => args.includes("push"))).toBe(false);
+});
+
+it("classifies auto_save stage failures into closed op/cause tags without leaking stderr or paths", async () => {
+  const envelopes: string[] = [];
+  const client = new BrowserClient({
+    dsn: "https://public@example.invalid/1", integrations: [], stackParser: defaultStackParser,
+    beforeSend: createSentryEventHooks({ perFingerprintPerHour: 20, totalPerHour: 50 }).beforeSend,
+    transport: () => ({
+      send: async (envelope) => { envelopes.push(JSON.stringify(envelope)); return { statusCode: 200 }; },
+      flush: async () => true,
+    }),
+  });
+  let scope = new Scope();
+  connectSentry({
+    withScope: (fn) => {
+      scope = new Scope();
+      scope.setClient(client);
+      fn(scope);
+    },
+    captureException: (error, hint) => scope.captureException(error, hint),
+    addBreadcrumb: () => {}, logger: { warn: () => {}, error: () => {} },
+  });
+  const baseNow = Date.now() + 2 * 60 * 60 * 1000;
+  const nowSpy = vi.spyOn(Date, "now");
+  const realRunGit = gitMod.runGit;
+  try {
+    git("remote", "add", "origin", hosted);
+    fs.writeFileSync(path.join(cwd, "changed.txt"), "data\n");
+    const service = createDaexAutoSaveService();
+    const cases: Array<{
+      name: string;
+      matchCmd: (args: string[]) => boolean;
+      result: { exitCode: number; stdout: string; stderr: string; timedOut?: boolean };
+      expectedOp: string;
+      expectedCause: string;
+      removeConfig?: boolean;
+    }> = [
+      {
+        name: "timeout",
+        matchCmd: (args) => args.includes("add") && args.includes("--pathspec-from-file=-"),
+        result: { exitCode: 124, stdout: "", stderr: "git timed out on private-file.txt", timedOut: true },
+        expectedOp: "add",
+        expectedCause: "timeout",
+      },
+      {
+        name: "permission-over-unindexable",
+        matchCmd: (args) => args.includes("add") && args.includes("--pathspec-from-file=-"),
+        result: {
+          exitCode: 128,
+          stdout: "",
+          stderr: "error: open(\"private-locked.txt\"): Permission denied\nerror: unable to index file 'private-locked.txt'",
+        },
+        expectedOp: "add",
+        expectedCause: "permission",
+      },
+      {
+        name: "missing-path",
+        matchCmd: (args) => args.includes("add") && args.includes("--pathspec-from-file=-"),
+        result: { exitCode: 128, stdout: "", stderr: "fatal: pathspec 'private-gone.txt' did not match any files" },
+        expectedOp: "add",
+        expectedCause: "missing_path",
+      },
+      {
+        name: "index-lock-on-remove",
+        matchCmd: (args) => args[0] === "update-index" && args.includes("--force-remove"),
+        result: {
+          exitCode: 128,
+          stdout: "",
+          stderr: "fatal: Unable to create '/tmp/private/daex-autosave-idx-123.lock': File exists.",
+        },
+        expectedOp: "remove",
+        expectedCause: "index_lock",
+        removeConfig: true,
+      },
+    ];
+    let step = 0;
+    for (const item of cases) {
+      if (item.removeConfig && fs.existsSync(path.join(cwd, "config"))) {
+        fs.unlinkSync(path.join(cwd, "config"));
+      }
+      let sawEnglishEnv = false;
+      const runSpy = vi.spyOn(gitMod, "runGit").mockImplementation(async (args, opts) => {
+        if (item.matchCmd(args)) {
+          sawEnglishEnv = opts.env?.LANGUAGE === "C" && opts.env?.LC_MESSAGES === "C";
+          return {
+            exitCode: item.result.exitCode,
+            stdout: item.result.stdout,
+            stderr: item.result.stderr,
+            timedOut: item.result.timedOut === true,
+          };
+        }
+        return realRunGit(args, opts);
+      });
+      nowSpy.mockReturnValue(baseNow + (step++) * 2 * 60 * 60 * 1000);
+      let caught: unknown = null;
+      try {
+        await service.saveLaneSnapshot(saveArgs());
+      } catch (error) {
+        caught = error;
+      } finally {
+        runSpy.mockRestore();
+      }
+      expect(sawEnglishEnv, item.name).toBe(true);
+      expect(caught, item.name).toBeInstanceOf(Error);
+      reportTerminalAutoSave("periodic_10m", null, caught);
+    }
+    // Plain unattributed stage error still reports without stage_op/stage_cause.
+    nowSpy.mockReturnValue(baseNow + (step++) * 2 * 60 * 60 * 1000);
+    reportTerminalAutoSave("turn_end", null, new Error("Failed to stage the snapshot: private-unattributed"));
+    await client.flush();
+    expect(envelopes).toHaveLength(cases.length + 1);
+    expect(envelopes.join("")).not.toMatch(/private-|daex-autosave-idx|host-safety-/);
+    const parsed = envelopes.map((raw) => JSON.parse(raw)[1][0][1]);
+    expect(parsed.map((event) => event.fingerprint)).toEqual(Array(cases.length + 1).fill(["desktop", "auto_save", "stage"]));
+    expect(parsed.slice(0, cases.length).map((event) => ({
+      stage_op: event.tags.stage_op,
+      stage_cause: event.tags.stage_cause,
+    }))).toEqual(cases.map((item) => ({ stage_op: item.expectedOp, stage_cause: item.expectedCause })));
+    expect(parsed[cases.length].tags).not.toHaveProperty("stage_op");
+    expect(parsed[cases.length].tags).not.toHaveProperty("stage_cause");
+  } finally {
+    nowSpy.mockRestore();
+    connectSentry(null as unknown as SentryApi);
+    await client.close();
+  }
 });

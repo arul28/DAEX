@@ -6,10 +6,12 @@ import { DAEX_LOCAL_SAVE_REF_PREFIX, DAEX_SAVE_REF_PREFIX } from "../../../share
 import { isCodedError } from "../../../shared/codedError";
 import { MAX_ARTIFACT_FILE_BYTES, checkGitHistory, containsSecretContentAsync, forEachGitObject, isIgnoredAutoSavePath, isSecretFileName } from "./gitHistorySafety";
 import { isNonFastForward, isOnBranch } from "./branchSafety";
-import { runGit } from "./git";
+import { runGit, type GitRunResult } from "./git";
+import { GIT_ENGLISH_MESSAGES_ENV } from "./gitReadEnv";
 import { isGitAuthFailure, privateSaveDestination, runGitWithGithubAuthFallback, withRepositoryBarrier } from "./gitTransportAuth";
 import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
+import type { AutoSaveStageCause, AutoSaveStageOp } from "../../../shared/sentry/isolatedFailures";
 import type { Logger } from "../logging/logger";
 import type { FeatureAnalytics } from "../analytics/featureProductAnalytics";
 import type { ProductAnalyticsSurface } from "../../../shared/types/productAnalytics";
@@ -70,6 +72,23 @@ export type DaexAutoSaveResult =
       skippedSecretFiles: string[];
     };
 
+const autoSaveStageDiagnostics = new WeakMap<Error, { op: AutoSaveStageOp; cause: AutoSaveStageCause }>();
+
+function classifyAutoSaveStageFailure(result: Pick<GitRunResult, "timedOut" | "stderr" | "stdout">): AutoSaveStageCause {
+  if (result.timedOut) return "timeout";
+  const text = `${result.stderr}\n${result.stdout}`;
+  if (/git working directory not found:|unable to read current working directory/i.test(text)) return "worktree_missing";
+  if (/unable to create ['"][^'"]*\.lock['"]|another git process seems to be running/i.test(text)) return "index_lock";
+  if (/no space left on device|disk quota exceeded|\bENOSPC\b/i.test(text)) return "disk_full";
+  if (/permission denied|operation not permitted|access is denied|device or resource busy|text file busy|\b(?:EACCES|EPERM)\b/i.test(text)) return "permission";
+  if (/did not match any files|no such file or directory|does not exist|cannot stat|unable to stat/i.test(text)) return "missing_path";
+  if (/external filter .* failed|clean filter .* failed|filter-process/i.test(text)) return "filter_failed";
+  if (/(?:LF|CRLF) would be replaced by (?:CRLF|LF)/i.test(text)) return "line_ending";
+  if (/invalid path|filename too long|file name too long|\bENAMETOOLONG\b/i.test(text)) return "invalid_path";
+  if (/unsupported file type|is beyond a symbolic link|cannot be added|unable to index file/i.test(text)) return "unindexable_file";
+  return "other";
+}
+
 /** Called only after coalesced saves have drained and the drive watcher has declined a retry. */
 export function reportTerminalAutoSave(reason: string, result: DaexAutoSaveResult | null, error?: unknown): void {
   const trigger = reason.startsWith("periodic_10m") ? "periodic_10m" : reason.startsWith("turn_error") ? "turn_error" : "turn_end";
@@ -88,7 +107,12 @@ export function reportTerminalAutoSave(reason: string, result: DaexAutoSaveResul
       : message.startsWith("Cannot inspect the snapshot") ? "inspect"
       : message.startsWith("write-tree failed") ? "write_tree"
       : message.startsWith("commit-tree failed") ? "commit" : "snapshot";
-    reportDesktopFailure("auto_save", step, error, { trigger, retry });
+    const stageDiag = step === "stage" && error instanceof Error ? autoSaveStageDiagnostics.get(error) : undefined;
+    reportDesktopFailure("auto_save", step, error, {
+      trigger,
+      retry,
+      ...(stageDiag ? { stage_op: stageDiag.op, stage_cause: stageDiag.cause } : {}),
+    });
   }
 }
 
@@ -333,15 +357,20 @@ export function createDaexAutoSaveService(deps: {
           if (!replaced.has(file)) skippedLargeFiles.push(file);
         }
       }
-      const stage = async (command: string[], paths: string[]) => {
+      const stageEnv = { ...GIT_ENGLISH_MESSAGES_ENV, ...indexEnv };
+      const stage = async (op: AutoSaveStageOp, command: string[], paths: string[]) => {
         if (!paths.length) return;
         const result = await runGit(command, {
-          cwd: args.worktreePath, timeoutMs: 60_000, env: indexEnv, stdin: paths.join("\0") + "\0",
+          cwd: args.worktreePath, timeoutMs: 60_000, env: stageEnv, stdin: paths.join("\0") + "\0",
         });
-        if (result.exitCode !== 0) throw new Error(`Failed to stage the snapshot: ${result.stderr.trim()}`);
+        if (result.exitCode !== 0) {
+          const error = new Error(`Failed to stage the snapshot: ${result.stderr.trim()}`);
+          autoSaveStageDiagnostics.set(error, { op, cause: classifyAutoSaveStageFailure(result) });
+          throw error;
+        }
       };
-      await stage(["update-index", "--force-remove", "-z", "--stdin"], toRemove);
-      await stage(["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], toAdd);
+      await stage("remove", ["update-index", "--force-remove", "-z", "--stdin"], toRemove);
+      await stage("add", ["--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], toAdd);
 
       // Inspect the actual staged blobs, including clean filters and tracked edits.
       if (toAdd.length > 0) {
@@ -370,7 +399,7 @@ export function createDaexAutoSaveService(deps: {
           }
         });
         if (excluded.size > 0) {
-          await stage(["update-index", "--force-remove", "-z", "--stdin"], [...excluded]);
+          await stage("exclude", ["update-index", "--force-remove", "-z", "--stdin"], [...excluded]);
           // Back to the version HEAD has, as for a secret file name above.
           if (headSha) {
             const head = await runGit(["ls-tree", "-r", "-z", "--full-tree", headSha], {
@@ -378,7 +407,7 @@ export function createDaexAutoSaveService(deps: {
             });
             if (head.exitCode !== 0 || head.stdoutTruncated) throw new Error("Cannot read the last commit of this lane.");
             const removed = new Set(toRemove);
-            await stage(["update-index", "-z", "--index-info"], head.stdout.split("\0").filter((entry) => {
+            await stage("restore", ["update-index", "-z", "--index-info"], head.stdout.split("\0").filter((entry) => {
               const file = entry.slice(entry.indexOf("\t") + 1);
               return excluded.has(file) && !removed.has(file);
             }));

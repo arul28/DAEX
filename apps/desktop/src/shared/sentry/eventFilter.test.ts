@@ -736,6 +736,35 @@ describe("createSentryEventHooks", () => {
     expect(elsewhere?.tags).not.toHaveProperty("cause");
   });
 
+  it("keeps only closed auto_save stage diagnostics, and only on auto_save stage failures", () => {
+    const send = (stage: string, kind: string, tags: Record<string, string>) => createSentryEventHooks().beforeSend({
+      fingerprint: ["desktop", stage, kind],
+      exception: { values: [{ type: "AdeProblem", value: "DAEX operation failed", mechanism: { type: "ade", handled: true } }] },
+      tags: { daex_isolated: "desktop_failure", area: "desktop", stage, failure_kind: kind, ...tags },
+    });
+    for (const op of ["remove", "add", "exclude", "restore"]) {
+      for (const cause of [
+        "timeout", "worktree_missing", "index_lock", "disk_full", "permission",
+        "missing_path", "filter_failed", "line_ending", "invalid_path", "unindexable_file", "other",
+      ]) {
+        expect(send("auto_save", "stage", { stage_op: op, stage_cause: cause })?.tags)
+          .toMatchObject({ stage_op: op, stage_cause: cause });
+      }
+    }
+    for (const event of [
+      send("auto_save", "stage", { stage_op: "add private-op", stage_cause: "permission private-path" }),
+      send("auto_save", "status", { stage_op: "add", stage_cause: "timeout" }),
+      send("auto_save", "write_tree", { stage_op: "add", stage_cause: "disk_full" }),
+      send("auto_save_sync", "push", { stage_op: "add", stage_cause: "timeout" }),
+      send("project_publish", "unexpected", { stage_op: "add", stage_cause: "other" }),
+    ]) {
+      expect(event?.tags.daex_isolated).toBe("desktop_failure");
+      expect(event?.tags).not.toHaveProperty("stage_op");
+      expect(event?.tags).not.toHaveProperty("stage_cause");
+      expect(JSON.stringify(event)).not.toContain("private-");
+    }
+  });
+
   it("delivers each admitted fixed problem without ambient SDK scope or attachments, preserving ordinary diagnostics", async () => {
     enableSentryDiagnostics();
     recordLogTailLine("ambient-log");
