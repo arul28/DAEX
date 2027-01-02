@@ -52,6 +52,7 @@ export const ADE_ACTION_DOMAIN_NAMES = [
   "linear_issue_tracker",
   "github",
   "jira",
+  "verify",
   "usage",
   "analytics",
   "storage",

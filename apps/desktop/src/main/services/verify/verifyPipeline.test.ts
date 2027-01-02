@@ -1,0 +1,126 @@
+/**
+ * A whole review against a real repository, with the agents' answers given. What is "proven" is posted
+ * on somebody's pull request as a fact, and a script runs on the person's computer, so the contracts are:
+ * only four agreeing runs prove a bug, a fork's code is never run, and the judge can't wave a proven bug away.
+ */
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { verifySandboxPolicy } from "../../../shared/verify/verifyPolicy";
+import { defaultVerifyRepoConfig, pendingVerifySteps, type VerifyChatRole, type VerifyFinding, type VerifyRun, type VerifyRunAssignment } from "../../../shared/verify/verifyTypes";
+import { dedupeCandidates, judgedFindings, judgeVerdictsIn, type VerifyCandidate } from "./verifyFindings";
+import { createStepBoard, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
+import { verifyCommandEnv } from "./verifyWorkspace";
+
+let root: string;
+let repo: string;
+let base: string;
+let head: string;
+const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", ...args], { cwd: repo, encoding: "utf8" }).trim();
+const write = (file: string, text: string) => fs.writeFileSync(path.join(repo, file), text);
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-verify-"));
+  repo = path.join(root, "repo");
+  fs.mkdirSync(repo);
+  git("init", "-q", "-b", "main");
+  write("sum.cjs", "exports.sum = (list) => list.reduce((a, b) => a + b, 0);\nexports.old = () => 1;\n");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  base = git("rev-parse", "HEAD");
+  write("sum.cjs", "exports.sum = (list) => list.reduce((a, b) => a + b);\nexports.old = () => 1;\n");
+  git("commit", "-qam", "head");
+  head = git("rev-parse", "HEAD");
+});
+afterEach(() => { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }); });
+
+const suspect = JSON.stringify({ file: "sum.cjs", line: 1, severity: "high", title: "Summing an empty list throws", explanation: "reduce has no first value." });
+/** A script that says `bug` when `wrong` holds, and leaves a file behind so that a test can count its runs. */
+const script = (wrong: string) => JSON.stringify({
+  verdict: "repro", explanation: "It throws.", fileName: "check.cjs", command: "node check.cjs",
+  content: `const { sum, old } = require("./sum.cjs");\nrequire("fs").appendFileSync(${JSON.stringify(path.join(root, "ran"))}, "x");\nlet threw = false;\ntry { sum([]); } catch { threw = true; }\nconsole.log("DAEX_VERIFY_RESULT:", ${wrong} ? "bug" : "ok");\n`,
+});
+const runsOfScript = () => (fs.existsSync(path.join(root, "ran")) ? fs.readFileSync(path.join(root, "ran"), "utf8").length : 0);
+
+function assignment(change: Partial<VerifyRunAssignment> = {}, isFork = false): VerifyRunAssignment {
+  const config = defaultVerifyRepoConfig({ kind: "own_machine", machineKey: "m" });
+  const run: VerifyRun = {
+    id: "run-1", repo: "kite/app", prNumber: 7, prTitle: "Change", prUrl: "", author: "ada", isFork, headSha: head, baseSha: base, headRef: "f", baseRef: "main", trigger: "push", status: "running",
+    steps: pendingVerifySteps(), chats: [], target: config.computeConfig.target, machineKey: "m", laneId: null, rechecks: [], publish: null, creditsMilli: 0, error: null, supersededBy: null,
+    createdAt: 0, startedAt: 0, endedAt: null, updatedAt: 0,
+  };
+  return { run, config, sandbox: verifySandboxPolicy(config, run), priorFindings: [], lastReviewedSha: null, ...change };
+}
+
+async function review(given: VerifyRunAssignment, answers: Partial<Record<VerifyChatRole, (prompt: string) => string>>) {
+  const roles = new Map<string, VerifyChatRole>();
+  const agents: VerifyAgents = {
+    open: async (role) => { const id = `chat-${roles.size}`; roles.set(id, role); return id; },
+    ask: async (id, prompt) => ({ text: answers[roles.get(id)!]?.(prompt) ?? "", finished: true }),
+  };
+  const result = await runVerifyReview(given, {
+    projectRoot: repo, workDir: fs.mkdtempSync(path.join(root, "work-")), commits: { head, base, refs: [] }, agents, readSecrets: () => ({}), report: () => undefined, signal: new AbortController().signal, log: () => undefined,
+  }, createStepBoard(() => undefined));
+  return { ...result, roles: [...roles.values()] };
+}
+/** The judge's line for each id it was shown. */
+const judge = (line: object) => (prompt: string) => [...prompt.matchAll(/^id: (\S+)$/gm)].map(([, id]) => JSON.stringify({ id, ...line })).join("\n");
+
+it("proves a bug with four runs, counts it once, and keeps it though the judge calls it rare", async () => {
+  const result = await review(assignment(), { detective: () => `CHECKED sum.cjs\n${suspect}`, scientist: () => script("threw"), judge: judge({ keep: false, reason: "UNLIKELY" }) });
+  expect(result.roles.filter((role) => role === "detective")).toHaveLength(3);
+  expect(result.roles.filter((role) => role === "scientist")).toHaveLength(1);
+  expect(runsOfScript()).toBe(4);
+  expect(result.findings).toMatchObject([{ tier: "PROVEN", file: "sum.cjs", line: 1, inDiff: true }]);
+  expect(result.findings[0]!.headOutput).toContain("bug");
+  expect(result.findings[0]!.baseOutput).toContain("ok");
+  // Nothing ran in the person's own checkout.
+  expect(git("status", "--porcelain")).toBe("");
+}, 60_000);
+
+it("drops a bug that was there before, and one its script does not show", async () => {
+  const answers = { detective: () => suspect, judge: judge({ keep: true, reason: "REAL" }) };
+  expect((await review(assignment(), { ...answers, scientist: () => script("old() === 1") })).findings).toEqual([]);
+  expect((await review(assignment(), { ...answers, scientist: () => script("false") })).findings).toEqual([]);
+}, 60_000);
+
+it("runs nothing of a fork, whatever the agent hands over, and marks an earlier bug fixed only when its script says so", async () => {
+  const fork = await review(assignment({}, true), { detective: () => suspect, scientist: () => script("threw"), judge: judge({ keep: true, reason: "REAL" }) });
+  expect(runsOfScript()).toBe(0);
+  expect(fork.findings).toMatchObject([{ tier: "VERIFIED_STATIC" }]);
+
+  const earlier = (id: string, wrong: string): VerifyFinding => {
+    const { fileName, content, command } = JSON.parse(script(wrong));
+    return { id, tier: "PROVEN", severity: "high", file: "sum.cjs", line: 1, inDiff: true, title: id, explanation: "", reproScript: { fileName, content, command } };
+  };
+  const again = await review(assignment({ priorFindings: [earlier("open", "threw"), earlier("gone", "false")], lastReviewedSha: head }), {});
+  expect(again.roles).toEqual([]);
+  expect(again.rechecks).toEqual([{ findingId: "open", status: "still_failing" }, { findingId: "gone", status: "fixed" }]);
+  expect(again.findings.map((finding) => finding.id)).toEqual(["open"]);
+}, 60_000);
+
+it("puts the same bug together across reviewers and keeps two bugs on one line apart", () => {
+  const candidate = (id: string, line: number, title: string, explanation: string, severity: VerifyCandidate["severity"] = "medium"): VerifyCandidate => ({ id, file: "a.ts", line, title, explanation, severity, votes: 1 });
+  const kept = dedupeCandidates([
+    candidate("1", 40, "Restore drops the table when the backup is empty", "rows[0] is undefined"),
+    candidate("2", 43, "An empty backup makes restore drop the table", "rows[0] is undefined, so the insert throws after the drop", "critical"),
+    candidate("3", 41, "Lock stays held after a timeout", "release() is skipped by the early exit"),
+  ]);
+  expect(kept).toMatchObject([{ id: "1", votes: 2, severity: "critical" }, { id: "3", votes: 1 }]);
+});
+
+it("lets the judge drop a proven bug only for a named reason, and needs its yes for one that was only read", () => {
+  const finding = (id: string, tier: VerifyFinding["tier"]): VerifyFinding => ({ id, tier, severity: "high", file: "a.ts", line: 1, inDiff: true, title: id, explanation: "" });
+  const all = [finding("rare", "PROVEN"), finding("meant", "PROVEN"), finding("read", "VERIFIED_STATIC"), finding("silent", "VERIFIED_STATIC")];
+  const said = judgeVerdictsIn('{"id":"rare","keep":false,"reason":"too rare"}\n{"id":"meant","keep":false,"reason":"intended behavior"}\n{"id":"read","keep":true,"reason":"REAL"}');
+  expect(judgedFindings(all, said).map((entry) => entry.id)).toEqual(["rare", "read"]);
+  expect(judgedFindings(all, new Map()).map((entry) => entry.id)).toEqual(["rare", "meant"]);
+});
+
+it("hides this computer's keys and sign-ins from code under review", () => {
+  const env = verifyCommandEnv({ PORT: "1" }, { PATH: "/bin", GITHUB_TOKEN: "x", ANTHROPIC_API_KEY: "x", MY_PASSWORD: "x", ADE_MACHINE_KEY: "x", DATABASE_URL: "x" });
+  expect(env).toMatchObject({ PATH: "/bin", PORT: "1", GIT_TERMINAL_PROMPT: "0" });
+  expect(Object.values(env)).not.toContain("x");
+});

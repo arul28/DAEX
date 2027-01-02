@@ -1,0 +1,90 @@
+# DAEX Verify
+
+Reviews of GitHub pull requests that prove the bugs they report. A review runs
+on the person's own computer with the model they picked, and `daex[bot]` posts
+what it found. The engine, the server, the relay and the CLI are here. The page
+in the apps and the iPhone screens are not built yet.
+
+## Where the code is
+
+| Part | Path |
+|---|---|
+| Contract | `apps/desktop/src/shared/verify/`: `verifyTypes.ts` (settings, runs, findings, and the parsers every side uses), `verifyPolicy.ts` (what starts a review, what its computer may hold), `verifyGithubFormat.ts` (the hidden marker, the comments, and the plan of what to post), `verifyRoutes.ts` (routes and `type=verify` links), `verifyBridge.ts` (`window.ade.verify`) |
+| Server | `apps/account-directory/src/cloud/verify.ts` (`/cloud/verify/*`), `verifyGithubAccess.ts` (GitHub reads as the account), `verifyCredits.ts` (rates), migration `0180_cloud_verify.sql` |
+| GitHub | `apps/webhook-relay/src/verifyGithub.ts` (events in, reviews out), `githubAppAuth.ts` (the App's key) |
+| Engine | `apps/desktop/src/main/services/verify/`: `verifyService.ts` (takes runs, lanes, chats, reports), `verifyPipeline.ts` (one review), `verifyFindings.ts` (what counts as proof), `verifyPrompts.ts`, `verifyDiff.ts`, `verifyWorkspace.ts` (checkouts, commands, the app), `verifyEnvironment.ts` (finding out how a project starts, and testing it) |
+| Brain | `apps/ade-cli/src/bootstrap.ts`, action domain `verify`, sync commands `verify.*`, `cliVerify.ts` (`daex verify`) |
+| Preview | `browserMockVerify.ts`: `?mockVerify=new\|working\|clean\|offline\|no-github\|failed\|old-server` |
+
+## How a review goes
+
+1. GitHub tells the relay about a pull request (opened, pushed to, ready for
+   review, or a comment `@daex verify` by someone who can write to the
+   repository). The relay passes it to the server, which knows whether the
+   repository has Verify on and whether its settings want this one. A newer
+   commit ends the older review.
+2. The brain of the computer named in the settings claims the run
+   (`POST /cloud/verify/claim`). It asks when a GitHub event reaches it, when
+   somebody asks for a review there, and every two minutes while it has a
+   repository to watch. A run nobody claims in a day is skipped. One whose
+   computer is silent for ten minutes fails.
+3. Three reviewers read the change, each with its own question and its own order
+   of files. A diff over 30,000 characters is split. The same bug found twice
+   counts once.
+4. A scientist writes one script for each suspicion. The engine, not the agent,
+   runs it twice with the pull request and twice without.
+5. A judge checks what is left.
+6. The server asks the relay to post: a check, at most eight comments on lines,
+   and one summary that is written over at the next push. A thread is resolved
+   when its bug's script passes.
+
+## Rules to keep
+
+- **PROVEN means four runs that agree**: the bug twice with the pull request,
+  and not once in two runs without it. Anything less is `VERIFIED_STATIC`, and
+  that needs the judge's yes. The judge drops a proven bug only as
+  `INTENDED_BEHAVIOR`, `UNREALISTIC_CALLER` or `BROKEN_HARNESS`.
+- **Nothing of a fork is run.** Its review reads the diff in a lane of the base
+  commit, with no secret. GitHub says whether it is a fork, never a client.
+- **No sign-in reaches the code under review.** Commands run without the names
+  in `PRIVATE_ENV`, with git and `gh` pointed away from the person's own. The
+  project secrets a repository lists go only to the app's start command. The
+  settings hold their names, never a value.
+- That is not a sandbox. Code of a pull request from the repository itself runs
+  as the person, as it would in their own terminal.
+- **Findings are text from a model that read somebody's pull request.** What is
+  posted has no HTML, mention or image of its own, and `publicText` takes out
+  keys and this computer's folders. Anyone can type a marker, so a client checks
+  that the App wrote the comment before it shows a card.
+- **Reviews stay out of the person's work.** Their lanes have
+  `createdBy.kind: "verify"` and their chats `surface: "verify"` and
+  `verifyRunId`. The host leaves them out of every list. Only the newest ten
+  lanes are kept.
+- **Any model may be used**, a Claude or ChatGPT plan too: the person picks it
+  for this. DAEX Free Models can't.
+- **One account reviews a repository at a time**, and only one that can push
+  there. An agent may ask for a review and read it. Turning Verify on, its
+  settings and "this is intended" are the person's (`ADE_ACTION_CTO_ONLY`).
+
+## DAEX Cloud
+
+Cloud sizes can be saved and are refused when Verify is turned on with one
+(`VERIFY_CLOUD_COMPUTERS`). A Cloud computer is signed in with the person's
+whole account, so a pull request's code there could read their vault. Reviews
+can run there once those computers get a limited sign-in.
+
+The price is set already (`verifyCredits.ts`). A review shows no ads, so every
+size bills at its full rate, Small too (5 credits an hour, on every plan). The
+server counts by its own clock. A review on the person's own computer uses no
+credits.
+
+`refreshSnapshotFromVerify` (`repoSnapshots.ts`) makes the shared snapshot again
+when the default branch moved. It refuses a computer that ever checked out a
+pull request. Nothing calls it until reviews run on DAEX Cloud.
+
+## Deploy
+
+Apply migration `0180_cloud_verify.sql`, then deploy the account directory, then
+the relay. Both already share `CLOUD_EVENT_WAKE_SECRET`. The GitHub App needs
+"Checks: write" and "Pull requests: write". Without the first, a review is
+posted without its check and the run says `checksPermissionMissing`.

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { ADE_DEEPLINK_SCHEME, buildDeeplink } from "../../../shared/deeplinks";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { NOT_A_VERIFY_LANE_SQL } from "../../../shared/laneCreator";
 import { hasColumn, hasTable, openReadOnlyDatabase } from "../projects/readOnlySqlite";
 import type { SearchCandidate } from "./searchIndexQuery";
 import type { ParsedSearchQuery } from "./searchQueryParser";
@@ -80,6 +81,7 @@ export function readColdProjectLanes(adeDbPath: string): ColdLanesCacheEntry | n
     const whereParts: string[] = [];
     if (hasStatus) whereParts.push("coalesce(status, 'active') != 'archived'");
     if (hasArchivedAt) whereParts.push("archived_at is null");
+    if (hasColumn(db, "lanes", "created_by_json")) whereParts.push(NOT_A_VERIFY_LANE_SQL);
     const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
 
     const rows = db

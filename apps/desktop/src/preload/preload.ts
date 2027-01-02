@@ -200,6 +200,7 @@ import {
 import type { AccountProjectSettingChange, AccountProjectSettingValues } from "../shared/adeCloud/projectSettings";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { AdeCloudAccountCallFn } from "../shared/adeCloud/accountCalls";
+import { createVerifyBridge } from "../shared/verify/verifyBridge";
 import { markExpected } from "../shared/expectedError";
 import { savedChatsMachineKey } from "../shared/cloudSavedChats";
 import type {
@@ -15412,6 +15413,12 @@ const adeBridge = {
       };
     },
   },
+  verify: createVerifyBridge(
+    ((call) => ipcRenderer.invoke(IPC.adeCloudAccountCall, call)) as AdeCloudAccountCallFn,
+    (action, args, pin) => callPinnedOrBoundRuntimeActionOr(pin, "verify", action, { args: args as Record<string, unknown> }, async () => {
+      throw new Error(`Verify needs a connected ${BRAND.NAME} runtime.`);
+    }),
+  ),
   jira: {
     getConnectionStatus: async (pin?: OpenProjectBinding | null): Promise<JiraConnectionStatus> =>
       callPinnedOrBoundRuntimeActionOr(pin, "jira", "getConnectionStatus", {}, async () => {

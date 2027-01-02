@@ -3304,7 +3304,8 @@ const isUnattendedChatSession = (session: AgentChatSession): boolean =>
   session.identityKey === "cto"
   || session.spawnKind === "subagent"
   || Boolean(session.orchestrationParentSessionId?.trim())
-  || session.surface === "automation";
+  || session.surface === "automation"
+  || session.surface === "verify";
 
 /** The hops of an ask sent from a turn this message opens: its ask's hops + 1, else 0. */
 const askHopsAfter = (metadata: AgentChatEventMetadata | null | undefined): number => {
@@ -3799,6 +3800,7 @@ type PersistedChatState = OpenCodeLaunchPin & {
   parentLinkOrigin?: "assigned" | "restored_elsewhere";
   automationId?: string | null;
   automationRunId?: string | null;
+  verifyRunId?: string;
   capabilityMode?: CtoCapabilityMode;
   completion?: AgentChatCompletionReport | null;
   codexGoal?: CodexThreadGoal | null;
@@ -16669,6 +16671,7 @@ export function createAgentChatService(args: {
     if (!freeModelsRelay?.available()) return ADE_FREE_MODELS_SIGN_IN_MESSAGE;
     if (
       managed.session.surface === "automation"
+      || managed.session.surface === "verify"
       || managed.session.automationRunId
       || metadata?.automationRun
       || metadata?.scheduledWake
@@ -19911,6 +19914,8 @@ export function createAgentChatService(args: {
     // Intercept ExitPlanMode to show a plan approval UI instead of letting the
     // SDK handle it natively (which just collapses into the work log).
     if (toolName === "ExitPlanMode") {
+      // Nobody reads a review's plan: its answer is its text.
+      if (managed.session.surface === "verify") return { behavior: "deny", message: "Nobody is here to approve a plan. Write your answer as text." };
       // Idempotency guard: if plan mode was already exited (e.g. retry after
       // the first approval), return immediately without showing the approval UI
       // again. This prevents the retry loop caused by the SDK's ExitPlanMode
@@ -28978,6 +28983,7 @@ export function createAgentChatService(args: {
       ...(managed.parentLinkOrigin ? { parentLinkOrigin: managed.parentLinkOrigin } : {}),
       ...(managed.session.automationId ? { automationId: managed.session.automationId } : {}),
       ...(managed.session.automationRunId ? { automationRunId: managed.session.automationRunId } : {}),
+      ...(managed.session.verifyRunId ? { verifyRunId: managed.session.verifyRunId } : {}),
       ...(managed.session.capabilityMode ? { capabilityMode: managed.session.capabilityMode } : {}),
       ...(managed.session.completion ? { completion: managed.session.completion } : {}),
       ...(managed.session.codexGoal ? { codexGoal: normalizeAdeCodexGoal(managed.session.codexGoal, managed.codexGoalBudgetHeld === true) } : {}),
@@ -29584,7 +29590,7 @@ export function createAgentChatService(args: {
         ? record.strictMcpConfig
         : undefined;
       const mcpCapability = normalizeCallerMcpCapability(record.mcpCapability, strictMcpConfig === true);
-      const surface = record.surface === "automation" || record.surface === "personal"
+      const surface = record.surface === "automation" || record.surface === "personal" || record.surface === "verify"
         ? record.surface
         : "work";
       // Read back under the same surface rule the create path applies. A record
@@ -29877,6 +29883,9 @@ export function createAgentChatService(args: {
           : {}),
         ...(typeof record.automationRunId === "string" && record.automationRunId.trim().length
           ? { automationRunId: record.automationRunId.trim() }
+          : {}),
+        ...(typeof record.verifyRunId === "string" && record.verifyRunId.trim().length
+          ? { verifyRunId: record.verifyRunId.trim() }
           : {}),
         ...(capabilityMode ? { capabilityMode } : {}),
         ...(completion ? { completion } : {}),
@@ -31532,7 +31541,7 @@ export function createAgentChatService(args: {
     turnStartedAt: string | null | undefined,
   ): void => {
     if (!turnStartedAt || managed.deleted || lastTurnWasStopped(managed)) return;
-    if ((managed.session.surface ?? "work") === "automation") return;
+    if (managed.session.surface === "automation" || managed.session.surface === "verify") return;
     const isBackgroundWake = managed.lastTurnWasBackgroundWake === true;
     const idleSinceAt = managed.session.idleSinceAt;
     const isUnchanged = () =>
@@ -42705,6 +42714,7 @@ export function createAgentChatService(args: {
         ...(persisted?.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
         automationId: persisted?.automationId ?? null,
         automationRunId: persisted?.automationRunId ?? null,
+        ...(persisted?.verifyRunId ? { verifyRunId: persisted.verifyRunId } : {}),
         ...(persisted?.surface ? { surface: persisted.surface } : {}),
         ...(persisted?.surface === "personal" && persisted.personalProfile
           ? { personalProfile: persisted.personalProfile }
@@ -65580,7 +65590,7 @@ export function createAgentChatService(args: {
       // automation created: its run ends at the first result and would miss the
       // answer. A run in a person's own bound chat says what is still going.
       // Read in the CLI (2.1.319, re-checked 2.1.358), not documented: recheck on a bump.
-      ...(!lightweight && !managed.session.automationRunId ? { CLAUDE_AUTO_BACKGROUND_TASKS: "1" } : {}),
+      ...(!lightweight && !managed.session.automationRunId && !managed.session.verifyRunId ? { CLAUDE_AUTO_BACKGROUND_TASKS: "1" } : {}),
       // The person allowed full access as root on this machine
       // (`claudeRootFullAccess.ts`): Claude is told it runs in a sandbox.
       ...(claudePermissionMode === "bypassPermissions" && claudeRootRuleApplies(process.env) ? { IS_SANDBOX: "1" } : {}),
@@ -72807,6 +72817,7 @@ export function createAgentChatService(args: {
     if (
       parentSession?.identityKey
       || parentSession?.surface === "automation"
+      || parentSession?.surface === "verify"
       || parentSession?.surface === "personal"
     ) {
       return null;
@@ -72888,6 +72899,7 @@ export function createAgentChatService(args: {
     personalProfile: requestedPersonalProfile,
     automationId,
     automationRunId,
+    verifyRunId,
     inheritedUnattended,
     requestedCwd,
     attachmentRoots: requestedAttachmentRoots,
@@ -73995,6 +74007,7 @@ export function createAgentChatService(args: {
         }) ? { inheritedUnattended: true as const } : {}),
         automationId: automationId?.trim() ? automationId.trim() : null,
         automationRunId: automationRunId?.trim() ? automationRunId.trim() : null,
+        ...(surface === "verify" && verifyRunId?.trim() ? { verifyRunId: verifyRunId.trim() } : {}),
         capabilityMode,
         completion: null,
         ...(normalizedGoal ? { goal: normalizedGoal } : {}),
@@ -96007,6 +96020,7 @@ export function createAgentChatService(args: {
         ? { inheritedUnattended: true as const } : {}),
       automationId: liveSession?.automationId ?? persisted?.automationId ?? null,
       automationRunId: liveSession?.automationRunId ?? persisted?.automationRunId ?? null,
+      ...((liveSession ?? persisted)?.verifyRunId ? { verifyRunId: (liveSession ?? persisted)!.verifyRunId } : {}),
       capabilityMode: liveSession?.capabilityMode ?? persisted?.capabilityMode ?? inferCapabilityMode(provider),
       completion: liveSession?.completion ?? persisted?.completion ?? null,
       // Stored goals are already normalized for their chat (a held budget stays).
@@ -96403,7 +96417,7 @@ export function createAgentChatService(args: {
     return summaries
       .filter((summary) => includeIdentity || !summary.identityKey)
       .filter((summary) => includeSideChats || !summary.sideChatParentSessionId)
-      .filter((summary) => includeAutomation || (summary.surface ?? "work") !== "automation")
+      .filter((summary) => includeAutomation || (summary.surface !== "automation" && summary.surface !== "verify"))
       .filter((summary) => includeArchived || summary.archivedAt == null);
   };
 
@@ -96477,7 +96491,7 @@ export function createAgentChatService(args: {
       // flushes or full 80-field summary hydration.
       const persisted = liveSession ? null : readPersistedStateReadOnly(row.id, scope);
       const surface = liveSession?.surface ?? persisted?.surface ?? "work";
-      if (surface === "automation") continue;
+      if (surface === "automation" || surface === "verify") continue;
       const lineage = collectSpawnLineageFields(liveSession, persisted);
       const provider = liveSession?.provider ?? persisted?.provider ?? providerFromToolType(row.toolType);
       const { model, hydratedModelId } = resolveSummaryModel(provider, liveSession, persisted);
@@ -97820,7 +97834,7 @@ export function createAgentChatService(args: {
 
   /**
    * Whose chat this is when it is never a Work row (`isHiddenFromWork`): the
-   * CTO's, a scout's or a side chat; null for a Work chat. Read without
+   * CTO's, a scout's, a side chat or a DAEX Verify reviewer; null for a Work chat. Read without
    * summarizing it, for a chat outside the list's window or whose summary
    * could not be read.
    */
@@ -99662,7 +99676,8 @@ export function createAgentChatService(args: {
       backgroundWork: waitingOnPerson && worksBehindOpenCard(managed),
       lastActivityAt: managed.lastActivityTimestamp,
       // An automation's run: the cloud computer reports it as full-price work (Pricing v3).
-      automation: managed.session.surface === "automation" || Boolean(managed.session.automationRunId),
+      automation: managed.session.surface === "automation" || managed.session.surface === "verify"
+        || Boolean(managed.session.automationRunId),
     };
   };
 
@@ -113192,7 +113207,9 @@ export function createAgentChatService(args: {
       : null;
     return await new Promise<AgentChatBackgroundTurnResult>((resolve, reject) => {
       const collector: SessionTurnCollector = {
-        ...(metadata?.automationRun && !metadata.automationRun.attended ? { unattended: true } : {}),
+        // Nobody watches these: a question is declined, never waited on.
+        ...((metadata?.automationRun && !metadata.automationRun.attended) || managed.session.surface === "verify"
+          ? { unattended: true } : {}),
         resolve,
         reject,
         output: [],

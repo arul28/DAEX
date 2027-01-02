@@ -1991,6 +1991,16 @@ for a renewal and the cron. The differences:
 - `POST /cloud/upstream/github/token` needs a `repo`, answers only for a
   project the account has a task in, and refuses a request from a browser.
 
+### DAEX Verify
+
+[DAEX Verify](../../docs/features/ade-cloud/verify.md) is under `/cloud/verify`
+(`src/cloud/verify.ts`, migration 0180): `home`, `repos/:owner/:name` (settings,
+`runs`, `memory/:ruleId`, `snapshot-health`), `claim`, and `runs/:runId`
+(`update`, `publish`, `cancel`, `findings/:findingId/feedback`). It reads GitHub
+with the account's App sign-in. `POST /cloud/internal/verify-event` takes pull
+request events from the relay, and a publish goes back through the
+`WEBHOOK_RELAY` binding, both with `CLOUD_EVENT_WAKE_SECRET`.
+
 ## Sign-up analytics
 
 `POST /webhooks/clerk` takes Clerk's `user.created`, `user.deleted`,

@@ -175,6 +175,7 @@ import {
 } from "./issueCliFields";
 import { buildGithubIssuePlan } from "./cliGithubIssue";
 import { buildJiraPlan } from "./cliJira";
+import { buildVerifyPlan } from "./cliVerify";
 import { decodeTerminalInputEscapes } from "./terminalInputEscapes";
 import { buildIssuePlan } from "./cliIssue";
 import { SECRETS_EXEC_MAX_TIMEOUT_MS, buildCodePlan, buildMessagesPlan, buildPasswordsPlan, formatPasswords, formatPasswordsCode, formatSecretsExec, secretsExecExitCode, secretsExecRawOutput } from "./cliPasswords";
@@ -2109,6 +2110,8 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
                                                     Connect to Jira Cloud and manage issues
+    $ daex verify status | enable | run | runs | show | test-boot
+                                                    Reviews of pull requests that prove the bugs they report
     $ daex issue list | view | comment | state | create | open-url
                                                     Read and update issues across trackers
     $ daex github issue list | view | create | edit | comment | close
@@ -2778,6 +2781,37 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     - connect and disconnect require --role cto.
     - Pipe the API token into connect; ${BRAND.NAME} never prints or stores it in project files.
     - Jira list results are paged; pass the returned cursor to --cursor for the next page.
+`,
+  verify: `${ADE_BANNER}
+  ${BRAND.NAME} Verify
+
+  Reviews pull requests on your own computer. Three reviewers read the change, a
+  script proves each bug with and without the pull request, and daex[bot] posts
+  what is left on GitHub.
+
+  Read:
+    $ daex verify status --text
+    $ daex verify runs --limit 20 --text
+    $ daex verify show <run-id> --text
+
+  Review:
+    $ daex verify run 42
+    $ daex verify cancel <run-id>
+
+  Set up (the person, not an agent):
+    $ daex verify detect --text
+    $ daex --role cto verify enable
+    $ daex --role cto verify test-boot --text
+    $ daex --role cto verify disable
+
+  Flags:
+    --repo <owner/name>    Another repository than this project's (enable, disable, run, runs).
+    --machine-key <key>    The computer that runs the reviews. Default: this one.
+
+  Notes:
+    - enable, disable and test-boot require --role cto.
+    - A pull request from a fork is read. Its code is never run, and it gets no secret.
+    - Reviews do not run on ${BRAND.CLOUD_NAME} yet.
 `,
   issue: `${ADE_BANNER}
   ${BRAND.NAME} Issues
@@ -30839,6 +30873,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     return buildUpdatePlan(args);
   if (primary === "issue") return buildIssuePlan(args);
   if (primary === "jira") return buildJiraPlan(args);
+  if (primary === "verify") return buildVerifyPlan(args);
   if (primary === "github" || primary === "gh") return buildGithubPlan(args);
   // `daex --project <id> secrets …`: `--project` is no global flag (it picks a
   // project on another machine), so its value read as the command.
@@ -46057,6 +46092,7 @@ function laneCreatorText(value: unknown): string | null {
   }
   if (creator.kind === "automation") return creator.label ? `automation "${creator.label}"` : "automation";
   if (creator.kind === "cli") return `${BRAND.CLI} in a terminal`;
+  if (creator.kind === "verify") return `${BRAND.NAME} Verify`;
   return "the person";
 }
 

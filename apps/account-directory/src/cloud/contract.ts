@@ -304,6 +304,14 @@ export const CLOUD_PATHS = {
   upstream: "/cloud/upstream",
   upstreamIssue: "/cloud/upstream/issue",
   upstreamTasks: "/cloud/upstream/tasks",
+  /**
+   * DAEX Verify (`verify.ts`, types in the desktop's `shared/verify/verifyTypes.ts`): `GET` the page, `POST` a computer's ask
+   * for work, `/cloud/verify/repos/:owner/:repo[/runs|/memory/:ruleId|/snapshot-health]` and
+   * `/cloud/verify/runs/:runId[/update|/publish|/cancel|/findings/:findingId/feedback]`.
+   */
+  verify: "/cloud/verify",
+  verifyHome: "/cloud/verify/home",
+  verifyClaim: "/cloud/verify/claim",
   /** A project asks to join, from the app: as `CLOUD_PUBLIC_UPSTREAM_PROJECTS_PATH`. */
   upstreamProjects: "/cloud/upstream/projects",
   /**

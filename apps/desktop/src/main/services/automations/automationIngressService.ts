@@ -100,6 +100,8 @@ type AutomationIngressServiceArgs = {
    * `late`: only events that are no longer news named these PRs.
    */
   onPrStateIngested?: (prIds: string[], options?: { late: true }) => void;
+  /** Every GitHub delivery of this project by its event name, for DAEX Verify. Must not throw or wait. */
+  onGithubEvent?: (eventName: string) => void;
   /**
    * Also hand each relay delivery to automations as its typed event
    * (`github.pr_opened`, `github.issue_labeled`, ...), so `github.*` rules run.
@@ -736,6 +738,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
     deliveryId: string,
     payload: Record<string, unknown>,
   ): Promise<AutomationIngressEventRecord | null> => {
+    args.onGithubEvent?.(githubEvent);
     const ingested = await args.prService?.ingestGithubWebhook({
       eventName: githubEvent,
       deliveryId,
@@ -1689,6 +1692,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           const summary = typeof event.summary === "string" ? event.summary : `GitHub ${githubEvent} event`;
           const rawPayload = isRecord(event.payload) ? event.payload : event;
           lastDeliveryAt = String(event.createdAt ?? new Date().toISOString());
+          args.onGithubEvent?.(githubEvent);
           // Per-event failures must not stall the drain: the delivery is
           // already durably recorded (status="error") for diagnosis, and the
           // direct GitHub poller corrects PR state independently. A throwing

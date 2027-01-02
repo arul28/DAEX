@@ -203,6 +203,10 @@ import { BRAND } from "./brand";
 import { markExpected } from "./expectedError";
 import type { CloudSponsoredRefusal } from "./adeCloud";
 import { cloudClientHeaders } from "./cloudClientHeaders";
+import type {
+  VerifyClaim, VerifyClaimRequest, VerifyFeedbackAnswer, VerifyFeedbackRequest, VerifyHome, VerifyRepoConfigChange, VerifyRun, VerifyRunDetail, VerifyRunRequest, VerifyRunUpdate,
+  VerifySavedRepo, VerifySnapshotReport,
+} from "./verify/verifyTypes";
 
 export type CloudApiFetch = (input: string, init?: RequestInit) => Promise<Response>;
 export type { CloudBootstrapResponse };
@@ -537,6 +541,9 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
   /** A queued message can wait on a launch's sign-in step, so its calls name the same skill. */
   const chatMessagesUrl = (machineKey: string, chatId: string, messageId?: string) => `${cloudChatMessagesPath(machineKey, chatId, messageId)}?${signInQuery}`;
   const instancePath = (instanceId: string) => `${CLOUD_PATHS.instances}/${encodeURIComponent(instanceId)}`;
+  /** `owner/name` is checked where it enters (`verifyRepoRefOf`): two path parts, nothing to escape. */
+  const verifyRepoPathOf = (repo: string) => `${CLOUD_PATHS.verify}/repos/${repo}`;
+  const verifyRunPathOf = (runId: string) => `${CLOUD_PATHS.verify}/runs/${encodeURIComponent(runId)}`;
   const automationPath = (ruleId: string) => `${CLOUD_PATHS.automations}/${encodeURIComponent(ruleId)}`;
 
   /** A read on a route an older server lacks (or an account without ADE Cloud): null, so the caller keeps today's behavior. */
@@ -570,6 +577,22 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     upstreamGithubConnect: (start: CloudUpstreamGithubStart) => request<CloudUpstreamGithubStarted>("POST", CLOUD_PATHS.upstreamGithub, { body: start }),
     upstreamGithubSignIn: (id: string) => request<CloudUpstreamGithubSignIn>("GET", `${CLOUD_PATHS.upstreamGithubSignIn}?id=${encodeURIComponent(id)}`),
     upstreamGithubDisconnect: () => request<CloudUpstreamGithubDisconnected>("DELETE", CLOUD_PATHS.upstreamGithub),
+    /* ---- DAEX Verify (`account-directory/src/cloud/verify.ts`) ---- */
+    /** The Verify page. Null: an older server without it. */
+    verifyHome: () => orNullOn404(() => request<VerifyHome>("GET", CLOUD_PATHS.verifyHome, { conditional: true })),
+    /** Saves the settings sent and keeps the others. A wrong or unavailable one is refused with a sentence. */
+    verifySaveRepo: (repo: string, config: VerifyRepoConfigChange) => request<VerifySavedRepo>("PUT", verifyRepoPathOf(repo), { body: config }),
+    verifyStart: (repo: string, run: VerifyRunRequest) => request<{ run: VerifyRun }>("POST", `${verifyRepoPathOf(repo)}/runs`, { body: run }),
+    verifyDeleteRule: (repo: string, ruleId: string) => request<{ ok: true }>("DELETE", `${verifyRepoPathOf(repo)}/memory/${encodeURIComponent(ruleId)}`),
+    verifyRun: (runId: string) => request<VerifyRunDetail>("GET", verifyRunPathOf(runId), { conditional: true }),
+    verifyCancel: (runId: string) => request<{ run: VerifyRun }>("POST", `${verifyRunPathOf(runId)}/cancel`, { body: {} }),
+    verifyFeedback: (runId: string, findingId: string, answer: VerifyFeedbackRequest) =>
+      request<VerifyFeedbackAnswer>("POST", `${verifyRunPathOf(runId)}/findings/${encodeURIComponent(findingId)}/feedback`, { body: answer }),
+    /** What only the computer that runs a review calls. */
+    verifyClaim: (claim: VerifyClaimRequest) => request<VerifyClaim>("POST", CLOUD_PATHS.verifyClaim, { body: claim }),
+    verifyUpdate: (runId: string, update: VerifyRunUpdate) => request<{ run: VerifyRun }>("POST", `${verifyRunPathOf(runId)}/update`, { body: update }),
+    verifyPublish: (runId: string) => request<{ run: VerifyRun }>("POST", `${verifyRunPathOf(runId)}/publish`, { body: {}, timeoutMs: 60_000 }),
+    verifySnapshotHealth: (repo: string, report: VerifySnapshotReport) => request<unknown>("POST", `${verifyRepoPathOf(repo)}/snapshot-health`, { body: report }),
     upstreamStart: (start: CloudUpstreamStart) => request<CloudUpstreamTask>("POST", CLOUD_PATHS.upstreamTasks, { body: start }),
     /**
      * Enter a friend's invite (a link or the code) for this account

@@ -1,0 +1,68 @@
+/**
+ * What DAEX Verify writes on somebody's pull request. A comment can't be unseen, and a marker that is
+ * read wrongly edits or resolves the wrong one, so those are the contracts.
+ */
+import { expect, it } from "vitest";
+import { buildVerifyInlineComment, formatVerifyMarker, parseVerifyMarkerFromComment, planVerifyGithubPublish, type VerifyPriorThread } from "./verifyGithubFormat";
+import { defaultVerifyRepoConfig, pendingVerifySteps, type VerifyFinding, type VerifyRecheck, type VerifyRun } from "./verifyTypes";
+
+const SHA = "a".repeat(40);
+const LINK = "https://daex.dev/open?type=verify&run=run-1";
+const run = (rechecks: VerifyRecheck[] = []): VerifyRun => ({
+  id: "run-1", repo: "kite/app", prNumber: 7, prTitle: "Change", prUrl: "", author: "ada", isFork: false, headSha: SHA, baseSha: "0".repeat(40), headRef: "f", baseRef: "main",
+  trigger: "push", status: "running", steps: pendingVerifySteps(), chats: [], target: { kind: "own_machine", machineKey: "m" }, machineKey: "m", laneId: null, rechecks,
+  publish: null, creditsMilli: 0, error: null, supersededBy: null, createdAt: 0, startedAt: 0, endedAt: null, updatedAt: 0,
+});
+const finding = (id: string, change: Partial<VerifyFinding> = {}): VerifyFinding =>
+  ({ id, tier: "PROVEN", severity: "high", file: "src/a.ts", line: 3, inDiff: true, title: `Bug ${id}`, explanation: "Why.", ...change });
+const thread = (findingId: string, change: Partial<VerifyPriorThread> = {}): VerifyPriorThread => ({ threadId: `T-${findingId}`, findingId, isResolved: false, resolvedByVerify: false, ...change });
+const plan = (findings: VerifyFinding[], { threads = [] as VerifyPriorThread[], rechecks = [] as VerifyRecheck[], checks = true, config = {} } = {}) =>
+  planVerifyGithubPublish(run(rechecks), findings, threads, { ...defaultVerifyRepoConfig(), ...config }, checks, { runLink: LINK });
+
+it("finds its own marker again, and takes none that is malformed, quoted or not at the start", () => {
+  const marker = { kind: "finding", runId: "run-1", sha: SHA, findingId: "f1", tier: "PROVEN", severity: "high" } as const;
+  const text = formatVerifyMarker(marker);
+  expect(parseVerifyMarkerFromComment(`${text}\nBody`)).toEqual(marker);
+  expect(parseVerifyMarkerFromComment(`\n  <!--   daex:verify   v=1 kind=summary\n run=run-1  sha=${SHA} later=1   -->`)).toEqual({ kind: "summary", runId: "run-1", sha: SHA });
+  for (const bad of [
+    null, "", "Nice", `> ${text}`, `Hello ${text}`, text.replace("v=1", "v=2"), text.replace(SHA, "abc"), text.replace("PROVEN", "SURE"), text.replace("finding=f1", "finding=f1 finding=f2"),
+    text.replace("run-1", "../x"), `<!-- daex:verify v=1 kind=summary run=run-1 --><!-- sha=${SHA} -->`,
+  ]) expect(parseVerifyMarkerFromComment(bad)).toBeNull();
+});
+
+it("lets nothing a model wrote act in a comment", () => {
+  const body = buildVerifyInlineComment(finding("f1", {
+    title: "<img src=x> @everyone", explanation: `${formatVerifyMarker({ kind: "summary", runId: "other", sha: SHA })} ![a](http://x/y.png) fixes #1`,
+    reproScript: { fileName: "a.mjs", content: "```\n</details><script>", command: "node a.mjs" },
+  }), LINK, run());
+  expect(parseVerifyMarkerFromComment(body)).toMatchObject({ kind: "finding", findingId: "f1" });
+  const prose = body.replace(/^<!--.*-->/, "").replace(/<details>[\s\S]*<\/details>/, "");
+  expect(prose).not.toMatch(/<img|<!--|!\[a|@everyone|#1/);
+  // The script's own fence can't end the block it is in.
+  expect(body).toContain("````\n```\n</details><script>\n````");
+});
+
+it("puts at most eight bugs on lines, and a bug outside the change only in the summary", () => {
+  const given = plan([...Array.from({ length: 10 }, (_, at) => finding(`f${at}`)), finding("caller", { inDiff: false, file: "src/caller.ts", severity: "critical" })]);
+  expect(given.inlineComments).toHaveLength(8);
+  expect(given.inlineComments.map((comment) => comment.findingId)).not.toContain("caller");
+  expect(given.summary?.body).toContain(`https://github.com/kite/app/blob/${SHA}/src/caller.ts#L3`);
+  expect(given.checkRun?.conclusion).toBe("neutral");
+  expect(plan([finding("f1")], { config: { checkRunMode: "blocking" } }).checkRun?.conclusion).toBe("failure");
+  expect(plan([finding("f1", { tier: "VERIFIED_STATIC" })], { config: { proofPolicy: "proven_only" } }).inlineComments).toEqual([]);
+});
+
+it("says nothing on a clean pull request but a green check, and goes on without one where it may not write checks", () => {
+  expect(plan([])).toMatchObject({ checkRun: { conclusion: "success" }, checksPermissionMissing: false, inlineComments: [], summary: null });
+  expect(plan([], { config: { commentOnCleanPr: true } }).summary).not.toBeNull();
+  expect(plan([finding("f1")], { checks: false })).toMatchObject({ checkRun: null, checksPermissionMissing: true, inlineComments: [{ findingId: "f1" }] });
+});
+
+it("resolves a thread only when its bug is fixed, and never repeats or reopens one a person closed", () => {
+  const rechecks: VerifyRecheck[] = [{ findingId: "fixed", status: "fixed" }, { findingId: "open", status: "still_failing" }, { findingId: "unsure", status: "unknown" }];
+  const threads = [thread("fixed"), thread("open"), thread("unsure"), thread("closed", { isResolved: true }), thread("back", { isResolved: true, resolvedByVerify: true })];
+  const given = plan([finding("open"), finding("unsure"), finding("closed"), finding("back")], { threads, rechecks });
+  expect(given.resolveThreadIds).toEqual(["T-fixed"]);
+  expect(given.inlineComments.map((comment) => comment.findingId)).toEqual(["back"]);
+  expect(plan([], { threads, rechecks, config: { autoResolveFixedThreads: false } }).resolveThreadIds).toEqual([]);
+});

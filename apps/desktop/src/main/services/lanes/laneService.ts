@@ -211,7 +211,7 @@ import type {
   UpdateLaneAppearanceArgs,
   LaneCreatedOrigin,
 } from "../../../shared/types";
-import { normalizeLaneCreator, parseLaneCreatorJson } from "../../../shared/laneCreator";
+import { isVerifyLaneRow, normalizeLaneCreator, parseLaneCreatorJson } from "../../../shared/laneCreator";
 import { legacyLaneEmojiIcon, legacyLaneIconEmoji, normalizeLaneEmoji } from "../../../shared/laneEmoji";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { pruneKeptDeletedChatFiles, readLaneChatRecords, recordChatsDeletedWithLane } from "../chat/deletedChats";
@@ -4293,7 +4293,7 @@ export function createLaneService({
     // exact cache above, so an exact caller cannot be handed its numbers.
     const servesRemembered = includeStatus && statusMaxAgeMs > 0;
 
-    const rows = getAllLaneRows(includeArchived);
+    const rows = getAllLaneRows(includeArchived).filter((row) => !isVerifyLaneRow(row.created_by_json));
     const contextRows = getAllLaneRows(true);
     const rowsById = new Map(contextRows.map((row) => [row.id, row] as const));
 
@@ -4772,7 +4772,9 @@ export function createLaneService({
     // Ordinary lanes keep the best-effort upstream setup, in the background.
     // Registered before anything else awaits, so a delete accepted from here
     // on finds the push and stops it.
-    if (!temporaryBranch) startUpstreamPush({ laneId, worktreePath, branchRef });
+    // A review's lane is never published: the branch it reads is someone's already.
+    const forVerify = args.createdBy?.kind === "verify";
+    if (!temporaryBranch && !forVerify) startUpstreamPush({ laneId, worktreePath, branchRef });
     // The checkout just wrote this branch's start commit and nothing else, so
     // its status is known without reading the files (see FreshCheckoutStatusHint),
     // unless a post-checkout hook ran and may have written some. A create
@@ -4796,7 +4798,7 @@ export function createLaneService({
 
     // Trigger #1: best-effort auto-map of an existing open PR on this lane's
     // branch. Fire-and-forget so it never blocks (or throws into) creation.
-    if (onWorktreeLaneCreated) {
+    if (onWorktreeLaneCreated && !forVerify) {
       void Promise.resolve()
         .then(() => onWorktreeLaneCreated?.(summary))
         .catch((error) => {

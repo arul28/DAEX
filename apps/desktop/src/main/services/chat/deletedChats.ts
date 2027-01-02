@@ -488,7 +488,8 @@ export function recordChatsDeletedWithLane(db: DeletedChatsDb, args: {
     const record = before ? overBefore(before, current) : current;
     if (!record) continue;
     // Ephemeral side chats go with their parent; full DAEX chats (including subagent chats) are listed.
-    if (asText(record.sideChatParentSessionId)) continue;
+    // So do a review's own chats.
+    if (asText(record.sideChatParentSessionId) || asText(record.verifyRunId)) continue;
     if (recordDeletedChat(db, {
       id: row.id,
       laneId: args.laneId,

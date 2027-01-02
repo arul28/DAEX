@@ -140,6 +140,7 @@ export type PersonalChatCreateArgs = Omit<
   | "surface"
   | "automationId"
   | "automationRunId"
+  | "verifyRunId"
   | "orchestrationParentSessionId"
 > & { kickoffText?: string };
 

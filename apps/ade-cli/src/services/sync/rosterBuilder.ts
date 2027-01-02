@@ -31,6 +31,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import type { AgentChatSpawnKind } from "../../../../desktop/src/shared/types/chat";
 import type { SessionActivePrWatch } from "../../../../desktop/src/shared/prWatch";
 import type { SessionToolUse } from "../../../../desktop/src/shared/sessionToolUse";
+import { NOT_A_VERIFY_LANE_SQL } from "../../../../desktop/src/shared/laneCreator";
 import { spawnTakeoverMark } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import {
   SESSIONS_INVALIDATED_SESSION_ID,
@@ -97,6 +98,8 @@ export type RosterLiveSession = {
   status: "active" | "idle" | "ended";
   /** Set on a side chat so the roster skips it without a redundant sidecar read. */
   sideChatParentSessionId?: string | null;
+  /** Set on a DAEX Verify reviewer, which the roster skips too. */
+  verifyRunId?: string | null;
   /** The main chat's side chat (`shared/sideChat.ts`); the side chat itself is never a roster row. */
   sideChatSessionId?: string | null;
   /** How far that side chat is behind the main chat. */
@@ -634,6 +637,8 @@ type ProjectRowSource = {
 /** Cached table presence + projection SQL per project database schema. */
 type CachedDbSchema = {
   hasLanes: boolean;
+  /** `lanes` records who made each lane (`created_by_json`), so Verify's can be left out. */
+  hasLaneCreator: boolean;
   hasTerminalSessions: boolean;
   hasPullRequests: boolean;
   terminalSessionSelectSql: string | null;
@@ -662,6 +667,8 @@ function readDbSchema(source: ProjectRowSource): CachedDbSchema {
       .map((row) => row.name),
   );
   const hasLanes = present.has("lanes");
+  const hasLaneCreator = hasLanes
+    && source.all<{ name?: string }>("pragma table_info(lanes)").some((row) => row.name === "created_by_json");
   const hasTerminalSessions = present.has("terminal_sessions");
   const hasPullRequests = present.has("pull_requests");
   const terminalSessionSelectSql = hasTerminalSessions
@@ -669,7 +676,7 @@ function readDbSchema(source: ProjectRowSource): CachedDbSchema {
         new Set(source.all<{ name?: string }>("pragma table_info(terminal_sessions)").map((row) => row.name)),
       )
     : null;
-  return { hasLanes, hasTerminalSessions, hasPullRequests, terminalSessionSelectSql };
+  return { hasLanes, hasLaneCreator, hasTerminalSessions, hasPullRequests, terminalSessionSelectSql };
 }
 
 function rememberDiskDbSchema(
@@ -712,6 +719,7 @@ function readProjectRows(source: ProjectRowSource, schema: CachedDbSchema): Disk
         from lanes
         where coalesce(status, 'active') != 'archived'
           and archived_at is null
+          ${schema.hasLaneCreator ? `and ${NOT_A_VERIFY_LANE_SQL}` : ""}
       `,
     );
 
@@ -903,6 +911,8 @@ type Sidecar = {
   identityKey?: string | null;
   /** Set on a side chat: its main chat. Side chats are never roster rows. */
   sideChatParentSessionId?: string | null;
+  /** Set on a DAEX Verify reviewer: its run. Never a roster row. */
+  verifyRunId?: string | null;
   /** Set on a main chat that has a side chat. */
   sideChatSessionId?: string | null;
   sideChatTurnsBehind?: number | null;
@@ -1149,6 +1159,7 @@ function parseChatSidecar(raw: string): Sidecar | null {
       awaitingInput: parsed.awaitingInput === true,
       identityKey: typeof parsed.identityKey === "string" ? parsed.identityKey.trim() || null : null,
       sideChatParentSessionId: typeof parsed.sideChatParentSessionId === "string" ? parsed.sideChatParentSessionId.trim() || null : null,
+      verifyRunId: typeof parsed.verifyRunId === "string" ? parsed.verifyRunId.trim() || null : null,
       sideChatSessionId: typeof parsed.sideChatSessionId === "string" ? parsed.sideChatSessionId.trim() || null : null,
       sideChatTurnsBehind: positiveInteger(parsed.sideChatTurnsBehind),
       eventSequence: positiveInteger(parsed.eventSequence),
@@ -1628,6 +1639,8 @@ async function buildRosterProject(
     if (identitySessionIds.has(row.id)) continue;
     // A side chat lives inside its main chat; clients reach it from there.
     if (live?.sideChatParentSessionId || sidecar?.sideChatParentSessionId) continue;
+    // A Verify reviewer lives inside its run.
+    if (live?.verifyRunId || sidecar?.verifyRunId) continue;
     // CLI (terminal) sessions never appear in agentChatService; on a booted
     // scope their liveness comes from the PTY table instead.
     const hasLivePty = livePtyService?.hasLivePty(row.id) === true;

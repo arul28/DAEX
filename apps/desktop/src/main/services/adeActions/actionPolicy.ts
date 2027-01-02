@@ -192,6 +192,9 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   github: { only: ["setToken", "clearToken", "setGhAccountSharing", "setAccountCredentialOnComputer", "startAppUserDeviceAuth", "pollAppUserDeviceAuth", "clearAppUserAuth"] },
   // Jira credentials are machine-wide and never belong in an agent's hands.
   jira: { only: ["connect", "disconnect"] },
+  // What Verify runs on the person's computer, with which secrets, and which bugs it stops reporting.
+  // An agent may ask for a review of its pull request and read it, and never decide that its own bug is intended.
+  verify: { only: ["saveRepo", "testBoot", "sendFeedback", "deleteMemoryRule"] },
   // Connected app permissions, disconnects, and approval resolutions are strictly
   // user-only; agents may list/catalog/requestConnect (raising a user-only card)
   // and call tools via mcpCall.
@@ -1823,6 +1826,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "getCreateMeta",
     "createIssue",
   ],
+  verify: ["getStatus", "detectEnvironment", "testBoot", "wake", "home", "saveRepo", "run", "getRun", "cancelRun", "sendFeedback", "deleteMemoryRule"],
   issues: ["list", "get", "resolve", "comment", "setState", "create"],
   usage: [
     "applyAccountRollups",

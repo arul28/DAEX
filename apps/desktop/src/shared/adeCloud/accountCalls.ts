@@ -57,6 +57,8 @@ import {
 import { parseCloudAlwaysAllowRulesStrict } from "../adeCloud";
 import { BRAND } from "../brand";
 import { isBotId } from "../types/bots";
+import { verifyRepoRefOf } from "../verify/verifyRoutes";
+import { VERIFY_FEEDBACK, VERIFY_LIMITS, type VerifyFeedback, type VerifyFeedbackAnswer, type VerifyHome, type VerifyRepoConfigChange, type VerifyRun, type VerifyRunDetail, type VerifySavedRepo } from "../verify/verifyTypes";
 
 import { apiDefaultMissingRevision, type ApiConnectionOperation, type ApiConnectionResult } from "../apiConnections";
 import { parseConnectionChange } from "../connectionPreferences";
@@ -114,6 +116,15 @@ export type AdeCloudAccountCall =
   | { call: "upstreamGithubConnect"; start: CloudUpstreamGithubStart }
   | { call: "upstreamGithubSignIn"; id: string }
   | { call: "upstreamGithubDisconnect" }
+  /** DAEX Verify: the page, one repository's settings (what is left out stays), a review by hand, and one review. */
+  | { call: "verifyHome" }
+  | { call: "verifySaveRepo"; repo: string; config: VerifyRepoConfigChange }
+  | { call: "verifyStart"; repo: string; prNumber: number }
+  | { call: "verifyRun"; runId: string }
+  | { call: "verifyCancel"; runId: string }
+  /** `intended_behavior` also teaches the repository a rule. */
+  | { call: "verifyFeedback"; runId: string; findingId: string; feedback: VerifyFeedback; note?: string }
+  | { call: "verifyDeleteRule"; repo: string; ruleId: string }
   /** Texting a scout from the phone's Messages app (`/cloud/scout-texts`). Wakes nothing. */
   | { call: "scoutTexts" }
   /** Sets texting up, or moves it to another scout. `phone` may be left out for a move. `photo`: base64 JPEG for the contact. */
@@ -156,6 +167,14 @@ export type AdeCloudAccountResults = {
   upstreamGithubConnect: CloudUpstreamGithubStarted;
   upstreamGithubSignIn: CloudUpstreamGithubSignIn;
   upstreamGithubDisconnect: CloudUpstreamGithubDisconnected;
+  /** Null: an older server without DAEX Verify. */
+  verifyHome: VerifyHome | null;
+  verifySaveRepo: VerifySavedRepo;
+  verifyStart: { run: VerifyRun };
+  verifyRun: VerifyRunDetail;
+  verifyCancel: { run: VerifyRun };
+  verifyFeedback: VerifyFeedbackAnswer;
+  verifyDeleteRule: { ok: true };
   scoutTexts: CloudScoutTexts | null;
   setUpScoutTexts: CloudScoutTexts;
   turnOffScoutTexts: CloudScoutTexts | null;
@@ -207,6 +226,13 @@ function upstreamIssueOf(call: Record<string, unknown>): { repo: string; number:
   const repo = required(call.repo, 200, "project");
   if (typeof call.number !== "number" || !Number.isSafeInteger(call.number) || call.number <= 0) throw new InvalidCall(`${BRAND.NAME} couldn't read the issue for this request.`);
   return { repo, number: call.number };
+}
+
+/** A GitHub repository's `owner/name`, which goes into a path as it is. */
+function verifyRepo(value: unknown): string {
+  const ref = verifyRepoRefOf(required(value, 200, "repository"));
+  if (!ref) throw new InvalidCall("Name a repository as owner/name.");
+  return `${ref.owner}/${ref.repo}`;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -288,6 +314,27 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       return await api.upstreamGithubSignIn(id(call.id, "sign-in"));
     case "upstreamGithubDisconnect":
       return await api.upstreamGithubDisconnect();
+    case "verifyHome":
+      return await api.verifyHome();
+    case "verifySaveRepo":
+      // The server reads the settings (`parseVerifyRepoConfig`) and says what is wrong with them.
+      return await api.verifySaveRepo(verifyRepo(call.repo), record(call.config) as VerifyRepoConfigChange);
+    case "verifyStart": {
+      if (typeof call.prNumber !== "number" || !Number.isSafeInteger(call.prNumber) || call.prNumber <= 0) throw new InvalidCall("Name a pull request by its number.");
+      return await api.verifyStart(verifyRepo(call.repo), { prNumber: call.prNumber });
+    }
+    case "verifyRun":
+      return await api.verifyRun(id(call.runId, "review"));
+    case "verifyCancel":
+      return await api.verifyCancel(id(call.runId, "review"));
+    case "verifyFeedback": {
+      const feedback = call.feedback === null ? null : VERIFY_FEEDBACK.find((entry) => entry === call.feedback);
+      if (feedback === undefined) throw new InvalidCall("Say whether the finding is intended behavior or helpful.");
+      const note = text(call.note, VERIFY_LIMITS.memoryRuleText);
+      return await api.verifyFeedback(id(call.runId, "review"), id(call.findingId, "finding"), { feedback, ...(note ? { note } : {}) });
+    }
+    case "verifyDeleteRule":
+      return await api.verifyDeleteRule(verifyRepo(call.repo), id(call.ruleId, "rule"));
     case "upstreamStart":
       return await api.upstreamStart({ ...upstreamIssueOf(call), launchId: id(call.launchId, "launch") });
     case "apiConnections": {

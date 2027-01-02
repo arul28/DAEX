@@ -53,6 +53,8 @@ export function runReapedCommand(
      * normal exit still reaps any helper left in the process group.
      */
     timeoutSignal?: "SIGKILL" | "SIGTERM";
+    /** Ends the command, and everything it started, when this aborts. */
+    signal?: AbortSignal;
   },
 ): Promise<ReapedCommandResult> {
   const maxBuffer = options.maxBuffer ?? 1024 * 1024;
@@ -124,6 +126,7 @@ export function runReapedCommand(
     const finish = (exitCode: number | null, error: Error | null) => {
       clearTimeout(timer);
       clearTimeout(overrunTimer);
+      options.signal?.removeEventListener("abort", onAbort);
       resolve({
         exitCode,
         stdout: Buffer.concat(stdout).toString("utf8"),
@@ -168,6 +171,13 @@ export function runReapedCommand(
       child.stderr?.destroy();
     }, options.timeoutMs);
     timer.unref?.();
+    const onAbort = () => {
+      if (watch.stopWaiting()) return;
+      fail(new Error(`${command} was stopped`));
+      watch.endNow();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
 
     // Per stream, as execFile counts maxBuffer.
     const collect = (sink: Buffer[]) => {
@@ -193,6 +203,8 @@ export function runReapedCommand(
       onError: (error) => finish(null, error),
       onEnd: ({ code }) => finish(failure ? null : code, failure),
     });
+    if (options.signal?.aborted) onAbort();
+    else options.signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 

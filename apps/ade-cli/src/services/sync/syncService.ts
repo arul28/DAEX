@@ -45,6 +45,7 @@ import type { createFileService } from "../../../../desktop/src/main/services/fi
 import type { createDiffService } from "../../../../desktop/src/main/services/diffs/diffService";
 import type { createGitOperationsService } from "../../../../desktop/src/main/services/git/gitOperationsService";
 import type { createGithubService } from "../../../../desktop/src/main/services/github/githubService";
+import type { VerifyService } from "../../../../desktop/src/main/services/verify/verifyService";
 import type { createJiraService } from "../../../../desktop/src/main/services/jira/jiraService";
 import type { createConflictService } from "../../../../desktop/src/main/services/conflicts/conflictService";
 import type { createLaneEnvironmentService } from "../../../../desktop/src/main/services/lanes/laneEnvironmentService";
@@ -204,6 +205,7 @@ type SyncServiceArgs = {
   linearCredentialService?: ReturnType<typeof createLinearCredentialService> | null;
   linearOAuthService?: ReturnType<typeof createLinearOAuthService> | null;
   getJiraService?: () => ReturnType<typeof createJiraService> | null;
+  getVerifyService?: () => VerifyService | null;
   getAppStoreConnectService?: () => AppStoreConnectService | null;
   /**
    * Resolvers for services that are constructed AFTER createSyncService in
@@ -1098,6 +1100,7 @@ export function createSyncService(args: SyncServiceArgs) {
     linearOAuthService: args.linearOAuthService,
     getLinearIssueTracker: args.getLinearIssueTracker,
     getJiraService: args.getJiraService,
+    getVerifyService: args.getVerifyService,
     getAppStoreConnectService: args.getAppStoreConnectService,
     getExternalSessionsService: args.getExternalSessionsService,
     workToolsStateService: args.workToolsStateService,

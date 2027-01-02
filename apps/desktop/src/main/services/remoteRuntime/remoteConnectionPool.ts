@@ -67,6 +67,7 @@ import {
   IOS_SIMULATOR_LAUNCH_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS,
   PI_LOGIN_IPC_TIMEOUT_MS,
+  VERIFY_TEST_BOOT_TIMEOUT_MS,
   LANE_ENV_SETUP_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_PREVIEW_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS,
@@ -336,6 +337,7 @@ const REMOTE_RUNTIME_TRANSPORT_TIMEOUT_OVERRIDES: ReadonlyArray<readonly [string
   ["ios_simulator.addDuoSkill", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
   ["ios_simulator.attachRenderProof", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
   ["ai.piLoginStart", PI_LOGIN_IPC_TIMEOUT_MS - 30_000],
+  ["verify.testBoot", VERIFY_TEST_BOOT_TIMEOUT_MS - 30_000],
   // `foreground --wait` asks for up to 30s; the replay-safe 25s default ended it early.
   ["ios_simulator.getForegroundApp", 60_000],
   // A lease waits in line for up to nine minutes.
