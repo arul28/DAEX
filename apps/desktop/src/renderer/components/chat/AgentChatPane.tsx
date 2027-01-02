@@ -19364,35 +19364,6 @@ function AgentChatPaneContent({
     for (const path of snapshot.stagedHeldAttachmentPaths ?? []) sentHeldAttachmentPathsRef.current.add(path);
   }, [companionStateKey, composerDraftStorageKeyValues, initialNativeControls, setAttachmentsRenumbered, updateSubmittedDraftTextEdit, workDraftProjectStateKey]);
 
-  // A CLI launch has no thread until the session exists. The prompt stays in
-  // the composer through fetch and checkout, and leaves once the session is
-  // actually starting. Cancel and dismissing the slide-out during fetch then
-  // cannot drop the text on the floor.
-  const clearedCliLaunchIdsRef = useRef(new Set<string>());
-  const cliLaunchReadyToClear = useChatLaunchSelector(
-    (state) => Object.values(state.entries)
-      .filter((entry) => {
-        const snapshot = entry.snapshot;
-        return snapshot.kind === "cli"
-          && snapshot.originClientId === getChatLaunchOriginClientId()
-          && (snapshot.phase === "awaiting-client" || snapshot.agentStarted || Boolean(snapshot.sessionId));
-      })
-      .map((entry) => entry.launchId)
-      .sort()
-      .join("\n"),
-    (left, right) => left === right,
-  );
-  useEffect(() => {
-    if (!isWorkDraftComposer || !cliLaunchReadyToClear) return;
-    for (const launchId of cliLaunchReadyToClear.split("\n")) {
-      if (!launchId || clearedCliLaunchIdsRef.current.has(launchId)) continue;
-      const draftSnapshot = getChatLaunchLocalRecord(launchId)?.draftSnapshot ?? null;
-      if (!draftSnapshot) continue;
-      clearedCliLaunchIdsRef.current.add(launchId);
-      clearDraftLaunchComposer(draftSnapshot);
-    }
-  }, [clearDraftLaunchComposer, cliLaunchReadyToClear, isWorkDraftComposer]);
-
   useEffect(() => {
     if (!forceDraft) return;
     // A ready launch can outlive the pane that started it. Wait for this
@@ -20159,9 +20130,9 @@ function AgentChatPaneContent({
   // "Auto-create lane" launches (chat or CLI, foreground or background) are
   // owned by the brain: this picks the chat's session id and the lane's id,
   // shows the launch at once, and fires `chatLaunch.start` without waiting.
-  // A foreground chat opens immediately with its prompt bubble and a live
-  // setup card; background chats and CLI launches stay on the draft and report
-  // in the Launches slide-out. Nothing here awaits before the UI moves.
+  // A foreground chat or CLI opens immediately with its prompt and a live
+  // setup card; a background one stays on the draft and reports in the
+  // Launches slide-out. Nothing here awaits before the UI moves.
   /**
    * The chat a draft launch starts, with the same "remember what I launched
    * with" write the direct create path makes. Throws when the model pick or
@@ -20328,7 +20299,7 @@ function AgentChatPaneContent({
           },
         };
       }
-      if (copyFirst && kind === "chat") {
+      if (copyFirst) {
         // Only this window knows the launch until the computer takes it: the
         // draft is saved before anything starts or the composer clears, so
         // closing the window in the middle of the copy keeps it.
@@ -20370,19 +20341,17 @@ function AgentChatPaneContent({
     clearNewLaneConfig();
     const launchedLead = run.chat?.create.lead;
     if (launchedLead) showLaunchedLead(launchId, launchedLead, OPTIMISTIC_LAUNCH_TTL_MS);
-    const opensNow = kind === "chat" && mode === "foreground" && canRefreshPinnedProject(launchBinding);
-    if (opensNow) {
+    const opensNow = mode === "foreground" && canRefreshPinnedProject(launchBinding);
+    if (opensNow && kind === "chat") {
       stashComposerDockOrigin(launchId, findDraftComposerHandoffElement(shellRef.current), {
         departingScope: draftDepartingScope(shellRef.current),
       });
     }
-    // CLI keeps the prompt until the session exists (see the effect above).
-    // A chat opens its thread now, so the composer can clear with it.
+    // The composer clears with the send: the chat or CLI has its row now, and a
+    // cancelled or refused launch puts the prompt back.
     // The pictures keep their originals until the launch is confirmed below.
-    if (kind !== "cli") {
-      if (copyFirst) whenChatLaunchTaken(launchId, () => dropCopyDraft(launchId));
-      clearDraftLaunchComposer(snapshot, { preserveOriginals: true });
-    }
+    if (copyFirst) whenChatLaunchTaken(launchId, () => dropCopyDraft(launchId));
+    clearDraftLaunchComposer(snapshot, { preserveOriginals: true });
     if (opensNow) {
       // A new DAEX Cloud lane's chat runs on its new computer, not on
       // `launchBinding` (the repository to clone): its pin is the launch's
@@ -20391,7 +20360,7 @@ function AgentChatPaneContent({
         laneId: newLaneId,
         laneName,
         sessionId: launchId,
-        draftKind: "chat",
+        draftKind: kind,
         launchPending: true,
         // A copy to another computer has no pin until the project is there either.
         ...(cloud || copyFirst ? { pinFromCloudLaunch: true } : { pin: launchBinding }),

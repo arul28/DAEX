@@ -2469,8 +2469,8 @@ export async function createAdeRuntime(args: {
       // The account's Claude setup token, for a CLI a person opens on a Cloud computer.
       ...(readCloudClaudeVault ? {
         cloudClaudeToken: async (env: NodeJS.ProcessEnv, root: string | null) => {
-          const { cloudClaudeSetupToken } = await import("../../desktop/src/main/services/adeCloud/cloudClaudeSetup");
-          return await cloudClaudeSetupToken(env, root, readCloudClaudeVault, 5_000);
+          const { cloudClaudeCliToken } = await import("../../desktop/src/main/services/adeCloud/cloudClaudeSetup");
+          return await cloudClaudeCliToken(env, root, readCloudClaudeVault, 5_000);
         },
       } : {}),
       // The spend cap warns a CLI (it can't be stopped mid-turn); late-bound, made below.

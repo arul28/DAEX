@@ -7,6 +7,7 @@ import type {
 } from "../../../../shared/types";
 import { LAUNCH_DELIVERY_ERROR_METADATA_KEY, LAUNCH_MESSAGE_LOST_SENTENCE } from "../../../../shared/chatUserMessageStatus";
 import type { AdeCardPayload } from "../../../../shared/adeCard";
+import { isLaunchProfile, LAUNCH_PROFILE_TOOL_TYPE } from "../../../../shared/cliLaunch";
 import { getModelById, resolveProviderGroupForModel } from "../../../../shared/modelRegistry";
 import { buildLaneSetupCard, isChatLaunchPending, laneSetupCardId } from "../../../../shared/chatLaunch";
 import { transcriptLatestTurnIsTerminal } from "../chatTurnState";
@@ -33,17 +34,46 @@ function launchProvider(snapshot: ChatLaunchSnapshot): string | null {
   return descriptor ? resolveProviderGroupForModel(descriptor) : null;
 }
 
+/** The CLI a launch runs. A launch from another window says it only in its sign-in step or its model. */
+function cliLaunchProvider(snapshot: ChatLaunchSnapshot): string | null {
+  const cloud = snapshot.cloud;
+  return getChatLaunchLocalRecord(snapshot.launchId)?.cli?.profile
+    ?? cloud?.retainedCliSignIn?.provider ?? cloud?.signIn?.provider ?? cloud?.cliSignInProvider ?? cloud?.signedInProvider
+    ?? launchProvider(snapshot);
+}
+
 /**
- * A launch whose chat should be listed in Work even though the host may not
- * have reported it yet: only until the chat exists, or while the launch still
- * owns it (see `isChatLaunchPending`). After that the host's own row is the
- * chat — a stand-in would outlive a chat that was since deleted or archived.
+ * The Work row of a launch. A chat reserves its session id at the send. A CLI
+ * has none until its terminal starts, and the brain then gives the session the
+ * launch's own id, so the row, its tab and the live terminal are one.
+ */
+export function chatLaunchRowId(snapshot: Pick<ChatLaunchSnapshot, "launchId" | "sessionId">): string {
+  return snapshot.sessionId ?? snapshot.launchId;
+}
+
+/**
+ * A launch whose chat or CLI should be listed in Work even though the host may
+ * not have reported it yet: only until the session exists, or while the launch
+ * still owns it (see `isChatLaunchPending`). After that the host's own row is
+ * the session — a stand-in would outlive one that was since deleted or archived.
  */
 export function shouldListChatLaunchRow(snapshot: ChatLaunchSnapshot): boolean {
-  return snapshot.kind === "chat"
+  return (snapshot.kind === "cli" || (snapshot.kind === "chat" && Boolean(snapshot.sessionId)))
     && snapshot.phase !== "cancelled"
-    && Boolean(snapshot.sessionId)
     && (!snapshot.sessionCreated || isChatLaunchPending(snapshot));
+}
+
+/**
+ * A CLI row with no terminal yet: its launch is still setting up, or the
+ * terminal just started and its host has not listed it. The view shows the
+ * launch's setup there instead of an ended terminal.
+ */
+export function isCliLaunchStandIn(
+  session: Pick<TerminalSessionSummary, "id" | "ptyId" | "transcriptPath">,
+  launch: ChatLaunchSnapshot | null | undefined,
+): launch is ChatLaunchSnapshot {
+  return launch?.kind === "cli" && launch.phase !== "cancelled" && chatLaunchRowId(launch) === session.id
+    && !session.ptyId && !session.transcriptPath;
 }
 
 /**
@@ -77,7 +107,7 @@ export function selectRosterChatLaunches(
   sameProjectBindingKeys: ReadonlySet<string>,
 ): ChatLaunchRowSource[] {
   return selectProjectChatLaunches(sources, activeBindingKey, sameProjectBindingKeys)
-    .filter((source) => shouldListChatLaunchRow(source.snapshot) || chatLaunchAwaitsHostRow(source));
+    .filter((source) => !source.hidden && (shouldListChatLaunchRow(source.snapshot) || chatLaunchAwaitsHostRow(source)));
 }
 
 /**
@@ -94,9 +124,9 @@ export function selectKnownLaunchSessionIds(
   sameProjectBindingKeys: ReadonlySet<string>,
 ): Set<string> {
   const ids = new Set<string>();
-  for (const { snapshot } of selectProjectChatLaunches(sources, activeBindingKey, sameProjectBindingKeys)) {
-    if (snapshot.kind !== "chat" || snapshot.phase === "cancelled") continue;
-    ids.add(snapshot.sessionId ?? snapshot.launchId);
+  for (const { snapshot, hidden } of selectProjectChatLaunches(sources, activeBindingKey, sameProjectBindingKeys)) {
+    if (snapshot.kind === "lane" || snapshot.phase === "cancelled" || hidden) continue;
+    ids.add(chatLaunchRowId(snapshot));
   }
   return ids;
 }
@@ -105,17 +135,21 @@ export function buildChatLaunchSessionRow(
   snapshot: ChatLaunchSnapshot,
   pendingWorkGroup?: ChatLaunchRowSource["pendingWorkGroup"],
 ): TerminalSessionSummary {
-  const toolType = chatToolTypeForProvider(launchProvider(snapshot));
+  const cliProvider = snapshot.kind === "cli" ? cliLaunchProvider(snapshot) : null;
+  const toolType = snapshot.kind === "cli"
+    ? LAUNCH_PROFILE_TOOL_TYPE[isLaunchProfile(cliProvider) ? cliProvider : "claude"]
+    : chatToolTypeForProvider(launchProvider(snapshot));
   const title = snapshot.title?.trim() || snapshot.prompt.displayText?.trim() || snapshot.prompt.text.trim() || "New chat";
   const effectiveWorkGroup = pendingWorkGroup ? pendingWorkGroup.workGroup : snapshot.workGroup;
   const failed = snapshot.phase === "failed";
   const parentId = snapshot.orchestrationParentSessionId?.trim() || null;
+  const subject = snapshot.kind === "cli" ? "session" : "chat";
   const asks = !parentId || failed ? null
-    : snapshot.cloud?.signIn ? "Setup waits for a sign-in. Open the chat to finish it."
-    : snapshot.cloud?.approvalUrl ? "Setup waits for your approval. Open the chat to approve it."
+    : snapshot.cloud?.signIn ? `Setup waits for a sign-in. Open the ${subject} to finish it.`
+    : snapshot.cloud?.approvalUrl ? `Setup waits for your approval. Open the ${subject} to approve it.`
     : null;
   return {
-    id: snapshot.sessionId ?? snapshot.launchId,
+    id: chatLaunchRowId(snapshot),
     laneId: snapshot.laneId,
     laneName: snapshot.laneName,
     ptyId: null,
@@ -166,7 +200,7 @@ export function mergeChatLaunchRows(
   const present = new Set(sessions.map((session) => session.id));
   const additions: TerminalSessionSummary[] = [];
   for (const { snapshot, hostRow, pendingWorkGroup } of launches) {
-    const id = snapshot.sessionId ?? snapshot.launchId;
+    const id = chatLaunchRowId(snapshot);
     if (present.has(id) || knownIds?.has(id)) continue;
     present.add(id);
     if (hostRow) {

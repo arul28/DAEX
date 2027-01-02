@@ -67,6 +67,9 @@ import { onSendHandoffSettle, startedWithSendHandoff } from "../chat/launch/chat
 import { WorkToolPickerBackdrop } from "./WorkToolPickerBackdrop";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import { CliSessionWorkSurfaceHeader } from "./CliSessionWorkSurfaceHeader";
+import { CliLaunchSetupSurface } from "./CliLaunchSetupSurface";
+import { isCliLaunchStandIn } from "../chat/launch/chatLaunchSynthetic";
+import { useChatLaunchForPane } from "../../state/chatLaunchStore";
 import { CliActionsScope, CliActionsSidePane, CliCloudQueue, CliPromptDock, CliTerminalRegion, useCliHasPendingCards } from "./CliAgentPane";
 import { CliSignInSlot } from "./CliSignInSlot";
 import { WorkCliInputBox } from "./WorkCliInputBox";
@@ -978,6 +981,7 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
   // `terminalVisible` for every tile, so all tiles stay visible while only the
   // focused one (session.id === activeItemId) is active.
   const surfaceVisible = pageActive && terminalVisible;
+  const cliLaunch = useChatLaunchForPane(isChat ? null : session.id);
   if (isChat) {
     return (
       <AgentChatPane
@@ -1021,6 +1025,22 @@ const SessionSurfaceBody = memoWithLatestHandlers(function SessionSurfaceBody({
           onOpenFullView={onOpenFullView}
         />
       </Suspense>
+    );
+  }
+  // Launched, and its terminal is not there yet: its setup, in this same tab.
+  if (isCliLaunchStandIn(session, cliLaunch)) {
+    return (
+      <CliLaunchSetupSurface
+        key={session.id}
+        session={session}
+        lanes={lanes}
+        compact={layoutVariant === "grid-tile"}
+        onScreen={surfaceVisible}
+        onContextMenu={onContextMenu}
+        onToggleToolsPane={onToggleToolsPane}
+        toolsPaneOpen={toolsPaneOpen}
+        onOpenFullView={onOpenFullView}
+      />
     );
   }
   if (isRunningPtySession(session)) {

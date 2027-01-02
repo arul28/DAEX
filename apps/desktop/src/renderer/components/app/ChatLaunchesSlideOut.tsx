@@ -18,7 +18,7 @@ import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { upstreamChatRouteOf } from "../../../shared/upstreamRoutes";
 import { STANDARD_EASE } from "../../lib/motion";
 import { cn } from "../ui/cn";
-import { cancelChatLaunch } from "../chat/launch/chatLaunchActions";
+import { chatLaunchRowId } from "../chat/launch/chatLaunchSynthetic";
 import { LaneSetupCard } from "../chat/launch/LaneSetupCard";
 import { LaunchAgentMark, launchProviderId } from "../chat/launch/LaneSetupHeader";
 import { CloudCliLaunchCard } from "../chat/launch/CloudCliLaunchCard";
@@ -64,20 +64,6 @@ function useSlideOutLaunches(): ChatLaunchSnapshot[] {
   );
 }
 
-/**
- * A CLI launch still on the fetch stage has no lane and no session. Closing
- * the slide-out is the only control in view, so it cancels that launch.
- * Anything past fetch or already assigned a Cloud computer has resources
- * to delete. Leave that to the row's Cancel button, which asks first.
- */
-export function cliFetchDismissCancels(launch: ChatLaunchSnapshot): boolean {
-  if (launch.cloud?.instanceId) return false;
-  if (launch.kind !== "cli" || launch.phase !== "running" || launch.laneCreated || launch.sessionId) return false;
-  const active = launch.stages.find((stage) => stage.status === "running")
-    ?? launch.stages.find((stage) => stage.status === "pending");
-  return !active || active.id === "fetch";
-}
-
 function slideOutHeadline(launches: ChatLaunchSnapshot[]): string {
   const running = launches.filter((launch) => !isChatLaunchSucceeded(launch) && launch.phase !== "failed").length;
   if (running > 0) return running === 1 ? "Setting up your lane…" : `Setting up ${running} lanes…`;
@@ -117,11 +103,11 @@ const LaunchRow = React.memo(function LaunchRow({ launch, alone }: { launch: Cha
     if (attentionKey != null) setExpanded(true);
   }, [attentionKey]);
   const railStages = useMemo(() => launchRailStages(chatLaunchMilestones(launch)), [launch]);
-  // A chat that waits for a sign-in opens before its session exists: its pane has the sign-in step.
-  const canOpen = Boolean(launch.sessionId) && (launch.kind !== "chat" || launch.sessionCreated || signIn != null);
+  // A launch that waits for a sign-in opens before its session exists: its pane has the sign-in step.
+  const canOpen = launch.kind !== "lane" && (launch.sessionCreated || signIn != null);
   const open = canOpen
     ? () => {
-        const params = new URLSearchParams({ laneId: launch.laneId, sessionId: launch.sessionId ?? "" });
+        const params = new URLSearchParams({ laneId: launch.laneId, sessionId: chatLaunchRowId(launch) });
         navigate(upstreamChatRouteOf(cloudAccountNow()?.upstream, launch) ?? `/work?${params.toString()}`);
       }
     : null;
@@ -212,7 +198,7 @@ const LaunchRow = React.memo(function LaunchRow({ launch, alone }: { launch: Cha
             className="overflow-hidden"
           >
             <div className="pt-3">
-              {cliSetup ? (
+              {cliSetup && failed ? (
                 <CloudCliLaunchCard compact snapshot={launch} onDismiss={() => dismissChatLaunches([launch.launchId])} />
               ) : (
                 <LaneSetupCard snapshot={launch} variant="compact" showTitle={false} onOpen={open} />
@@ -253,10 +239,8 @@ export function ChatLaunchesSlideOut() {
     const notices: string[] = [];
     const dismissed: string[] = [];
     for (const launch of launches) {
-      if (cliFetchDismissCancels(launch)) void cancelChatLaunch(launch.launchId).catch(() => undefined);
-      // Closing a progress notice shouldn't remove a sign-in from Work,
-      // even if the launch hasn't reached its provider step yet.
-      if (launch.kind === "cli" && launch.cloud && !launch.sessionId) notices.push(launch.launchId);
+      // Closing a notice never takes a CLI that has not started out of Work.
+      if (launch.kind === "cli" && !launch.sessionId) notices.push(launch.launchId);
       else dismissed.push(launch.launchId);
     }
     dismissChatLaunches(notices, "notice");

@@ -1,7 +1,5 @@
 import { useEffect, useRef } from "react";
-import { launchMayOpenItsSession } from "../../lib/draftLaunchJobs";
-import type { ImportedSessionOwner } from "./importSessions/contract";
-import type { ChatLaunchSnapshot } from "../../../shared/types";
+import type { ChatLaunchSnapshot, OpenProjectBinding } from "../../../shared/types";
 import {
   applyChatLaunchSnapshot,
   getChatLaunchEntry,
@@ -23,53 +21,39 @@ import { noChatMachineError } from "../chat/chatMachinePin";
 // start the same launch twice; an id leaves as soon as the launch leaves
 // `awaiting-client`, so a retried launch can be started again.
 const inFlight = new Set<string>();
-// Local records disappear with their drafts. Remember which ones already
-// opened a tab, including those started by the legacy fallback.
-const opened = new WeakSet<object>();
-
 const sameString = (a: string, b: string) => a === b;
 
 const LOST_LAUNCH_MESSAGE =
   "This window can no longer start the CLI session (it was reloaded after the launch began). Delete the launch and start it again.";
 
+/**
+ * A launched CLI has its Work row and its tab from the send. When its terminal
+ * starts, this reads the real row, so the open tab turns into the terminal. It
+ * never selects anything: the person can be somewhere else by then.
+ */
 export function useChatLaunchCliDriver(
   launchPtySession: (args: WorkPtyLaunchArgs) => Promise<WorkPtyLaunchResult>,
-  openSession: (ref: { kind: "cli"; sessionId: string }, source: ImportedSessionOwner) => void,
+  loadStartedCli: (sessionId: string, binding: OpenProjectBinding | null) => void,
   projectCliLaunchIds: ReadonlySet<string>,
-  selectedSetupId: string | null,
 ): void {
   const launchRef = useRef(launchPtySession);
   launchRef.current = launchPtySession;
-  const lastHandoff = useRef<string | null>(null);
+  const loaded = useRef(new Set<string>());
 
   const ready = useChatLaunchSelector((state) => Object.values(state.entries)
-    .filter(({ snapshot }) => snapshot.kind === "cli" && snapshot.agentStarted && snapshot.sessionId
-      && (!snapshot.cloud || (state.dismissed[snapshot.launchId] !== "person" && projectCliLaunchIds.has(snapshot.launchId)
-        && snapshot.cloud.binding && !snapshot.cloud.computerGone)))
-    .map(({ launchId }) => launchId).join("\n"), sameString);
+    .filter(({ launchId, snapshot }) => snapshot.kind === "cli" && snapshot.agentStarted && snapshot.sessionId
+      && snapshot.phase !== "cancelled" && projectCliLaunchIds.has(launchId) && !state.bridgeRetired[launchId]
+      && (!snapshot.cloud || (snapshot.cloud.binding && !snapshot.cloud.computerGone)))
+    .map(({ launchId }) => launchId).sort().join("\n"), sameString);
   useEffect(() => {
     if (!ready) return;
     for (const id of ready.split("\n")) {
-      const record = getChatLaunchLocalRecord(id);
-      const snapshot = getChatLaunchEntry(id)?.snapshot;
-      if (snapshot?.kind !== "cli" || !snapshot.sessionId || !snapshot.agentStarted || snapshot.phase === "cancelled"
-        || (snapshot.cloud && (!snapshot.cloud.binding || snapshot.cloud.computerGone))) continue;
-      // A card picked here can have originated in another window, or before a
-      // reload. No draft, prompt replay or local-project fallback is needed.
-      if (id === selectedSetupId && snapshot.cloud?.binding) {
-        if (lastHandoff.current === id || (record && opened.has(record))) continue;
-        lastHandoff.current = id;
-        if (record) opened.add(record);
-        openSession({ kind: "cli", sessionId: snapshot.sessionId }, { binding: snapshot.cloud.binding });
-        continue;
-      }
-      if (!record || opened.has(record) || record.args.mode !== "foreground") continue;
-      opened.add(record);
-      if (!selectedSetupId && launchMayOpenItsSession(record.newDraftMarkAtSend)) {
-        openSession({ kind: "cli", sessionId: snapshot.sessionId }, { binding: snapshot.cloud?.binding ?? record.pin });
-      }
+      const entry = getChatLaunchEntry(id);
+      if (!entry?.snapshot.sessionId || loaded.current.has(id)) continue;
+      loaded.current.add(id);
+      loadStartedCli(entry.snapshot.sessionId, entry.snapshot.cloud ? entry.snapshot.cloud.binding : entry.binding);
     }
-  }, [ready, openSession, selectedSetupId]);
+  }, [loadStartedCli, ready]);
 
   const awaitingSignature = useChatLaunchSelector((state) => {
     const originClientId = getChatLaunchOriginClientId();
@@ -108,7 +92,6 @@ export function useChatLaunchCliDriver(
       }
       const snapshot = entry.snapshot;
       // The lane lives where the launch set it up: on ADE Cloud, the new computer.
-      opened.add(record);
       const ptyPin = snapshot.cloud?.binding ?? record.pin;
       // The lane template's background steps still run: the CLI agent can read
       // it from its env and wait with `daex lanes setup wait` before builds.

@@ -66536,7 +66536,8 @@ export function createAgentChatService(args: {
       assertCurrentStart();
       if (token) {
         runtime.usingCloudSetup = true;
-        options.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = "1";
+        // Claude keeps this from its commands, hooks and MCP servers by itself. Its env scrub
+        // would also force every permission mode back to "default".
         options.env.CLAUDE_CODE_OAUTH_TOKEN = token;
       }
     }

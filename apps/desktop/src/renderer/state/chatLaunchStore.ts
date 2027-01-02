@@ -88,7 +88,7 @@ export type ChatLaunchEntry = {
   waitingForWake?: string | null;
 };
 
-/** "notice" closes only the slide-out. "person" also dismisses the setup row in Work. */
+/** "notice" closes only the slide-out. "person" also takes a CLI launch that never started out of Work. */
 export type ChatLaunchDismissal = "person" | "notice" | "automatic";
 
 type ChatLaunchState = {
@@ -1287,7 +1287,7 @@ export function chatLaunchAwaitsHostRow(
   const { snapshot, pendingEndedAtMs, bridgeRetired } = source;
   return pendingEndedAtMs != null
     && !bridgeRetired
-    && snapshot.kind === "chat"
+    && snapshot.kind !== "lane"
     && Boolean(snapshot.sessionId)
     && snapshot.sessionCreated
     // No host lists the chat of a deleted lane any more.
@@ -1503,7 +1503,7 @@ function pendingLaunchLaneIdsOf(entries: Record<string, ChatLaunchEntry>): Reado
   if (entries === cachedLaneIdEntries) return cachedLaneIds;
   const ids = new Set<string>();
   for (const entry of Object.values(entries)) {
-    if (entry.snapshot.kind === "chat" && entry.snapshot.phase !== "cancelled") ids.add(entry.snapshot.laneId);
+    if (entry.snapshot.kind !== "lane" && entry.snapshot.phase !== "cancelled") ids.add(entry.snapshot.laneId);
   }
   cachedLaneIdEntries = entries;
   // Keep the previous set's identity when membership did not change, so
@@ -1550,6 +1550,8 @@ export type ChatLaunchRowSource = {
   bridgeRetired?: boolean;
   hostRow?: TerminalSessionSummary;
   pendingWorkGroup?: { workGroup: SessionWorkGroup | null };
+  /** The person hid a CLI launch that stopped before its session: its lane stays, its row goes. */
+  hidden?: boolean;
 };
 
 /** Every launch in this window as row sources, in launch-id order. */
@@ -1566,6 +1568,9 @@ export function chatLaunchRowSourcesNow(state: ChatLaunchState = chatLaunchStore
       hostRow: state.bridgeRetired[entry.launchId] ? undefined : currentUnlistedCheck(entry)?.row,
       ...(Object.prototype.hasOwnProperty.call(state.pendingWorkGroups, entry.launchId)
         ? { pendingWorkGroup: { workGroup: state.pendingWorkGroups[entry.launchId]! } }
+        : {}),
+      ...(entry.snapshot.kind === "cli" && entry.snapshot.phase === "failed" && state.dismissed[entry.launchId] === "person"
+        ? { hidden: true }
         : {}),
     }))
     .sort((a, b) => a.snapshot.launchId.localeCompare(b.snapshot.launchId));
@@ -1598,6 +1603,7 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.cloud?.computerGone ? "gone" : "",
     source.pendingEndedAtMs ?? "",
     source.bridgeRetired ? "retired" : "",
+    source.hidden ? "hidden" : "",
     source.bindingKey,
     source.binding?.key ?? "",
   ].join("\u0001");
@@ -1677,7 +1683,7 @@ export function useChatLaunchForPane(sessionId: string | null | undefined): Chat
 
 export type ChatLaunchRowState = {
   startedAt: string;
-  /** A chat launch that still owns its chat's first moments (see `isChatLaunchPending`). */
+  /** A launch that still owns its chat's or CLI's first moments (see `isChatLaunchPending`). */
   pending: boolean;
   failed: boolean;
 };
@@ -1698,7 +1704,7 @@ export function useChatLaunchRowState(sessionId: string | null | undefined): Cha
   return useChatLaunchSelector((state) => {
     const snapshot = sessionId ? state.entries[sessionId]?.snapshot : undefined;
     if (!snapshot) return null;
-    const pending = snapshot.kind === "chat" && isChatLaunchPending(snapshot);
+    const pending = snapshot.kind !== "lane" && isChatLaunchPending(snapshot);
     return { startedAt: snapshot.startedAt, pending, failed: pending && snapshot.phase === "failed" };
   }, sameRowState);
 }

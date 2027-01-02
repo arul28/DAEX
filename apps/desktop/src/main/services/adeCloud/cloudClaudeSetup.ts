@@ -1,7 +1,11 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { CLAUDE_SETUP_VAULT_KEY, isClaudeSetupToken } from "../../../shared/cloudClaude";
 import { parseCloudSignIn } from "../../../shared/cloudSignIns";
 import { claudeRouteConfigured, savedSignInPresent } from "../ai/providerConnectionStatus";
 import { refreshCloudClaudeSwitch } from "./cloudClaudeSwitch";
+import { writeTextAtomic } from "../shared/utils";
 import { isAdeCloudComputer } from "./cloudComputerRules";
 
 export type CloudClaudeVault = {
@@ -39,4 +43,38 @@ export async function cloudClaudeSetupToken(
   const vault = await getVault();
   if (!vault || !await syncedInTime(vault, maxAgeMs)) return null;
   return parseCloudSignIn(vault.get("all", "integration", CLAUDE_SETUP_VAULT_KEY), isClaudeSetupToken)?.token ?? null;
+}
+
+/**
+ * Claude Code opens with its theme and login screens until its own config says
+ * the first run is done, also when its environment has a token. A saved token
+ * says so for it. `false` takes back only what this wrote, so a computer
+ * without the token asks for a sign-in as it always did.
+ */
+export function setCloudClaudeFirstRun(env: NodeJS.ProcessEnv, done: boolean): void {
+  const file = path.join(env.CLAUDE_CONFIG_DIR?.trim() || env.HOME?.trim() || os.homedir(), ".claude.json");
+  const mark = `${file}.daex-first-run`;
+  if (!done && !fs.existsSync(mark)) return;
+  let config: unknown = {};
+  try {
+    config = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    // Claude's history lives in this file too: one that can't be read is never replaced.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) return;
+  if (done) {
+    if ((config as { hasCompletedOnboarding?: unknown }).hasCompletedOnboarding === true) return;
+    writeTextAtomic(mark, "");
+  }
+  writeTextAtomic(file, `${JSON.stringify({ ...config, hasCompletedOnboarding: done }, null, 2)}\n`, { mode: 0o600 });
+  if (!done) fs.rmSync(mark, { force: true });
+}
+
+/** The token for a CLI session, with the CLI's first-run screens out of its way. */
+export async function cloudClaudeCliToken(...args: Parameters<typeof cloudClaudeSetupToken>): Promise<string | null> {
+  const [env] = args;
+  const token = await cloudClaudeSetupToken(...args);
+  if (isAdeCloudComputer() && (token || !await savedSignInPresent("claude", env))) setCloudClaudeFirstRun(env, token != null);
+  return token;
 }

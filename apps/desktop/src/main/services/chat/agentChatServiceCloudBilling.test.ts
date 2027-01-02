@@ -50,7 +50,8 @@ it.each([[true, true], [true, false], [false, true]])("confines the setup token 
     if (cloud) {
       expect(read).toHaveBeenCalledWith("all", "integration", "cloud-claude-setup-v1");
       expect(env?.CLAUDE_CODE_OAUTH_TOKEN).toBe(token);
-      expect(env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe("1");
+      // The scrub forces every permission mode back to "default".
+      expect(env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined();
     } else {
       expect(read).not.toHaveBeenCalled();
       expect(env?.CLAUDE_CODE_OAUTH_TOKEN).toBeFalsy();

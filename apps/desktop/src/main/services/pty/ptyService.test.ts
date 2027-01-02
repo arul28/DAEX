@@ -1193,7 +1193,8 @@ describe("ptyService", () => {
         const env = (loadPty.mock.results.at(-1)?.value as { spawn: ReturnType<typeof vi.fn> }).spawn.mock.calls.at(-1)?.[2]?.env;
         expect(env?.ADE_LANE_ID, "the launch env reached the spawn").toBe("lane-1");
         expect(env?.CLAUDE_CODE_OAUTH_TOKEN || null).toBe(expected ? "setup-token" : null);
-        expect(env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB ?? null).toBe(expected ? "1" : null);
+        // The scrub forces every permission mode back to "default".
+        expect(env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined();
         expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
       } finally { vi.unstubAllEnvs(); }
     });

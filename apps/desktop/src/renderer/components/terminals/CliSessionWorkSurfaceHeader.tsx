@@ -163,6 +163,7 @@ export function CliSessionWorkSurfaceHeader({
   toolsPaneOpen,
   runtimePin = null,
   savedActions,
+  settingUp = false,
 }: {
   session: TerminalSessionSummary;
   lanes: LaneSummary[];
@@ -177,16 +178,19 @@ export function CliSessionWorkSurfaceHeader({
   runtimePin?: OpenProjectBinding | null;
   /** A resting copy permits only its explicit Cloud wake controls. */
   savedActions?: ReactNode;
+  /** Its launch is still setting up: there is no lane or terminal to act on yet. */
+  settingUp?: boolean;
 }) {
   const saved = savedActions !== undefined;
+  const live = !saved && !settingUp;
   const promptBlocked = useCliPromptBlocked();
   const cliToolUse = sessionToolUseOf(session, "row");
   const sidebar = useWorkSidebarTool(session.laneId, runtimePin);
-  const attached = useAttachedTerminalShells(session.id, runtimePin, { enabled: !saved });
+  const attached = useAttachedTerminalShells(session.id, runtimePin, { enabled: live });
   const lane = lanes.find((entry) => entry.id === session.laneId);
   const title = primarySessionLabel(session);
-  const tracked = !saved && session.tracked && isTrackedAgentCliToolType(session.toolType);
-  const running = !saved && session.status === "running" && Boolean(session.ptyId);
+  const tracked = live && session.tracked && isTrackedAgentCliToolType(session.toolType);
+  const running = live && session.status === "running" && Boolean(session.ptyId);
   const cacheGate = statusForCacheBadgeGate(session);
   const cacheProvider = providerForCacheBadgeGate(session.toolType);
   const showCache = cacheProvider
@@ -204,17 +208,17 @@ export function CliSessionWorkSurfaceHeader({
       <CenteredWorkSurfaceHeader
         className="h-8 space-y-0 p-0"
         title={title}
-        lifecycleSessionId={saved ? null : session.id}
-        laneId={saved ? null : session.laneId}
+        lifecycleSessionId={live ? session.id : null}
+        laneId={live ? session.laneId : null}
         leadingAction={tracked ? <CliReportingMenu /> : null}
         actionsToggle={tracked ? <CliActionsToggle /> : null}
         titleAccessory={session.activeGoal ? <CliGoalChip goal={session.activeGoal} compact={compact} /> : undefined}
         showCacheBadge={showCache}
         cacheIdleSinceAt={session.chatIdleSinceAt}
         promptCache={session.chatPromptCache}
-        showGitToolbar={!saved}
+        showGitToolbar={live}
         prSessionId={session.id}
-        onTogglePrPane={!saved && session.laneId ? () => sidebar.setTool("pr") : undefined}
+        onTogglePrPane={live && session.laneId ? () => sidebar.setTool("pr") : undefined}
         prPaneOpen={sidebar.tool === "pr"}
         runtimePin={runtimePin}
         prBadgeOnly
@@ -229,7 +233,9 @@ export function CliSessionWorkSurfaceHeader({
         onToggleToolsPane={saved ? undefined : onToggleToolsPane}
         onOpenFullView={onOpenFullView}
         toolsPaneOpen={toolsPaneOpen}
-        trailingActions={saved ? savedActions : (
+        trailingActions={saved ? savedActions : settingUp ? (
+          onContextMenu ? <SessionActionsButton session={session} onContextMenu={onContextMenu} /> : null
+        ) : (
           <>
             <LaneShareHeaderButton pin={runtimePin} laneId={session.laneId} laneName={lane ? laneDisplayName(lane) : sessionLaneDisplayName(session)} sessionId={session.id} />
             <SessionToolUseMarks

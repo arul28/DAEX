@@ -12141,8 +12141,6 @@ export function createPtyService({
           });
           if (token) {
             launchEnv.CLAUDE_CODE_OAUTH_TOKEN = token;
-            // The commands Claude runs never see the token.
-            launchEnv.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = "1";
           }
         }
         if (cloudLogin && pinnedCliProvider === "codex") {
