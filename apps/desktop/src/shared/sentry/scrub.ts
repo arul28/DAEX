@@ -23,10 +23,12 @@ const MAX_DEPTH = 6;
 const MAX_KEYS = 100;
 const MAX_ARRAY_ITEMS = 50;
 
+const PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+
 /** Secret shapes that can appear anywhere inside free text. */
 const SECRET_PATTERNS: readonly RegExp[] = [
   // A key cut off by a length limit still goes, with everything after it.
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  PRIVATE_KEY_PATTERN,
   ...SECRET_TOKEN_PATTERNS,
   /\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   // `key=value` and `"key": "value"` pairs whose key names a secret.
@@ -91,41 +93,13 @@ const TRUNCATED_NOTE = /… \[truncated (?:0|[1-9]\d{0,15}) chars\]$/;
 /** Exact placeholder {@link scrubValue} writes for a {@link CONTENT_KEY}, kept idempotent across re-scrubs. */
 const CONTENT_PLACEHOLDER = /^\[content: (?:0|[1-9]\d{0,15}) (?:chars|items|keys)\]$/;
 
-const COVERED_CONTROL_MARKERS: readonly { prefix: string; suffix: string }[] = [
-  {
-    prefix: "The observed control is covered by ",
-    suffix: ". Observe again before clicking.",
-  },
-  {
-    prefix: "Matching element is covered by ",
-    suffix: " and cannot be clicked. Dismiss the covering element or scroll before clicking.",
-  },
-];
-
 export function scrubCoveredControlDetails(message: string): string {
   // verifyAgentElementTarget includes the covering element's role, label and
   // selector for local guidance. Page text can span lines or mimic the suffix,
-  // and the message may already be truncated, so redact through the last
-  // expected suffix (keeping subsequent stderr lines and stack frames) and
-  // discard the entire tail when no suffix is present.
-  let output = message;
-  for (const { prefix, suffix } of COVERED_CONTROL_MARKERS) {
-    let cursor = 0;
-    for (;;) {
-      const start = output.indexOf(prefix, cursor);
-      if (start === -1) break;
-      const detailStart = start + prefix.length;
-      const end = output.lastIndexOf(suffix);
-      if (end >= detailStart) {
-        output = `${output.slice(0, detailStart)}${REDACTED}${output.slice(end + suffix.length)}`;
-        cursor = detailStart + REDACTED.length;
-      } else {
-        output = `${output.slice(0, detailStart)}${REDACTED}`;
-        break;
-      }
-    }
-  }
-  return output;
+  // and the message may already be truncated, so always fail closed and
+  // discard the entire tail. Multi-line callers (`scrubValue(Error)` and
+  // `scrubOutputTail`) isolate trusted boundaries before calling `scrubString`.
+  return message.replace(/((?:The observed control|Matching element) is covered by )[\s\S]*/, `$1${REDACTED}`);
 }
 
 export function scrubString(input: string, options?: { maxLength?: number }): string {
@@ -303,11 +277,15 @@ export function scrubOutputTail(text: string, options: { maxLines: number; lineC
       kept = lineEnd === -1 ? "" : kept.slice(lineEnd + 1);
     }
   }
-  // Scrubbed whole with no cut: a replacement can be longer than what it
-  // replaced (a short path becomes `[path]`), and a cut after it would drop the
-  // end of the newest line. The line limits below apply from the end.
-  return scrubFreeText(kept, { maxLength: Math.max(kept.length, 1) })
+  // Redact multi-line private keys across the whole tail before splitting, then
+  // scrub each line individually so a fail-closed covered-control line cannot
+  // wipe subsequent fatal stderr lines and growth (e.g. `[path]`) never clips
+  // the newest line.
+  PRIVATE_KEY_PATTERN.lastIndex = 0;
+  return kept
+    .replace(PRIVATE_KEY_PATTERN, REDACTED)
     .split(/\r?\n/)
+    .map((line) => scrubFreeText(line, { maxLength: Math.max(line.length, 1) }))
     .filter((line) => line.trim().length > 0)
     .slice(-options.maxLines)
     .map((line) => (line.length > options.lineChars ? `${line.slice(0, options.lineChars)}…` : line));

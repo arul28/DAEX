@@ -116,11 +116,18 @@ describe("createSentryEventHooks", () => {
     expect(mirrored).toHaveLength(2);
     expect(mirrored.join("")).not.toContain("private-");
 
+    // Truncated covered-control messages that contain a page-supplied suffix
+    // must still fail closed and never leak text after the spoofed suffix.
+    const spoofed = `The observed control is covered by dialog. Observe again before clicking. private-leak ${"x".repeat(4_100)}. Observe again before clicking.`;
+    expect(scrubString(spoofed)).toBe("The observed control is covered by [redacted]");
+    expect(scrubString(spoofed.slice(0, 120))).toBe("The observed control is covered by [redacted]");
+
     // Multi-line stderr tails keep later fatal lines after a covered-control
-    // warning while still redacting a subsequent truncated covered-control line.
+    // warning while failing closed on covered-control lines (including truncated ones).
+    const singleLineBlocker = 'private-role "private-label" (#private-selector)';
     const tail = scrubOutputTail(
       [
-        `[warn] The observed control is covered by ${blocker}. Observe again before clicking.`,
+        `[warn] The observed control is covered by ${singleLineBlocker}. Observe again before clicking.`,
         "[error] FATAL: driver crashed with signal 11",
       ].join("\n"),
       { maxLines: 5, lineChars: 200 },
@@ -131,8 +138,8 @@ describe("createSentryEventHooks", () => {
     ]);
     const truncatedTail = scrubOutputTail(
       [
-        `[warn] The observed control is covered by ${blocker}. Observe again before clicking.`,
-        `[warn] The observed control is covered by div "private-leak"`,
+        `[warn] The observed control is covered by ${singleLineBlocker}. Observe again before clicking.`,
+        `[warn] The observed control is covered by div. Observe again before clicking. private-leak`,
       ].join("\n"),
       { maxLines: 5, lineChars: 200 },
     );

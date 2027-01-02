@@ -377,8 +377,9 @@ function clearBusyRetry(): void {
   }
 }
 
-function scheduleBusyRetry(forcePublish: boolean): void {
+function scheduleBusyRetry(forcePublish: boolean, identityInvalidated: boolean): void {
   if (forcePublish) syncForcePublish = true;
+  if (identityInvalidated) syncIdentityInvalidated = true;
   if (busyRetryTimer !== null) return;
   busyRetryTimer = window.setTimeout(() => {
     busyRetryTimer = null;
@@ -395,9 +396,7 @@ function setRechecking(on: boolean): void {
   }
 }
 
-function stopRecording(): void {
-  clearBusyRetry();
-  setRechecking(false);
+function pauseRecording(): void {
   publishReplaySessionId(null);
   if (!client || !client.allowed.value) return;
   // Close the gate first so a buffer the recorder flushes while stopping is
@@ -409,6 +408,14 @@ function stopRecording(): void {
   } catch {
     // A failed stop still leaves the gate closed.
   }
+}
+
+function stopRecording(): void {
+  syncForcePublish = false;
+  syncIdentityInvalidated = false;
+  clearBusyRetry();
+  setRechecking(false);
+  pauseRecording();
 }
 
 function resumeRecording(current: ReplayClient, distinctId: string, forcePublish = false): void {
@@ -561,8 +568,9 @@ async function createClient(config: ProductAnalyticsReplayConfig, endpointKey: s
 }
 
 let syncForcePublish = false;
+let syncIdentityInvalidated = false;
 
-async function syncOnce(forcePublish: boolean): Promise<void> {
+async function syncOnce(forcePublish: boolean, identityInvalidated: boolean): Promise<void> {
   if (startFailed && !client) {
     clearBusyRetry();
     setRechecking(false);
@@ -582,11 +590,15 @@ async function syncOnce(forcePublish: boolean): Promise<void> {
   }
   if ("busy" in config) {
     // Analytics consent is confirmed on, but another process held the shared
-    // state lock. Keep any active recording and the 60s recheck timer alive,
-    // and retry promptly if startup or a forced refresh needs the identity now.
+    // state lock. If an account/identity change triggered this sync, pause the
+    // previous identity's recording immediately so new snapshots cannot be
+    // attributed to the old account while waiting for the retry.
+    if (identityInvalidated) {
+      pauseRecording();
+    }
     setRechecking(true);
-    if (!client || !client.allowed.value || forcePublish) {
-      scheduleBusyRetry(forcePublish);
+    if (!client || !client.allowed.value || forcePublish || identityInvalidated) {
+      scheduleBusyRetry(forcePublish, identityInvalidated);
     }
     return;
   }
@@ -619,8 +631,9 @@ async function syncOnce(forcePublish: boolean): Promise<void> {
 }
 
 /** Re-read consent and identity, starting or stopping the recording to match. */
-export function syncSessionReplay(forcePublish = false): Promise<void> {
+export function syncSessionReplay(forcePublish = false, identityInvalidated = false): Promise<void> {
   if (forcePublish) syncForcePublish = true;
+  if (identityInvalidated) syncIdentityInvalidated = true;
   if (syncing) {
     syncAgain = true;
     return syncing;
@@ -630,8 +643,10 @@ export function syncSessionReplay(forcePublish = false): Promise<void> {
       do {
         syncAgain = false;
         const shouldForce = syncForcePublish;
+        const shouldInvalidate = syncIdentityInvalidated;
         syncForcePublish = false;
-        await syncOnce(shouldForce);
+        syncIdentityInvalidated = false;
+        await syncOnce(shouldForce, shouldInvalidate);
       } while (syncAgain);
     } finally {
       syncing = null;
@@ -651,14 +666,14 @@ export function startSessionReplay(): void {
   window.addEventListener("focus", () => void syncSessionReplay(true));
   window.addEventListener("pagehide", stopRecording);
   if (isWebClientMode()) {
-    onWebClientAnalyticsStateChange(() => void syncSessionReplay(true));
+    onWebClientAnalyticsStateChange(() => void syncSessionReplay(true, true));
     window.addEventListener("storage", (event) => {
       if (event.key === "ade:web-product-analytics-enabled") void syncSessionReplay(true);
     });
   } else {
     // Sign-in, sign-out and an account switch change the distinct id; switch
     // the recording now rather than at the next focus or 60-second check.
-    subscribeAccountStatus(() => void syncSessionReplay(true));
+    subscribeAccountStatus(() => void syncSessionReplay(true, true));
   }
   void syncSessionReplay();
 }
