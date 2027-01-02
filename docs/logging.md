@@ -284,6 +284,13 @@ projectless vault restriction (`vault_scope_refused`), a policy denial
 unclassified replies remain `brain_reply`. The isolated report omits the
 request arguments, error text, reference and wire details.
 
+For `auto_save` failures at `failure_kind: stage`, `stage_op` names the
+staging sub-operation (`remove`, `add`, `exclude` or `restore`) and
+`stage_cause` classifies the failed Git command (`timeout`, `worktree_missing`,
+`index_lock`, `disk_full`, `permission`, `missing_path`, `filter_failed`,
+`line_ending`, `invalid_path`, `unindexable_file` or `other`). Raw Git stderr,
+file paths and command arguments stay local.
+
 For fatal Brain `serve` module failures, `startup_step` names the active block
 (preflight, runtime imports, services, RPC, binding, sync or finalization).
 `module_target` classifies the requested module as `ws`, `zod`, `node-pty`,

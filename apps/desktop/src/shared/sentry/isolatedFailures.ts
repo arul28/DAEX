@@ -18,6 +18,15 @@ export type AccountFailureCause = (typeof accountCauses)[number] | (typeof machi
 const snapshotFailures = ["sqlite_busy", "sqlite_other", "permission", "io", "other"] as const;
 export type SnapshotFailure = (typeof snapshotFailures)[number];
 
+const autoSaveStageOps = ["remove", "add", "exclude", "restore"] as const;
+export type AutoSaveStageOp = (typeof autoSaveStageOps)[number];
+
+const autoSaveStageCauses = [
+  "timeout", "worktree_missing", "index_lock", "disk_full", "permission",
+  "missing_path", "filter_failed", "line_ending", "invalid_path", "unindexable_file", "other",
+] as const;
+export type AutoSaveStageCause = (typeof autoSaveStageCauses)[number];
+
 const hostFailures = [
   "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError",
   "sqlite", "resource", "module", "assertion", "migration", "unexpected",
@@ -244,6 +253,10 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
     if (stage === "auto_save" || stage === "auto_save_sync") {
       keep("trigger", ["turn_end", "turn_error", "periodic_10m"]);
       keep("retry", ["initial", "after_wait"]);
+      if (stage === "auto_save" && kind === "stage") {
+        keep("stage_op", autoSaveStageOps);
+        keep("stage_cause", autoSaveStageCauses);
+      }
     }
     if (stage === "account_settings" || stage === "account_vault") {
       keep("route", ["project", "machine"]);
