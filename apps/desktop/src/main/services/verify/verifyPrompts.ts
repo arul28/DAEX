@@ -77,6 +77,7 @@ export function scientistPrompt(
     installed: boolean;
     appUrl: boolean;
     chrome: boolean;
+    simulator?: boolean;
     proofMode?: VerifyProofMode;
     visualSurface?: VerifyVisualProofSurface | null;
   },
@@ -94,14 +95,14 @@ export function scientistPrompt(
     ].join("\n\n");
   }
   const proofMode = place.proofMode ?? config.proofMode ?? "auto";
-  const wantsVisual = proofMode !== "code_only" && Boolean(place.visualSurface && (place.visualSurface === "ios_simulator" || (place.appUrl && place.chrome)));
+  const wantsVisual = proofMode !== "code_only" && Boolean(place.visualSurface && ((place.visualSurface === "ios_simulator" && place.simulator) || (place.visualSurface === "browser" && place.appUrl && place.chrome)));
   const visualGuidance = !wantsVisual ? [] : [
     proofMode === "always"
       ? "Visual proof mode is ALWAYS: when this bug has a visible UI effect, always include a `visualProof` object so DAEX captures live screenshots (and a short video when interaction/animation matters) on HEAD and BASE. Attaching visual proof lets the machine and model run a little longer."
       : "Visual proof mode is AUTO: include a `visualProof` object ONLY when live screenshots or a short video of the running UI add real proof for this bug (skip `visualProof` for pure backend/logic bugs). Attaching visual proof lets the machine and model run a little longer.",
     place.visualSurface === "ios_simulator"
-      ? `Optional \`visualProof\` fields for iOS Simulator: {"surface":"ios_simulator","recordVideo":false,"caption":"What the screenshot shows"}`
-      : `Optional \`visualProof\` fields for the booted web app (DAEX runs these steps in headless Chromium on HEAD and BASE): {"surface":"browser","path":"/","steps":[{"kind":"fill","selector":"#email","value":"test@example.com"},{"kind":"click","selector":"button[type=submit]"},{"kind":"wait","text":"Error"}],"captureBefore":true,"recordVideo":false,"caption":"Stale state remains after submit"}. Supported step kinds: goto (relative path), click (selector), fill (selector, value), press (key), wait (ms/selector/text), scroll (x, y).`,
+      ? `Optional \`visualProof\` fields for the Verify-owned iOS Simulator: {"surface":"ios_simulator","recordVideo":false,"caption":"What the screenshot shows"}`
+      : `Optional \`visualProof\` fields for the booted web app (DAEX runs these steps in headless Chromium on HEAD and BASE): {"surface":"browser","path":"/","steps":[{"kind":"fill","selector":"#email","value":"test@example.com"},{"kind":"click","selector":"button[type=submit]"},{"kind":"wait","selector":"[data-status]"}],"captureBefore":true,"recordVideo":false,"caption":"Stale state remains after submit"}. Supported step kinds: goto (relative path), click (selector), fill (selector, value), press (key), wait (ms/selector/text — wait on a stable selector or ms that settles on both HEAD and BASE, not text exclusive to one side), scroll (x, y).`,
     "- Your script may also save PNG/JPEG/WebP screenshots or MP4/WebM clips into `process.env.DAEX_VERIFY_PROOF_DIR` when available.",
   ];
   return [
@@ -121,8 +122,8 @@ export function scientistPrompt(
       ...(place.appUrl ? [
         "- may use the running app at the address in the environment variable DAEX_VERIFY_URL.",
         ...(place.chrome ? ["- may open it in a headless Chromium whose program is in DAEX_VERIFY_CHROME, through the project's own Playwright or Puppeteer, or with `--headless=new --dump-dom`."] : []),
-        ...(place.platform === "darwin" ? ["- may look at an app in the iOS simulator with `xcrun simctl`, when the project's start command put it there."] : []),
       ] : []),
+      ...(place.simulator ? ["- may inspect the Verify-owned iOS Simulator whose UDID is in DAEX_VERIFY_SIMULATOR_UDID with `xcrun simctl`."] : []),
       ...visualGuidance,
     ].join("\n"),
     ...(verifyMd ? ["How this project runs (VERIFY.md):", quoted("verify_md", verifyMd)] : []),

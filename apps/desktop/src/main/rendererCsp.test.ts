@@ -64,6 +64,10 @@ describe("buildRendererCspPolicy", () => {
       expect(remote).not.toContain("https:");
       expect(remote.every((source) => !source.includes("*"))).toBe(true);
     }
+    const customPolicy = buildRendererCspPolicy(false, { accountDirectoryUrl: "https://directory.example.org/custom" });
+    expect(customPolicy).toContain("https://directory.example.org/pr-proof/");
+    const badPolicy = buildRendererCspPolicy(false, { accountDirectoryUrl: "http://directory.example.org" });
+    expect(badPolicy).not.toContain("directory.example.org");
   });
 
   it("drops inline script permission from packaged renderer policy", () => {

@@ -55,7 +55,9 @@ export {
   formatVerifyBrowserTrace,
   hasValidMediaMagicBytes,
   isAllowedVerifyBrowserUrl,
+  isSafeProofDir,
   parseVerifyVisualProofSpec,
+  prepareSafeProofDir,
   publicText,
   scrubVerifyProofCaption,
   scrubVerifyProofText,
@@ -632,9 +634,10 @@ export async function captureBrowserVisualProof(options: {
           returnByValue: true,
         })
         .catch(() => undefined);
+      // Omit `clip` so CDP captures the current scrolled viewport (sized by setDeviceMetricsOverride),
+      // rather than clamping to document origin (0, 0).
       const shot = await activePage.send<{ data?: string }>("Page.captureScreenshot", {
         format: "png",
-        clip: { x: 0, y: 0, width, height, scale: 1 },
       });
       if (!shot?.data) return;
       const bytes = Buffer.from(shot.data, "base64");
@@ -643,6 +646,74 @@ export async function captureBrowserVisualProof(options: {
       await fs.promises.writeFile(filePath, bytes);
       artifacts.push({ kind: "image", filePath, contentType: "image/png", caption: scrubCaption(caption), side: options.side, stage });
     };
+
+    const sensitiveValues = Object.values(options.secrets ?? {}).filter(
+      (value) => value.length >= 8 && !/^(?:localhost|development|production|staging|testing)$/i.test(value),
+    );
+    const pageContainsSecret = async (): Promise<boolean> => {
+      if (!sensitiveValues.length) return false;
+      const read = await activePage
+        .send<{ result?: { value?: string } }>("Runtime.evaluate", {
+          expression: `(() => {
+            const parts = [document.body?.innerText || ""];
+            for (const el of document.querySelectorAll("input, textarea")) {
+              if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+                if (typeof el.value === "string" && el.value) parts.push(el.value);
+              }
+            }
+            return parts.join("\\n");
+          })()`,
+          returnByValue: true,
+        })
+        .catch(() => null);
+      const rendered = read?.result?.value ?? "";
+      return Boolean(rendered && sensitiveValues.some((secret) => rendered.includes(secret)));
+    };
+
+    const discardArtifacts = async (): Promise<void> => {
+      for (const item of artifacts.splice(0, artifacts.length)) {
+        await fs.promises.rm(item.filePath, { force: true }).catch(() => undefined);
+      }
+    };
+
+    const navigateAndWait = async (targetPath: string): Promise<string | null> => {
+      const nav = await activePage.send<{ errorText?: string }>("Page.navigate", {
+        url: resolveAppNavigationUrl(appOriginUrl, targetPath),
+      });
+      if (nav?.errorText) return nav.errorText;
+      await waitForPageReady(activePage, signal);
+      return null;
+    };
+
+    const locateWithRetry = async (
+      selector: string,
+      retryMs = 2_500,
+    ): Promise<{ found?: boolean; x?: number; y?: number; width?: number; height?: number } | null> => {
+      const deadline = Date.now() + retryMs;
+      while (!signal.aborted) {
+        const located = await activePage
+          .send<{ result?: { value?: { found?: boolean; x?: number; y?: number; width?: number; height?: number } } }>(
+            "Runtime.evaluate",
+            { expression: locateElementScript(selector), returnByValue: true },
+          )
+          .catch(() => null);
+        const box = located?.result?.value ?? null;
+        if (box?.found) return box;
+        if (Date.now() >= deadline) return box;
+        await abortableSleep(120, signal);
+      }
+      return null;
+    };
+
+    const collectNetworkErrors = () => networkLogState.networkLog
+      .list()
+      .filter((entry) => entry.error !== null || (entry.status !== null && entry.status >= 400))
+      .slice(-MAX_TRACE_ENTRIES)
+      .map((entry) => {
+        const cleanUrl = redactUrlUserInfoAndQuery(entry.url);
+        const status = entry.status !== null ? `HTTP ${entry.status}` : entry.error ?? "failed";
+        return scrub(`${entry.method ?? "GET"} ${cleanUrl} -> ${status}`).slice(0, 300);
+      });
 
     if (framesDir) {
       activePage.on("Page.screencastFrame", (params) => {
@@ -670,8 +741,27 @@ export async function captureBrowserVisualProof(options: {
         });
     }
 
-    await activePage.send("Page.navigate", { url: resolveAppNavigationUrl(appOriginUrl, options.spec.path) });
-    await waitForPageReady(activePage, signal);
+    const initialNavError = await navigateAndWait(options.spec.path);
+    if (initialNavError) {
+      return {
+        artifacts: [],
+        pageText: "",
+        consoleErrors,
+        networkErrors: collectNetworkErrors(),
+        note: `Navigation failed: ${scrub(initialNavError)}`,
+      };
+    }
+
+    if (await pageContainsSecret()) {
+      options.log?.("verify.visual_proof_secret_blocked", { side: options.side, stage: "before" });
+      return {
+        artifacts: [],
+        pageText: "",
+        consoleErrors,
+        networkErrors: collectNetworkErrors(),
+        note: "Visual proof skipped: rendered page contained a configured project secret.",
+      };
+    }
 
     const sideLabel = options.side === "head" ? "HEAD" : "BASE";
     const baseCaption = options.spec.caption || (options.side === "head" ? "Bug state" : "Baseline state");
@@ -680,31 +770,47 @@ export async function captureBrowserVisualProof(options: {
       await capturePng("before", `${sideLabel} (before): ${baseCaption}`);
     }
 
+    let incompleteReason: string | null = null;
     for (const step of options.spec.steps) {
       signal.throwIfAborted();
       if (step.kind === "goto") {
-        await activePage.send("Page.navigate", { url: resolveAppNavigationUrl(appOriginUrl, step.path) });
-        await waitForPageReady(activePage, signal);
-      } else if (step.kind === "click") {
-        const located = await activePage.send<{ result?: { value?: { found?: boolean; x?: number; y?: number; width?: number; height?: number } } }>(
-          "Runtime.evaluate",
-          { expression: locateElementScript(step.selector), returnByValue: true },
-        );
-        const box = located?.result?.value;
-        if (box?.found) {
-          const x = Math.max(1, Math.min(width - 1, Number(box.x) || 0));
-          const y = Math.max(1, Math.min(height - 1, Number(box.y) || 0));
-          if ((box.width ?? 0) > 0 && (box.height ?? 0) > 0) {
-            await activePage.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-            await activePage.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-            await activePage.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
-          } else {
-            await activePage.send("Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(step.selector)})?.click()`, returnByValue: true });
-          }
-          await abortableSleep(200, signal);
+        const navError = await navigateAndWait(step.path);
+        if (navError) {
+          incompleteReason = `goto ${step.path} failed (${scrub(navError)})`;
+          break;
         }
+      } else if (step.kind === "click") {
+        const box = await locateWithRetry(step.selector);
+        if (!box?.found) {
+          incompleteReason = `click target not found: ${step.selector}`;
+          break;
+        }
+        const x = Math.max(1, Math.min(width - 1, Number(box.x) || 0));
+        const y = Math.max(1, Math.min(height - 1, Number(box.y) || 0));
+        if ((box.width ?? 0) > 0 && (box.height ?? 0) > 0) {
+          await activePage.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+          await activePage.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+          await activePage.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+        } else {
+          await activePage.send("Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(step.selector)})?.click()`, returnByValue: true });
+        }
+        await abortableSleep(200, signal);
       } else if (step.kind === "fill") {
-        await activePage.send("Runtime.evaluate", { expression: fillElementScript(step.selector, step.value), returnByValue: true });
+        const box = await locateWithRetry(step.selector);
+        if (!box?.found) {
+          incompleteReason = `fill target not found: ${step.selector}`;
+          break;
+        }
+        const filled = await activePage
+          .send<{ result?: { value?: { ok?: boolean } } }>("Runtime.evaluate", {
+            expression: fillElementScript(step.selector, step.value),
+            returnByValue: true,
+          })
+          .catch(() => null);
+        if (!filled?.result?.value?.ok) {
+          incompleteReason = `fill failed for target: ${step.selector}`;
+          break;
+        }
         await abortableSleep(120, signal);
       } else if (step.kind === "press") {
         const special = SPECIAL_KEYS[step.key];
@@ -730,26 +836,60 @@ export async function captureBrowserVisualProof(options: {
         if (!step.selector && !step.text) {
           await abortableSleep(step.ms ?? 400, signal);
         } else {
+          let matched = false;
           while (!signal.aborted && Date.now() < waitLimit) {
+            let selectorOk = !step.selector;
             if (step.selector) {
               const found = await activePage
                 .send<{ result?: { value?: { found?: boolean } } }>("Runtime.evaluate", { expression: locateElementScript(step.selector), returnByValue: true })
                 .catch(() => null);
-              if (found?.result?.value?.found) break;
+              selectorOk = Boolean(found?.result?.value?.found);
             }
+            let textOk = !step.text;
             if (step.text) {
               const read = await activePage
                 .send<{ result?: { value?: { text?: string } } }>("Runtime.evaluate", { expression: readTextSource(null), returnByValue: true })
                 .catch(() => null);
-              if (read?.result?.value?.text?.includes(step.text)) break;
+              textOk = Boolean(read?.result?.value?.text?.includes(step.text));
+            }
+            if (selectorOk && textOk) {
+              matched = true;
+              break;
             }
             await abortableSleep(120, signal);
+          }
+          if (!matched) {
+            incompleteReason = `wait timed out for ${step.selector || step.text}`;
+            break;
           }
         }
       }
     }
 
+    if (incompleteReason) {
+      await discardArtifacts();
+      return {
+        artifacts: [],
+        pageText: "",
+        consoleErrors,
+        networkErrors: collectNetworkErrors(),
+        note: `Browser flow incomplete: ${scrub(incompleteReason)}`,
+      };
+    }
+
     await abortableSleep(200, signal);
+    if (await pageContainsSecret()) {
+      await discardArtifacts();
+      options.log?.("verify.visual_proof_secret_blocked", { side: options.side, stage: "after" });
+      return {
+        artifacts: [],
+        pageText: "",
+        consoleErrors,
+        networkErrors: collectNetworkErrors(),
+        note: "Visual proof skipped: rendered page contained a configured project secret.",
+      };
+    }
+
     const afterCaption = options.spec.steps.length > 0 && options.spec.captureBefore
       ? `${sideLabel} (after): ${baseCaption}`
       : `${sideLabel}: ${baseCaption}`;
@@ -777,15 +917,7 @@ export async function captureBrowserVisualProof(options: {
       }
     }
 
-    const networkErrors = networkLogState.networkLog
-      .list()
-      .filter((entry) => entry.error !== null || (entry.status !== null && entry.status >= 400))
-      .slice(-MAX_TRACE_ENTRIES)
-      .map((entry) => {
-        const cleanUrl = redactUrlUserInfoAndQuery(entry.url);
-        const status = entry.status !== null ? `HTTP ${entry.status}` : entry.error ?? "failed";
-        return scrub(`${entry.method ?? "GET"} ${cleanUrl} -> ${status}`).slice(0, 300);
-      });
+    const networkErrors = collectNetworkErrors();
 
     return { artifacts, pageText, consoleErrors, networkErrors, note: null };
   } finally {

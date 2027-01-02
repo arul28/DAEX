@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isAtOwnPlace, isRealDirectory, lstatOrNull } from "../../../shared/adeDirNames";
 import {
   VERIFY_LIMITS,
   sanitizeVerifyProofMedia,
@@ -272,26 +273,107 @@ export async function hasValidMediaMagicBytes(filePath: string, contentType: str
   }
 }
 
+/** Whether `candidate` sits lexically below `root` (never equal, never `..`). */
+function isLexicallyBelow(root: string, candidate: string): boolean {
+  const rel = path.relative(path.resolve(root), path.resolve(candidate));
+  return Boolean(rel && rel !== "." && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * Verifies `proofDir` is a real directory strictly at its own place below `trustedRoot` (no symlink
+ * or Windows junction on `proofDir` or any ancestor between `trustedRoot` and `proofDir`). When
+ * `trustedRoot` itself lives below `projectRoot`, also enforces `isAtOwnPlace(projectRoot, proofDir)`
+ * while preserving the separate OS temp-workspace fallback when `trustedRoot` is outside `projectRoot`.
+ */
+export function isSafeProofDir(trustedRoot: string, proofDir: string, projectRoot?: string): boolean {
+  if (!isRealDirectory(proofDir)) return false;
+  if (!isAtOwnPlace(trustedRoot, proofDir)) return false;
+  if (projectRoot && isLexicallyBelow(projectRoot, trustedRoot)) {
+    if (!isAtOwnPlace(projectRoot, proofDir)) return false;
+  }
+  return true;
+}
+
+/**
+ * Safely resets and recreates a proof directory below `trustedRoot`. Refuses to delete or reuse
+ * `targetDir` if `targetDir` or any existing ancestor between `trustedRoot` and `targetDir` is a
+ * symlink/junction leading elsewhere.
+ */
+export async function prepareSafeProofDir(
+  trustedRoot: string,
+  targetDir: string,
+  projectRoot?: string,
+): Promise<string | null> {
+  const resolvedRoot = path.resolve(trustedRoot);
+  const resolvedTarget = path.resolve(targetDir);
+  if (!isLexicallyBelow(resolvedRoot, resolvedTarget)) return null;
+  if (!isRealDirectory(resolvedRoot)) return null;
+  if (projectRoot && isLexicallyBelow(projectRoot, resolvedRoot) && !isAtOwnPlace(projectRoot, resolvedRoot)) {
+    return null;
+  }
+
+  // Check the deepest existing component from `resolvedTarget` up to `resolvedRoot`.
+  let existing = resolvedTarget;
+  while (existing !== resolvedRoot && lstatOrNull(existing) === null) {
+    const parent = path.dirname(existing);
+    if (parent === existing) return null;
+    existing = parent;
+  }
+  if (existing !== resolvedRoot) {
+    if (!isSafeProofDir(resolvedRoot, existing, projectRoot)) return null;
+  }
+
+  if (existing === resolvedTarget) {
+    // Re-verify `isAtOwnPlace` right before recursive removal (`deletes-stay-in-own-folder`).
+    if (!isSafeProofDir(resolvedRoot, resolvedTarget, projectRoot)) return null;
+    await fs.promises.rm(resolvedTarget, { recursive: true, force: true }).catch(() => undefined);
+  }
+  await fs.promises.mkdir(resolvedTarget, { recursive: true });
+  return isSafeProofDir(resolvedRoot, resolvedTarget, projectRoot) ? resolvedTarget : null;
+}
+
 /**
  * Collects valid image/video files written by a repro script into `proofDir` (`DAEX_VERIFY_PROOF_DIR`).
- * Refuses symlinks, hardlinks, path escapes, invalid magic bytes, and files above size/count limits.
+ * Anchors collection to `trustedRoot` (when provided) to reject redirected proof directories or
+ * symlinked/junctioned ancestors, and refuses symlinks, hardlinks, path escapes, invalid magic bytes,
+ * and files above size/count limits.
  */
 export async function collectVerifyProofFiles(
   proofDir: string,
   options: {
     side: "head" | "base";
+    trustedRoot?: string;
+    projectRoot?: string;
     folders?: readonly string[];
     secrets?: Readonly<Record<string, string>>;
     maxFiles?: number;
+    log?: (event: string, meta: Record<string, unknown>) => void;
   },
 ): Promise<CapturedProofArtifact[]> {
+  if (!isRealDirectory(proofDir)) return [];
+  if (options.trustedRoot && !isSafeProofDir(options.trustedRoot, proofDir, options.projectRoot)) {
+    return [];
+  }
   let rootReal: string;
   try {
     rootReal = await fs.promises.realpath(proofDir);
-  } catch {
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      options.log?.("verify.proof_dir_read_failed", { side: options.side, error: error instanceof Error ? error.message : String(error) });
+    }
     return [];
   }
-  const entries = await fs.promises.readdir(rootReal).catch(() => [] as string[]);
+  let entries: string[];
+  try {
+    entries = await fs.promises.readdir(rootReal);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      options.log?.("verify.proof_dir_read_failed", { side: options.side, error: error instanceof Error ? error.message : String(error) });
+    }
+    return [];
+  }
   const limit = Math.min(options.maxFiles ?? VERIFY_LIMITS.proofMedia, VERIFY_LIMITS.proofMedia);
   const collected: CapturedProofArtifact[] = [];
   const sideLabel = options.side === "head" ? "HEAD" : "BASE";
@@ -329,14 +411,16 @@ async function sha256File(filePath: string): Promise<string | null> {
 
 /**
  * Uploads captured local proof files through DAEX's hosted PR proof uploader, enforcing magic-byte,
- * symlink/hardlink, size, per-finding, and per-run upload bounds, deduplicating identical captures,
- * forwarding cancellation signals with a bounded timeout, and falling back safely on any error.
+ * symlink/hardlink, size, per-finding, per-run attempt, and overall deadline bounds, deduplicating
+ * identical captures, failing fast on repeated upstream errors, and falling back safely on any error.
  */
 export async function uploadVerifyProofMedia(options: {
   artifacts: readonly CapturedProofArtifact[];
   uploader: HostedPrProofUploader | null | undefined;
-  /** Shared mutable per-run budget so a review with many findings stays within account R2 quotas. */
-  runBudget?: { remaining: number };
+  /** Shared mutable per-run attempt budget so stalled/failing uploads cannot overwhelm a review. */
+  runBudget?: { remaining: number; consecutiveFailures?: number };
+  /** Absolute epoch ms deadline for the upload phase so slow/stalled uploads never blow past the review cap. */
+  deadlineMs?: number;
   folders?: readonly string[];
   secrets?: Readonly<Record<string, string>>;
   signal?: AbortSignal;
@@ -345,40 +429,61 @@ export async function uploadVerifyProofMedia(options: {
 }): Promise<VerifyProofMedia[]> {
   if (!options.uploader || !options.artifacts.length || options.signal?.aborted) return [];
   const uploaded: VerifyProofMedia[] = [];
-  const seenHashes = new Set<string>();
-  const budget = options.runBudget ?? { remaining: VERIFY_MAX_RUN_PROOF_UPLOADS };
-  const timeoutMs = options.timeoutMs ?? VERIFY_PROOF_UPLOAD_TIMEOUT_MS;
+  // Deduplicate identical captures within the same side (e.g. unchanged before/after on HEAD), while
+  // preserving paired HEAD + BASE entries even when both sides produce identical bytes — reusing the
+  // already-uploaded URL so we never waste R2 quota on duplicate uploads.
+  const seenSideDigests = new Set<string>();
+  const uploadedUrlByDigest = new Map<string, string>();
+  const budget = options.runBudget ?? { remaining: VERIFY_MAX_RUN_PROOF_UPLOADS, consecutiveFailures: 0 };
+  const perUploadTimeoutMs = options.timeoutMs ?? VERIFY_PROOF_UPLOAD_TIMEOUT_MS;
 
   for (const artifact of options.artifacts) {
     if (options.signal?.aborted) break;
-    if (uploaded.length >= VERIFY_LIMITS.proofMedia || budget.remaining <= 0) break;
+    if (uploaded.length >= VERIFY_LIMITS.proofMedia || (budget.consecutiveFailures ?? 0) >= 2) break;
     const lstat = await fs.promises.lstat(artifact.filePath).catch(() => null);
     if (!lstat || lstat.isSymbolicLink() || !lstat.isFile() || lstat.nlink !== 1) continue;
     const maxBytes = artifact.kind === "video" ? MAX_VIDEO_PROOF_BYTES : MAX_IMAGE_PROOF_BYTES;
     if (lstat.size === 0 || lstat.size > maxBytes) continue;
     if (!(await hasValidMediaMagicBytes(artifact.filePath, artifact.contentType))) continue;
     const digest = await sha256File(artifact.filePath);
-    if (!digest || seenHashes.has(digest)) continue;
-    seenHashes.add(digest);
+    if (!digest) continue;
+    const sideKey = `${artifact.side ?? "any"}:${digest}`;
+    if (seenSideDigests.has(sideKey)) continue;
+    seenSideDigests.add(sideKey);
 
+    const caption = scrubVerifyProofCaption(artifact.caption, { folders: options.folders, secrets: options.secrets });
+    const cachedUrl = uploadedUrlByDigest.get(digest);
+    if (cachedUrl) {
+      const [safe] = sanitizeVerifyProofMedia([{ kind: artifact.kind, url: cachedUrl, ...(caption ? { caption } : {}) }]);
+      if (safe) uploaded.push(safe);
+      continue;
+    }
+
+    if (budget.remaining <= 0) break;
+    const remainingWindowMs = options.deadlineMs !== undefined ? options.deadlineMs - Date.now() : perUploadTimeoutMs;
+    if (remainingWindowMs < 1_000) break;
+
+    budget.remaining -= 1;
     try {
       const url = await options.uploader(artifact.filePath, artifact.contentType, {
         ...(options.signal ? { signal: options.signal } : {}),
-        timeoutMs,
+        timeoutMs: Math.min(perUploadTimeoutMs, remainingWindowMs),
       });
-      const caption = scrubVerifyProofCaption(artifact.caption, { folders: options.folders, secrets: options.secrets });
+      budget.consecutiveFailures = 0;
       const [safe] = sanitizeVerifyProofMedia([{ kind: artifact.kind, url, ...(caption ? { caption } : {}) }]);
       if (safe) {
+        uploadedUrlByDigest.set(digest, safe.url);
         uploaded.push(safe);
-        budget.remaining -= 1;
       }
     } catch (error) {
       if (options.signal?.aborted) break;
+      budget.consecutiveFailures = (budget.consecutiveFailures ?? 0) + 1;
       options.log?.("verify.proof_upload_failed", {
         kind: artifact.kind,
         contentType: artifact.contentType,
         error: error instanceof Error ? error.message : String(error),
       });
+      if (budget.consecutiveFailures >= 2) break;
     }
   }
   return uploaded;

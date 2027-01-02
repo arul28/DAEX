@@ -170,6 +170,29 @@ export const HOSTED_PROOF_MEDIA_SOURCES = [
   "https://api.ade-app.dev/pr-proof/",
 ] as const;
 
+function hostedProofMediaSources(accountDirectoryUrl?: string | null): string[] {
+  const sources: string[] = [...HOSTED_PROOF_MEDIA_SOURCES];
+  const raw = (accountDirectoryUrl ?? "").trim();
+  if (!raw) return sources;
+  try {
+    const parsed = new URL(raw);
+    if (
+      parsed.protocol === "https:"
+      && !parsed.username
+      && !parsed.password
+      && parsed.hostname
+      && !parsed.hostname.includes("*")
+      && !/[\s;,'"]/.test(parsed.origin)
+    ) {
+      const scoped = `${parsed.origin}/pr-proof/`;
+      if (!sources.includes(scoped)) sources.push(scoped);
+    }
+  } catch {
+    // Ignore invalid override URL.
+  }
+  return sources;
+}
+
 export function buildRendererCspPolicy(
   isDevMode: boolean,
   options: {
@@ -184,6 +207,8 @@ export function buildRendererCspPolicy(
      * a socket to (`laneShareGuestConnection.ts`). Exact origins only.
      */
     relayConnectSources?: readonly string[];
+    /** Optional override for custom HTTPS account directory (`/pr-proof/` only). */
+    accountDirectoryUrl?: string | null;
   } = {},
 ): string {
   const cspSources = isDevMode
@@ -256,6 +281,7 @@ export function buildRendererCspPolicy(
   // `cloudPhoneRevylInput.ts`): the stream provider's hosts, fetched and
   // dialed but never framed, scripted or loaded from.
   const cspCloudPhoneSources = CLOUD_PHONE_CONNECT_SOURCES.map((source) => ` ${source}`).join("");
+  const cspHostedProofSources = hostedProofMediaSources(options.accountDirectoryUrl).join(" ");
   return [
     `default-src ${cspSources}`,
     `base-uri 'self'`,
@@ -264,8 +290,8 @@ export function buildRendererCspPolicy(
     `frame-src ${cspFrameSources}`,
     `script-src ${cspScriptSources}`,
     `style-src ${cspSources} 'unsafe-inline'`,
-    `img-src ${cspImageSources} ${HOSTED_PROOF_MEDIA_SOURCES.join(" ")} ade-artifact: data: blob:`,
-    `media-src ${cspSources}${cspLocalSources} ${GITHUB_ATTACHMENT_MEDIA_SOURCES.join(" ")} ${HOSTED_PROOF_MEDIA_SOURCES.join(" ")} ade-artifact: blob: data:`,
+    `img-src ${cspImageSources} ${cspHostedProofSources} ade-artifact: data: blob:`,
+    `media-src ${cspSources}${cspLocalSources} ${GITHUB_ATTACHMENT_MEDIA_SOURCES.join(" ")} ${cspHostedProofSources} ade-artifact: blob: data:`,
     `font-src ${cspSources} data:`,
     `connect-src ${cspSources}${cspConnectLocalSources}${cspWsSources}${cspReplaySources}${cspRelaySources}${cspCloudPhoneSources}`,
     `worker-src 'self' blob:`,

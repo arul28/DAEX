@@ -42,15 +42,38 @@ function verdictOfText(verdict: string, count: number): { label: string; tone: V
 
 function stripVideoLines(markdown: string, videoUrls: ReadonlySet<string>): string {
   if (!videoUrls.size) return markdown;
-  return markdown
-    .split("\n")
-    .filter((line) => {
-      const match = /^\[[^\]]*\]\((https:\/\/[^\s()<>"'\\]+)\)$/.exec(line.trim());
-      return !(match && videoUrls.has(match[1]!));
-    })
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const out: string[] = [];
+  let openFenceLen = 0;
+  let removedPrev = false;
+  for (const line of markdown.split("\n")) {
+    const trimmed = line.trim();
+    const fence = /^(`{3,})/.exec(trimmed);
+    if (fence) {
+      const len = fence[1]!.length;
+      if (openFenceLen === 0) openFenceLen = len;
+      else if (len >= openFenceLen && /^`{3,}$/.test(trimmed)) openFenceLen = 0;
+      removedPrev = false;
+      out.push(line);
+      continue;
+    }
+    if (openFenceLen > 0) {
+      out.push(line);
+      continue;
+    }
+    const match = /^\[[^\]]*\]\((https:\/\/[^\s()<>"'\\]+)\)$/.exec(trimmed);
+    if (match && videoUrls.has(match[1]!)) {
+      removedPrev = true;
+      continue;
+    }
+    // Collapse only the orphaned blank line immediately following a stripped video link, never blank
+    // lines inside fenced reproduction scripts or user-authored markdown blocks.
+    if (removedPrev && !trimmed && out.length > 0 && !out[out.length - 1]!.trim()) {
+      continue;
+    }
+    removedPrev = false;
+    out.push(line);
+  }
+  return out.join("\n").trim();
 }
 
 function Summary({ marker, body, repo, timestamp }: PrVerifyCardProps) {
@@ -82,8 +105,8 @@ function Summary({ marker, body, repo, timestamp }: PrVerifyCardProps) {
       {!detail && rest ? <div className="vf-pr-text"><Markdown repo={repo}>{stripVideoLines(rest, fallbackVideoUrls)}</Markdown></div> : null}
       {!detail && fallbackVideos.length ? (
         <div className="vf-media">
-          {fallbackVideos.map((media) => (
-            <figure key={media.url}>
+          {fallbackVideos.map((media, index) => (
+            <figure key={`${media.url}-${index}`}>
               <video src={media.url} controls playsInline preload="metadata" aria-label={media.caption ?? "Recording"} />
               {media.caption ? <figcaption>{media.caption}</figcaption> : null}
             </figure>

@@ -698,21 +698,24 @@ const clip = (value: unknown, max: number): string => (typeof value === "string"
  * Validates and normalizes untrusted proof media entries: HTTPS only, no credentials or
  * Markdown-breaking characters in URLs, control characters stripped from captions, bounded count.
  */
-export function sanitizeVerifyProofMedia(value: unknown): VerifyProofMedia[] {
+export function sanitizeVerifyProofMedia(value: unknown, maxItems: number = VERIFY_LIMITS.proofMedia): VerifyProofMedia[] {
   if (!Array.isArray(value)) return [];
+  const limit = Math.max(0, maxItems);
   const seen = new Set<string>();
   const kept: VerifyProofMedia[] = [];
   for (const entry of value) {
-    if (kept.length >= VERIFY_LIMITS.proofMedia) break;
+    if (kept.length >= limit) break;
     if (!isFields(entry) || (entry.kind !== "image" && entry.kind !== "video") || typeof entry.url !== "string" || entry.url.length > 1_000) continue;
     try {
       const url = new URL(entry.url.trim());
       // The address goes into Markdown: a character that ends a link there is refused, not escaped.
       if (url.protocol !== "https:" || url.username || url.password || /[\s()<>"'\\]/.test(url.href)) continue;
-      if (seen.has(url.href)) continue;
-      seen.add(url.href);
       // eslint-disable-next-line no-control-regex -- control characters never belong in a caption
       const caption = typeof entry.caption === "string" ? entry.caption.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200) : "";
+      // Deduplicate by (kind, url, caption) so identical HEAD/BASE captures reusing one hosted URL keep both captions.
+      const dedupeKey = `${entry.kind}\0${url.href}\0${caption}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
       kept.push({ kind: entry.kind, url: url.href, ...(caption ? { caption } : {}) });
     } catch {
       continue;

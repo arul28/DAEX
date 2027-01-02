@@ -6,7 +6,7 @@
  * them is never read as one.
  */
 import {
-  VERIFY_ID, VERIFY_PROOF_MODES, VERIFY_SEVERITIES, VERIFY_SHA, VERIFY_TIERS,
+  VERIFY_ID, VERIFY_LIMITS, VERIFY_PROOF_MODES, VERIFY_SEVERITIES, VERIFY_SHA, VERIFY_TIERS,
   sanitizeVerifyProofMedia,
   type VerifyFinding, type VerifyProofMedia, type VerifyProofMode, type VerifyRepoConfig, type VerifyRun, type VerifySeverity, type VerifyTier,
 } from "./verifyTypes";
@@ -235,7 +235,10 @@ export function parseVerifyProofMediaFromComment(body: string | null | undefined
       ...(caption ? { caption } : {}),
     });
   }
-  return sanitizeVerifyProofMedia(found);
+  return sanitizeVerifyProofMedia(
+    found,
+    marker.kind === "summary" ? VERIFY_LIMITS.proofMedia * 4 : VERIFY_LIMITS.proofMedia,
+  );
 }
 
 /** A link to the lines at the reviewed commit, so it still points at them after the next push. */

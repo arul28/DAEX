@@ -124,14 +124,16 @@ const WEB_UI_EXT_RE = /\.(?:tsx|jsx|css|scss|sass|less|styl|html?|vue|svelte|ast
 const WEB_UI_DIR_RE = /(?:^|\/)(?:renderer|frontend|client|web|components|views|screens|pages|layouts|styles|ui|public|assets)\//i;
 const WEB_UI_SCRIPT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
 const IOS_UI_EXT_RE = /\.(?:swift|storyboard|xib)$/i;
-const IOS_UI_DIR_RE = /(?:^|\/)(?:ios|apple|Views|Screens|Components)\//;
+const IOS_UI_DIR_RE = /(?:^|\/)(?:ios|apple)\//i;
+const IOS_DIR_UI_EXT_RE = /\.(?:swift|storyboard|xib|m|mm|h|metal)$/i;
 
 /** Whether any changed path looks like an iOS / Apple UI change. */
 export function verifyHasIosUiChanges(paths: readonly string[]): boolean {
   return paths.some((raw) => {
     const file = raw.replace(/\\/g, "/").trim();
     if (!file || NON_UI_FILE_RE.test(file) || /Tests?\//.test(file) || /Tests?\.swift$/i.test(file)) return false;
-    return IOS_UI_EXT_RE.test(file) || (IOS_UI_DIR_RE.test(file) && !/\.(?:pbxproj|plist|xcconfig|entitlements|json)$/i.test(file));
+    if (IOS_UI_EXT_RE.test(file)) return true;
+    return IOS_UI_DIR_RE.test(file) && (IOS_DIR_UI_EXT_RE.test(file) || /\.xcassets\//i.test(file));
   });
 }
 
@@ -147,13 +149,30 @@ export function verifyHasUiChanges(paths: readonly string[]): boolean {
   });
 }
 
-/** Whether this repository's settings may start the app server during a review. */
+/** Whether this repository's settings may start the app server or simulator during a review. */
 export function verifyConfigMayBootApp(config: Pick<VerifyRepoConfig, "proofMode" | "environmentConfig">): boolean {
   if (config.proofMode === "code_only") return false;
   const recipe = config.environmentConfig.bootRecipe;
-  const hasStart = Boolean(recipe?.start && recipe?.port);
+  const hasStart = Boolean(recipe?.start);
   if (!hasStart) return false;
   return config.proofMode === "always" || config.environmentConfig.mode === "code_and_ui";
+}
+
+/**
+ * Whether reviews for this repository may contend over shared host ports (booted web app or Docker
+ * Compose services started by `bootRecipe.install`), so Verify must serialize runs rather than
+ * starting two at once.
+ */
+export function verifyConfigUsesSharedPorts(
+  config: Pick<VerifyRepoConfig, "proofMode" | "environmentConfig">,
+  hasComposeFile = false,
+): boolean {
+  if (verifyConfigMayBootApp(config)) return true;
+  if (config.environmentConfig.mode === "code_and_ui") return true;
+  const recipe = config.environmentConfig.bootRecipe;
+  const commands = [...(recipe?.install ?? []), recipe?.start ?? "", ...(recipe?.smoke ?? [])];
+  if (commands.some((command) => /\bdocker\b/i.test(command))) return true;
+  return hasComposeFile;
 }
 
 export type VerifyVisualProofSurface = "browser" | "ios_simulator";
@@ -219,10 +238,19 @@ export function verifyVisualProofPlan(
   const isMac = (options.platform ?? "linux") === "darwin";
   const iosUi = isMac && verifyHasIosUiChanges(options.changedPaths);
   const webUi = options.changedPaths.some((file) => !verifyHasIosUiChanges([file]) && verifyHasUiChanges([file]));
-  const anyUi = webUi || iosUi;
 
   if (mode === "always") {
-    if (hasWebApp && (!iosUi || webUi || envAllowsApp)) {
+    if (iosUi && hasSimulatorBoot) {
+      return {
+        bootApp: true,
+        captureVisualProof: true,
+        effectiveMode: "always",
+        surface: "ios_simulator",
+        runsLonger: true,
+        reason: "Always visual proof mode: booting Verify-owned iOS Simulator for live proof (runs a little longer).",
+      };
+    }
+    if (hasWebApp) {
       return {
         bootApp: true,
         captureVisualProof: true,
@@ -232,14 +260,14 @@ export function verifyVisualProofPlan(
         reason: "Always visual proof mode: booting app for live screenshot/video proof (runs a little longer).",
       };
     }
-    if (iosUi && hasSimulatorBoot) {
+    if (isMac && hasSimulatorBoot) {
       return {
-        bootApp: false,
+        bootApp: true,
         captureVisualProof: true,
         effectiveMode: "always",
         surface: "ios_simulator",
         runsLonger: true,
-        reason: "Always visual proof mode: capturing Verify-owned iOS Simulator proof (runs a little longer).",
+        reason: "Always visual proof mode: booting Verify-owned iOS Simulator for live proof (runs a little longer).",
       };
     }
     return {
@@ -253,7 +281,7 @@ export function verifyVisualProofPlan(
   }
 
   // `auto`: boot the app when UI/web/mobile files changed (or when prior scripted findings in a code_and_ui repo need rechecking).
-  if (envAllowsApp && hasWebApp && (webUi || (anyUi && !iosUi))) {
+  if (envAllowsApp && hasWebApp && webUi) {
     return {
       bootApp: true,
       captureVisualProof: true,
@@ -261,6 +289,16 @@ export function verifyVisualProofPlan(
       surface: "browser",
       runsLonger: true,
       reason: "Auto proof mode: UI changes detected; booting app for visual proof if needed (runs a little longer).",
+    };
+  }
+  if (iosUi && envAllowsApp && hasSimulatorBoot) {
+    return {
+      bootApp: true,
+      captureVisualProof: true,
+      effectiveMode: "auto",
+      surface: "ios_simulator",
+      runsLonger: true,
+      reason: "Auto proof mode: iOS UI changes detected with configured simulator environment (runs a little longer).",
     };
   }
   if (envAllowsApp && hasWebApp && options.hasPriorScripted) {
@@ -273,14 +311,14 @@ export function verifyVisualProofPlan(
       reason: "Auto proof mode: booting app to recheck earlier findings.",
     };
   }
-  if (iosUi && envAllowsApp && hasSimulatorBoot) {
+  if (isMac && envAllowsApp && hasSimulatorBoot && options.hasPriorScripted) {
     return {
-      bootApp: false,
-      captureVisualProof: true,
+      bootApp: true,
+      captureVisualProof: false,
       effectiveMode: "auto",
-      surface: "ios_simulator",
+      surface: null,
       runsLonger: true,
-      reason: "Auto proof mode: iOS UI changes detected with configured simulator environment (runs a little longer).",
+      reason: "Auto proof mode: booting Verify-owned iOS Simulator to recheck earlier findings.",
     };
   }
   return {

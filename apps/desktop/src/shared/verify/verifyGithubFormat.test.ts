@@ -187,6 +187,25 @@ it("sanitizes proof media URLs and captions, embeds visual proof in inline and s
   expect(hugeSummary.length).toBeLessThan(VERIFY_GITHUB_COMMENT_MAX);
   expect(hugeSummary).toContain("Open Verify Run in DAEX");
 
+  // Summary with >6 media entries across findings preserves later videos (never truncated at per-finding limit 6).
+  const multiSummary = buildVerifySummaryComment(
+    run(),
+    [
+      finding("f-a", {
+        proofMedia: Array.from({ length: 6 }, (_, i) => ({ kind: "image" as const, url: `https://api.daex.dev/pr-proof/${String(i).repeat(32)}.png`, caption: `Shot ${i}` })),
+      }),
+      finding("f-b", {
+        proofMedia: [{ kind: "video" as const, url: videoUrl, caption: "Second finding video" }],
+      }),
+    ],
+    [],
+    LINK,
+    { proofMode: "always" },
+  );
+  const parsedMulti = parseVerifyProofMediaFromComment(multiSummary);
+  expect(parsedMulti).toHaveLength(7);
+  expect(parsedMulti[6]).toEqual({ kind: "video", url: videoUrl, caption: "Second finding video" });
+
   // Backwards compatibility: saved configs without proofMode default to "auto".
   const legacy = parseVerifyRepoConfig({ enabled: true });
   expect(legacy.ok && legacy.value.proofMode).toBe("auto");

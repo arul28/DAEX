@@ -229,7 +229,7 @@ export function withoutSecrets(text: string, secrets: Readonly<Record<string, st
   return [...spellings].sort((a, b) => b.length - a.length).reduce((shown, value) => shown.split(value).join("[secret]"), text);
 }
 
-export type VerifyApp = { url: string; output(): string; stop(): Promise<void> };
+export type VerifyApp = { url: string; output(): string; isAlive?(): boolean; stop(): Promise<void> };
 
 const answers = async (url: string, signal?: AbortSignal): Promise<Response | null> => {
   const timeout = AbortSignal.timeout(5_000);
@@ -341,7 +341,14 @@ export async function startVerifyApp(options: {
   while (Date.now() < until && ended === null && !options.signal?.aborted) {
     if (await probeLocalhostPort(options.port)) {
       const ready = options.readyUrl ? await answers(options.readyUrl, options.signal) : null;
-      if (!options.readyUrl || ready?.ok) return { url: `http://localhost:${options.port}`, output: shown, stop };
+      if (!options.readyUrl || ready?.ok) {
+        return {
+          url: `http://localhost:${options.port}`,
+          output: shown,
+          isAlive: () => ended === null && stopped === null && child.exitCode === null && child.signalCode === null,
+          stop,
+        };
+      }
     }
     await pause(500, options.signal);
   }

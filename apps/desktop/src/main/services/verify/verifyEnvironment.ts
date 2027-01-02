@@ -2,8 +2,10 @@
  * How a project starts, for reviews that look at the running app: a proposal read from its files
  * (`detectVerifyEnvironment`), and a test that the steps work on a clean checkout (`testVerifyBoot`).
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { compareTextNatural } from "../../../shared/formatting";
 import { quoteShellArg } from "../../../shared/shell";
 import type { LaneTemplate } from "../../../shared/types";
 import {
@@ -15,6 +17,8 @@ import {
   type VerifyEnvironmentProposal,
 } from "../../../shared/verify/verifyTypes";
 import { quoteWindowsCmdArg } from "../shared/processExecution";
+import { runReapedCommand } from "../shared/runReapedCommand";
+import { isValidSimulatorUdid } from "./verifyProofMedia";
 import { COMPOSE_FILES, readVerifyPage, runVerifyCommand, startVerifyApp, withoutSecrets, type VerifyApp } from "./verifyWorkspace";
 
 const READ_LIMIT = 256 * 1024;
@@ -180,10 +184,20 @@ export async function bootVerifyApp(options: {
   signal?: AbortSignal;
   /** Run `bootRecipe.install` commands before booting (used by `testVerifyBoot`; pipeline installs once per checkout). */
   runInstall?: boolean;
+  /**
+   * Run `bootRecipe.smoke` commands after port/content/health pass (default `true` for `testVerifyBoot`).
+   * Reviews pass `false` so a PR that breaks a smoke check keeps the app running for HEAD vs BASE proof.
+   */
+  runSmoke?: boolean;
 }): Promise<VerifyAppBootResult> {
-  const { cwd, environment: { bootRecipe: recipe, readyCheckUrl }, signal, runInstall = false } = options;
+  const { cwd, environment: { bootRecipe: recipe, readyCheckUrl }, signal, runInstall = false, runSmoke = true } = options;
   const until = Date.now() + options.timeoutMs;
-  const left = () => Math.max(1_000, until - Date.now());
+  const remaining = () => until - Date.now();
+  const boundedSignal = (capMs: number): AbortSignal => {
+    const budget = Math.max(100, Math.min(capMs, remaining()));
+    const timeout = AbortSignal.timeout(budget);
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  };
   const tiers: VerifyBootTier[] = [];
   const finish = (app: VerifyApp | null, detail: string | null = null): VerifyAppBootResult => {
     const filled: VerifyBootTier[] = TIERS.map((tier) => tiers.find((entry) => entry.tier === tier) ?? { tier, status: "skipped", detail: null });
@@ -191,18 +205,25 @@ export async function bootVerifyApp(options: {
     return ok ? { ok: true, app, tiers: filled, detail: null } : { ok: false, app: null, tiers: filled, detail };
   };
   if (signal?.aborted) return finish(null, "Stopped.");
+  if (remaining() <= 0) return finish(null, "The app did not finish starting in time.");
   const during = signal ? { signal } : {};
   if (runInstall) {
     for (const command of recipe?.install ?? []) {
-      const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: options.env, ...during });
+      const leftMs = remaining();
+      if (leftMs <= 0) return finish(null, `\`${command}\` took too long.`);
+      const run = await runVerifyCommand(command, { cwd, timeoutMs: leftMs, env: options.env, ...during });
       if (run.exitCode !== 0) return finish(null, `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${run.output.slice(-800)}`);
     }
   }
   if (!recipe?.start || !recipe.port) return finish(null, recipe?.start ? "Say which port the app uses." : null);
+  if (remaining() <= 0) {
+    tiers.push({ tier: "port", status: "failed", detail: "The app did not answer in time." });
+    return finish(null);
+  }
 
   let app: VerifyApp;
   try {
-    app = await startVerifyApp({ cwd, env: options.env, command: recipe.start, port: recipe.port, readyUrl: null, secrets: options.secrets, timeoutMs: left(), ...during });
+    app = await startVerifyApp({ cwd, env: options.env, command: recipe.start, port: recipe.port, readyUrl: null, secrets: options.secrets, timeoutMs: remaining(), ...during });
   } catch (error) {
     tiers.push({ tier: "port", status: "failed", detail: error instanceof Error ? error.message : String(error) });
     return finish(null);
@@ -210,49 +231,82 @@ export async function bootVerifyApp(options: {
   let handedOff = false;
   try {
     tiers.push({ tier: "port", status: "passed", detail: `The app listens on port ${recipe.port}.` });
-    // A dev server listens before its first page is built.
+    // A dev server often listens before its first page finishes building; retry until the shared boot
+    // deadline (or immediately stop if the app process dies or the run is aborted).
     let problem: string | null = null;
-    for (let turn = 0; turn < 5; turn += 1) {
+    while (true) {
       if (signal?.aborted) {
         problem = "Stopped.";
         break;
       }
-      problem = await pageProblem(await readVerifyPage(app.url, signal));
-      if (!problem || Date.now() >= until) break;
-      await pause(Math.min(2_000, Math.max(100, until - Date.now())), signal);
+      if (remaining() <= 0) {
+        problem = "The app did not answer in time.";
+        break;
+      }
+      if (app.isAlive && !app.isAlive()) {
+        problem = "The app exited before its first page was ready.";
+        break;
+      }
+      problem = await pageProblem(await readVerifyPage(app.url, boundedSignal(5_000)));
+      if (!problem || remaining() <= 0) break;
+      await pause(Math.min(1_000, Math.max(100, remaining())), signal);
     }
     tiers.push({ tier: "content", status: problem ? "failed" : "passed", detail: problem ?? "The first page has content." });
     if (problem) return finish(null, signal?.aborted ? "Stopped." : null);
     if (readyCheckUrl) {
       let ready: Response | null = null;
-      for (let turn = 0; turn < 5; turn += 1) {
-        if (signal?.aborted) break;
-        ready = await readVerifyPage(readyCheckUrl, signal);
-        if (ready?.ok || Date.now() >= until) break;
-        await pause(Math.min(1_000, Math.max(100, until - Date.now())), signal);
+      while (true) {
+        if (signal?.aborted || remaining() <= 0) break;
+        if (app.isAlive && !app.isAlive()) break;
+        ready = await readVerifyPage(readyCheckUrl, boundedSignal(5_000));
+        if (ready?.ok || remaining() <= 0) break;
+        await pause(Math.min(500, Math.max(100, remaining())), signal);
       }
-      const healthy = !signal?.aborted && Boolean(ready?.ok);
+      const died = Boolean(app.isAlive && !app.isAlive());
+      const healthy = !signal?.aborted && !died && Boolean(ready?.ok) && remaining() > 0;
       tiers.push({
         tier: "health",
         status: healthy ? "passed" : "failed",
-        detail: signal?.aborted ? "Stopped." : ready ? `${readyCheckUrl} answered ${ready.status}.` : `${readyCheckUrl} did not answer.`,
+        detail: signal?.aborted
+          ? "Stopped."
+          : died
+            ? "The app exited before its health check passed."
+            : ready
+              ? ready.ok
+                ? "The health check took too long."
+                : `${readyCheckUrl} answered ${ready.status}.`
+              : `${readyCheckUrl} did not answer.`,
       });
       if (!healthy) return finish(null, signal?.aborted ? "Stopped." : null);
     }
-    for (const command of recipe.smoke) {
-      if (signal?.aborted) {
-        tiers.push({ tier: "smoke", status: "failed", detail: "Stopped." });
-        return finish(null);
+    if (runSmoke) {
+      for (const command of recipe.smoke) {
+        if (signal?.aborted) {
+          tiers.push({ tier: "smoke", status: "failed", detail: "Stopped." });
+          return finish(null);
+        }
+        const leftMs = remaining();
+        if (leftMs <= 0) {
+          tiers.push({ tier: "smoke", status: "failed", detail: `\`${command}\` took too long.` });
+          return finish(null);
+        }
+        const run = await runVerifyCommand(command, { cwd, timeoutMs: leftMs, env: { ...options.env, DAEX_VERIFY_URL: app.url }, ...during });
+        if (run.exitCode !== 0) {
+          // The app holds the project's secrets and may have answered the command with one.
+          tiers.push({ tier: "smoke", status: "failed", detail: `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${withoutSecrets(run.output, options.secrets).slice(-800)}` });
+          return finish(null);
+        }
       }
-      const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: { ...options.env, DAEX_VERIFY_URL: app.url }, ...during });
-      if (run.exitCode !== 0) {
-        // The app holds the project's secrets and may have answered the command with one.
-        tiers.push({ tier: "smoke", status: "failed", detail: `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${withoutSecrets(run.output, options.secrets).slice(-800)}` });
-        return finish(null);
+      if (recipe.smoke.length) {
+        if (remaining() <= 0) {
+          tiers.push({ tier: "smoke", status: "failed", detail: "The smoke commands took too long." });
+          return finish(null);
+        }
+        tiers.push({ tier: "smoke", status: "passed", detail: "The smoke commands passed." });
       }
     }
-    if (recipe.smoke.length) tiers.push({ tier: "smoke", status: "passed", detail: "The smoke commands passed." });
     if (signal?.aborted) return finish(null, "Stopped.");
+    if (remaining() <= 0) return finish(null, "The app did not finish starting in time.");
     handedOff = true;
     return finish(app);
   } finally {
@@ -278,5 +332,144 @@ export async function testVerifyBoot(options: {
     return { ok: booted.ok, tiers: booted.tiers, detail: booted.detail };
   } finally {
     await booted.app?.stop().catch(() => undefined);
+  }
+}
+
+export type VerifyIosSimulator = {
+  udid: string;
+  output(): string;
+  stop(): Promise<void>;
+};
+
+export type VerifyIosSimulatorBootResult = {
+  ok: boolean;
+  simulator: VerifyIosSimulator | null;
+  detail: string | null;
+};
+
+function pickIosRuntimeAndDevice(
+  runtimesJson: string,
+  deviceTypesJson: string,
+): { runtimeId: string; deviceTypeId: string } | null {
+  try {
+    const parsedRuntimes = JSON.parse(runtimesJson) as { runtimes?: Array<{ identifier?: string; isAvailable?: boolean; version?: string }> };
+    const parsedDevices = JSON.parse(deviceTypesJson) as { devicetypes?: Array<{ identifier?: string; name?: string }> };
+    const runtimes = (parsedRuntimes.runtimes ?? [])
+      .filter((entry) => typeof entry.identifier === "string" && entry.identifier.startsWith("com.apple.CoreSimulator.SimRuntime.iOS-") && entry.isAvailable !== false)
+      .sort((a, b) => compareTextNatural(b.version ?? b.identifier ?? "", a.version ?? a.identifier ?? ""));
+    const devices = (parsedDevices.devicetypes ?? [])
+      .filter((entry) => typeof entry.identifier === "string" && entry.identifier.startsWith("com.apple.CoreSimulator.SimDeviceType.iPhone-"))
+      .sort((a, b) => compareTextNatural(b.name ?? b.identifier ?? "", a.name ?? a.identifier ?? ""));
+    const runtimeId = runtimes[0]?.identifier;
+    const deviceTypeId = devices[0]?.identifier;
+    return runtimeId && deviceTypeId ? { runtimeId, deviceTypeId } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Provisions a dedicated Verify-owned macOS iOS Simulator for one checkout, boots it, runs the
+ * configured `startCommand` with `DAEX_VERIFY_SIMULATOR_UDID` set, and guarantees `simctl shutdown`
+ * + `simctl delete` of ONLY that owned UDID on stop, failure, or abort.
+ */
+export async function bootVerifyIosSimulator(options: {
+  cwd: string;
+  env: Record<string, string>;
+  startCommand: string;
+  secrets: Record<string, string>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<VerifyIosSimulatorBootResult> {
+  if (process.platform !== "darwin") {
+    return { ok: false, simulator: null, detail: "iOS Simulator proof requires macOS." };
+  }
+  if (options.signal?.aborted) {
+    return { ok: false, simulator: null, detail: "Stopped." };
+  }
+  const until = Date.now() + options.timeoutMs;
+  const left = () => Math.max(2_000, until - Date.now());
+  const during = options.signal ? { signal: options.signal } : {};
+
+  const [runtimesRes, devicesRes] = await Promise.all([
+    runReapedCommand("xcrun", ["simctl", "list", "runtimes", "available", "--json"], { cwd: options.cwd, timeoutMs: Math.min(15_000, left()), maxBuffer: 2 * 1024 * 1024, ...during }).catch(() => null),
+    runReapedCommand("xcrun", ["simctl", "list", "devicetypes", "--json"], { cwd: options.cwd, timeoutMs: Math.min(15_000, left()), maxBuffer: 2 * 1024 * 1024, ...during }).catch(() => null),
+  ]);
+  if (options.signal?.aborted) return { ok: false, simulator: null, detail: "Stopped." };
+  if (runtimesRes?.exitCode !== 0 || devicesRes?.exitCode !== 0) {
+    return { ok: false, simulator: null, detail: "Could not inspect available iOS Simulator runtimes." };
+  }
+  const target = pickIosRuntimeAndDevice(runtimesRes.stdout, devicesRes.stdout);
+  if (!target) {
+    return { ok: false, simulator: null, detail: "No available iOS Simulator runtime or iPhone device type found." };
+  }
+
+  const label = `DAEX · Verify ${randomUUID().slice(0, 8)}`;
+  const created = await runReapedCommand("xcrun", ["simctl", "create", label, target.deviceTypeId, target.runtimeId], {
+    cwd: options.cwd,
+    timeoutMs: Math.min(20_000, left()),
+    maxBuffer: 512 * 1024,
+    ...during,
+  }).catch(() => null);
+  const udid = created?.exitCode === 0 ? created.stdout.trim() : "";
+  if (!isValidSimulatorUdid(udid)) {
+    return { ok: false, simulator: null, detail: "Could not create a Verify-owned iOS Simulator." };
+  }
+
+  let stopped: Promise<void> | null = null;
+  const onAbort = () => void stop();
+  const stop = (): Promise<void> => stopped ??= (async () => {
+    options.signal?.removeEventListener("abort", onAbort);
+    await runReapedCommand("xcrun", ["simctl", "shutdown", udid], { cwd: options.cwd, timeoutMs: 15_000, maxBuffer: 512 * 1024 }).catch(() => undefined);
+    await runReapedCommand("xcrun", ["simctl", "delete", udid], { cwd: options.cwd, timeoutMs: 30_000, maxBuffer: 512 * 1024 }).catch(() => undefined);
+  })();
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  let handedOff = false;
+  try {
+    if (options.signal?.aborted) return { ok: false, simulator: null, detail: "Stopped." };
+    const booted = await runReapedCommand("xcrun", ["simctl", "boot", udid], {
+      cwd: options.cwd,
+      timeoutMs: Math.min(30_000, left()),
+      maxBuffer: 512 * 1024,
+      ...during,
+    }).catch(() => null);
+    const alreadyBooted = Boolean(booted?.stderr && /current state:\s*Booted/i.test(booted.stderr));
+    if (!booted || (booted.exitCode !== 0 && !alreadyBooted)) {
+      return { ok: false, simulator: null, detail: "Could not boot the Verify-owned iOS Simulator." };
+    }
+    const ready = await runReapedCommand("xcrun", ["simctl", "bootstatus", udid, "-b"], {
+      cwd: options.cwd,
+      timeoutMs: Math.min(60_000, left()),
+      maxBuffer: 512 * 1024,
+      ...during,
+    }).catch(() => null);
+    if (!ready || ready.exitCode !== 0 || options.signal?.aborted) {
+      return { ok: false, simulator: null, detail: options.signal?.aborted ? "Stopped." : "The Verify-owned iOS Simulator did not finish booting in time." };
+    }
+    const run = await runVerifyCommand(options.startCommand, {
+      cwd: options.cwd,
+      timeoutMs: left(),
+      env: { ...options.secrets, ...options.env, DAEX_VERIFY_SIMULATOR_UDID: udid },
+      ...during,
+    });
+    const shownOutput = withoutSecrets(run.output, options.secrets);
+    if (run.exitCode !== 0 || options.signal?.aborted) {
+      return {
+        ok: false,
+        simulator: null,
+        detail: options.signal?.aborted
+          ? "Stopped."
+          : `\`${options.startCommand}\` ${run.timedOut ? "took too long" : "failed"}.\n${shownOutput.slice(-800)}`,
+      };
+    }
+    handedOff = true;
+    return {
+      ok: true,
+      simulator: { udid, output: () => shownOutput, stop },
+      detail: null,
+    };
+  } finally {
+    if (!handedOff) await stop();
   }
 }

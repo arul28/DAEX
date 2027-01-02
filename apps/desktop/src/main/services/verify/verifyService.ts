@@ -20,7 +20,7 @@ import type {
   AgentChatCreateArgs, AgentChatInterruptArgs, AgentChatSession, AgentChatTranscriptEntry, CreateLaneArgs, DeleteLaneArgs, LaneTemplate, ModelConfig,
 } from "../../../shared/types";
 import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
-import { verifyConfigMayBootApp } from "../../../shared/verify/verifyPolicy";
+import { verifyConfigUsesSharedPorts } from "../../../shared/verify/verifyPolicy";
 import { verifyRepoRefOf } from "../../../shared/verify/verifyRoutes";
 import {
   VERIFY_SHA, parseVerifyRepoConfig,
@@ -38,7 +38,7 @@ import type { AdeDb } from "../state/kvDb";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { detectVerifyEnvironment, testVerifyBoot } from "./verifyEnvironment";
 import { createStepBoard, publicText, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
-import { commitOf, createVerifyCheckout, dropVerifyRefs, fetchVerifyCommits, type VerifyCheckout } from "./verifyWorkspace";
+import { COMPOSE_FILES, commitOf, createVerifyCheckout, dropVerifyRefs, fetchVerifyCommits, type VerifyCheckout } from "./verifyWorkspace";
 
 const MINUTE = 60_000;
 /** How often a computer that runs this repository's reviews asks without an event. */
@@ -370,7 +370,8 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     const client = deps.api();
     if (!client || live.has(run.id)) return;
     const abort = new AbortController();
-    const entry: Live = { runId: run.id, prNumber: run.prNumber, startedAt: Date.now(), step: null, abort, usesApp: verifyConfigMayBootApp(assignment.config) };
+    const hasComposeFile = COMPOSE_FILES.some((file) => fs.existsSync(path.join(projectRoot, file)));
+    const entry: Live = { runId: run.id, prNumber: run.prNumber, startedAt: Date.now(), step: null, abort, usesApp: verifyConfigUsesSharedPorts(assignment.config, hasComposeFile) };
     live.set(run.id, entry);
     let workDir: string | null = null;
     const reporter = createReporter((update) => client.verifyUpdate(run.id, update), abort, (error) => warn("verify.update_failed", error, { runId: run.id }));
