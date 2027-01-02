@@ -19,6 +19,8 @@ import {
   type ClaudePassVault,
 } from "./claudePassStore";
 import { BRAND } from "../../../shared/brand";
+import { providerPlanSummaries } from "../../../shared/providerPlans";
+import { getErrorMessage } from "../shared/utils";
 
 type Logger = {
   info?(event: string, meta?: Record<string, unknown>): void;
@@ -40,6 +42,8 @@ export function buildCloudSignInActions(deps: {
   vaults: () => CloudSignInVaults | null;
   onSaved?: (id: CloudSignInId) => void;
   passVault?: () => ClaudePassVault | null;
+  /** The account server's sign-in list, for the plan switches. Null when signed out. */
+  accountSignIns?: () => Promise<Parameters<typeof providerPlanSummaries>[0]>;
   logger?: Logger;
 }) {
   const save = async (vaults: CloudSignInVaults, id: CloudSignInId, token: string): Promise<boolean> => {
@@ -54,7 +58,17 @@ export function buildCloudSignInActions(deps: {
     return vaults;
   };
 
-  const status = (): Promise<CloudSignInStatus> => readCloudSignIns(deps.vaults(), deps.logger);
+  const status = async (): Promise<CloudSignInStatus> => {
+    const [saved, answer] = await Promise.all([
+      readCloudSignIns(deps.vaults(), deps.logger),
+      deps.accountSignIns?.().catch((error: unknown) => {
+        deps.logger?.warn?.("cloud.provider_plans_read_failed", { error: getErrorMessage(error) });
+        return null;
+      }),
+    ]);
+    const plans = providerPlanSummaries(answer);
+    return { ...saved, ...(plans ? { plans } : {}) };
+  };
 
   return {
     cloud_sign_in_status: status,

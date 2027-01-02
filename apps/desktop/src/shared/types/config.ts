@@ -10,6 +10,7 @@ import type { BudgetCapConfig } from "./usage";
 import type { ModelConfig, ThinkingLevel } from "./models";
 import type { LinearSyncConfig } from "./linearSync";
 import type { LocalProviderFamily } from "../modelRegistry";
+import type { PlanProvider } from "../providerPlans";
 import type { CloudOwnSizeId, CloudTierId } from "../cloudTiers";
 import { LANE_SETUP_PLATFORM_FIELDS } from "../laneSetupPlatform";
 
@@ -2352,8 +2353,8 @@ export type AiIntegrationStatus = {
   runtimeConnections?: AiRuntimeConnections;
   availableModelIds?: ModelId[];
   piInstallation?: AiPiInstallationStatus;
-  /** A Cloud computer's read of the account server's switch: Claude plans run in Chat there. */
-  cloudClaudePlanInChat?: boolean;
+  /** A Cloud computer's read of the account server's switches: the providers whose plans run in Chat there. Absent elsewhere. */
+  cloudPlansInChat?: PlanProvider[];
 };
 
 export type ProjectUiConfig = {

@@ -27457,7 +27457,7 @@ function AgentChatPaneContent({
     : connectionPin?.kind === "remote" ? connectionPin.targetId : null;
   const connectionsEnabled = Boolean(accountScopeValue && !isPersistentIdentitySurface && !subagentView
     && !selectedSession?.sideChatParentSessionId && !selectedSession?.identityKey
-    && !selectedSession?.automationId && !selectedSession?.automationRunId && !selectedSession?.inheritedUnattended
+    && !selectedSession?.automationId && !selectedSession?.automationRunId
     && !chatScope && (selectedSession?.surface ?? "work") === "work" && !devinCloudMode);
   const localConnection = useThisMachineKeyRead(connectionsEnabled && !cloudConnectionTarget && !connectionTargetId && !isWebClientMode());
   const remoteConnectionKey = useRemoteTargetMachineKey(connectionTargetId);
@@ -28048,14 +28048,14 @@ function AgentChatPaneContent({
   const openCodeNeed = openCodeRecovery
     ? openCodeKeyNeed(openCodeRecovery, openCodeRefusalKey != null && openCodeRefusalKey !== settledOpenCodeRefusal)
     : null;
-  // A guest does not pay for the owner's chat. A side chat answers with its main chat's session. The computer
-  // refuses a new key for a quick chat, a scout and unattended work. None of them gets keys to choose.
+  // A guest does not pay for the owner's chat. A side chat answers with its main chat's session. A quick
+  // chat, a scout and an automation's chat choose their model elsewhere. None of them gets keys to choose here.
   const openCodeKeyElsewhere = chatScope?.kind === "lane_share_guest" ? "The owner of this chat needs to choose an OpenCode key first"
     : selectedSession?.sideChatParentSessionId ? "Choose an OpenCode key in the main chat, then open a new side chat"
       : chatScope?.kind === "bot" ? "Choose another model in this scout's settings to continue"
       : chatScope || selectedSession?.identityKey === "cto" || selectedSession?.surface === "personal"
         || selectedSession?.surface === "automation" || selectedSession?.automationId || selectedSession?.automationRunId
-        || selectedSession?.inheritedUnattended ? "Choose another model to continue this chat" : null;
+        ? "Choose another model to continue this chat" : null;
   const openCodeSendBlockReason = openCodeNeed === "reconnect" || openCodeNeed === "fork"
     ? openCodeKeyElsewhere ?? (openCodeNeed === "fork" ? "Fork this chat to continue" : "Choose an OpenCode key first")
     : null;
@@ -30636,11 +30636,8 @@ function AgentChatPaneContent({
         && !subagentView
         && !effectiveSelectedSession.sideChatParentSessionId
         && !effectiveSelectedSession.identityKey
-        && !effectiveSelectedSession.automationId
-        && !effectiveSelectedSession.automationRunId
-        && !effectiveSelectedSession.inheritedUnattended
         && !chatScope
-        && (effectiveSelectedSession.surface ?? "work") === "work"
+        && effectiveSelectedSession.surface !== "personal"
       }
       events={selectedEvents}
       runtimePin={chatRuntimePin}
@@ -31635,7 +31632,7 @@ function AgentChatPaneContent({
     let openCodePick: NonNullable<typeof sessionRoutePick>["openCodePick"];
     if (selectedSessionId && connection?.harness === "opencode") {
       if (!selectedSession || selectedSession.sessionId !== selectedSessionId || selectedSession.sideChatParentSessionId
-        || selectedSession.automationId || selectedSession.automationRunId || selectedSession.inheritedUnattended
+        || selectedSession.automationId || selectedSession.automationRunId
         || reportsToParent || turnActive || selectedSession.currentTurnStartedAt
         || selectedSession.status === "active" || selectedSessionAwaitingInput || selectedSession.awaitingInput) {
         setError({ message: "Choose an OpenCode connection in an idle chat of your own.", kind: "hint" });

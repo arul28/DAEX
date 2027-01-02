@@ -64,6 +64,19 @@ export type ProviderPlanRow = {
   accounts?: readonly PlanAccount[];
 };
 
+/** One provider's switch and saved sign-ins, without any credential. */
+export type ProviderPlanSummary = { provider: PlanProvider; enabled: boolean; accounts: PlanAccount[] };
+
+/** What a sign-in list says about plans. Null from a list that could not be read in full. */
+export function providerPlanSummaries(answer: { signIns: readonly ProviderPlanRow[]; unknown?: boolean } | null | undefined): ProviderPlanSummary[] | null {
+  if (!answer || answer.unknown) return null;
+  return PLAN_PROVIDERS.map((provider) => {
+    const row = providerPlanRow(answer.signIns, provider);
+    const main = row?.saved ? [{ id: row.id, name: row.name ?? "", savedAt: row.savedAt ?? null, ...(row.needsSignIn ? { needsSignIn: true } : {}) }] : [];
+    return { provider, enabled: row?.enabled === true, accounts: [...main, ...row?.accounts ?? []] };
+  });
+}
+
 export function providerPlanRow<T extends { id: string }>(rows: readonly T[] | null | undefined, provider: PlanProvider): T | null {
   return rows?.find((row) => row.id === MAIN_ID[provider]) ?? null;
 }

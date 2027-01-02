@@ -606,13 +606,13 @@ export function createProviderReady(
       if (options?.cli === false) {
         // A subscription that cannot run in SDK Chat is still a login. Never
         // substitute a paid key for it. Existing non-subscription routes work.
-        const { unattendedSubscriptionTurnRefusal } = await import("../../../../desktop/src/main/services/bots/unattendedClaude");
+        const { claudeUsesApiRoute, codexUsesApiRoute } = await import("../../../../desktop/src/main/services/ai/apiBilledRoute");
         const checkEnv: NodeJS.ProcessEnv = { ...loginEnv };
         if (!isBaseTarget) {
           delete checkEnv.OPENAI_API_KEY;
           delete checkEnv.CODEX_API_KEY;
         }
-        if (!(await unattendedSubscriptionTurnRefusal(provider, checkEnv))) return "ready";
+        if (await (provider === "claude" ? claudeUsesApiRoute(checkEnv) : codexUsesApiRoute(checkEnv))) return "ready";
         if (signedIn) return cliOnlySubscriptionRefusal(provider);
       } else if (signedIn) {
         return "ready";

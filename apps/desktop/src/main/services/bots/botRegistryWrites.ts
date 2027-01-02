@@ -14,6 +14,7 @@ import type { CloudAccountSignIn } from "../../../../../account-directory/src/cl
 import { botBrainRefusal } from "../../../shared/botBrain";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { BRAND } from "../../../shared/brand";
+import { providerPlanRow } from "../../../shared/providerPlans";
 import {
   BOT_SETTING_KEY_PREFIX,
   BOT_SETTING_SCOPE,
@@ -374,16 +375,18 @@ export type BotRegistryWriteOptions = { cloudTransfer?: boolean };
 export type ScoutCloudMachine = { deviceId: string | null; machineKey: string | null; instanceId: string | null };
 
 type NativeProvider = NonNullable<ReturnType<typeof botBrainNativeProvider>>;
-type CloudKeyStatus = Pick<CloudAccountSignIn, "id" | "saved" | "method" | "eligibleForExplicitUse" | "rejectedAt">;
+type CloudKeyStatus = Pick<CloudAccountSignIn, "id" | "saved" | "method" | "eligibleForExplicitUse" | "rejectedAt" | "enabled">;
 export type ReadScoutCloudKeys = () => Promise<{ unknown: boolean; signIns: CloudKeyStatus[] } | null>;
 
-async function checkCloudKeys(providers: Set<NativeProvider>, read: ReadScoutCloudKeys): Promise<void> {
+/** `plans`: the scouts that run on a subscription, each with its refusal while the plan switch is off (`providerPlans.ts`). */
+async function checkCloudSignIns(providers: Set<NativeProvider>, plans: ReadonlyMap<NativeProvider, string>, read: ReadScoutCloudKeys): Promise<void> {
   // Account Cloud sign-ins include dedicated slots, scope exclusions and rejection
   // of this key revision. An explicit Scout choice needs no automatic billing consent.
   const answer = await read().catch(() => null);
   if (!answer || answer.unknown !== false || !Array.isArray(answer.signIns)) {
-    throw new AdeExpectedError(`Couldn't confirm the API key on ${BRAND.CLOUD_NAME}. Try again.`, "network");
+    throw new AdeExpectedError(`Couldn't confirm the ${providers.size ? "API key" : "sign-in"} on ${BRAND.CLOUD_NAME}. Try again.`, "network");
   }
+  for (const [provider, refusal] of plans) if (providerPlanRow(answer.signIns, provider)?.enabled !== true) refuse(refusal);
   for (const provider of providers) {
     const key = answer.signIns.find((entry) => entry?.id === provider);
     if (key?.method !== "key" || key.saved !== true || key.rejectedAt || key.eligibleForExplicitUse !== true) {
@@ -393,7 +396,7 @@ async function checkCloudKeys(providers: Set<NativeProvider>, read: ReadScoutClo
   }
 }
 
-/** The refusal for a Cloud scout on a native subscription (the CLI-only rule; `unattendedModel.ts` says the same). */
+/** The refusal for a Cloud scout on a native subscription while that provider's plan switch is off: then subscriptions run only in CLI sessions there. */
 function cloudSubscriptionRefusal(modelId: string | null, moving = false): string {
   const subscription = botBrainNativeProvider(modelId) === "codex" ? "ChatGPT or Codex subscription" : "Claude subscription";
   const reason = `A ${BRAND.BOT_NOUN} on ${BRAND.CLOUD_NAME} can't use a ${subscription}.`;
@@ -410,14 +413,14 @@ function cloudSubscriptionRefusal(modelId: string | null, moving = false): strin
  * any change, or the check below, writes none of it.
  *
  * Cloud check (the CLI-only rule): a scout whose final home is DAEX Cloud may
- * not keep a native Claude or Codex model on the subscription, which is any
- * native model without both an explicit choice and a usable Cloud key.
+ * keep a native Claude or Codex model without a usable Cloud key only while that
+ * provider's plan switch is on (`providerPlans.ts`).
  * The check runs only for a scout the batch
  * (a) sets a model on, (b) creates, or (c) moves onto Cloud from another home.
  * A scout already on Cloud whose home a batch leaves alone is not checked, and
  * neither is a personal or remote personal home, a non-native model, or a home
- * with no model yet (the app's default is never a native subscription for new
- * unattended work). The creation order (`home`, then `brain`, then `bot`) is
+ * with no model yet (a Cloud computer's default there is never a native
+ * subscription, see `defaultBackgroundModelId`). The creation order (`home`, then `brain`, then `bot`) is
  * covered: the model step sees the home row the earlier step wrote.
  */
 export function planBotRegistryBatch(
@@ -477,6 +480,7 @@ export function planBotRegistryBatch(
     return row?.deleted ? undefined : row?.value;
   };
   const required = new Set<NativeProvider>();
+  const plans = new Map<NativeProvider, string>();
   for (const id of new Set([...moved, ...brained, ...made])) {
     const home = valueOf(current, "home", id);
     const priorHome = valueOf(prior, "home", id);
@@ -492,13 +496,13 @@ export function planBotRegistryBatch(
     const modelId = isRecordObject(brain) && typeof brain.modelId === "string" ? brain.modelId : null;
     const provider = botBrainNativeProvider(modelId);
     if (!provider) continue;
-    if (!isRecordObject(brain) || brain.useApiKey !== true) refuse(cloudSubscriptionRefusal(modelId, !!live && moved.has(id) && !wasCloud));
-    required.add(provider);
+    if (isRecordObject(brain) && brain.useApiKey === true) required.add(provider);
+    else plans.set(provider, cloudSubscriptionRefusal(modelId, !!live && moved.has(id) && !wasCloud));
   }
   // Personal homes, non-native models and unrelated writes remain synchronous.
-  if (!required.size) return planned;
-  if (!options.readCloudKeys) refuse(`Couldn't confirm the API key on ${BRAND.CLOUD_NAME}. Try again.`);
-  return checkCloudKeys(required, options.readCloudKeys).then(() => planned);
+  if (!required.size && !plans.size) return planned;
+  if (!options.readCloudKeys) refuse([...plans.values()][0] ?? `Couldn't confirm the API key on ${BRAND.CLOUD_NAME}. Try again.`);
+  return checkCloudSignIns(required, plans, options.readCloudKeys).then(() => planned);
 }
 
 /** Desktop IPC and hosted web share the same preflight and structured refusals.
@@ -545,6 +549,6 @@ export function assertBotRegistryUnchanged(before: readonly BotRegistryRowInput[
     .map((row) => JSON.stringify([row.key, row.deleted, row.value]))
     .sort();
   if (JSON.stringify(relevant(before)) !== JSON.stringify(relevant(current))) {
-    refuse(`Your ${BRAND.BOTS_NOUN} changed while checking the API key. Try again.`);
+    refuse(`Your ${BRAND.BOTS_NOUN} changed while checking the sign-in. Try again.`);
   }
 }

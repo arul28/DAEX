@@ -23,7 +23,6 @@ export type CliSessionRoute = {
   /** An added Claude or ChatGPT account (`providerPlans.ts`): every Cloud computer has it under this id. */
   cloudAccount?: string;
   requiresLocalKey?: true;
-  inheritedUnattended?: true;
 };
 
 /** Also used at the account boundary. An unrepresentable selection must not turn into a default login. */
@@ -32,7 +31,6 @@ export function readCliSessionRoute(value: unknown): CliSessionRoute {
   if (value == null) return route;
   if (typeof value !== "object" || Array.isArray(value)) return { requiresLocalKey: true };
   const record = value as Record<string, unknown>;
-  if (record.inheritedUnattended === true) route.inheritedUnattended = true;
   if (record.githubUserId !== undefined) {
     if (!isCopilotGithubUserId(record.githubUserId) || record.requiresLocalKey || record.credentialId || record.presetId
       || record.instanceId || record.nativeKeyVersion !== undefined || record.connectionKeyVersion !== undefined
@@ -120,7 +118,6 @@ export function cliSessionRoute(row: TerminalSessionSummary): CliSessionRoute {
       || launch?.routeHomeId || (metadata.credentialId ?? launch?.credentialId) !== "default") return { requiresLocalKey: true };
     return readCliSessionRoute({
       credentialId: "default", nativeKeyVersion: connectionKeyVersion, model: launch?.model,
-      inheritedUnattended: metadata.inheritedUnattended || row.inheritedUnattended,
     });
   }
   if ((metadata?.openCodeSelection || launch?.openCodeSelection || connectionKeyVersion !== undefined)
@@ -136,6 +133,5 @@ export function cliSessionRoute(row: TerminalSessionSummary): CliSessionRoute {
     credentialId: metadata?.credentialId?.trim() || launch?.credentialId?.trim() || row.credentialId?.trim(),
     presetId: direct || metadata?.presetId?.trim() || launch?.presetId?.trim() || row.presetId?.trim(),
     requiresLocalKey: Boolean(launch?.routeHomeId),
-    inheritedUnattended: metadata?.inheritedUnattended || row.inheritedUnattended,
   });
 }

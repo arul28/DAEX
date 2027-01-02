@@ -79,8 +79,8 @@ import {
 } from "../settings/primitives";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../shared/types/apiCredentials";
 import { keepBotApiKey } from "../../../shared/botRegistry";
-import { unattendedSubscriptionNotice } from "../../../shared/unattendedModel";
-import { UnattendedSignIn, type SignInHome } from "../shared/UnattendedSignIn";
+import { nativeKeyedProviderOf } from "../../../shared/backgroundModel";
+import { ScoutKeyChoice, type SignInHome } from "../shared/HomeApiKey";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import { CtoAccountPicker } from "./CtoAccountPicker";
@@ -283,7 +283,7 @@ function ModelSection(props: SectionProps) {
     identity?.modelPreferences?.presetId?.trim() || identity?.modelPreferences?.credentialId?.trim(),
   );
   const usesStoredKey = identity?.modelPreferences?.credentialId === DEFAULT_API_CREDENTIAL_ID;
-  const unattended = (props.signInHome === "cloud" || usesStoredKey) && Boolean(unattendedSubscriptionNotice(mainModelId));
+  const keyChoice = (props.signInHome === "cloud" || usesStoredKey) && nativeKeyedProviderOf(mainModelId) !== null;
 
   // Copilot's context window for the main model (the row hides itself elsewhere).
   const mainContextTier: AgentChatCopilotContextTier = identity?.modelPreferences?.copilotContextTier
@@ -418,7 +418,7 @@ function ModelSection(props: SectionProps) {
             )}
           />
         ) : null}
-        {onAccountChange && !hasCustomRoute && !unattended ? (
+        {onAccountChange && !hasCustomRoute && !keyChoice ? (
           <ModernRow
             title="Account"
             control={(
@@ -432,11 +432,11 @@ function ModelSection(props: SectionProps) {
             )}
           />
         ) : null}
-        {unattended && (!hasCustomRoute || usesStoredKey) ? (
+        {keyChoice && (!hasCustomRoute || usesStoredKey) ? (
           <ModernRow
             title="Sign-in"
             control={(
-              <UnattendedSignIn
+              <ScoutKeyChoice
                 compact
                 modelId={mainModelId}
                 home={props.signInHome === undefined ? pin : props.signInHome}

@@ -954,7 +954,7 @@ function subscriptionCli(row: TerminalSessionSummary): boolean {
   if (!provider || (row.resumeMetadata && row.resumeMetadata.provider !== provider)) return false;
   if (provider === "claude" && providerPlanOnNow("claude")) return false;
   const route = cliSessionRoute(row);
-  return !route.inheritedUnattended && !route.credentialId && !route.presetId && !route.requiresLocalKey
+  return !route.credentialId && !route.presetId && !route.requiresLocalKey
     && !route.openCodeSelection && !route.connectionKeyVersion && row.resumeMetadata?.openCodeSelection === undefined;
 }
 

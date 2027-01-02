@@ -9,7 +9,6 @@ import {
   type ExternalParentWake,
 } from "./externalChats";
 import { MAC_DESKTOP_INPUT_LEASE_METADATA_KEY } from "../../../shared/types/macDesktop";
-import { UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
 import { resolvePendingInputResponse } from "../../../shared/pendingInputCommand";
 import {
   AgentChatEventEnvelope,
@@ -649,37 +648,6 @@ describe("createAgentChatService", () => {
         expect(session.launchedBySessionId).toBeUndefined();
         expect((await service.getSessionSummary(session.id))?.launchedBySessionId).toBeUndefined();
       }
-    });
-
-    it("lets a person direct new local subagents after taking over an MCP launch, without clearing automation ancestry", async () => {
-      const { service } = createService();
-      const work = { laneId: "lane-1", provider: "codex", model: "gpt-5.4" } as const;
-      const mcp = { ...work, runtimeActor: { kind: "cto", remoteMcp: true } } as const;
-      const parent = await service.createSession(mcp);
-      const child = () => service.createSession({
-        ...work, orchestrationParentSessionId: parent.id, spawnKind: "subagent",
-        runtimeActor: { kind: "agent", chatSessionId: parent.id },
-      });
-      expect((await child()).inheritedUnattended).toBe(true);
-      await service.sendMessage({ sessionId: parent.id, text: "Continue", sentByUser: true }, { awaitDispatch: true });
-      expect((await child()).inheritedUnattended).toBeUndefined();
-      const steer = () => service.steer({
-        sessionId: parent.id, text: "Outside instruction", dispatchMode: "inline",
-        metadata: { remoteMcp: { connectionId: "app", label: "App" } },
-      });
-      try {
-        vi.stubEnv("CODEX_HOME", path.join(tmpRoot, "mcp-steer")).stubEnv("OPENAI_API_KEY", "");
-        await expect(steer()).rejects.toThrow(UNATTENDED_CODEX_NOTICE);
-        expect(service.isUnattendedCaller(parent.id)).toBe(false);
-        vi.stubEnv("OPENAI_BASE_URL", "https://gateway.example.test/v1");
-        await expect(steer()).resolves.toMatchObject({ queued: false });
-        expect((await child()).inheritedUnattended).toBe(true);
-      } finally {
-        vi.unstubAllEnvs();
-      }
-      const automated = await service.createSession({ ...mcp, inheritedUnattended: true });
-      await service.sendMessage({ sessionId: automated.id, text: "Continue", sentByUser: true }, { awaitDispatch: true });
-      expect(service.isUnattendedCaller(automated.id)).toBe(true);
     });
 
     it("wakes the parent with durable turn metadata when a parent-dispatched subagent turn finishes", async () => {

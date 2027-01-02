@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createChatSpendCapGate } from "../chat/chatSpendCapGate";
 import { createBudgetCapService, type SpendCapAccountSource } from "./budgetCapService";
 import { createSpendCapAccount, type SpendCapAccountApi } from "./spendCapAccount";
 import type { AccountSpendTotals } from "../../../../../account-directory/src/cloud/contract";
@@ -353,5 +354,39 @@ describe("moveLocalCapToAccount", () => {
     const third = setup({ local: old, rows: { [`${REPO}|${SPEND_CAP_SETTING_KEY}`]: { v: 1, caps: [rule({ limit: 90, kind: "weekly-percent" })] } } });
     expect(third.service.moveLocalCapToAccount()).toEqual({ moved: false, merged: false });
     expect((third.rows.get(`${REPO}|${SPEND_CAP_SETTING_KEY}`) as { caps: SpendCapRule[] }).caps[0]?.limit).toBe(90);
+  });
+});
+
+describe("spend cap billing", () => {
+  it("classifies Codex spend-cap billing as unknown when OPENAI_API_KEY is present", async () => {
+    const seen: string[] = [];
+    const check = vi.fn(async ({ billing }: { billing: string }) => {
+      seen.push(billing);
+      return { action: "allow" as const, message: null, noticeKey: null, capSource: "none" as const };
+    });
+    const signedInInstance = {
+      id: "codex",
+      provider: "codex" as const,
+      label: "me@example.com",
+      configHome: path.join(os.tmpdir(), "codex-billing-home"),
+      isDefault: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      signedIn: true,
+      account: { email: "me@example.com" },
+    };
+    const makeGate = (env: NodeJS.ProcessEnv) => createChatSpendCapGate({
+      check,
+      logger: { info: vi.fn(), warn: vi.fn() },
+      env,
+      resolveLaunchPlan: () => null,
+      lookupInstance: () => signedInInstance,
+      emitEvent: vi.fn(),
+      emitRefusedUserMessage: vi.fn(),
+      persist: vi.fn(),
+    });
+    const session = { id: "chat-billing", model: "gpt-5.4", provider: "codex" as const, surface: "work" as const };
+    await makeGate({}).refuse({ session }, null);
+    await makeGate({ OPENAI_API_KEY: "sk-openai" }).refuse({ session }, null);
+    expect(seen).toEqual(["plan", "unknown"]);
   });
 });

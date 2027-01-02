@@ -48,7 +48,7 @@ const MAX_CAPSULE_JSON_BYTES = 96 * 1024 * 1024;
 const PAGE_LIMIT = 50;
 
 type SavedConsoleRoute = { openCodeSelection?: ConnectionSelection; connectionKeyVersion?: string };
-export type SavedChatRoute = SavedConsoleRoute & { presetId?: string; credentialId?: string; cloudAccount?: string; requiresLocalKey?: true; inheritedUnattended?: true };
+export type SavedChatRoute = SavedConsoleRoute & { presetId?: string; credentialId?: string; cloudAccount?: string; requiresLocalKey?: true };
 
 /** Older runtimes accept extra arguments but only check the global OpenCode
  * login. Require an explicit plan acknowledgement before moving saved data. */
@@ -96,7 +96,6 @@ export type CloudChatRestoreDeps = {
   restore: (args: SavedConsoleRoute & {
     credentialId?: string;
     presetId?: string;
-    inheritedUnattended?: true;
     sessionId: string;
     laneId: string;
     modelId: string;
@@ -580,8 +579,6 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
     ...(settings?.cloudAccount ? { cloudAccount: settings.cloudAccount } : {}),
     ...(settings?.requiresLocalKey ? { requiresLocalKey: true } : {}),
   };
-  // A stale transcript is unsafe to resume, but its origin still applies.
-  if (settings?.inheritedUnattended === true || found?.capsule.source.inheritedUnattended === true) route.inheritedUnattended = true;
   if (route.requiresLocalKey || (route.credentialId && route.credentialId !== "default")) {
     throw new Error("This chat used a key saved only on its original computer. Choose a key or another model before continuing.");
   }

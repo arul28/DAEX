@@ -17,7 +17,8 @@ or ChatGPT/Codex subscription, which means an Anthropic or OpenAI API key, Bedro
 Vertex AI, a custom provider or another provider's model. On DAEX Cloud a
 subscription runs only in a CLI session, and a Scout is never a CLI session
 ([Claude and Codex subscriptions on DAEX Cloud](../ade-cloud/README.md#claude-and-codex-subscriptions-on-daex-cloud-cli-only)).
-See the [unattended run checks](../automations/guardrails.md#unattended-claude-and-codex-runs).
+Chats and CLI sessions a Scout starts follow the computer they run on
+([Models and sign-ins](../automations/guardrails.md#models-and-sign-ins)).
 
 The code name is `bot`/`bots`: types, files, IPC channels, routes, setting
 keys and the CLI's `daex bots` alias keep it. Copy says "scout" through

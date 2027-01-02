@@ -26,7 +26,7 @@ import { readShellStartScript, refuseTypedControlCharacters, shellEscapeToken, s
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
-import { defaultUnattendedModelId } from "../../desktop/src/shared/unattendedModel";
+import { defaultBackgroundModelId } from "../../desktop/src/shared/backgroundModel";
 import { REQUEST_CANCEL_METHOD } from "../../desktop/src/shared/runningRequests";
 import { setHostGoingAwayState } from "./services/runtime/hostGoingAwayState";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
@@ -5916,7 +5916,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     or saved and not tested here) and its DAEX Cloud route.
                                                     "initializing 42%": its agent downloads now.
                                                     Read-only; starts no provider. --provider <p>, --machine <name>
-                                                    --json includes authMethod, apiKey, cloudChat and cloudWorker.
+                                                    --json includes authMethod, apiKey, cloudChat, cloudWorker and cloudPlan.
     $ daex new cli --machine "<computer>" --lane <lane-id> --provider codex --model <id> --prompt "…"
                                                     Start a CLI session in an existing lane on that computer.
                                                     Claude and ChatGPT subscriptions require CLI sessions on DAEX Cloud.
@@ -6504,10 +6504,10 @@ ${ASC_HELP}`,
   Agents: create one only when the person asks for it. A saved automation runs
   without asking and can start cloud computers.
 
-  Billing guard: an automation, including one run with --cloud, can't use a Claude
-  or ChatGPT/Codex subscription. Its run is refused and names the fix. Give the rule
-  a model on an API key or another provider (daex harness routes --text), and check
-  a subscription's limits with daex usage limits --text.
+  An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
+  plan included. Check a plan's limits with daex usage limits --text. On DAEX Cloud
+  an automation runs in a chat, and plans work only in CLI sessions there, so
+  give a rule run with --cloud an API key or another provider's model.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -28031,10 +28031,13 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
         actionStep("result", "ai", "getStatus", {}),
         // The saved API keys. Optional: when the key list does not answer, each key reads "unknown", and the sign-ins still show.
         { ...actionStep("apiKeys", "ai", "listAccountProviderApiKeys", {}), optional: true, timeoutMs: 10_000 },
+        // Whether plans run in Cloud Chat, and which are saved for it. Optional too: without it the row reads "CLI only".
+        { ...actionStep("cloudSignIns", "cloud", "cloud_sign_in_status", {}), optional: true, timeoutMs: 10_000 },
       ],
       shapeResult: (values) => {
         const apiKeys = values.apiKeys === undefined ? undefined : unwrapActionEnvelope(values.apiKeys);
-        const rows = providerSignInRows(unwrapActionEnvelope(values.result), apiKeys);
+        const signIns = values.cloudSignIns === undefined ? undefined : unwrapActionEnvelope(values.cloudSignIns);
+        const rows = providerSignInRows(unwrapActionEnvelope(values.result), apiKeys, signIns);
         return {
           machine: machineName,
           ...cloudCliCommands(machineName),
@@ -28483,7 +28486,7 @@ function automationsExampleText(): string {
       },
       prompt: "Investigate and propose a fix for {{trigger.issue.title}}.",
       modelConfig: {
-        modelId: defaultUnattendedModelId(),
+        modelId: defaultBackgroundModelId(),
       },
     },
     null,

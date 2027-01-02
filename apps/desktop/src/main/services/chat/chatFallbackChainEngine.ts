@@ -161,7 +161,7 @@ export type ChatFallbackChainDeps<M extends ChatFallbackChainSession> = {
   assertChatRuntimeOwnedHere: (sessionId: string, action: string) => void;
   /** The service's session update, with the chain's policy. */
   applySessionUpdate: (args: AgentChatUpdateSessionArgs, policy: SessionUpdatePolicy) => Promise<unknown>;
-  unattendedTargetRefusal?: (managed: M, target: FallbackTarget) => Promise<string | null>;
+  targetRefusal?: (managed: M, target: FallbackTarget) => Promise<string | null>;
   /** Every check a model switch makes before it commits (the same gate `updateSession` runs). Throws when refused. */
   assertModelSwitchAllowed: (managed: M, modelId: string) => Promise<void>;
   /** The permission ceiling `updateSession` applies to an agent's model change. Throws its refusal. */
@@ -657,7 +657,7 @@ export function createChatFallbackChain<M extends ChatFallbackChainSession>(deps
   const applyTarget = async (managed: M, target: FallbackTarget, chain: AgentChatFallbackChain): Promise<void> => {
     const sessionId = managed.session.id;
     // Check the destination before mutating the session. A refusal skips to the next step.
-    const refusal = await deps.unattendedTargetRefusal?.(managed, target);
+    const refusal = await deps.targetRefusal?.(managed, target);
     if (refusal) throw new AdeExpectedError(refusal, "user");
     if (managed.session.fallbackChain !== chain) throw new FallbackChainMoveSupersededError();
     const sameProvider = managed.session.provider === target.provider;

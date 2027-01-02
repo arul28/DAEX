@@ -1,35 +1,52 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { providerPlanRow, type PlanAccount } from "../../shared/cloudClaude";
+import { isPlanProvider, PLAN_PROVIDERS, providerPlanRow, type PlanAccount, type PlanProvider, type ProviderPlanRow } from "../../shared/providerPlans";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../state/accountScopedStorage";
 import { isWebClientMode } from "./webClientMode";
 
 /**
- * Whether Claude subscriptions run in Cloud Chat for this account, whether its
- * setup token is saved, and the Claude accounts added beside it. The account server decides. Until it answers, and
- * from a server that does not send the row, the screens show the CLI-only rule.
+ * Whether Claude or ChatGPT subscriptions run in Cloud Chat for this account,
+ * whether a sign-in is saved for every Cloud computer, and the accounts added
+ * beside it (`providerPlans.ts`). The account server decides, per provider.
+ * Until it answers, and from a server that does not send the row, the screens
+ * show the CLI-only rule.
  */
-export type ProviderPlanState = { enabled: boolean; saved: boolean; known: boolean; accounts: readonly PlanAccount[] };
+export type ProviderPlanState = {
+  enabled: boolean; saved: boolean; known: boolean;
+  /** Codex: the ChatGPT email of the main account, and whether ChatGPT ended its sign-in. */
+  name?: string; needsSignIn?: boolean;
+  accounts: readonly PlanAccount[];
+};
 
 const UNKNOWN: ProviderPlanState = { enabled: false, saved: false, known: false, accounts: [] };
-let state = UNKNOWN;
+const ALL_UNKNOWN: Readonly<Record<PlanProvider, ProviderPlanState>> = { claude: UNKNOWN, codex: UNKNOWN };
+let states = ALL_UNKNOWN;
 let scope: string | null | undefined;
 let read = 0;
 const listeners = new Set<() => void>();
 
-function set(next: ProviderPlanState): void {
-  if (JSON.stringify(next) === JSON.stringify(state)) return;
-  state = next;
+function set(next: typeof states): void {
+  // A provider whose row did not change keeps its object, so its screens stay still.
+  const merged = { ...states };
+  for (const provider of PLAN_PROVIDERS) if (JSON.stringify(next[provider]) !== JSON.stringify(states[provider])) merged[provider] = next[provider];
+  if (PLAN_PROVIDERS.every((provider) => merged[provider] === states[provider])) return;
+  states = merged;
   for (const listener of listeners) listener();
 }
 
-/** Takes the row of any sign-in list, so a save or removal shows at once. */
-export function noteProviderPlans(
-  rows: readonly { id: string; enabled?: boolean; saved?: boolean; accounts?: readonly PlanAccount[] }[] | null | undefined,
-): void {
+function stateOf(rows: readonly ProviderPlanRow[], provider: PlanProvider): ProviderPlanState {
+  const row = providerPlanRow(rows, provider);
+  return {
+    enabled: row?.enabled === true, saved: row?.saved === true, known: true,
+    ...(row?.name ? { name: row.name } : {}), ...(row?.needsSignIn ? { needsSignIn: true } : {}),
+    accounts: row?.accounts ?? [],
+  };
+}
+
+/** Takes the rows of any sign-in list, so a save or removal shows at once. */
+export function noteProviderPlans(rows: readonly ProviderPlanRow[] | null | undefined): void {
   if (!rows) return;
   read++;
-  const row = providerPlanRow(rows, "claude");
-  set({ enabled: row?.enabled === true, saved: row?.saved === true, known: true, accounts: row?.accounts ?? [] });
+  set({ claude: stateOf(rows, "claude"), codex: stateOf(rows, "codex") });
 }
 
 /** A failed read keeps the last answer. */
@@ -43,13 +60,13 @@ export async function refreshProviderPlans(): Promise<void> {
 }
 
 /** For code outside a component. */
-export function providerPlanOnNow("claude"): boolean {
-  return state.enabled;
+export function providerPlanOnNow(provider: string | null | undefined): boolean {
+  return isPlanProvider(provider) && states[provider].enabled;
 }
 
 const load = () => {
   void refreshProviderPlans().catch((error: unknown) => {
-    console.warn("[cloud-claude] switch read failed", error);
+    console.warn("[provider-plans] switch read failed", error);
   });
 };
 
@@ -73,14 +90,21 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-export function useProviderPlan("claude"): ProviderPlanState {
+/** Both providers, for a list that shows more than one. */
+export function useProviderPlans(): Readonly<Record<PlanProvider, ProviderPlanState>> {
   const account = useAccountScope();
   useEffect(() => {
     if (scope === account) return;
     scope = account;
     read++;
-    set(UNKNOWN);
+    set(ALL_UNKNOWN);
     if (account) load();
   }, [account]);
-  return useSyncExternalStore(subscribe, () => state, () => UNKNOWN);
+  return useSyncExternalStore(subscribe, () => states, () => ALL_UNKNOWN);
+}
+
+/** One provider. Anything but Claude and Codex has no plan switch. */
+export function useProviderPlan(provider: string | null | undefined): ProviderPlanState {
+  const all = useProviderPlans();
+  return isPlanProvider(provider) ? all[provider] : UNKNOWN;
 }

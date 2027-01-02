@@ -1051,7 +1051,7 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
       return result;
     });
     if (scenario === "same") {
-      expect(started[0]?.cli).toMatchObject({ credentialId: "default", inheritedUnattended: true, cloudKeyVersion: KEY_VERSION });
+      expect(started[0]?.cli).toMatchObject({ credentialId: "default", cloudKeyVersion: KEY_VERSION });
     } else expect(started).toHaveLength(0);
   });
 
@@ -1218,7 +1218,7 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     fs.rmSync(path.join(dir, "cloud-launch-cli-only.json"), { force: true });
     setProviderPlanReader(
       async () => ({ signIns: [{ id: "claude-setup", enabled: true, accounts: [{ id: work, name: "Work", savedAt: 1 }] }] }),
-      getMachineProviderInstanceStore(env).syncCloudTokens,
+      getMachineProviderInstanceStore(env).syncSavedPlans,
     );
     const { started } = await bootLaunch(request, ready);
     expect(started).toHaveLength(1);

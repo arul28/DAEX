@@ -1,5 +1,5 @@
 import { providerPlanSwitchOn } from "../../../desktop/src/shared/providerPlans";
-import { cliOnlySubscriptionSentence, cloudLaunchIsUnattended, unattendedCloudCliRefusal } from "../../../desktop/src/shared/cloudSignIns";
+import { cliOnlySubscriptionSentence, cloudLaunchIsAutomated } from "../../../desktop/src/shared/cloudSignIns";
 import { allowsAutomaticCloudKey, cloudLaunchConnection, cloudConnectionPreset, hasCloudConnection, needsCloudConsoleKey, CLOUD_CONNECTION_MISMATCH, type CloudConnectionRoute } from "../../../desktop/src/shared/cloudConnectionRoute";
 import { isConnectionRoute } from "../../../desktop/src/shared/connectionRoute";
 import { validConnectionModel } from "../../../desktop/src/shared/apiConnections";
@@ -700,7 +700,7 @@ function retainedCliSignInOf(request: StoredRequest | null, stages: CloudLaunchS
   if (!request || !cli || (cli.provider !== "claude" && cli.provider !== "codex") || request.os === "mac"
     || request.kind !== "lane" || request.chat || request.continueChat || cli.switchedFrom || cli.cloudKeyVersion != null
     || (request.madeBy && request.madeBy.kind !== "person") || launch?.parentGrant || launch?.chat
-    || cloudLaunchIsUnattended(request) || hasCloudConnection(request) || request._cliSignInResumedAt != null
+    || cloudLaunchIsAutomated(request) || hasCloudConnection(request) || request._cliSignInResumedAt != null
     || (launch?.kind != null && launch.kind !== "cli") || (launch?.provider != null && launch.provider !== cli.provider)
     || agents.length !== 1 || agents[0]?.status !== "pending") return;
   if (launch?.cli != null && (typeof launch.cli !== "object" || Array.isArray(launch.cli))) return;
@@ -710,7 +710,7 @@ function retainedCliSignInOf(request: StoredRequest | null, stages: CloudLaunchS
   if (sources.some(c => c && ((c.instanceId != null && c.instanceId !== account)
     || ["credentialId", "presetId", "presetSnapshot", "cloudKeyVersion", "connectionKeyVersion", "keyVersion",
       "connection", "openCodeSelection", "preferApiKey", "orchestrationParentSessionId", "launchedBySessionId",
-      "automationId", "inheritedUnattended"].some(key => c[key] != null)))) return;
+      "automationId"].some(key => c[key] != null)))) return;
   if (account != null && (typeof account !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(account)
     || (request._cliSignInAccount != null && request._cliSignInAccount !== account))) return;
   return { provider: cli.provider, ...(account ? { providerInstanceId: account } : {}) };
@@ -1578,13 +1578,10 @@ async function cloudChatStartRefusal(env: Pick<CloudEnv, "CLOUD_CLAUDE_SUBSCRIPT
     return fail("key_unavailable", "Choose a Console key and plan in OpenCode before continuing.", 400);
   }
   if (parsed.continueChat) return null;
-  const unattended = cloudLaunchIsUnattended(parsed);
   if (parsed.cli) {
     const { provider } = parsed.cli;
     const controls = (parsed.cli.switchedFrom ? undefined : parsed.launch?.cli) as
       { presetId?: unknown; credentialId?: unknown; instanceId?: unknown; cloudKeyVersion?: unknown } | undefined;
-    const refusal = unattended && unattendedCloudCliRefusal(provider, controls);
-    if (refusal) return fail("key_required", refusal, 400);
     // A CLI never opts in through the new-chat setting. A deliberately chosen
     // key is bound before we allocate a computer, just like the Chat route.
     if ((provider === "claude" || provider === "codex" || provider === "grok") && !controls?.presetId && controls?.credentialId === "default") {
@@ -1616,13 +1613,10 @@ async function cloudChatStartRefusal(env: Pick<CloudEnv, "CLOUD_CLAUDE_SUBSCRIPT
   // default the billing permission of an explicit per-chat override.
   const explicit = !chat.automaticCloudKey && (chat.credentialId === "default" || create?.credentialId === "default");
   const automation = parsed.madeBy?.kind === "automation";
-  if (unattended && !explicit && provider !== "antigravity" && provider !== "grok") {
-    return fail("key_required", "Cloud automations need an API key for Claude or Codex. Select Use key in the automation or choose another model.", 400);
-  }
   // Scheduled starts have no account bearer token. The registered selection
   // is checked on the computer before any turn can run.
   if (automation && explicit && !deps.cloudKeyVersion) return null;
-  const allowDefault = !retry && !unattended && !parsed.disableAutomaticApiKey && !chat.switchedFrom
+  const allowDefault = !retry && !cloudLaunchIsAutomated(parsed) && !parsed.disableAutomaticApiKey && !chat.switchedFrom
     && (!parsed.madeBy || parsed.madeBy.kind === "person") && !launch?.parentGrant
     && !create?.instanceId && !create?.disableAutomaticApiKey;
   if ((allowDefault || explicit || chat.automaticCloudKey) && !create?.instanceId) {
@@ -1655,7 +1649,7 @@ async function cloudChatStartRefusal(env: Pick<CloudEnv, "CLOUD_CLAUDE_SUBSCRIPT
 }
 
 /** Whether this provider's subscription may run in Cloud Chat (`providerPlans.ts`). The computer signs in, or has the saved sign-in. */
-function planRunsInCloudChat(env: Pick<CloudEnv, "CLOUD_CLAUDE_SUBSCRIPTION" | "CLOUD_CODEX_SUBSCRIPTION">, provider: string): boolean {
+export function planRunsInCloudChat(env: Pick<CloudEnv, "CLOUD_CLAUDE_SUBSCRIPTION" | "CLOUD_CODEX_SUBSCRIPTION">, provider: string): boolean {
   return provider === "claude" ? providerPlanSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION) : provider === "codex" && providerPlanSwitchOn(env.CLOUD_CODEX_SUBSCRIPTION);
 }
 
@@ -3831,11 +3825,6 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
   }
   if (explicit && (stored.cli || !["claude", "codex", "antigravity", "grok"].includes(nextProvider))) {
     return fail("invalid_model", "Choose a supported Chat model to use this key.", 400);
-  }
-  if (stored.cli && cloudLaunchIsUnattended(stored) && (chat.provider !== nextProvider || chat.modelId !== nextModelId)) {
-    // Switching drops the old CLI's custom route. Don't start a subscription login in its place.
-    const refusal = unattendedCloudCliRefusal(nextProvider);
-    if (refusal) return fail("key_required", refusal, 400);
   }
   let cloudKeyVersion: string | undefined;
   const planProvider = nextProvider === "claude" || nextProvider === "codex";

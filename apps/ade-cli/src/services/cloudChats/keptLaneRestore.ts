@@ -729,7 +729,6 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
               credentialId: settings?.credentialId ?? portable?.credentialId ?? undefined,
               cloudAccount: settings?.cloudAccount,
               requiresLocalKey: settings?.requiresLocalKey,
-              inheritedUnattended: settings?.inheritedUnattended || legacy?.source.inheritedUnattended,
             };
             requireSavedChatPreflight(route, model, await project.preflightChat(model, route));
           }

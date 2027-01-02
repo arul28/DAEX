@@ -4,7 +4,6 @@ import { useSearchParams } from "react-router-dom";
 import { ClockCounterClockwise, CloudArrowDown, PencilSimple, Play, Trash } from "@phosphor-icons/react";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
-import { defaultUnattendedModelId as defaultModelId } from "../../../shared/unattendedModel";
 import type {
   AiSettingsStatus,
   AutomationDraftConfirmationRequirement,
@@ -104,6 +103,7 @@ const CHOOSE_MACHINE_HINT = "Choose the machine this automation runs on.";
 /** Zero machines: no computer with this project is online, so nothing is read or sent. */
 const NO_COMPUTER_ONLINE = "No computer with this project is online.";
 
+/** No model: where the rule runs decides the default, and DAEX Cloud has its own. */
 function createBlankDraft(): AutomationRuleDraft {
   return {
     name: "",
@@ -114,7 +114,6 @@ function createBlankDraft(): AutomationRuleDraft {
     trigger: { type: "manual" },
     execution: { kind: "agent-session", session: {} },
     executor: { mode: "automation-bot" },
-    modelConfig: { modelId: defaultModelId(), thinkingLevel: "medium" },
     prompt: "",
     reviewProfile: "quick",
     toolPalette: ["repo", "git"],

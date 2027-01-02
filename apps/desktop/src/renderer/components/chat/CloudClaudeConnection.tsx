@@ -1,9 +1,8 @@
 import { useRef, useState } from "react";
 import { ArrowLeft, CaretRight, CheckCircle, Cloud, Copy, Desktop, LockSimple, Plus } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import {
-  CLAUDE_SETUP_ID, MAX_PLAN_ACCOUNTS, cloudClaudeAccountName, providerPlanSaved, isClaudeSetupToken, newPlanAccountId, type PlanAccount,
-} from "../../../shared/cloudClaude";
+import { cloudClaudeAccountName, isClaudeSetupToken } from "../../../shared/cloudClaude";
+import { CLAUDE_SETUP_ID, MAX_PLAN_ACCOUNTS, newPlanAccountId, providerPlanSaved, type PlanAccount } from "../../../shared/providerPlans";
 import type { CloudSignInId } from "../../../shared/cloudSignIns";
 import { captureError } from "../../../shared/sentry/capture";
 import { noteProviderPlans, refreshProviderPlans, useProviderPlan } from "../../lib/providerPlanSwitch";

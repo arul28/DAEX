@@ -483,6 +483,18 @@ describe("automation rules that follow the account", () => {
     expect(readWith({ ownScope: SCOPE, accountUserId: "user-1" })).toEqual(["saved"]);
   });
 
+  // Unmarked, a rule's words count as the person's: they lift a Scout's wake
+  // limit and a paused schedule.
+  it.each([
+    ["messageSession", "metadata", { automationRun: { automationId: "rule-1" } }],
+    ["armWait", "sendMetadata", { automationRun: { automationId: "rule-1" } }],
+    ["startSideChat", "automationRun", { automationId: "rule-1" }],
+  ])("marks what a rule writes with %s as the rule's", (action, field, mark) => {
+    const args: Record<string, unknown> = { sessionId: "chat-1", text: "Go", sendMetadata: { forged: true }, automationRun: { automationId: "forged" } };
+    scopeAutomationAdeActionArgs("chat", args, "rule-1", action);
+    expect(args[field]).toEqual(mark);
+  });
+
   it("refuses agent-saved rules on DAEX Cloud (including staysOnCloud edits) while keeping legacy and person cloud rules", async () => {
     const relay = createRelay();
     const a = await createComputer({ name: "mac-a", relay });

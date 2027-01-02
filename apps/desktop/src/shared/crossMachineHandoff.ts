@@ -697,7 +697,6 @@ export function decodeCrossMachineDestinationPreflightArgs(value: unknown): Agen
   }
   return {
     ...crossMachinePreflightRoute({ presetId, credentialId, connectionKeyVersion: keyVersion, githubUserId, account: value.targetAccount === true }),
-    ...(value.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
     targetModelId: requireArgString(
       value.targetModelId,
       "The destination preflight requires targetModelId.",

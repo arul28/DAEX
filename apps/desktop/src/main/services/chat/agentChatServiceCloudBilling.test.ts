@@ -109,24 +109,6 @@ it("pins the Grok Build fallback for new signed-out chats only and keeps the log
   }
 });
 
-it("checks the inherited Claude CLI model before either automation handoff path", async () => {
-  const { service, sessionService } = createService();
-  sessionService.create({ sessionId: "cli", laneId: "lane-1", toolType: "claude", tracked: true });
-  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "test");
-  try {
-    for (const mode of ["brief", "fork"] as const) {
-      await expect(service.handoffSession({
-        sourceSessionId: "cli", mode, targetModelId: "", automationId: "rule", automationRunId: "run",
-      })).rejects.toThrow(/Claude subscription/);
-    }
-    expect(sessionService.create).toHaveBeenCalledTimes(1);
-    const { session } = await service.handoffSession({
-      sourceSessionId: "cli", mode: "brief", targetModelId: "opencode/openai/gpt-5.4-mini", automationId: "rule", automationRunId: "run",
-    });
-    expect(session).toMatchObject({ automationId: "rule", automationRunId: "run", surface: "automation" });
-  } finally { vi.unstubAllEnvs(); }
-});
-
 it("refuses ChatGPT/Codex subscription chats on DAEX Cloud even with ambient OPENAI_API_KEY, while allowing pure API-key routes", async () => {
   const { service } = createService();
   const codexHome = fs.mkdtempSync(path.join(tmpRoot, "codex-cloud-sub-"));

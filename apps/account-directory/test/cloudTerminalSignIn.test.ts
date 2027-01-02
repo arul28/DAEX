@@ -146,34 +146,27 @@ describe("Claude CLI launch sign-in", () => {
     expect(vault.has(workKey)).toBe(false);
   });
 
-  it("admits an interactive Cloud Claude subscription without granting an unattended launch or key fallback", async () => {
+  it.each([
+    ["claude", "claude-opus-5", "anthropic", "CLOUD_CLAUDE_SUBSCRIPTION"],
+    ["codex", "gpt-5.5", "openai", "CLOUD_CODEX_SUBSCRIPTION"],
+  ] as const)("admits a %s subscription in a Cloud chat while its switch is on, also for an automation", async (provider, modelId, vendor, flag) => {
     const body = {
       launchId: "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21", kind: "chat", sizeId: "medium", project: request.project,
       lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "New chat" },
-      chat: { provider: "claude", modelId: "claude-opus-5", permissions: "default", prompt: "Hi" },
+      chat: { provider, modelId, permissions: "default", prompt: "Hi" },
     };
     const start = (over = {}) => harness.send(OWNER, "POST", "/cloud/launches", { ...body, ...over });
-    cloudKeyFixture("anthropic", false);
-    expect(await (await start({ madeBy: { kind: "agent", agent: "automation" } })).json()).toMatchObject({ error: { code: "key_required" } });
-    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+    const automation = { madeBy: { kind: "agent", agent: "automation" } };
+    cloudKeyFixture(vendor, false);
+    // The other provider's switch says nothing about this one.
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: undefined, CLOUD_CODEX_SUBSCRIPTION: undefined, [flag]: "0" });
     expect(await (await start()).json()).toMatchObject({ error: { code: "cli_only" } });
-    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: undefined });
+    expect(await (await start(automation)).json()).toMatchObject({ error: { code: "cli_only" } });
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0", CLOUD_CODEX_SUBSCRIPTION: "0", [flag]: undefined });
     const made = { id: "subscribedbox01", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
     harness.net.instances.set(made.id, made);
     harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
-    expect((await start()).status).toBe(201);
-  });
-
-  it("rejects subscription CLI workers for automations and their descendants before provisioning", async () => {
-    const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
-    for (const source of [
-      { madeBy: { kind: "agent", agent: "automation" } },
-      { madeBy: { kind: "agent", agent: "chat" }, launch: { ...launch, provider: "codex", modelId: "gpt-5.5", cli: { inheritedUnattended: true } } },
-    ]) {
-      const response = await harness.send(OWNER, "POST", "/cloud/launches", { ...request, launchId, ...source });
-      expect(await response.json()).toMatchObject({ error: { code: "key_required" } });
-    }
-    expect(harness.rows("select * from cloud_launches where launch_id = ?", launchId)).toHaveLength(0);
+    expect((await start(automation)).status).toBe(201);
   });
 
   it.each(["claude", "codex", "antigravity"])("checks %s key consent before allocating a computer", async provider => {
@@ -246,7 +239,7 @@ describe("Claude CLI launch sign-in", () => {
     cloudKeyFixture(vendor, true);
     for (const conflict of [
       { cloudKeyVersion: replacement }, { credentialId: "default" }, { instanceId: provider }, { presetId: "saved" },
-      { disableAutomaticApiKey: true }, { model: "different" }, { provider: "opencode" }, { inheritedUnattended: true },
+      { disableAutomaticApiKey: true }, { model: "different" }, { provider: "opencode" },
     ]) expect((await start({ launch: nested(conflict) })).status).toBe(400);
     for (const conflict of [
       { chat: { ...chat, credentialId: "default" } }, { chat: { ...chat, preferApiKey: true } },

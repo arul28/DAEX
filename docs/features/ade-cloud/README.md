@@ -860,10 +860,10 @@ chat to an API route by itself.
   model choice applies to a new composer chat.
 - **Launches that name their model** (an automation, an outside agent, the CLI,
   a queued message, a continued saved chat) run the model they name. The
-  automatic free default does not apply to them. A subscription there is refused
-  with a notice, and a standalone automation, its descendants and a Cloud Scout
-  need a route that does not use a subscription (see
-  [guardrails](../automations/guardrails.md#unattended-claude-and-codex-runs)).
+  automatic free default does not apply to them. A chat on a subscription there is
+  refused with a notice, whoever started it, a Cloud Scout and an automation's
+  chat included. A CLI session runs on the plan, whoever started it (see
+  [Models and sign-ins](../automations/guardrails.md#models-and-sign-ins)).
 - **The sign-in step's "Start with … instead"** moves a launch to a free model
   only when the person clicks it (`POST /cloud/launches/:id/free-model`).
 - **Saved native keys (`useForCloudChats`).** A saved OpenAI, Anthropic or Gemini
@@ -898,11 +898,12 @@ chat to an API route by itself.
 
 **Agent limitations**
 
-- A subscription SDK chat, a subscription Scout or a standalone automation on a
-  cloud computer is refused. Use a CLI session for a chat, a non-subscription
-  route, or another model. A Scout is never a CLI session.
-- The unattended check reads the computer's environment and Codex config and
-  auth. A saved model name alone does not prove an API key is in use.
+- An SDK chat on a subscription is refused on a cloud computer, a Scout's and an
+  automation's included. Use a CLI session, a non-subscription route, or another
+  model. A Scout is never a CLI session.
+- That check (`ai/apiBilledRoute.ts`) reads the computer's environment and the
+  Claude and Codex config and auth. A saved model name alone does not prove an
+  API key is in use.
 - `invalid_api_key` means the provider refused a saved key. DAEX marks it
   rejected, and it stays unused until the person replaces or tests it. Signing
   in again (OAuth, a ChatGPT or Claude login) is not a retry for that key.

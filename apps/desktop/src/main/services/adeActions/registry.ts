@@ -1763,7 +1763,6 @@ function buildChatDomainService(
         throw new Error("Typing into a CLI session is not available in this runtime.");
       }
       const automationId = typeof record.automationId === "string" ? record.automationId : undefined;
-      if (automationId) await requireService(runtime.ptyService, "Terminal service not available.").checkAutomationInput({ sessionId });
       noteSessionInputOrigin(sessionId, inputOrigin);
       return agentChatService.typeIntoAgentCliWhenFree({
         ...(automationId ? { automationId, automationRunId: typeof record.automationRunId === "string" ? record.automationRunId : undefined } : {}),
@@ -6437,7 +6436,6 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       return automations ? automations.isTrustedAutomationRun(runId) : Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
     },
     runsInAutomation: (chatSessionId) => chatRunsInAutomation(runtime, chatSessionId),
-    unattendedCaller: async (id) => (await chatHolding(id))?.chat.isUnattendedCaller?.(id) === true,
     isSubagentChat: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;
@@ -6724,6 +6722,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   });
   const cloudSignIns = buildCloudSignInActions({
     vaults: () => cloudSignInVaults(runtime),
+    accountSignIns: async () => (runtime.accountAuthService?.getStatus().signedIn === true ? await accountApi()?.accountSignIns() : null),
     passVault: () => (runtime.accountVaultStore && runtime.accountAuthService?.getStatus().signedIn === true ? claudePassVaultFromStore(runtime.accountVaultStore) : null),
     // Which providers people sign in for cloud machines. A six-hour dedupe per
     // provider: at most 36 accepted events a day.
@@ -7868,10 +7867,6 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
-      async write(args: Parameters<typeof runtime.ptyService.write>[0] & { automationId?: string }) {
-        if (args.automationId) await runtime.ptyService.checkAutomationInput({ ptyId: args.ptyId });
-        return runtime.ptyService.write(args);
-      },
       create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
         return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
       },

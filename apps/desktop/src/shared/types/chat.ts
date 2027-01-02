@@ -4104,8 +4104,6 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
-  /** A child or handoff of an unattended session, even after the parent is gone. */
-  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -4387,7 +4385,6 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   parentIdentityKey?: string | null;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
-  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -5376,7 +5373,7 @@ export type AgentChatPermissionPolicy = {
 };
 
 export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
-  /** Retry, restore, or unattended work must keep the original billing route. */
+  /** Retry, restore, or background work must keep the original billing route. */
   disableAutomaticApiKey?: boolean;
   /** Revision picked for a native key here or an OpenCode API connection. */
   connectionKeyVersion?: string;
@@ -5469,7 +5466,6 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
-  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   openInUi?: boolean;
@@ -5674,7 +5670,6 @@ export type AgentChatCliLaunchProvider =
 export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs,
   "automationId" | "automationRunId" | "surface" | "connectionKeyVersion" | "openCodeSelection" | "cloudKeyVersion" | "disableAutomaticApiKey"
 > & {
-  inheritedUnattended?: true;
   /** Codex only: "ultrafast" asks for Ultrafast when Fast is on. */
   fastTier?: "ultrafast" | null;
   laneId: string;
@@ -5941,6 +5936,8 @@ export type AgentChatStartSideChatArgs = {
   expectedSideSessionId?: string | null;
   /** Who made the call; see `AgentChatRuntimeActor`. Stamped by the RPC server only. */
   runtimeActor?: AgentChatRuntimeActor;
+  /** The automation run that wrote `text`, so it never counts as the person's. Stamped by the automation service only. */
+  automationRun?: AgentChatEventMetadata["automationRun"];
 };
 
 export type AgentChatStartSideChatResult = {
@@ -6013,8 +6010,6 @@ export type AgentChatCrossMachineHandoffCapsule = {
   createdAt: string;
   source: {
     machineName: string;
-    /** Keep the unattended billing restriction even when the parent stays behind. */
-    inheritedUnattended?: true;
     /** Machine identity stamped by the source brain for return validation. */
     machineKey?: string;
     sessionId: string;
@@ -6524,7 +6519,6 @@ export type AgentChatCrossMachineDestinationPreflightArgs = {
   /** GitHub account of a Copilot chat or CLI. The destination must confirm it. */
   targetGithubUserId?: number;
   targetAccount?: boolean;
-  inheritedUnattended?: true;
   targetModelId: ModelId;
   sourceBranchRef: string;
   sourceHeadSha: string;

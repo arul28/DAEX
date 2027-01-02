@@ -1,4 +1,5 @@
-import { CLAUDE_SETUP_ID, cloudClaudeAccountName, providerPlanSaved, isClaudeSetupToken, isPlanAccountId } from "../../../shared/cloudClaude";
+import { cloudClaudeAccountName, isClaudeSetupToken } from "../../../shared/cloudClaude";
+import { CLAUDE_SETUP_ID, isPlanAccountId, providerPlanSaved } from "../../../shared/providerPlans";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";

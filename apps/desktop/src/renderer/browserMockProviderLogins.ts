@@ -30,7 +30,7 @@
  * while MacBook is off (the takeover).
  */
 import { BRAND } from "../shared/brand";
-import { isPlanAccountId, type PlanAccount } from "../shared/cloudClaude";
+import { isPlanAccountId, type PlanAccount } from "../shared/providerPlans";
 import type { CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type {
   ProviderLoginApplied,

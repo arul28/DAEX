@@ -5674,15 +5674,29 @@ function stampChatRuntimeActor(
 ): Record<string, unknown> {
   const stamp = (target: Record<string, unknown>): Record<string, unknown> => {
     const { runtimeActor: _callerValue, ...rest } = target;
+    // Only the automation service says a side chat's message is a rule's.
+    if (action === "startSideChat") delete rest.automationRun;
     return actor ? { ...rest, runtimeActor: actor } : rest;
   };
   if (action === "createSessionAndSend") {
     return isRecord(args.create) ? { ...args, create: stamp(args.create) } : args;
   }
   if (action !== "startLaunch") return stamp(args);
+  // A CLI launch names its provider beside `cli`, which may be missing.
+  if (args.kind === "cli") args = { ...args, cli: withoutImplicitGrokKey(args.provider, isRecord(args.cli) ? args.cli : {}, actor) };
   const chat = isRecord(args.chat) ? args.chat : null;
   const create = chat && isRecord(chat.create) ? chat.create : null;
   return chat && create ? { ...args, chat: { ...chat, create: stamp(create) } } : args;
+}
+
+/**
+ * A signed-out Grok CLI can start on the saved xAI key, which costs money per
+ * use. Only the person's own launch may: one an agent or a Scout makes names
+ * its key, or stays on the account sign-in.
+ */
+function withoutImplicitGrokKey(provider: unknown, launch: Record<string, unknown>, actor: AgentChatRuntimeActor | null): Record<string, unknown> {
+  const namesItsSignIn = launch.presetId || launch.credentialId || launch.instanceId || launch.connectionKeyVersion || launch.cloudKeyVersion;
+  return actor && asOptionalTrimmedString(provider) === "grok" && !namesItsSignIn ? { ...launch, disableAutomaticApiKey: true } : launch;
 }
 
 function chatUpdateSessionMutatesSpawnKind(chatArgs: Record<string, unknown>): boolean {
@@ -7534,14 +7548,6 @@ async function callerRuntimeActor(
       ? { kind: "cto", remoteMcp: true } : { kind: "cto" };
   }
   return { kind: "agent", chatSessionId: asOptionalTrimmedString(session.identity.chatSessionId) ?? null };
-}
-
-// Only the authenticated actor determines this. A detached child has no
-// reporting link, but it still inherits the automation's billing rules.
-function unattendedCliCaller(runtime: AdeRuntime, actor: AgentChatRuntimeActor | null): boolean {
-  return actor?.kind === "cto" || Boolean(actor?.chatSessionId
-    && (externalChatContext(actor.chatSessionId)?.inheritedUnattended
-      || runtime.agentChatService?.isUnattendedCaller?.(actor.chatSessionId)));
 }
 
 /**
@@ -9738,11 +9744,6 @@ async function runTool(args: {
       }
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
-      if (action === "startLaunch" && isRecord(scopedObjectArgs.cli) && unattendedCliCaller(runtime, actor)) {
-        scopedObjectArgs = { ...scopedObjectArgs, cli: { ...scopedObjectArgs.cli, inheritedUnattended: true } };
-      } else if (action === "launchCli" && unattendedCliCaller(runtime, actor)) {
-        scopedObjectArgs = { ...scopedObjectArgs, inheritedUnattended: true };
-      }
       if (nonDesktopLeadCreate) {
         const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
         const byAutomation = callerChatSessionId != null && await chatRunsInAutomation(runtime, callerChatSessionId);
@@ -9801,9 +9802,12 @@ async function runTool(args: {
         }),
       };
     }
-    if (domain === "pty" && action === "create" && unattendedCliCaller(runtime, await callerRuntimeActor(runtime, session, isUserClient))) {
-      requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
-      scopedObjectArgs = { ...scopedObjectArgs, inheritedUnattended: true };
+    if (domain === "pty" && action === "create") {
+      const actor = await callerRuntimeActor(runtime, session, isUserClient);
+      if (actor) requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
+      if (isRecord(scopedObjectArgs.runtimeCliLaunch)) {
+        scopedObjectArgs = { ...scopedObjectArgs, runtimeCliLaunch: withoutImplicitGrokKey(scopedObjectArgs.runtimeCliLaunch.provider, scopedObjectArgs.runtimeCliLaunch, actor) };
+      }
     }
     if ((domain === "ios_simulator" || domain === "android_emulator") && action === "deviceLease" && !argsList && !hasScalarArg) {
       // Set here, never taken from the caller: a killed `ade apple lease
@@ -10543,7 +10547,6 @@ async function runTool(args: {
         : null;
       connectionAdmission?.recheck();
       created = await ptyService.create({
-        ...(isCliProvider(provider) && unattendedCliCaller(runtime, callerActor) ? { inheritedUnattended: true } : {}),
         ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
         ...(preassignedSessionId ? { allowNewSessionId: true } : {}),
         laneId,
@@ -12711,7 +12714,6 @@ async function runTool(args: {
     Object.assign(workerEnv, providerSelfUpdateEnv(provider));
 
     const created = await runtime.ptyService.create({
-      ...(unattendedCliCaller(runtime, await callerRuntimeActor(runtime, session, isUserClientSession(session))) ? { inheritedUnattended: true } : {}),
       laneId,
       cols: DEFAULT_PTY_COLS,
       rows: DEFAULT_PTY_ROWS,
@@ -13094,7 +13096,7 @@ export function createAdeRpcRequestHandler(args: {
         const actor = await callerRuntimeActor(runtime, session, isUserClientSession(session));
         const result = await runtime.ptyService.create({
           ...ptyArgs,
-          ...(unattendedCliCaller(runtime, actor) ? { inheritedUnattended: true } : {}),
+          ...(isRecord(ptyArgs.runtimeCliLaunch) ? { runtimeCliLaunch: withoutImplicitGrokKey(ptyArgs.runtimeCliLaunch.provider, ptyArgs.runtimeCliLaunch, actor) } : {}),
         } as Parameters<typeof runtime.ptyService.create>[0]);
         return {
           ...result,
