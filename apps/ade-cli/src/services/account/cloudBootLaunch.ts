@@ -914,10 +914,10 @@ function beginLaunchSignIn(
   // Native SDK chats wait for scoped keys without opening a terminal
   // subscription sign-in sheet. The host still enforces billing policy.
   const claudeControls = request.launch as Partial<ChatLaunchArgs> | undefined;
-  const interactiveClaude = cloudClaudeOn() && request.chat?.provider === "claude"
-    && !cloudLaunchIsUnattended(request) && !request.chat.automaticCloudKey && !request.chat.credentialId && !request.chat.cloudKeyVersion
+  const claudePlanChat = cloudClaudeOn() && request.chat?.provider === "claude"
+    && !request.chat.automaticCloudKey && !request.chat.credentialId && !request.chat.cloudKeyVersion
     && !claudeControls?.chat?.create?.credentialId && !claudeControls?.chat?.create?.presetId;
-  const isNativeSdkChat = (request.chat?.automaticCloudKey || (request.chat?.provider === "claude" && !interactiveClaude) || request.chat?.provider === "codex")
+  const isNativeSdkChat = (request.chat?.automaticCloudKey || (request.chat?.provider === "claude" && !claudePlanChat) || request.chat?.provider === "codex")
     && request.continueChat?.kind !== "cli";
   // A continued CLI copy is a CLI route too (its `cli` is left out): its subscription is the CLI's to use.
   const cliRoute = Boolean(request.cli) || request.continueChat?.kind === "cli";
@@ -982,7 +982,7 @@ function beginLaunchSignIn(
       const refusal = unattendedCloudCliRefusal(target.provider, target.switchedFrom ? undefined : launch?.cli);
       if (refusal) throw new Error(refusal);
     }
-    const allowNewKey = !interactiveClaude && !unattended && !cliRoute && !existing && !target.switchedFrom && !request.launch?.parentGrant
+    const allowNewKey = !claudePlanChat && !unattended && !cliRoute && !existing && !target.switchedFrom && !request.launch?.parentGrant
       && !request.disableAutomaticApiKey && !launch?.chat?.create?.disableAutomaticApiKey
       && !request.continueChat && (!request.madeBy || request.madeBy.kind === "person");
     // Scheduled launches have no account bearer at provisioning. Capture the
@@ -1050,7 +1050,7 @@ function beginLaunchSignIn(
       if (!signal.aborted) storedKey = "default";
       return;
     }
-    if (isNativeSdkChat || (interactiveClaude && !cliRoute)) {
+    if (isNativeSdkChat || (claudePlanChat && !cliRoute)) {
       const controls = target.switchedFrom ? undefined : launch?.chat?.create;
       // A continued chat restores on its saved route only (`continueChat` names no account), so a named
       // account here would silently come back on the default one. Refused at boot, ready or not.
@@ -1171,7 +1171,7 @@ function beginLaunchSignIn(
           request.chat.cloudKeyVersion = outcome.cloudKeyVersion;
           request.chat.effort = null;
           request.chat.fast = false;
-          const claudePlan = target.provider === "claude" && !outcome.credentialId && !unattended && await refreshCloudClaudeSwitch();
+          const claudePlan = target.provider === "claude" && !outcome.credentialId && await refreshCloudClaudeSwitch();
           if (request.continueChat?.kind !== "cli" && ((target.provider === "claude" && !claudePlan) || target.provider === "codex"
             || (outcome.credentialId === "default" && (target.provider === "antigravity" || target.provider === "grok")))) {
             storedKey = undefined;

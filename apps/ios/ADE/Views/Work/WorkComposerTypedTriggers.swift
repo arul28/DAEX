@@ -1850,12 +1850,7 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
         || (isCloudSub && (payer.block?.kind == .mode || payer.block?.kind == .cliOnly))
       guard blockOk else { return false }
       if place?.isCloud == true, place?.fleetKey == nil, payer.kind == .account,
-         let signIns = cloudSignIns, !signIns.unknown, !signIns.carried.isEmpty {
-        let carriedEnabled = signIns.carriedOn?.enabled ?? true
-        let providerCarried = carriedEnabled
-          && ((signIns.carriedOn?.providers[payer.harness.rawValue] ?? signIns.carried[payer.harness.rawValue]) == true)
-        guard providerCarried else { return false }
-      }
+         cloudSignIns?.newComputerSignsIn(payer.harness.rawValue, selectionId: payer.selection.id) == false { return false }
       return option.isAvailable || payer.kind == .key || payer.kind == .api || isCloudSub
     }()
 
@@ -2066,11 +2061,7 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
             // On resting/new DAEX Cloud without a live host account read, verify
             // the provider sign-in is actually carried and enabled on Cloud.
             if place.isCloud, place.fleetKey == nil, payer.kind == .account,
-               let signIns = cloudSignIns, !signIns.unknown, !signIns.carried.isEmpty {
-              let carriedEnabled = signIns.carriedOn?.enabled ?? true
-              let providerCarried = carriedEnabled && ((signIns.carriedOn?.providers[harness.rawValue] ?? signIns.carried[harness.rawValue]) == true)
-              guard providerCarried else { continue }
-            }
+               cloudSignIns?.newComputerSignsIn(harness.rawValue, selectionId: payer.selection.id) == false { continue }
             let route = payer.selection.source.hasPrefix("custom:") ? "Custom API" : payer.sourceLabel
             let isCloudAccountSub = place.isCloud && payer.kind == .account && (harness == .claude || harness == .codex)
             let availability: Availability = (payer.kind == .key || payer.kind == .api) ? .apiKey : .ready

@@ -3,6 +3,25 @@ import XCTest
 
 @MainActor
 final class CloudProviderAccessTests: XCTestCase {
+  /// A new Cloud computer is signed in to exactly the Claude accounts with a setup token, and to none of them while the switch is off.
+  func testAddedClaudeAccountsFollowTheServersSwitch() throws {
+    func signIns(enabled: Bool) throws -> CloudAccountSignIns {
+      try JSONDecoder().decode(CloudAccountSignIns.self, from: Data(#"""
+      {"signIns":[{"id":"claude-setup","providers":[],"enabled":\#(enabled),"saved":false,
+        "accounts":[{"id":"claude-cloud-work1234","name":"Work","savedAt":1},{"id":"../escape","name":"Bad"}]}],
+       "unknown":false,"carried":{"claude":false,"codex":true}}
+      """#.utf8))
+    }
+    let on = try signIns(enabled: true)
+    XCTAssertEqual(on.claudeAccounts.map(\.id), ["claude-cloud-work1234"])
+    XCTAssertTrue(on.newComputerSignsIn("claude", selectionId: "account:claude-cloud-work1234"))
+    XCTAssertFalse(on.newComputerSignsIn("claude", selectionId: "account:claude"))
+    XCTAssertFalse(on.newComputerSignsIn("claude", selectionId: "account:claude-cloud-gone1234"))
+    XCTAssertTrue(on.newComputerSignsIn("codex", selectionId: "account:codex"))
+    XCTAssertFalse(try signIns(enabled: false).newComputerSignsIn("claude", selectionId: "account:claude-cloud-work1234"))
+    XCTAssertTrue(CloudClaudeAccount.isId(CloudClaudeAccount.newId()))
+  }
+
   /// A billed Cloud choice must identify the same eligible key through first admission.
   func testCloudKeyRoutesFollowTheServersVerdictsForNewChats() throws {
     func signIns(_ rows: String, unknown: Bool = false) throws -> CloudAccountSignIns {

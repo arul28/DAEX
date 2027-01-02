@@ -1354,12 +1354,8 @@ struct WorkModelPickerSheet: View {
     if let payer = model.payer {
       var restingCloudAccountUncarried = false
       if payers.place?.isCloud == true, payers.place?.fleetKey == nil, payer.kind == .account,
-         let signIns = AccountCloudLaunchStore.shared.currentAccountSignIns,
-         !signIns.unknown, !signIns.carried.isEmpty {
-        let carriedEnabled = signIns.carriedOn?.enabled ?? true
-        let providerCarried = carriedEnabled
-          && ((signIns.carriedOn?.providers[payer.harness.rawValue] ?? signIns.carried[payer.harness.rawValue]) == true)
-        restingCloudAccountUncarried = !providerCarried
+         let signIns = AccountCloudLaunchStore.shared.currentAccountSignIns {
+        restingCloudAccountUncarried = !signIns.newComputerSignsIn(payer.harness.rawValue, selectionId: payer.selection.id)
       }
       if !restingCloudAccountUncarried {
         if payers.place?.isCloud == true, payer.kind == .account,

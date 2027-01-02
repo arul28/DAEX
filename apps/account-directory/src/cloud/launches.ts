@@ -3833,9 +3833,7 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     if (refusal) return fail("key_required", refusal, 400);
   }
   let cloudKeyVersion: string | undefined;
-  // Nobody is there to use a plan in an automation, so it still needs a key.
-  const claudePlan = nextProvider === "claude" && !explicit && !cloudLaunchIsUnattended(stored)
-    && cloudClaudeSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION);
+  const claudePlan = nextProvider === "claude" && !explicit && cloudClaudeSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION);
   if (!stored.cli && ((nextProvider === "claude" && !claudePlan) || nextProvider === "codex" || (explicit && (nextProvider === "antigravity" || nextProvider === "grok")))) {
     if (!explicit) return fail("cli_only", cliOnlySubscriptionSentence(nextProvider), 400);
     cloudKeyVersion = await deps.cloudKeyVersion?.(nextProvider, true).catch(() => undefined);

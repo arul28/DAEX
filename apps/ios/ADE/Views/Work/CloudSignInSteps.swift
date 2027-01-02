@@ -8,8 +8,10 @@ import UIKit
 @MainActor enum CloudClaude {
   static var isOn: Bool { AccountCloudLaunchStore.shared.accountSignIns?.claudePlanOn == true }
   static var tokenSaved: Bool { AccountCloudLaunchStore.shared.currentAccountSignIns?.claudeTokenSaved == true }
+  /// The Claude accounts added next to the main one.
+  static var accounts: [CloudClaudeAccount] { AccountCloudLaunchStore.shared.currentAccountSignIns?.claudeAccounts ?? [] }
   /// Settings keeps Disconnect for a saved token while the switch is off.
-  static var showsInSettings: Bool { isOn || tokenSaved }
+  static var showsInSettings: Bool { isOn || tokenSaved || !accounts.isEmpty }
 }
 
 /// A private account form. Nothing here is sent through a chat message.
@@ -20,36 +22,54 @@ struct CloudClaudeConnection: View {
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @State private var editing = false
   @State private var removing = false
+  /// The account the form or the Disconnect question is about.
+  @State private var target = Self.main
+  @State private var adding = false
+  @State private var name = ""
   @State private var token = ""
   @State private var saving = false
   @State private var error: String?
   @State private var submitted = false
   @State private var dismissed = false
 
+  private static let main = Target(id: CloudAccountSignIns.claudeSetupID, name: "Claude")
+  private struct Target: Equatable, Identifiable {
+    var id: String
+    var name: String
+  }
+
   private var saved: Bool { launches.currentAccountSignIns?.claudeTokenSaved == true }
   private var locked: Bool { launches.accountSignIns?.claudePlanOn != true }
+  private var added: [CloudClaudeAccount] { launches.currentAccountSignIns?.claudeAccounts ?? [] }
+  private var listed: [Target] { (saved ? [Self.main] : []) + added.map { Target(id: $0.id, name: $0.name) } }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       if !inChat {
         Label("Claude subscription", systemImage: "cloud").font(.subheadline.weight(.semibold))
-        Text(locked ? "Setup tokens are off right now. Sign in on each Cloud computer." : saved ? "Saved for all Cloud computers." : "Sign in once for current and future Cloud computers.")
+        Text(locked ? "Setup tokens are off right now. Sign in on each Cloud computer." : listed.isEmpty ? "Sign in once for current and future Cloud computers." : "Saved for all Cloud computers.")
           .font(.caption).foregroundStyle(.secondary)
       }
       if submitted {
         Label("Token saved. Waiting for Claude Code…", systemImage: "checkmark.circle")
       } else if editing {
         Button("Back", systemImage: "chevron.left") { reset() }
-        Text("1   Run this in Terminal on your computer").font(.subheadline.weight(.semibold))
+        if adding {
+          Text("1   Name this account").font(.subheadline.weight(.semibold))
+          TextField("Work", text: $name).textFieldStyle(.roundedBorder).autocorrectionDisabled()
+        } else if target != Self.main {
+          Text("Replace \(target.name)’s token").font(.subheadline.weight(.semibold))
+        }
+        Text("\(adding ? 2 : 1)   Run this in Terminal on your computer").font(.subheadline.weight(.semibold))
         HStack {
           Text("claude setup-token").font(.caption.monospaced()).textSelection(.enabled)
           Spacer()
           Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = "claude setup-token" }
             .labelStyle(.iconOnly)
         }
-        Text("Sign in through your browser. Copy the token from Terminal.")
+        Text(target == Self.main ? "Sign in through your browser. Copy the token from Terminal." : "Sign in with this Claude account in your browser. Copy the token from Terminal.")
           .font(.caption).foregroundStyle(.secondary)
-        Text("2   Paste your setup token").font(.subheadline.weight(.semibold))
+        Text("\(adding ? 3 : 2)   Paste your setup token").font(.subheadline.weight(.semibold))
         SecureField("Setup token", text: $token)
           .textInputAutocapitalization(.never).autocorrectionDisabled().textFieldStyle(.roundedBorder)
           .privacySensitive()
@@ -57,19 +77,35 @@ struct CloudClaudeConnection: View {
           .font(.caption).foregroundStyle(.secondary)
         Button(saving ? "Saving…" : inChat ? "Connect and continue" : "Save for Cloud") {
           Task { await update(remove: false) }
-        }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(token.isEmpty)
+        }.buttonStyle(ADEKitButtonStyle(prominent: true)).disabled(token.isEmpty || (adding && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
         if inChat {
           DisclosureGroup("Finish on my computer") {
             Text("Open Settings → \(Brand.cloudName) → Claude subscription on your computer. Return to this chat after connecting.")
               .font(.caption).foregroundStyle(.secondary)
           }.font(.footnote)
         }
+      } else if !inChat, !added.isEmpty {
+        ForEach(listed) { account in
+          HStack {
+            Text(account.name).font(.subheadline)
+            if account == Self.main { Text("Default").font(.caption).foregroundStyle(.secondary) }
+            Spacer()
+            Menu {
+              if !locked { Button("Replace token", systemImage: "arrow.triangle.2.circlepath") { edit(account) } }
+              Button("Disconnect", systemImage: "trash", role: .destructive) {
+                target = account
+                removing = true
+              }
+            } label: {
+              Image(systemName: "ellipsis").frame(width: 32, height: 32).contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(account.name) options")
+          }
+        }
+        if !locked { addButton }
       } else {
         if !locked {
-          Button {
-            editing = true
-            error = nil
-          } label: {
+          Button { edit(Self.main) } label: {
             Label(saved ? "Replace Cloud setup token" : inChat ? "All my \(Brand.cloudName) computers" : "Connect for all Cloud computers", systemImage: "cloud")
           }.buttonStyle(ADEKitButtonStyle(prominent: false))
         }
@@ -80,13 +116,17 @@ struct CloudClaudeConnection: View {
           Text("Set up once for future Cloud computers. Your personal sign-ins stay separate.")
             .font(.caption).foregroundStyle(.secondary)
         } else if saved {
-          Button("Disconnect", role: .destructive) { removing = true }
+          if !locked { addButton }
+          Button("Disconnect", role: .destructive) {
+            target = Self.main
+            removing = true
+          }
         }
       }
       if let error { Text(error).font(.caption).foregroundStyle(ADEColor.danger) }
     }
     .disabled(saving)
-    .alert("Disconnect Claude from \(Brand.cloudName)?", isPresented: $removing) {
+    .alert("Disconnect \(target.name) from \(Brand.cloudName)?", isPresented: $removing) {
       Button("Cancel", role: .cancel) {}
       Button("Disconnect", role: .destructive) { Task { await update(remove: true) } }
     } message: { Text("New chats won't use this token. Separate computer sign-ins stay connected.") }
@@ -98,8 +138,25 @@ struct CloudClaudeConnection: View {
     }
   }
 
+  @ViewBuilder private var addButton: some View {
+    if !saved {
+      Button("Connect your main account", systemImage: "plus") { edit(Self.main) }
+    } else if added.count < CloudClaudeAccount.limit - 1 {
+      Button("Add another account", systemImage: "plus") { edit(Target(id: CloudClaudeAccount.newId(), name: ""), adding: true) }
+    }
+  }
+
+  private func edit(_ account: Target, adding: Bool = false) {
+    reset()
+    target = account
+    self.adding = adding
+    editing = true
+  }
+
   private func reset() {
     editing = false
+    adding = false
+    name = ""
     token = ""
     error = nil
   }
@@ -109,6 +166,12 @@ struct CloudClaudeConnection: View {
     let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
     guard remove || value.range(of: "^sk-ant-oat01-[A-Za-z0-9_-]{32,4096}$", options: .regularExpression) != nil else {
       error = "Paste the whole token from claude setup-token."
+      return
+    }
+    let target = target
+    let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard remove || !adding || (1...40).contains(label.utf16.count) else {
+      error = "Give this account a name of up to 40 characters."
       return
     }
     let owner = AccountService.shared.currentPairingAuthorization
@@ -122,9 +185,9 @@ struct CloudClaudeConnection: View {
         error = "Sign in to \(Brand.name) again."
         return
       }
-      let reply = try await (remove ? client.removeAccountSignIn(CloudAccountSignIns.claudeSetupID) : client.saveAccountSignIn(CloudAccountSignIns.claudeSetupID, key: value))
+      let reply = try await (remove ? client.removeAccountSignIn(target.id) : client.saveAccountSignIn(target.id, key: value, name: adding ? label : nil))
       guard owner == AccountService.shared.currentPairingAuthorization else { return }
-      guard !reply.unknown, reply.claudeTokenSaved == !remove else {
+      guard !reply.unknown, reply.claudeTokenSaved(for: target.id) == !remove else {
         error = "Couldn’t verify the change. Try again."
         return
       }

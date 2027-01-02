@@ -794,7 +794,7 @@ The account server's `CLOUD_CLAUDE_SUBSCRIPTION` var decides (`cloudClaude.ts`).
 Unset is on. `0` is off, with no release: everything below the next heading
 applies to Claude as well as Codex.
 
-On, for a person's own work on the default Claude account:
+On:
 
 - A Claude subscription runs in Cloud Chat as well as the CLI.
 - The sign-in step offers **Only this computer** (the private terminal) or **All
@@ -802,17 +802,27 @@ On, for a person's own work on the default Claude account:
   Onboarding and Cloud settings offer the token too.
 - The token is the vault item `integration/cloud-claude-setup-v1`. The push relay
   gives it to Cloud computers only. Status answers say whether it is saved, never
-  its value. It reaches one Claude process's environment at start
-  (`cloudClaudeSetup.ts`, `ptyService.ts`), and the commands Claude runs don't see it.
+  its value. It reaches one Claude process's environment at start, in Chat and the
+  CLI (`cloudClaudeSetup.ts`, `ptyService.ts`).
+- Claude Code shows its theme and login screens on a new computer even with a
+  token. `setCloudClaudeFirstRun` marks the first run as done in that account's
+  `.claude.json`, and takes back only its own mark when the token is gone.
 - A computer's own working sign-in, an API key or a custom route comes first.
-- Automations, Scouts and added accounts never use the token. An automation still
-  needs an API key.
+- **More accounts.** Settings adds up to nine more, each with a name and its own
+  token (a setup token can't say whose it is). One id, `claude-cloud-<8>`, is the
+  sign-in route, the end of the vault key and the account on every Cloud computer.
+  `syncCloudTokens` (`providerInstanceStore.ts`) adds, renames and removes them
+  there after each read of the switch. A removed account keeps its folder, and one
+  with a login of its own stays. A start on an account that isn't there fails. It
+  never uses another one.
+- The token goes by account, not by who started the session.
 
 Clients read the switch from the `claude-setup` row of `GET /cloud/sign-ins`
 (`enabled`). A Cloud computer reads the same row before a start
 (`cloudClaudeSwitch.ts`, kept 30 s; a failed read keeps the last answer). No row,
 or no answer yet, is off. While it is off the server refuses a new token, no
-computer uses a saved one, and Settings still offers **Disconnect**.
+computer uses a saved one, the added accounts leave each computer, and Settings
+still offers **Disconnect**.
 
 ### Claude and Codex subscriptions on DAEX Cloud: CLI only
 

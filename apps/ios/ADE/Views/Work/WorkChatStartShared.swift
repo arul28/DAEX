@@ -34,7 +34,7 @@ enum WorkCloudChatRoute: Equatable {
     return modelCredential == "default" ? nil : modelCredential
   }
 
-  static func resolve(
+  @MainActor static func resolve(
     onCloud: Bool, provider: String, credentialId: String?, presetId: String? = nil,
     keyState: CloudSignInKeyState, cli: Bool = false, accountId: String? = nil
   ) -> Self {
@@ -1222,8 +1222,14 @@ final class WorkPayerModel: ObservableObject {
                     signedOut: $0.loginBroken == true)
           }
       } else if place.isCloud, place.fleetKey == nil {
-        // A new DAEX Cloud computer has one account for each provider.
+        // A new DAEX Cloud computer has one account for each provider, and the Claude accounts added to all of them.
         options = [account(harness.rawValue, signIn.label, isDefault: true)]
+        if harness == .claude, CloudClaude.isOn {
+          let masked = UserDefaults.standard.bool(forKey: StreamerMode.key)
+          options += CloudClaude.accounts.enumerated().map { index, added in
+            account(added.id, masked ? "Account \(index + 2)" : added.name)
+          }
+        }
       }
       // Without its accounts, a pick names none and the computer uses its default
       // one. With a saved, disabled or active account choice, that pick would not be the person's.
@@ -1591,9 +1597,9 @@ final class WorkPayerModel: ObservableObject {
     let matches = accounts[harness]?.filter { account in
       instanceId.map { account.id == $0 } ?? account.isDefault
     } ?? []
-    guard matches.count == 1, let account = matches.first, account.signedIn,
+    guard matches.count == 1, let account = matches.first, account.signedIn || account.cloudToken == true,
           account.provider == provider, nonEmptyTrimmed(account.id) == account.id,
-          !account.isApiKeyOrEnvLogin, account.sameLoginAs == nil, account.loginBroken != true else { return nil }
+          account.cloudToken == true || !account.isApiKeyOrEnvLogin, account.sameLoginAs == nil, account.loginBroken != true else { return nil }
     return self.harness(harness, cli: true)?.option(.account(harness, instanceId: account.id))
   }
 

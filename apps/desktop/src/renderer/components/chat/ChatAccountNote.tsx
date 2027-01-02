@@ -859,7 +859,8 @@ export function ChatAccountNote({
               if (multi) {
                 // On Claude/Codex subscription-to-subscription, section 1 already added them via `switchAccount` (which copies the thread!).
                 if (!keyed) continue;
-                if (isCloudTarget) continue;
+                // While its Cloud switch is off, a Claude plan is already out as blocked.
+                if (isCloudTarget && provider !== "claude") continue;
                 addOption({
                   id: conn.id,
                   groupId: source.id,

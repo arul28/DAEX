@@ -503,6 +503,22 @@ struct CloudModelCatalog: Decodable, Equatable {
   static let pending = CloudModelCatalog(version: nil, providers: [])
 }
 
+/// An added Claude account with its own setup token (desktop `CloudClaudeAccount`).
+/// Its id is also the account's id on every Cloud computer.
+struct CloudClaudeAccount: Decodable, Equatable, Identifiable {
+  let id: String
+  let name: String
+
+  /// The main account and the ones a person adds (`MAX_CLOUD_CLAUDE_ACCOUNTS`).
+  static let limit = 10
+  static func isId(_ value: String) -> Bool {
+    value.range(of: #"\Aclaude-cloud-[a-z0-9]{8}\z"#, options: .regularExpression) != nil
+  }
+  static func newId() -> String {
+    "claude-cloud-" + String((0..<8).map { _ in "abcdefghijklmnopqrstuvwxyz0123456789".randomElement()! })
+  }
+}
+
 /// One sign-in the account vault keeps for ADE Cloud. Never its value.
 struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   let id: String
@@ -525,6 +541,8 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   let eligibleForExplicitUse: Bool?
   /// Only on `claude-setup`: the account server's switch for Claude subscriptions in Cloud Chat.
   let enabled: Bool?
+  /// Only on `claude-setup`: the Claude accounts added next to the main one.
+  let accounts: [CloudClaudeAccount]
 
   /// What this key can do for a new chat (see `keyState`).
   var keyState: CloudSignInKeyState {
@@ -537,7 +555,7 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, label, providers, keyName, keyUrl, saved, savedAt, keyVersion, useForCloudChats, rejectedAt, eligibleForAutomaticUse, eligibleForExplicitUse, enabled
+    case id, label, providers, keyName, keyUrl, saved, savedAt, keyVersion, useForCloudChats, rejectedAt, eligibleForAutomaticUse, eligibleForExplicitUse, enabled, accounts
   }
 
   init(from decoder: Decoder) throws {
@@ -546,6 +564,7 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
     label = c.lenient(String.self, forKey: .label) ?? id
     providers = c.lenient([String].self, forKey: .providers) ?? []
     enabled = c.lenient(Bool.self, forKey: .enabled)
+    accounts = (c.lenient([CloudClaudeAccount].self, forKey: .accounts) ?? []).filter { CloudClaudeAccount.isId($0.id) }
     keyName = c.lenient(String.self, forKey: .keyName) ?? "API key"
     keyUrl = c.lenient(String.self, forKey: .keyUrl)
     saved = c.lenient(Bool.self, forKey: .saved) ?? false
@@ -596,6 +615,23 @@ extension CloudAccountSignIns {
   /// The account server's switch. A server that leaves the row out reads as off.
   var claudePlanOn: Bool { claudeSetup?.enabled == true }
   var claudeTokenSaved: Bool { claudeSetup?.saved == true }
+  var claudeAccounts: [CloudClaudeAccount] { claudeSetup?.accounts ?? [] }
+  /// Whether `claude-setup` or an added account has a token.
+  func claudeTokenSaved(for id: String) -> Bool {
+    id == Self.claudeSetupID ? claudeTokenSaved : claudeAccounts.contains { $0.id == id }
+  }
+
+  /// Whether a new Cloud computer starts signed in to this account. True when
+  /// the account server doesn't say.
+  func newComputerSignsIn(_ provider: String, selectionId: String) -> Bool {
+    guard !unknown, !carried.isEmpty else { return true }
+    if provider == "claude", claudePlanOn,
+       claudeTokenSaved(for: selectionId == "account:claude" ? Self.claudeSetupID : String(selectionId.dropFirst("account:".count))) {
+      return true
+    }
+    guard carriedOn?.enabled ?? true else { return false }
+    return (carriedOn?.providers[provider] ?? carried[provider]) == true
+  }
 
   /// A fresh explicit choice must name exactly one usable credential revision.
   func launchKeyVersion(_ id: String) -> CloudKeyVersion? {
@@ -803,8 +839,10 @@ extension CloudServerClient {
     try decode(CloudAccountSignIns.self, from: try await send("GET", "cloud/sign-ins"))
   }
 
-  func saveAccountSignIn(_ signInId: String, key: String) async throws -> CloudAccountSignIns {
-    let data = try JSONSerialization.data(withJSONObject: ["key": key])
+  func saveAccountSignIn(_ signInId: String, key: String, name: String? = nil) async throws -> CloudAccountSignIns {
+    var body = ["key": key]
+    if let name { body["name"] = name }
+    let data = try JSONSerialization.data(withJSONObject: body)
     return try decode(CloudAccountSignIns.self, from: try await send("PUT", "cloud/sign-ins/\(segment(signInId))", body: data))
   }
 

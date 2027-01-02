@@ -30,6 +30,7 @@
  * while MacBook is off (the takeover).
  */
 import { BRAND } from "../shared/brand";
+import { isCloudClaudeAccountId, type CloudClaudeAccount } from "../shared/cloudClaude";
 import type { CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type {
   ProviderLoginApplied,
@@ -443,7 +444,27 @@ export function applyBrowserMockProviderLogins(ade: any): void {
   const savedList = () => (["codex", "antigravity", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
     .map((id) => ({ id, saved: state.saved.has(id), savedAt: state.saved.has(id) ? Date.now() - 5 * DAY : null }));
   const signInListeners = new Set<() => void>();
-  const signInStatus = (): CloudSignInStatus => ({ saved: savedList(), unknown: false });
+  // Claude setup tokens: `?mockCloudClaude=off` (the server switch), `saved`, or `two` accounts.
+  const claudeMode = new URLSearchParams(window.location.search).get("mockCloudClaude");
+  let claudeSaved = claudeMode === "saved" || claudeMode === "two" || claudeMode === "off";
+  let claudeAccounts: CloudClaudeAccount[] = claudeMode === "two" ? [{ id: "claude-cloud-work1234", name: "Work", savedAt: Date.now() - 2 * DAY }] : [];
+  const claudeRow = () => ({ id: "claude-setup" as const, enabled: claudeMode !== "off", saved: claudeSaved, accounts: claudeAccounts });
+  const noteClaude = (id: CloudSignInId, saved: boolean, name?: string) => {
+    if (id === "claude-setup") claudeSaved = saved;
+    if (!isCloudClaudeAccountId(id)) return;
+    const held = claudeAccounts.find((row) => row.id === id);
+    claudeAccounts = [
+      ...claudeAccounts.filter((row) => row.id !== id),
+      ...(saved ? [{ id, name: name ?? held?.name ?? "Claude", savedAt: Date.now() }] : []),
+    ];
+  };
+  const signInStatus = (): CloudSignInStatus => ({
+    saved: [
+      ...savedList(), { id: "claude-setup", saved: claudeSaved, savedAt: null },
+      ...claudeAccounts.map(({ id, savedAt }) => ({ id: id as CloudSignInId, saved: true, savedAt })),
+    ],
+    unknown: false,
+  });
   /** A window's action changed the cloud sign-ins: every window hears it (main sends this after each action). */
   const signInChanged = () => {
     for (const listener of signInListeners) listener();
@@ -460,15 +481,17 @@ export function applyBrowserMockProviderLogins(ade: any): void {
     }),
     onStatusChanged: () => () => undefined,
     cloudSignInStatus: async () => signInStatus(),
+    providerKeys: async () => [claudeRow()],
     onCloudSignInChanged: (cb: () => void) => {
       signInListeners.add(cb);
       return () => signInListeners.delete(cb);
     },
-    cloudSignInSaveKey: async (id: CloudSignInId) => {
+    cloudSignInSaveKey: async (id: CloudSignInId, _key: string, name?: string) => {
       // The key itself is never kept or logged; only that one was saved.
       console.info(`[browser mock] cloud.cloudSignInSaveKey ${id}`);
       await wait(300);
       state.saved.add(id);
+      noteClaude(id, true, name);
       signInChanged();
       return signInStatus();
     },
@@ -476,6 +499,7 @@ export function applyBrowserMockProviderLogins(ade: any): void {
       console.info(`[browser mock] cloud.cloudSignInRemove ${id}`);
       await wait(300);
       state.saved.delete(id);
+      noteClaude(id, false);
       signInChanged();
       for (const [place, key] of Object.entries(state.inUse)) {
         if (key === "key" && (place === id || (id === "openrouter" && place === "opencode"))) {

@@ -23,6 +23,7 @@ func providerAccountDetailLine(_ account: ProviderAccount) -> String? {
   if account.loginBroken == true { return "Sign in again" }
   if account.signedIn { return account.plan.map(providerAccountPlanName) }
   if account.apiKeyLogin == true { return "API key detected" }
+  if account.cloudToken == true { return "On all your Cloud computers" }
   if account.environmentLogin == true { return "Signed in via environment" }
   return "Sign in to use it for chats"
 }
@@ -78,7 +79,7 @@ struct ProviderAccountBadges: View {
       if account.apiKeyLogin == true, !account.signedIn, account.loginBroken != true {
         ADEKitTag(text: "API key", tone: .ok, keepsCase: true)
       }
-      if account.environmentLogin == true, !account.signedIn, account.loginBroken != true {
+      if account.environmentLogin == true, account.cloudToken != true, !account.signedIn, account.loginBroken != true {
         ADEKitTag(text: "Env", tone: .ok, keepsCase: true)
       }
       if account.loginBroken == true { ADEKitTag(text: "Signed out", tone: .warn) }
