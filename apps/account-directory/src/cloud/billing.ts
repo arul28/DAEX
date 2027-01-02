@@ -267,13 +267,9 @@ function checkoutSessionMatches(
 
 /** The id of the customer's newest Checkout session (any status): it changes once a Checkout exists. */
 async function newestCheckoutSessionId(env: CloudEnv, customer: string): Promise<string> {
-  try {
-    const page = await stripeRequest(env, "GET", `/checkout/sessions?customer=${encodeURIComponent(customer)}&limit=1`);
-    const newest = Array.isArray(page.data) ? page.data[0] as StripeObject | undefined : undefined;
-    return textOf(newest?.id) ?? "";
-  } catch {
-    return "";
-  }
+  const page = await stripeRequest(env, "GET", `/checkout/sessions?customer=${encodeURIComponent(customer)}&limit=1`);
+  const newest = Array.isArray(page.data) ? page.data[0] as StripeObject | undefined : undefined;
+  return textOf(newest?.id) ?? "";
 }
 
 /**
@@ -422,8 +418,9 @@ async function checkoutSessionFor(
   let key = idempotencyKey;
   let usedFreshKey = false;
   for (let attempt = 0; ; attempt += 1) {
+    let created: StripeObject;
     try {
-      return await stripeRequest(env, "POST", "/checkout/sessions", params, key);
+      created = await stripeRequest(env, "POST", "/checkout/sessions", params, key);
     } catch (error) {
       if (!(error instanceof StripeRequestError)) throw error;
       const retriesLeft = attempt < CHECKOUT_IDEMPOTENCY_RETRIES;
@@ -434,6 +431,13 @@ async function checkoutSessionFor(
         continue;
       }
       if (error.status >= 500 && !usedFreshKey) {
+        // Report the first failure even when the fresh-key retry recovers.
+        reportCloudFailure(
+          "cloud.checkout_create_5xx",
+          { status: error.status, message: error.stripeMessage },
+          "cloud",
+          { status: error.status, stripeMessage: sanitizeStripeDetail(error.stripeMessage) },
+        );
         // A create that failed on Stripe's side may have landed; Stripe would
         // replay the stored 500 for this key, so look, then try a key of its
         // own. The retry key is shared for the minute, so two tabs that both
@@ -448,6 +452,21 @@ async function checkoutSessionFor(
       }
       throw error;
     }
+    if (!usedFreshKey) return created;
+    // The fresh key can create a second open session beside one that was
+    // already open for another plan (or one that landed late): reconcile so
+    // only one payable session stays open and return the one that survives.
+    // A failed listing must not turn a created session into a refusal.
+    try {
+      const reconciled = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
+      if (reconciled) return { url: reconciled };
+    } catch (error) {
+      reportCloudFailure("cloud.checkout_reconcile_failed", {
+        status: error instanceof StripeRequestError ? error.status : 0,
+        message: error instanceof Error ? error.message : "unknown",
+      });
+    }
+    return created;
   }
 }
 

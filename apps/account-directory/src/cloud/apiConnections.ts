@@ -191,7 +191,12 @@ function embeddedPrivateAddress(hostname: string): boolean {
       // `fd00--1` is ULA. Only hex digits and dashes count as an IPv6 label.
       if (candidate.includes("-") && /^[0-9a-f-]+$/i.test(candidate)) {
         const groups = ipv6Groups(candidate);
-        if (groups && isPrivateIpv6(groups)) return true;
+        if (groups) {
+          if (isPrivateIpv6(groups)) return true;
+          // A valid public IPv6 label is the address itself; its suffixes
+          // (`fd12--1` of `app-2a01-4f8-fd12--1`) are not addresses of their own.
+          break;
+        }
       }
       const dash = candidate.indexOf("-");
       if (dash < 0) break;

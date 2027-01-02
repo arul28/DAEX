@@ -128,6 +128,61 @@ describe("ADE Cloud checkout", () => {
     expect(new Set(creates.map((call) => call.body?.customer))).toEqual(new Set(["cus_1"]));
   });
 
+  it("two tabs whose 5xx retries cross a minute boundary still leave one Checkout session open", async () => {
+    Object.assign(harness.env, MONEY_ENV);
+    seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });
+    // Both tabs share the 10-minute primary key and receive its stored 500,
+    // but their retries fall on either side of 12:01, so their fresh retry
+    // keys differ. Reconciling after the retry keeps one payable session.
+    clock = NOW + 59_999;
+    harness.net.once.push({ match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ error: { message: "internal" } }, 500) });
+    const fastFetch = harness.net.fetchStub;
+    let secondTab: Promise<Response> | null = null;
+    const retryWaiters: Array<() => void> = [];
+    const doneWaiters: Array<() => void> = [];
+    const holdUntilBothDone = () => new Promise<void>((resolve) => {
+      doneWaiters.push(resolve);
+      if (doneWaiters.length === 2) for (const release of doneWaiters.splice(0)) release();
+    });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+      const isCreate = method === "POST" && /\/checkout\/sessions$/.test(url);
+      if (!isCreate) return fastFetch(input, init);
+      const key = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).get("idempotency-key");
+      if (key && !key.includes("-retry-")) {
+        const answer = await fastFetch(input, init);
+        if (!secondTab) {
+          clock = NOW + 60_029;
+          secondTab = checkout("plus");
+        }
+        return answer;
+      }
+      await new Promise<void>((resolve) => {
+        retryWaiters.push(resolve);
+        if (retryWaiters.length === 2) retryWaiters.shift()!();
+      });
+      const answer = await fastFetch(input, init);
+      retryWaiters.shift()?.();
+      // Let both creates land before either tab reconciles the open sessions.
+      await holdUntilBothDone();
+      return answer;
+    });
+    const a = await checkout("plus");
+    expect(a.status).toBe(200);
+    const url = (await a.json() as { url: string }).url;
+    expect(secondTab).not.toBeNull();
+    const b = await secondTab!;
+    expect(b.status).toBe(200);
+    expect((await b.json() as { url: string }).url).toBe(url);
+    expect(providerCalls(harness, /POST .*\/checkout\/sessions$/)).toHaveLength(4);
+    expect(providerCalls(harness, /POST .*\/checkout\/sessions\/[^/]+\/expire$/).length).toBeGreaterThanOrEqual(1);
+    // The surviving session is the one later clicks get.
+    const later = await checkout("plus");
+    expect((await later.json() as { url: string }).url).toBe(url);
+    expect(providerCalls(harness, /POST .*\/checkout\/sessions$/)).toHaveLength(4);
+  });
+
   it("a 409 in flight followed by a 500 still retries once under a fresh key", async () => {
     Object.assign(harness.env, MONEY_ENV);
     seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });

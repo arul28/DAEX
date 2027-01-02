@@ -3967,7 +3967,8 @@ export function registerIpc({
     let isDirectory: boolean;
     try {
       isDirectory = fs.statSync(target).isDirectory();
-    } catch {
+    } catch (error) {
+      getCtx().logger.warn("app.open_path_bundle_stat_failed", { error: getErrorMessage(error) });
       isDirectory = true;
     }
     return isDirectory && MAC_BUNDLE_EXTENSIONS.has(path.extname(target).toLowerCase());
@@ -3987,7 +3988,8 @@ export function registerIpc({
     try {
       const resolvedParent = resolveAllowedRendererPath(path.dirname(normalized));
       return path.join(resolvedParent, path.basename(normalized));
-    } catch {
+    } catch (error) {
+      getCtx().logger.warn("app.reveal_path_parent_resolve_failed", { error: getErrorMessage(error) });
       return canonical;
     }
   };
@@ -3997,7 +3999,8 @@ export function registerIpc({
   const getTargetIsFile = (target: string): boolean => {
     try {
       return fs.statSync(target).isFile();
-    } catch {
+    } catch (error) {
+      getCtx().logger.warn("app.open_path_target_stat_failed", { error: getErrorMessage(error) });
       return true;
     }
   };
