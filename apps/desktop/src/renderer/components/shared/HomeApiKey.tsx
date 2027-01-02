@@ -157,8 +157,8 @@ function automationKeyState(provider: NativeKeyProvider, status: KeyStatus, need
       stepText: problem ?? (status === "endpoint" ? "Uses your saved key and its endpoint" : status === "ready" ? `Billed to your ${name}` : null),
     };
   }
-  // The plan works here. A saved key is only offered under the step.
-  if (!needsKey) return { ...base, action: usable ? action : null, needsPerson: false, pickerText: null, stepText: usable ? `Uses the ${SUBSCRIPTION[provider]} sign-in on ${place}` : null };
+  // The computer's own setup runs here: a plan, or its own key or endpoint. A saved key is only offered under the step.
+  if (!needsKey) return { ...base, action: usable ? action : null, needsPerson: false, pickerText: null, stepText: usable ? `Uses the ${AGENT[provider]} setup on ${place}` : null };
   const next = status === "elsewhere" ? `Your API key isn’t set up for ${place}.`
     : status === "rejected" ? `${KEY_VENDOR[provider]} rejected your API key.`
       : status === "unknown" ? "Couldn’t check for an API key." : "Use an API key instead.";
