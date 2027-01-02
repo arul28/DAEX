@@ -20,7 +20,7 @@ import { providerBrand } from "../providerBrand";
 import { ProviderTileView, withApiKeysTile, type ProviderTileAction } from "../ProviderTileView";
 import type { ProviderDescriptor } from "../types";
 import {
-  ADE_CLOUD_OFF_BANNER,
+  adeCloudOffBanner,
   ADE_CLOUD_REACH_LINE,
   ADE_CLOUD_TILE_ORDER,
   adeCloudPageLine,
@@ -233,7 +233,7 @@ export function AdeCloudProvidersView({
             model={{
               id: "ade-cloud-sign-ins-off",
               tone: "warning",
-              title: ADE_CLOUD_OFF_BANNER,
+              title: adeCloudOffBanner(plans),
               actions: [{ label: "Turn on", onClick: turnOnAll, disabled: busy.has("all") }],
             }}
           />

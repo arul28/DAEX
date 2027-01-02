@@ -14,7 +14,7 @@ import {
   type CloudSignInStatus,
   cloudSignInKeyFor,
 } from "../../../../../shared/cloudSignIns";
-import { isPlanProvider, savedPlanRuns, type ProviderPlanRow } from "../../../../../shared/providerPlans";
+import { isPlanProvider, PLAN_PROVIDERS, savedPlanRuns, type PlanProvider, type ProviderPlanRow } from "../../../../../shared/providerPlans";
 import type { AiSettingsStatus } from "../../../../../shared/types";
 import { ADE_CLOUD_NAME } from "../../../../../shared/adeCloudMachine";
 import { isAdeCloudComputer } from "../../../../state/adeCloudLaneIndex";
@@ -36,7 +36,12 @@ import { loginUsability } from "../../../../../shared/savedLoginUsability";
 
 /** "Sign-ins from your computers reach …": the one sentence under the title. */
 export const ADE_CLOUD_REACH_LINE = "Sign-ins from your computers reach each cloud computer in about a minute.";
-export const ADE_CLOUD_OFF_BANNER = `Sign-ins are off for ${BRAND.CLOUD_NAME}. Cloud chats sign in on each cloud computer.`;
+/** The sharing switch does not cover a plan saved for every Cloud computer, so this names the ones that still work. */
+export function adeCloudOffBanner(plans: Readonly<Record<PlanProvider, Omit<ProviderPlanRow, "id">>>): string {
+  const names = PLAN_PROVIDERS.filter((provider) => savedPlanRuns(plans[provider])).map((provider) => (provider === "claude" ? "Claude" : "ChatGPT"));
+  return `Sign-ins from your computers are off for ${BRAND.CLOUD_NAME}. ${names.length
+    ? `Only the ${names.join(" and ")} sign-in saved for all Cloud computers still works there.` : "Cloud chats sign in on each cloud computer."}`;
+}
 
 /** A sign-in that ends within this many days warns on its tile (T12). */
 const ENDS_SOON_DAYS = 3;
