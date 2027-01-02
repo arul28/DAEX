@@ -187,6 +187,21 @@ export type HomeSamplePromptGroup = (typeof HOME_SAMPLE_PROMPT_GROUPS)[number];
 export const HOME_SAMPLE_PROMPTS = ["iphone_app", "game", "crew"] as const;
 export type HomeSamplePrompt = (typeof HOME_SAMPLE_PROMPTS)[number];
 
+/** Which first page a Home with no projects showed: half of accounts get the new one (`homeFirstPageGroupFor`). */
+export const HOME_FIRST_PAGE_GROUPS = ["new", "classic"] as const;
+export type HomeFirstPageGroup = (typeof HOME_FIRST_PAGE_GROUPS)[number];
+
+/** What a person pressed on the new first page's cards (`home_card_pressed`). */
+export const HOME_FIRST_PAGE_CARDS = [
+  "free_linux", "free_mac", "free_models", "repo", "folder",
+  "add_from_github", "open_folder", "new_project", "reconnect_github", "reload_github",
+] as const;
+export type HomeFirstPageCard = (typeof HOME_FIRST_PAGE_CARDS)[number];
+
+/** The steps of the new first page's "Get started" list (`home_checklist`). */
+export const HOME_CHECKLIST_STEPS = ["project", "plan", "app", "phone"] as const;
+export type HomeChecklistStep = (typeof HOME_CHECKLIST_STEPS)[number];
+
 /** Closed Focus Home prompt destination categories (`home_prompt_*`). */
 export const HOME_PROMPT_DESTINATIONS = [
   "new_hosted",

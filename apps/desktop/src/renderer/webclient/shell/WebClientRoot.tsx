@@ -29,6 +29,7 @@ import { mergeWebMachines, relayMachineKeyFromUrl, webMachineCatalogKeys } from 
 import { machineCatalogKey } from "../workspace/machineIdentity";
 import { isAppRoute, isPlainStart, WELCOME_PATH } from "./appRoutes";
 import { isActivityRoute } from "../../lib/legacyRoutes";
+import { dropOwnedSitePrompts, waitingSitePrompt } from "../../lib/sitePromptArrival";
 import { forgetPendingLinkSavedBy, pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
 import { WEB_CLOUD_SETTINGS_PATH, peekCloudLink, takeCloudLink } from "./cloudPlanLink";
 import { hasGithubCloudConnectIntent, peekGithubReturn } from "../../lib/githubCloudReturn";
@@ -317,6 +318,7 @@ export function WebClientRoot({
         ownedLinkRunRef.current += 1;
         setOwnedLink(null);
         pendingTargetRef.current = null;
+        if (signedOut) dropOwnedSitePrompts();
         forgetPendingLinkSavedBy(signedOut ? Number.POSITIVE_INFINITY : pendingTargetHeldAtRef.current);
         publishAccountStatusRef.current?.(browserAccountStatus({
           ...accountRef.current,
@@ -909,7 +911,8 @@ export function WebClientRoot({
         else if (path === "/bots" || path === "/chats") retryPolicy = "chats";
       }
       const installed = await installFederatedAdapter(snapshot, {
-        restore: !ownedLinkTarget,
+        // A prompt from daex.dev starts a new project from Home: the last project stays as it is, in its tab.
+        restore: !ownedLinkTarget && !(signedInUserId && waitingSitePrompt(signedInUserId)),
         retryPolicy,
       });
       if (disposed) return;

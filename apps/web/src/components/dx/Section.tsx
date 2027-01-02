@@ -1,14 +1,15 @@
 import type { ReactNode } from "react";
 import { cn } from "../../lib/cn";
+import type { MarketingSection } from "../../lib/marketingAnalytics";
 
 export function Container({ children, className }: { children: ReactNode; className?: string }) {
   return <div className={cn("mx-auto w-full max-w-[1272px] px-5 sm:px-8 min-[1100px]:px-12", className)}>{children}</div>;
 }
 
-/** One section of the page: a rounded sheet inside the dusk frame. */
-export function Sheet({ tone, id, className, children }: { tone: "paper" | "char"; id?: string; className?: string; children: ReactNode }) {
+/** One section of the page: a rounded sheet inside the dusk frame. `section` names it for site analytics. */
+export function Sheet({ tone, id, section, className, children }: { tone: "paper" | "char"; id?: string; section?: MarketingSection; className?: string; children: ReactNode }) {
   return (
-    <section id={id} className={cn("dx-sheet scroll-mt-24", tone === "paper" ? "dx-sheet-paper" : "dx-sheet-char dx-dark", className)}>
+    <section id={id} data-ade-analytics-section={section} className={cn("dx-sheet scroll-mt-24", tone === "paper" ? "dx-sheet-paper" : "dx-sheet-char dx-dark", className)}>
       {children}
     </section>
   );

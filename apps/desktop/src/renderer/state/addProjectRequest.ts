@@ -3,8 +3,20 @@ import { useEffect } from "react";
 /** Which project window Home opens: the two ways, New project alone, or the GitHub clone view. */
 export type AddProjectIntent = "project-add" | "project-create" | "project-clone";
 
-/** `repoUrl`: the repository that "project-clone" starts with. */
-export type AddProjectRequest = { intent: AddProjectIntent; repoUrl?: string };
+/** What the person confirmed in a project window that Home opened to choose a project (`choose`). */
+export type ChosenProject =
+  | { kind: "account"; projectId: string }
+  | { kind: "folder"; rootPath: string };
+
+export type AddProjectRequest = {
+  intent: AddProjectIntent | "project-browse";
+  /** The repository that "project-clone" starts with. */
+  repoUrl?: string;
+  /** The folder that "project-browse" starts on. */
+  folderPath?: string;
+  /** Home stays open: the project goes in its prompt box, and no tab opens. */
+  choose?: true;
+};
 
 /**
  * One ask to open a project window on Home from outside Home: setup's "Open a

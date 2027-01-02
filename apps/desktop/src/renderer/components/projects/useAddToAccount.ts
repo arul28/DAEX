@@ -54,8 +54,13 @@ export async function addRepoToAccount(repoUrl: string): Promise<{ answer: Accou
  * add runs beside the clones, and a signed-out client or an address only the
  * cloning computer can read is not an error.
  */
-export function useAddToAccount(args: { folderName: string; onClose: () => void }) {
-  const { folderName, onClose } = args;
+export function useAddToAccount(args: {
+  folderName: string;
+  onClose: () => void;
+  /** Takes the added project in place of its tab: Home puts it in the prompt box. */
+  onAdded?: (project: AccountProjectView) => void;
+}) {
+  const { folderName, onClose, onAdded } = args;
   const [accountError, setAccountError] = useState<string | null>(null);
   const [addingToAccount, setAddingToAccount] = useState(false);
   // ADE Web adds with the browser's own account token (no computer needed).
@@ -100,6 +105,11 @@ export function useAddToAccount(args: { folderName: string; onClose: () => void 
     if (!options.openTab || !mountedRef.current) {
       noteAccountProjectChange({ added: answer.project });
       if (options.openTab) showToast({ tone: "success", title: `Added ${answer.project.name}`, message: "Open it from Home to send its first chat." });
+    } else if (onAdded) {
+      // Before the list has it: the desktop opens the first project the list brings (`useDesktopFirstAccountTab`).
+      onAdded(answer.project);
+      noteAccountProjectChange({ added: answer.project });
+      onClose();
     } else {
       openAddedAccountProject(answer.project);
       showToast({

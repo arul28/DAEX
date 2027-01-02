@@ -76,6 +76,11 @@ export const EVENTS = Object.freeze({
   MARKETING_SCREEN_VIEWED: "ade_marketing_screen_viewed",
   MARKETING_CTA_CLICKED: "ade_marketing_cta_clicked",
   MARKETING_FEATURE_USED: "ade_marketing_feature_used",
+  MARKETING_SECTION_VIEWED: "ade_marketing_section_viewed",
+  MARKETING_LINK_CLICKED: "ade_marketing_link_clicked",
+  MARKETING_DEMO_USED: "ade_marketing_demo_used",
+  MARKETING_PROMPT_BOX: "ade_marketing_prompt_box",
+  MARKETING_PAGE_LEFT: "ade_marketing_page_left",
   MARKETING_ERROR: "ade_marketing_error",
   MARKETING_ANALYTICS_BUDGET: "ade_marketing_analytics_budget",
   MOBILE_APP_OPENED: "ade_mobile_app_opened",
@@ -116,6 +121,13 @@ export const PROPERTIES = Object.freeze({
   // A server-side flow's step (`ade_github_app_connect`: started | returned | connected).
   STEP: "step",
   SCREEN: "screen",
+  // The marketing site: a home page section, the live demo's tab, where a link goes, and active time on a page.
+  SECTION: "section",
+  DEMO_TAB: "demo_tab",
+  DESTINATION: "destination",
+  ACTIVE_SECONDS: "active_seconds",
+  SCROLL_PERCENT: "scroll_percent",
+  PAGE_VIEW: "page_view",
   FEATURE: "feature",
   ACTION: "action",
   OUTCOME: "outcome",
@@ -178,6 +190,9 @@ export const PROPERTIES = Object.freeze({
   // 1.2.129. The distinct id is the person once they sign in, so it counts
   // people, not machines.
   MACHINE_ID: "machine_id",
+  ADE_CLOUD: "ade_cloud",
+  AUTH_METHOD: "auth_method",
+  DISTRIBUTION: "distribution",
   ERROR_CODE: "error_code",
   CODE: "code",
   // Which DAEX Free Models rule refused a call (`ade_free_models_refused`).
@@ -221,10 +236,16 @@ export const PROPERTIES = Object.freeze({
   // Zero-GitHub onboarding, Focus Home, Publish to GitHub, Artifacts health, and $50/day backstop.
   HAS_PROJECTS: "has_projects",
   SAMPLE_PROMPT_GROUP: "sample_prompt_group",
+  // The site's hero test (`apps/web/src/lib/homeBox.ts`): `box` or `classic`, on every site event.
+  HOME_BOX_GROUP: "home_box_group",
   SAMPLE_PROMPT: "sample_prompt",
+  // The app's first-page test (`home/homeFirstPage.ts`) and what was pressed on it.
+  FIRST_PAGE_GROUP: "first_page_group",
+  FIRST_PAGE_CARD: "first_page_card",
+  SITE_PROMPT: "site_prompt",
+  CHECKLIST_STEP: "checklist_step",
   PROJECT_COUNT_BUCKET: "project_count_bucket",
   FREE_GITHUB_GATE_MODE: "free_github_gate_mode",
-  DESTINATION: "destination",
   CHECKOUT_MODE: "checkout_mode",
   WAIT_MS: "wait_ms",
   STORAGE_KIND: "storage_kind",
@@ -410,6 +431,23 @@ const EXCLUDE_LEGACY_SIGNED_OUT_CRON_EXPR =
   `not (event in (${hogqlList(LEGACY_CRON_EVENTS)}) and ifNull(toString(properties.${PROPERTIES.INTERACTIVE}), '') = '' and ifNull(toString(properties.${PROPERTIES.TRIGGER}), '') = '' and distinct_id not like 'ade_user_%')`;
 
 /**
+ * An iPhone install with no App Store receipt that nobody signed in to. Most
+ * are Apple's test phones: one or two events and never seen again. Judged here
+ * and not in the app, because a few are people, and hiding their events would
+ * hide a sign-in that failed.
+ */
+const EXCLUDE_UNKNOWN_IPHONE_EXPR =
+  `not (event like 'ade_mobile_%' and ifNull(toString(properties.${PROPERTIES.DISTRIBUTION}), '') = 'unknown' and distinct_id not like 'ade_user_%')`;
+const EXCLUDE_UNKNOWN_IPHONE = Object.freeze({ type: "hogql", key: EXCLUDE_UNKNOWN_IPHONE_EXPR, value: null });
+
+/** A DAEX Cloud computer records an install of its own; nobody installed anything. */
+const EXCLUDE_CLOUD_COMPUTER = Object.freeze({
+  type: "hogql",
+  key: `ifNull(toString(properties.${PROPERTIES.ADE_CLOUD}), '') != 'true'`,
+  value: null,
+});
+
+/**
  * Something a person did. A storage sweep, a regenerated chat title or a
  * daily rollup is sent by an install nobody opened, so counting it made
  * idle installs look active (208 "feature-active" installs in the week to
@@ -426,6 +464,7 @@ const PERSON_ACTIVITY = Object.freeze({
     `not (ifNull(properties.${PROPERTIES.FEATURE}, '') = 'automations' and event in (${hogqlList(AUTOMATION_RUN_EVENTS)}))`,
     EXCLUDE_SIGNED_OUT_WEB_LANDING_EXPR,
     EXCLUDE_LEGACY_SIGNED_OUT_CRON_EXPR,
+    EXCLUDE_UNKNOWN_IPHONE_EXPR,
   ].join(" and "),
   value: null,
 });
@@ -512,7 +551,8 @@ const NOT_LINK_PAGE = eventProperty(PROPERTIES.PATHNAME, ["/open", "/open/", "/p
  */
 const NON_APP_EVENTS = Object.freeze([
   EVENTS.MARKETING_APP_OPENED, EVENTS.MARKETING_SCREEN_VIEWED, EVENTS.MARKETING_CTA_CLICKED,
-  EVENTS.MARKETING_FEATURE_USED, EVENTS.MARKETING_ERROR, EVENTS.MARKETING_ANALYTICS_BUDGET,
+  EVENTS.MARKETING_FEATURE_USED, EVENTS.MARKETING_SECTION_VIEWED, EVENTS.MARKETING_LINK_CLICKED,
+  EVENTS.MARKETING_DEMO_USED, EVENTS.MARKETING_PROMPT_BOX, EVENTS.MARKETING_PAGE_LEFT, EVENTS.MARKETING_ERROR, EVENTS.MARKETING_ANALYTICS_BUDGET,
   EVENTS.SIGNED_UP, EVENTS.ACCOUNT_DELETED, EVENTS.WELCOME_EMAIL_SENT, EVENTS.LIFECYCLE_EMAIL_SENT,
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_PROMO_CODE, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
@@ -751,6 +791,8 @@ const PLAN_CHANGE = `event = '${EVENTS.CLOUD_ACTION}' and properties.action = 'p
 const PAID_PLAN = "properties.plan in ('plus', 'pro', 'max') and ifNull(toString(properties.comp), '') != 'true'";
 const HOME = `event = '${EVENTS.FEATURE_USED}' and properties.feature = 'home'`;
 const EMPTY_HOME = `${HOME} and properties.action = 'home_landing_seen' and toString(properties.has_projects) = 'false'`;
+/** Came to Home with a prompt typed on the site. Home's own tests leave these people out: they are in the site's test. */
+const SITE_PROMPT_HOME = `${HOME} and properties.action = 'home_landing_seen' and toString(properties.site_prompt) = 'true'`;
 const ATTEMPT = `${HOME} and properties.action = 'home_prompt_attempted'`;
 const SIGNUP = `event = '${EVENTS.SIGNED_UP}'`;
 const GRAVITY_CAMPAIGNS = hogqlList(["gravity-free", "gravity-cloud", "gravity-mac", "gravity-ios"]);
@@ -874,9 +916,116 @@ function sampleExperimentTable() {
         groupArrayIf(timestamp, ${USER_TURN}) as runs
       from events where {filters} and timestamp >= now() - interval 30 day
         and event in ('${EVENTS.FEATURE_USED}', '${EVENTS.AI_GENERATION}')
-      group by person_id having countIf(${exposure}) > 0
+      group by person_id having countIf(${exposure}) > 0 and countIf(${SITE_PROMPT_HOME}) = 0
     )
   ) group by arm, follow_up order by follow_up, arm`);
+}
+
+/** A page view reports a running total each time its tab is hidden (`marketingEngagement.ts`): the highest is the final one. */
+function activeTimeTable() {
+  return hogqlTable(`select screen, count() as page_views,
+    round(median(seconds)) as active_seconds, round(median(scrolled)) as scroll_percent
+  from (
+    select properties.${PROPERTIES.PAGE_VIEW} as page_view, any(properties.screen) as screen,
+      max(toFloat(properties.${PROPERTIES.ACTIVE_SECONDS})) as seconds, max(toFloat(properties.${PROPERTIES.SCROLL_PERCENT})) as scrolled
+    from events where event = '${EVENTS.MARKETING_PAGE_LEFT}' and {filters}
+      and timestamp >= now() - interval 30 day and isNotNull(properties.${PROPERTIES.PAGE_VIEW})
+    group by page_view
+  ) group by screen order by page_views desc`);
+}
+
+/** Site buttons that start a download or open DAEX Web, wherever they sit on the page. */
+const SITE_START_LABELS = Object.freeze([
+  "cloud_signup", "open_web_client", "get_started_free", "choose_plan_free",
+  "download_for_mac", "download_for_windows", "download_for_linux", "download_for_ios",
+  "download_on_iphone", "download_on_android",
+]);
+
+const INSTANT_PROJECT = `event = '${EVENTS.FEATURE_USED}' and properties.feature = 'home' and properties.action = 'instant_project_created' and properties.outcome = 'completed'`;
+
+/** A project made from the prompt, opened, or already there on a later Home: the same for every group of a test. */
+const PROJECT_MADE = `(${INSTANT_PROJECT}) or event = '${EVENTS.PROJECT_OPENED}'
+    or (${HOME} and properties.action = 'home_landing_seen' and toString(properties.has_projects) = 'true')`;
+
+function promptBoxTestTable() {
+  const exposure = `event = '${EVENTS.MARKETING_PROMPT_BOX}' and properties.action = 'seen' and properties.home_box_group in ('box', 'classic')`;
+  const press = `(event = '${EVENTS.MARKETING_PROMPT_BOX}' and properties.action = 'submitted')
+    or (event = '${EVENTS.MARKETING_CTA_CLICKED}' and properties.cta_label in (${hogqlList(SITE_START_LABELS)}))`;
+  const within = (times) => `arrayExists(t -> t >= seen_at and t < seen_at + interval 48 hour, ${times})`;
+  return hogqlTable(`select arm, count() as seen,
+    countIf(${within("presses")}) as pressed,
+    countIf(${within("signups")}) as signed_up,
+    countIf(${within("signups")} and ${within("projects")}) as made_project,
+    countIf(${within("signups")} and first_run >= seen_at and first_run < seen_at + interval 48 hour) as ran_agent,
+    countIf(${within("signups")} and first_run >= seen_at and first_run < seen_at + interval 48 hour
+      and arrayExists(t -> t >= first_run + interval 20 hour and t < seen_at + interval 72 hour, runs)) as came_back,
+    round(100 * countIf(${within("signups")}) / count(), 2) as sign_up_pct,
+    round(100 * countIf(${within("signups")} and first_run >= seen_at and first_run < seen_at + interval 48 hour) / count(), 2) as ran_pct
+  from (
+    select arm, seen_at, presses, signups, projects, runs, arrayFirst(t -> t >= seen_at, runs) as first_run
+    from (
+      select argMinIf(properties.home_box_group, timestamp, ${exposure}) as arm,
+        minIf(timestamp, ${exposure}) as seen_at,
+        groupArrayIf(timestamp, ${press}) as presses,
+        groupArrayIf(timestamp, ${SIGNUP}) as signups,
+        groupArrayIf(timestamp, ${PROJECT_MADE}) as projects,
+        arraySort(groupArrayIf(timestamp, ${USER_TURN})) as runs
+      from events where {filters} and timestamp >= now() - interval 30 day
+        and event in (${hogqlList([EVENTS.MARKETING_PROMPT_BOX, EVENTS.MARKETING_CTA_CLICKED, EVENTS.SIGNED_UP, EVENTS.FEATURE_USED, EVENTS.PROJECT_OPENED, EVENTS.AI_GENERATION])})
+      group by person_id having countIf(${exposure}) > 0
+    ) where seen_at <= now() - interval 72 hour
+  ) group by arm order by arm`);
+}
+
+/** One group of the site's hero test, from the page to a person's first agent run. */
+function promptBoxFunnel(group) {
+  const step = (action, name) => eventNode(EVENTS.MARKETING_PROMPT_BOX, name, {
+    properties: [eventProperty(PROPERTIES.ACTION, action), eventProperty(PROPERTIES.HOME_BOX_GROUP, group)],
+  });
+  return funnel({
+    dateFrom: "-30d",
+    series: [
+      step("seen", "Saw the page"),
+      ...(group === "box"
+        ? [step("submitted", "Pressed Build it here"), step("handed_off", "Left for DAEX Web")]
+        : [eventNode(EVENTS.MARKETING_CTA_CLICKED, "Pressed a start button", {
+            properties: [
+              eventProperty(PROPERTIES.CTA_LABEL, [...SITE_START_LABELS]),
+              eventProperty(PROPERTIES.HOME_BOX_GROUP, group),
+            ],
+          })]),
+      eventNode(EVENTS.SIGNED_UP, "Signed up"),
+      eventNode(EVENTS.AI_GENERATION, "Ran an agent", {
+        properties: [eventProperty(PROPERTIES.TRIGGER, "user"), eventProperty(PROPERTIES.FEATURE, "chat")],
+      }),
+    ],
+  });
+}
+
+/** The app's first-page test (`home/homeFirstPage.ts`), from a first empty Home to a second day. */
+function firstPageTestTable() {
+  const exposure = `${EMPTY_HOME} and properties.first_page_group in ('new', 'classic')`;
+  const within = (times) => `arrayExists(t -> t >= landed and t < landed + interval 48 hour, ${times})`;
+  const ran = "first_run >= landed and first_run < landed + interval 48 hour";
+  return hogqlTable(`select arm, count() as landed_people,
+    countIf(${within("attempts")}) as pressed,
+    countIf(${within("projects")}) as made_project,
+    countIf(${ran}) as ran_agent,
+    countIf(${ran} and arrayExists(t -> t >= first_run + interval 20 hour and t < landed + interval 72 hour, runs)) as came_back,
+    round(100 * countIf(${ran}) / count(), 1) as ran_pct
+  from (
+    select arm, landed, attempts, projects, runs, arrayFirst(t -> t >= landed, runs) as first_run
+    from (
+      select argMinIf(properties.first_page_group, timestamp, ${exposure}) as arm,
+        minIf(timestamp, ${exposure}) as landed,
+        groupArrayIf(timestamp, ${ATTEMPT}) as attempts,
+        groupArrayIf(timestamp, ${PROJECT_MADE}) as projects,
+        arraySort(groupArrayIf(timestamp, ${USER_TURN})) as runs
+      from events where {filters} and timestamp >= now() - interval 30 day
+        and event in (${hogqlList([EVENTS.FEATURE_USED, EVENTS.PROJECT_OPENED, EVENTS.AI_GENERATION])})
+      group by person_id having countIf(${exposure}) > 0 and countIf(${SITE_PROMPT_HOME}) = 0
+    ) where landed <= now() - interval 72 hour
+  ) group by arm order by arm`);
 }
 
 // Keep in sync with GRAVITY_MODELS (cloud/freeModels.ts) and adeFreeModels.ts
@@ -937,7 +1086,7 @@ export const dashboardSpec = Object.freeze({
           "Fresh desktop install → project open (optional: a first chat outside a project activates too) → first completed work session within seven days. Existing installations are intentionally not backfilled as new installs.",
           funnel({
             series: [
-              eventNode(EVENTS.APP_INSTALLED, "Installed ADE"),
+              eventNode(EVENTS.APP_INSTALLED, "Installed ADE", { properties: [EXCLUDE_CLOUD_COMPUTER] }),
               { ...eventNode(EVENTS.PROJECT_OPENED, "Opened a project"), optionalInFunnel: true },
               eventNode(EVENTS.ACTIVATED, "Completed first work session"),
             ],
@@ -1166,7 +1315,7 @@ export const dashboardSpec = Object.freeze({
           "Weekly native mobile installations",
           "Unique anonymous iOS installation IDs that opened the app in each week. Host-executed mobile mutations remain in the product dashboards under the host installation ID.",
           trends({
-            series: [eventNode(EVENTS.MOBILE_APP_OPENED, "Native mobile installations", { math: "dau" })],
+            series: [eventNode(EVENTS.MOBILE_APP_OPENED, "Native mobile installations", { math: "dau", properties: [EXCLUDE_UNKNOWN_IPHONE] })],
           }),
         ),
         insight(
@@ -1380,14 +1529,89 @@ export const dashboardSpec = Object.freeze({
                 properties: [eventProperty(PROPERTIES.CTA_LABEL, DOWNLOAD_CTA_LABELS), NOT_OPEN_LINK],
               }),
               eventNode(EVENTS.APP_INSTALLED, "New installs", {
-                properties: [eventProperty(PROPERTIES.INSTALL_SOURCE, "development", "is_not")],
+                properties: [eventProperty(PROPERTIES.INSTALL_SOURCE, "development", "is_not"), EXCLUDE_CLOUD_COMPUTER],
               }),
               eventNode(EVENTS.MOBILE_APP_OPENED, "First iOS opens", {
-                properties: [eventProperty(PROPERTIES.FIRST_OPEN, "true")],
+                properties: [eventProperty(PROPERTIES.FIRST_OPEN, "true"), EXCLUDE_UNKNOWN_IPHONE],
               }),
               eventNode(EVENTS.SIGNED_UP, "Sign-ups"),
             ],
           }),
+        ),
+        insight(
+          "homepage-sections-reached",
+          "Homepage: how far people get",
+          "Visitors who stopped at each home page section in the last 30 days. Compare each bar with the hero. Counted from the first site deploy after 2027-01-01.",
+          trends({
+            series: [eventNode(EVENTS.MARKETING_SECTION_VIEWED, "Visitors", { math: "dau", properties: [eventProperty(PROPERTIES.SCREEN, "home")] })],
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+            breakdown: PROPERTIES.SECTION,
+          }),
+        ),
+        insight(
+          "marketing-demo-tabs",
+          "Live demo: people who used it, by tab",
+          "Visitors who pressed something in the live demo in the last 30 days, by the demo tab they were on.",
+          trends({
+            series: [eventNode(EVENTS.MARKETING_DEMO_USED, "Visitors", { math: "dau" })],
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+            breakdown: PROPERTIES.DEMO_TAB,
+          }),
+        ),
+        insight(
+          "marketing-prompt-box",
+          "Prompt box, step by step",
+          "Visitors in the box group of the hero test (home, /free, /cloud, /ios-apps) in the last 30 days, by step: seen, started typing, changed the model or computer, submitted, saw the sign-in, closed it or chose a way in, and left for DAEX Web.",
+          trends({
+            series: [eventNode(EVENTS.MARKETING_PROMPT_BOX, "Visitors", {
+              math: "dau",
+              properties: [eventProperty(PROPERTIES.HOME_BOX_GROUP, "box")],
+            })],
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+            breakdown: PROPERTIES.ACTION,
+          }),
+        ),
+        insight(
+          "marketing-prompt-box-test",
+          "Hero test • prompt box vs classic buttons",
+          "30d visitors by first exposure, once 72h have passed. Pressed: Build it here, or any button that starts a download or opens DAEX Web. Pressed to ran an agent: first 48h. Came back: a turn 20h+ after the first. Signed up means a new account. Desktop sign-ups cannot be tied to a site visit, so both groups miss them. From the first site deploy after 2027-01-02.",
+          promptBoxTestTable(),
+        ),
+        insight(
+          "marketing-prompt-box-funnel",
+          "Hero test: prompt box group",
+          "Saw the page → pressed Build it here → left for DAEX Web → signed up → ran an agent, within seven days.",
+          promptBoxFunnel("box"),
+        ),
+        insight(
+          "marketing-classic-hero-funnel",
+          "Hero test: classic group",
+          "Saw the page → pressed a button that starts a download or opens DAEX Web → signed up → ran an agent, within seven days.",
+          promptBoxFunnel("classic"),
+        ),
+        insight(
+          "marketing-link-destinations",
+          "Where unnamed links send people",
+          "Visitors who clicked a link or button that is not a tracked call to action, by the kind of place it goes, in the last 30 days.",
+          trends({
+            series: [eventNode(EVENTS.MARKETING_LINK_CLICKED, "Visitors", { math: "dau" })],
+            dateFrom: "-30d",
+            interval: "month",
+            display: "ActionsBarValue",
+            breakdown: PROPERTIES.DESTINATION,
+          }),
+        ),
+        insight(
+          "marketing-active-time",
+          "Typical active seconds by page",
+          "Median active seconds (the visitor moved, pressed or typed in the last 30 seconds) for one view of a page, over 30 days. A view reports each time its tab is hidden; only its highest total counts.",
+          activeTimeTable(),
         ),
         insight(
           "marketing-errors-by-kind",
@@ -1771,6 +1995,21 @@ export const dashboardSpec = Object.freeze({
             interval: "week",
             dateFrom: "-90d",
             display: "ActionsBar",
+          }),
+        ),
+        insight(
+          "web-sign-in-failures",
+          "Why web sign-ins fail",
+          "Failed sign-ins on the web card each week, by the way pressed and the reason. Counted from the first web client deploy after 2027-01-02.",
+          trends({
+            series: [eventNode(EVENTS.FEATURE_USED, "Failed sign-ins", {
+              math: "dau",
+              properties: [
+                eventProperty(PROPERTIES.ACTION, "web_sign_in"),
+                eventProperty(PROPERTIES.OUTCOME, "failed"),
+              ],
+            })],
+            breakdowns: [PROPERTIES.AUTH_METHOD, PROPERTIES.REASON],
           }),
         ),
         insight(
@@ -2297,9 +2536,26 @@ export const dashboardSpec = Object.freeze({
       pinned: true,
       insights: [
         insight(
+          "home-first-page-test",
+          "First page • new vs classic",
+          "30d people by first empty Home, once 72h have passed. Pressed send, had a project and ran an agent: first 48h. Came back: a turn 20h or more after the first, within 72h. Everyone here is signed in; people who sign in and never see Home aren't counted. People who came with a prompt typed on the site are left out.",
+          firstPageTestTable(),
+        ),
+        insight(
+          "home-first-page-presses",
+          "First page • cards and checklist",
+          "30d presses on the new first page's cards and checklist steps, windows opened from a card, and projects added there. Repeats within a minute may be deduplicated.",
+          hogqlTable(`select properties.action as part, properties.outcome as outcome,
+            coalesce(properties.first_page_card, properties.checklist_step) as item,
+            count(distinct person_id) as people, count() as presses
+          from events where {filters} and timestamp >= now() - interval 30 day
+            and ${HOME} and properties.action in ('home_card_pressed', 'home_checklist', 'home_code_import')
+          group by part, outcome, item order by people desc`),
+        ),
+        insight(
           "home-sample-experiment",
           "Sample prompts • shown vs hidden",
-          "First assigned empty Home per person in 30d → attempted → user turn within 24h of landing. Run % divides by exposed people. Compare full-day rows only. In-progress rows are provisional. Unassigned landings excluded.",
+          "Classic first page only, since the first-page test began. First assigned empty Home per person in 30d → attempted → user turn within 24h of landing. Run % divides by exposed people. Compare full-day rows only. In-progress rows are provisional. Unassigned landings and people who came with a prompt typed on the site are excluded.",
           sampleExperimentTable(),
         ),
         insight(

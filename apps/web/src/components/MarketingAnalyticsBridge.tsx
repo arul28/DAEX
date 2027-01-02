@@ -15,6 +15,7 @@ import {
   captureMarketingAppOpened,
   captureMarketingCta,
   captureMarketingFeature,
+  captureMarketingLink,
   captureMarketingScreen,
   captureUnhandledRejection,
   captureWindowError,
@@ -25,6 +26,7 @@ import {
   onMarketingVisitorVerified,
 } from "../lib/marketingAnalyticsBrowser";
 import { markMarketingReplayRoute, syncMarketingReplay } from "../lib/marketingReplay";
+import { trackMarketingPage } from "../lib/marketingEngagement";
 import { LINKS } from "../lib/links";
 import { decorateWebClientLink } from "../lib/signupSource";
 import {
@@ -103,7 +105,8 @@ export function MarketingAnalyticsBridge() {
           if (GRAVITY_DOWNLOAD_CTAS.has(ctaLabel)) trackGravityDownload(ctaLabel);
         },
         captureFeature: captureMarketingFeature,
-      });
+        captureLink: captureMarketingLink,
+      }, window.location.href);
     };
     const onError = (event: ErrorEvent) => {
       if (typeof event.message === "string" && event.message.startsWith("ResizeObserver loop")) return;
@@ -156,6 +159,7 @@ export function MarketingAnalyticsBridge() {
       captureMarketingAppOpened(screen);
     }
     captureMarketingScreen(screen);
+    return trackMarketingPage(screen);
   }, [location.pathname]);
 
   return null;

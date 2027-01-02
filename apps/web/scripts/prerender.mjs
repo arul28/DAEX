@@ -37,9 +37,12 @@ if (fs.existsSync(demoAssets)) {
       .slice(0, 12);
     imports[src] = src + "?v=" + version;
   }
+  // The app puts the cursor in its own chat box when it starts. In the demo that would take it
+  // from somebody typing on the page around it, so focus waits until the visitor is in the demo.
+  const keepFocus = `(function(){var focus=HTMLElement.prototype.focus,used=false;["pointerdown","keydown"].forEach(function(type){addEventListener(type,function(){used=true},true)});HTMLElement.prototype.focus=function(options){if(used||document.hasFocus())focus.call(this,options)}})()`;
   const index = path.join(demoRoot, "index.html");
   const html = fs.readFileSync(index, "utf8");
-  fs.writeFileSync(index, html.replace("<head>", `<head>\n    <script type="importmap">${JSON.stringify({ imports })}</script>`));
+  fs.writeFileSync(index, html.replace("<head>", `<head>\n    <script type="importmap">${JSON.stringify({ imports })}</script>\n    <script>${keepFocus}</script>`));
 }
 
 const escapeAttr = (value) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");

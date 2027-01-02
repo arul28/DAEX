@@ -3,6 +3,11 @@ export const MARKETING_ANALYTICS_EVENTS = {
   SCREEN_VIEWED: "ade_marketing_screen_viewed",
   CTA_CLICKED: "ade_marketing_cta_clicked",
   FEATURE_USED: "ade_marketing_feature_used",
+  SECTION_VIEWED: "ade_marketing_section_viewed",
+  LINK_CLICKED: "ade_marketing_link_clicked",
+  DEMO_USED: "ade_marketing_demo_used",
+  PROMPT_BOX: "ade_marketing_prompt_box",
+  PAGE_LEFT: "ade_marketing_page_left",
   ERROR: "ade_marketing_error",
   ANALYTICS_BUDGET: "ade_marketing_analytics_budget",
 } as const;
@@ -198,17 +203,85 @@ export const MARKETING_ERROR_KINDS = {
 
 export type MarketingErrorKind = (typeof MARKETING_ERROR_KINDS)[keyof typeof MARKETING_ERROR_KINDS];
 
+/** The home page's sections, marked with `data-ade-analytics-section`. Other pages report scroll depth only. */
+export const MARKETING_SECTIONS = {
+  HERO: "hero",
+  MACHINES: "machines",
+  CLOUD: "cloud",
+  IOS: "ios",
+  SCOUTS: "scouts",
+  PRS: "prs",
+  FEATURES: "features",
+  PRICING: "pricing",
+  FINAL: "final",
+} as const;
+
+export type MarketingSection = (typeof MARKETING_SECTIONS)[keyof typeof MARKETING_SECTIONS];
+
+/** The live demo's tabs (the desktop app's routes). The rest of its address is never sent. */
+export const MARKETING_DEMO_TABS = ["work", "lanes", "files", "prs", "automations", "history", "settings"] as const;
+
+export type MarketingDemoTab = (typeof MARKETING_DEMO_TABS)[number];
+
+/** The pages with the prompt box in their hero (`HeroPrompt.tsx`). */
+export type MarketingPromptScreen = Extract<MarketingScreen, "home" | "product_free" | "product_cloud" | "product_ios_apps">;
+
+/**
+ * One step in the prompt box. Never the prompt: only how long it is, and the
+ * model, computer and sign-in picked from DAEX's own short lists.
+ */
+export type MarketingPromptStep = {
+  action: "started" | "model_chosen" | "computer_chosen" | "submitted" | "sign_in_seen" | "sign_in_closed" | "sign_in_chosen" | "handed_off";
+  /** A free model's alias; "none" where the visitor's country has no free models, or while that is not known. */
+  model: string;
+  /** "none" while the account server has not said which computers it offers. */
+  computer: "linux" | "mac" | "none";
+  promptLength: number;
+  /** `signed_in`: DAEX Web already had this browser signed in. `web_card`: the popup could not load, so DAEX Web asks. */
+  signIn?: "google" | "github" | "apple" | "email" | "signed_in" | "web_card";
+};
+
+/** A prompt's length as a range, so the exact length never leaves the page. */
+export function promptLengthRange(length: number): string {
+  if (length === 0) return "0";
+  if (length <= 50) return "1_50";
+  if (length <= 200) return "51_200";
+  return length <= 1000 ? "201_1000" : "over_1000";
+}
+
+export type MarketingLinkDestination = MarketingScreen | "same_page" | "web_app" | "github" | "docs" | "external" | "button";
+
+/** What the visitor did on one page view. Counts only, rounded to whole numbers. */
+export type MarketingPageEngagement = {
+  /** One random id per page view: a page can report more than once, and its highest report is the total. */
+  pageView: string;
+  activeSeconds: number;
+  scrollPercent: number;
+  demoClicks: number;
+  /** The page's own address; by the time a page is left the browser may be on the next one. */
+  page: { url: string; host: string; pathname: string } | null;
+};
+
+export const ANALYTICS_SECTION_ATTRIBUTE = "data-ade-analytics-section";
 export const ANALYTICS_FEATURE_ATTRIBUTE = "data-ade-analytics-feature";
 export const ANALYTICS_CTA_ATTRIBUTE = "data-ade-analytics-cta";
 export const ANALYTICS_CTA_POSITION_ATTRIBUTE = "data-ade-analytics-position";
+/** A part of the page that sends its own events: clicks in it are not also unnamed link clicks. */
+export const ANALYTICS_QUIET_ATTRIBUTE = "data-ade-analytics-quiet";
 
 export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
-  daily: 40,
+  // The sum of the per-event caps, so reading a page never uses up a click's place.
+  daily: 143,
   perEvent: {
     [MARKETING_ANALYTICS_EVENTS.APP_OPENED]: 1,
     [MARKETING_ANALYTICS_EVENTS.SCREEN_VIEWED]: 12,
     [MARKETING_ANALYTICS_EVENTS.CTA_CLICKED]: 12,
     [MARKETING_ANALYTICS_EVENTS.FEATURE_USED]: 16,
+    [MARKETING_ANALYTICS_EVENTS.SECTION_VIEWED]: 24,
+    [MARKETING_ANALYTICS_EVENTS.LINK_CLICKED]: 16,
+    [MARKETING_ANALYTICS_EVENTS.DEMO_USED]: 8,
+    [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 32,
+    [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 18,
     [MARKETING_ANALYTICS_EVENTS.ERROR]: 3,
     [MARKETING_ANALYTICS_EVENTS.ANALYTICS_BUDGET]: 1,
   },
@@ -217,6 +290,11 @@ export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
     [MARKETING_ANALYTICS_EVENTS.SCREEN_VIEWED]: 2,
     [MARKETING_ANALYTICS_EVENTS.CTA_CLICKED]: 3,
     [MARKETING_ANALYTICS_EVENTS.FEATURE_USED]: 3,
+    [MARKETING_ANALYTICS_EVENTS.SECTION_VIEWED]: 2,
+    [MARKETING_ANALYTICS_EVENTS.LINK_CLICKED]: 3,
+    [MARKETING_ANALYTICS_EVENTS.DEMO_USED]: 2,
+    [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 3,
+    [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 18,
     [MARKETING_ANALYTICS_EVENTS.ERROR]: 1,
     [MARKETING_ANALYTICS_EVENTS.ANALYTICS_BUDGET]: 1,
   },
@@ -225,6 +303,12 @@ export const MARKETING_ANALYTICS_LIMITS = Object.freeze({
     [MARKETING_ANALYTICS_EVENTS.SCREEN_VIEWED]: 30_000,
     [MARKETING_ANALYTICS_EVENTS.CTA_CLICKED]: 1_500,
     [MARKETING_ANALYTICS_EVENTS.FEATURE_USED]: 1_500,
+    [MARKETING_ANALYTICS_EVENTS.SECTION_VIEWED]: 30_000,
+    [MARKETING_ANALYTICS_EVENTS.LINK_CLICKED]: 1_500,
+    [MARKETING_ANALYTICS_EVENTS.DEMO_USED]: 30_000,
+    [MARKETING_ANALYTICS_EVENTS.PROMPT_BOX]: 1_500,
+    // Each report of a page view replaces the last one, so none is a duplicate.
+    [MARKETING_ANALYTICS_EVENTS.PAGE_LEFT]: 0,
     [MARKETING_ANALYTICS_EVENTS.ERROR]: 60_000,
     [MARKETING_ANALYTICS_EVENTS.ANALYTICS_BUDGET]: 86_400_000,
   },
@@ -253,6 +337,8 @@ const SCREEN_BY_PATH: Readonly<Record<string, MarketingScreen | null>> = Object.
   "/upstream": MARKETING_SCREENS.PRODUCT_UPSTREAM,
 });
 
+const ALLOWED_SECTIONS = new Set<string>(Object.values(MARKETING_SECTIONS));
+const ALLOWED_DEMO_TABS = new Set<string>(MARKETING_DEMO_TABS);
 const ALLOWED_FEATURES = new Set<string>(Object.values(MARKETING_FEATURES));
 const ALLOWED_CTA_LABELS = new Set<string>(Object.values(MARKETING_CTA_LABELS));
 const ALLOWED_CTA_POSITIONS = new Set<string>(Object.values(MARKETING_CTA_POSITIONS));
@@ -284,6 +370,36 @@ export function isMarketingCtaPosition(
   return typeof value === "string" && ALLOWED_CTA_POSITIONS.has(value);
 }
 
+export function isMarketingSection(value: string | null | undefined): value is MarketingSection {
+  return typeof value === "string" && ALLOWED_SECTIONS.has(value);
+}
+
+/** The demo's open tab from its hash address (`#/work?sessionId=…` is `work`), or null. */
+export function marketingDemoTab(hash: string): MarketingDemoTab | null {
+  const tab = /^#\/([a-z]+)/.exec(hash)?.[1];
+  return tab && ALLOWED_DEMO_TABS.has(tab) ? (tab as MarketingDemoTab) : null;
+}
+
+const SITE_HOSTS = new Set(["daex.dev", "www.daex.dev", "ade-app.dev", "www.ade-app.dev"]);
+const WEB_APP_HOSTS = new Set(["app.ade-app.dev", "app.daex.dev"]);
+
+/** Where a link goes, as one word from a closed list. The address itself is never sent. */
+export function marketingLinkDestination(href: string, currentHref: string): MarketingLinkDestination | null {
+  try {
+    const current = new URL(currentHref);
+    const url = new URL(href, current);
+    if (!/^https?:$/.test(url.protocol)) return "external";
+    if (WEB_APP_HOSTS.has(url.hostname)) return "web_app";
+    if (url.hostname === "github.com") return "github";
+    if (url.origin !== current.origin && !SITE_HOSTS.has(url.hostname)) return "external";
+    if (/^\/docs(\/|$)/.test(url.pathname)) return "docs";
+    if (url.pathname === current.pathname) return "same_page";
+    return normalizeMarketingScreen(url.pathname);
+  } catch {
+    return null;
+  }
+}
+
 type AnalyticsAttributeTarget = {
   getAttribute(name: string): string | null;
 };
@@ -299,13 +415,16 @@ export type MarketingAnalyticsClickCaptures = {
     position: MarketingCtaPosition,
   ): void;
   captureFeature(feature: MarketingFeature, screen?: MarketingScreen): void;
+  /** A link or button with no name of its own: where it goes and the section it sits in. */
+  captureLink(destination: MarketingLinkDestination, screen: MarketingScreen, section: MarketingSection | null): void;
 };
 
 export function routeMarketingAnalyticsClick(
   target: MarketingAnalyticsClickTarget,
   pathname: string,
   captures: MarketingAnalyticsClickCaptures,
-): "cta" | "feature" | null {
+  currentHref = "https://daex.dev/",
+): "cta" | "feature" | "link" | null {
   const screen = normalizeMarketingScreen(pathname) ?? undefined;
   const ctaTarget = target.closest(`[${ANALYTICS_CTA_ATTRIBUTE}]`);
   const ctaLabel = ctaTarget?.getAttribute(ANALYTICS_CTA_ATTRIBUTE);
@@ -317,9 +436,21 @@ export function routeMarketingAnalyticsClick(
 
   const featureTarget = target.closest(`[${ANALYTICS_FEATURE_ATTRIBUTE}]`);
   const feature = featureTarget?.getAttribute(ANALYTICS_FEATURE_ATTRIBUTE);
-  if (!isMarketingFeature(feature)) return null;
-  captures.captureFeature(feature, screen);
-  return "feature";
+  if (isMarketingFeature(feature)) {
+    captures.captureFeature(feature, screen);
+    return "feature";
+  }
+
+  // The link pages show what their link carries, and scanners press everything on them.
+  if (!screen || isMarketingLinkScreen(screen) || target.closest(`[${ANALYTICS_QUIET_ATTRIBUTE}]`)) return null;
+  const control = target.closest("a[href], button, summary");
+  if (!control) return null;
+  const href = control.getAttribute("href");
+  const destination = href === null ? "button" : marketingLinkDestination(href, currentHref);
+  if (!destination) return null;
+  const section = target.closest(`[${ANALYTICS_SECTION_ATTRIBUTE}]`)?.getAttribute(ANALYTICS_SECTION_ATTRIBUTE);
+  captures.captureLink(destination, screen, isMarketingSection(section) ? section : null);
+  return "link";
 }
 
 export type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -658,6 +789,71 @@ export class MarketingAnalytics {
       MARKETING_ANALYTICS_EVENTS.CTA_CLICKED,
       { action: "clicked", cta_label: ctaLabel, screen, position },
       `${ctaLabel}:${screen}:${position}`,
+    );
+  }
+
+  captureSection(section: MarketingSection, screen: MarketingScreen): CaptureDisposition {
+    return this.capture(
+      MARKETING_ANALYTICS_EVENTS.SECTION_VIEWED,
+      { action: "viewed", section, screen },
+      `${section}:${screen}`,
+    );
+  }
+
+  captureLink(
+    destination: MarketingLinkDestination,
+    screen: MarketingScreen,
+    section: MarketingSection | null,
+  ): CaptureDisposition {
+    return this.capture(
+      MARKETING_ANALYTICS_EVENTS.LINK_CLICKED,
+      { action: "clicked", destination, screen, ...(section ? { section } : {}) },
+      `${destination}:${screen}:${section ?? "none"}`,
+    );
+  }
+
+  captureDemo(demoTab: MarketingDemoTab, screen: MarketingScreen): CaptureDisposition {
+    return this.capture(
+      MARKETING_ANALYTICS_EVENTS.DEMO_USED,
+      { action: "clicked", demo_tab: demoTab, screen },
+      `${demoTab}:${screen}`,
+    );
+  }
+
+  /** The hero was shown, in either group (`home_box_group` is on every event): the test's exposure. */
+  capturePromptExposure(screen: MarketingPromptScreen): CaptureDisposition {
+    return this.capture(MARKETING_ANALYTICS_EVENTS.PROMPT_BOX, { action: "seen", screen }, `seen:${screen}`);
+  }
+
+  capturePromptBox(step: MarketingPromptStep, screen: MarketingPromptScreen): CaptureDisposition {
+    return this.capture(
+      MARKETING_ANALYTICS_EVENTS.PROMPT_BOX,
+      {
+        action: step.action,
+        model: step.model,
+        computer: step.computer,
+        prompt_length: promptLengthRange(step.promptLength),
+        screen,
+        ...(step.signIn ? { auth_method: step.signIn } : {}),
+      },
+      `${step.action}:${step.signIn ?? "none"}:${screen}`,
+    );
+  }
+
+  capturePageLeft(screen: MarketingScreen, engagement: MarketingPageEngagement): CaptureDisposition {
+    const { page } = engagement;
+    return this.capture(
+      MARKETING_ANALYTICS_EVENTS.PAGE_LEFT,
+      {
+        ...(page ? { $current_url: page.url, $host: page.host, $pathname: page.pathname } : {}),
+        action: "left",
+        screen,
+        page_view: engagement.pageView,
+        active_seconds: Math.round(engagement.activeSeconds),
+        scroll_percent: Math.round(engagement.scrollPercent),
+        demo_clicks: engagement.demoClicks,
+      },
+      engagement.pageView,
     );
   }
 

@@ -29,6 +29,8 @@ import {
   EVENT_DAILY_BUDGETS,
   EVENT_MINUTE_BUDGETS,
   INTERNAL_ONLY_EVENTS,
+  isKeyStep,
+  KEY_STEP_DAILY_RESERVE,
   MAX_HISTORICAL_EVENT_AGE_MS,
   MAX_LOCAL_IDENTIFIER_LENGTH,
   PROCESS_INGRESS_LIMIT_PER_MINUTE,
@@ -976,7 +978,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
         state.identifiedUserHash = null;
         writeState(args.stateFilePath, state);
       }
-      if (state.quota.accepted >= dailyBudget || state.quota.identifyAccepted >= IDENTIFY_DAILY_BUDGET) {
+      if (state.quota.accepted >= dailyBudget + KEY_STEP_DAILY_RESERVE || state.quota.identifyAccepted >= IDENTIFY_DAILY_BUDGET) {
         incrementDrop(state.quota, "daily_budget");
         writeState(args.stateFilePath, state);
         return { accepted: false, reason: "daily_budget" };
@@ -989,7 +991,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
         writeState(args.stateFilePath, state);
         return { accepted: false, reason: "rate_limited" };
       }
-      if (state.quota.accepted >= dailyBudget) {
+      if (state.quota.accepted >= dailyBudget + KEY_STEP_DAILY_RESERVE) {
         incrementDrop(state.quota, "daily_budget");
         writeState(args.stateFilePath, state);
         return { accepted: false, reason: "daily_budget" };
@@ -1173,8 +1175,11 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
       if (!posthog) return { accepted: false, reason: "disabled" };
       emitPendingBudgetSummary(state, posthog);
       const separateAllowance = SEPARATE_ALLOWANCE_EVENTS.has(input.event);
-      if (!separateAllowance && state.quota.accepted >= dailyBudget) return drop("daily_budget");
-      if ((state.quota.acceptedByEvent[input.event] ?? 0) >= EVENT_DAILY_BUDGETS[input.event]) {
+      const reserve = isKeyStep(input.event, input.properties) ? KEY_STEP_DAILY_RESERVE : 0;
+      if (!separateAllowance && state.quota.accepted >= dailyBudget + reserve) return drop("daily_budget");
+      // A key `ade_feature_used` step also passes the cap routine feature uses filled.
+      const eventReserve = input.event === "ade_feature_used" ? reserve : 0;
+      if ((state.quota.acceptedByEvent[input.event] ?? 0) >= EVENT_DAILY_BUDGETS[input.event] + eventReserve) {
         return drop("daily_budget");
       }
 

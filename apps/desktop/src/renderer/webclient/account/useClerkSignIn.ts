@@ -12,7 +12,7 @@ import {
 import { runClerkCaptcha, signUpNeedsCaptcha } from "./clerkCaptcha";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { captureError } from "../../../shared/sentry/capture";
-import { forgetWebGravityAttribution, webGravityMeasure } from "../preConnectAnalytics";
+import { captureWebSignIn, forgetWebGravityAttribution, webGravityMeasure, type WebSignInMethod } from "../preConnectAnalytics";
 import { IN_APP_BROWSER_GOOGLE_HINT, isEmbeddedInAppBrowser } from "./inAppBrowser";
 import { sendXSignupConversion } from "./xSignupConversion";
 import {
@@ -52,6 +52,16 @@ export type ClerkSignInSetup = {
    * id there.
    */
   landingUrl?: string;
+  /** The way in the person already picked on daex.dev. */
+  autoStart?: {
+    method: "github" | "google" | "apple" | "email";
+    /** The card starts it by itself. False on a page they came back to: that one shows the buttons. */
+    due: boolean;
+    /** Uses up the one automatic start. False: it was used already. */
+    spend: () => boolean;
+    /** It came to nothing here. */
+    ended: (how: "sign_in_failed" | "sign_in_cancelled") => void;
+  };
   /**
    * Where a sign-up this card makes comes from, sent to Clerk as
    * `unsafe_metadata` (`daex_signup_surface`, `daex_signup_source`,
@@ -116,54 +126,74 @@ function saveLastSignInProvider(provider: LastSignInProvider): void {
 
 type PendingGithubAuth = { signInId: string; redeemSecret: string; mode: "install" | "authorize"; savedAt: number };
 
-const STORAGE_NAMES = ["sessionStorage", "localStorage"] as const;
+/** The storage every tab shares comes first: GitHub can come back in a tab that didn't start the sign-in. */
+const STORAGE_NAMES = ["localStorage", "sessionStorage"] as const;
+
+/** One row per sign-in, so one tab never ends another tab's. */
+function githubAuthKey(signInId: string): string {
+  return `${GITHUB_AUTH_PENDING_KEY}:${signInId}`;
+}
+
+/** The sign-ins still open, newest first. Old and unreadable rows are removed. */
+function pendingGithubAuths(): PendingGithubAuth[] {
+  const found: PendingGithubAuth[] = [];
+  for (const name of STORAGE_NAMES) {
+    try {
+      const store = window[name];
+      for (const key of Object.keys(store).filter((entry) => entry.startsWith(GITHUB_AUTH_PENDING_KEY))) {
+        let row: Partial<PendingGithubAuth> | null = null;
+        try {
+          row = JSON.parse(store.getItem(key) ?? "null") as Partial<PendingGithubAuth> | null;
+        } catch {
+          // Unreadable: removed below.
+        }
+        if (
+          typeof row?.signInId !== "string"
+          || typeof row.redeemSecret !== "string"
+          || typeof row.savedAt !== "number"
+          || Date.now() - row.savedAt > GITHUB_AUTH_PENDING_TTL_MS
+        ) {
+          store.removeItem(key);
+          continue;
+        }
+        found.push({
+          signInId: row.signInId,
+          redeemSecret: row.redeemSecret,
+          mode: row.mode === "authorize" ? "authorize" : "install",
+          savedAt: row.savedAt,
+        });
+      }
+    } catch {
+      // Blocked storage (the getter itself can throw SecurityError in hardened browsers).
+    }
+  }
+  return found.sort((left, right) => right.savedAt - left.savedAt);
+}
 
 function savePendingGithubAuth(signInId: string, redeemSecret: string, mode: "install" | "authorize"): boolean {
+  pendingGithubAuths();
+  const key = githubAuthKey(signInId);
   const serialized = JSON.stringify({ signInId, redeemSecret, mode, savedAt: Date.now() } satisfies PendingGithubAuth);
   for (const name of STORAGE_NAMES) {
     try {
       const store = window[name];
-      store.setItem(GITHUB_AUTH_PENDING_KEY, serialized);
-      if (store.getItem(GITHUB_AUTH_PENDING_KEY) === serialized) return true;
+      store.setItem(key, serialized);
+      if (store.getItem(key) === serialized) return true;
     } catch {
-      // Try next storage backend (getter itself can throw SecurityError in hardened browsers).
+      // Try the next storage.
     }
   }
   return false;
 }
 
-function readPendingGithubAuth(signInId?: string): PendingGithubAuth | null {
-  for (const name of STORAGE_NAMES) {
-    try {
-      const raw = window[name].getItem(GITHUB_AUTH_PENDING_KEY);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw) as Partial<PendingGithubAuth>;
-      if (
-        typeof parsed.signInId !== "string"
-        || typeof parsed.redeemSecret !== "string"
-        || typeof parsed.savedAt !== "number"
-        || Date.now() - parsed.savedAt > GITHUB_AUTH_PENDING_TTL_MS
-        || (signInId !== undefined && parsed.signInId !== signInId)
-      ) {
-        continue;
-      }
-      return {
-        signInId: parsed.signInId,
-        redeemSecret: parsed.redeemSecret,
-        mode: parsed.mode === "authorize" ? "authorize" : "install",
-        savedAt: parsed.savedAt,
-      };
-    } catch {
-      // Ignore corrupt/blocked storage.
-    }
-  }
-  return null;
+function readPendingGithubAuth(signInId: string): PendingGithubAuth | null {
+  return pendingGithubAuths().find((row) => row.signInId === signInId) ?? null;
 }
 
-function clearPendingGithubAuth(): void {
+function clearPendingGithubAuth(signInId: string): void {
   for (const name of STORAGE_NAMES) {
     try {
-      window[name].removeItem(GITHUB_AUTH_PENDING_KEY);
+      window[name].removeItem(githubAuthKey(signInId));
     } catch {
       // Ignore blocked storage.
     }
@@ -188,6 +218,48 @@ function errorText(error: unknown, fallback: string): string {
   }
   return fallback;
 }
+
+const FAILURE_REASONS: Record<string, string> = {
+  form_code_incorrect: "invalid_code",
+  form_code_expired: "expired",
+  verification_expired: "expired",
+  github_auth_missing: "expired",
+  sign_in_gone: "expired",
+  github_auth_denied: "cancelled",
+  denied: "cancelled",
+  oauth_access_denied: "cancelled",
+  github_auth_requested: "org_approval",
+  no_verified_email: "no_verified_email",
+  form_identifier_invalid: "invalid_email",
+  form_param_format_invalid: "invalid_email",
+  no_email_code: "wrong_method",
+  account_locked: "account_locked",
+  user_locked: "account_locked",
+  sign_up_incomplete: "more_steps",
+  sign_in_incomplete: "more_steps",
+  too_many_requests: "rate_limited",
+};
+/** The box was empty: not an attempt. */
+const NOT_ATTEMPTS = new Set(["email_required", "code_required"]);
+
+/** Why a sign-in failed, for analytics: a closed reason and the error's own name. */
+function signInFailure(cause: unknown): { reason: string; code: string } {
+  if (!(cause instanceof ClerkApiError)) {
+    const network = expectedErrorKind(cause) === "network"
+      || (cause instanceof Error && (cause.name === "TypeError" || cause.name === "TimeoutError"));
+    return { reason: network ? "network" : "other", code: network ? "network" : "unknown" };
+  }
+  const reason = FAILURE_REASONS[cause.code]
+    ?? (cause.code.startsWith("captcha") ? "captcha" : null)
+    ?? (cause.status === 429 ? "rate_limited" : cause.status >= 500 ? "unavailable" : "other");
+  return { reason, code: cause.code };
+}
+
+const OAUTH_METHODS: Record<string, WebSignInMethod> = {
+  oauth_github: "github",
+  oauth_google: "google",
+  oauth_apple: "apple",
+};
 
 /** The card falls back to Clerk's hosted page; report why, so a Clerk API change or outage shows up. */
 function reportUnavailable(reason: string, cause?: unknown): void {
@@ -271,6 +343,8 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
   /** After "Use another account" (or a sign-out), Google and GitHub show their account picker. */
   const selectAccountRef = useRef(setup.fresh);
   const captchaBypassRef = useRef(false);
+  /** The sign-in this page itself left for GitHub with; other tabs have their own. */
+  const githubAuthLeftForRef = useRef<string | null>(null);
   const setupRef = useRef(setup);
   setupRef.current = setup;
   const finishedRef = useRef(false);
@@ -298,12 +372,13 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
    * A step this card does not show (a second factor): the card's one button
    * takes over and opens Clerk's hosted page, which can ask for it.
    */
-  const handToHostedPage = useCallback(() => {
+  const handToHostedPage = useCallback((method: WebSignInMethod) => {
+    captureWebSignIn("handed_off", method);
     setError(null);
     setStep({ kind: "unavailable" });
   }, []);
 
-  const finish = useCallback(async (sessionId: string | null) => {
+  const finish = useCallback(async (sessionId: string | null, method: WebSignInMethod) => {
     if (finishedRef.current) return;
     finishedRef.current = true;
     setStep({ kind: "finishing", message: "Signing you in…" });
@@ -311,8 +386,11 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
       if (sessionId) await api.touchSession(sessionId);
       // The kept ad click served this sign-up, or this person already had an account: it is not used again.
       forgetWebGravityAttribution();
+      // Before `finish`, which can leave the page.
+      captureWebSignIn("completed", method);
       await setupRef.current.finish((url) => api.decorateNavigationUrl(url));
     } catch (cause) {
+      captureWebSignIn("failed", method, signInFailure(cause));
       finishedRef.current = false;
       setError(errorText(cause, "Sign-in didn't complete. Try again."));
       setStep({ kind: "form" });
@@ -327,14 +405,15 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
   const resumeOAuth = useCallback(async (env: ClerkEnvironment, client: ClerkClientState) => {
     const { signIn, signUp } = client;
     const oauthStrategy = signIn?.firstFactorVerification.strategy ?? signUp?.externalAccountVerification.strategy;
+    const method = OAUTH_METHODS[oauthStrategy ?? ""] ?? "hosted";
     const finishOAuth = (sessionId: string) => {
       if (oauthStrategy === "oauth_github" || oauthStrategy === "oauth_google" || oauthStrategy === "oauth_apple") {
         saveLastSignInProvider(oauthStrategy);
       }
-      return finish(sessionId);
+      return finish(sessionId, method);
     };
     if (signIn?.status === "complete" && signIn.createdSessionId) return finishOAuth(signIn.createdSessionId);
-    if (signIn?.status === "needs_second_factor") return handToHostedPage();
+    if (signIn?.status === "needs_second_factor") return handToHostedPage(method);
     if (signUp?.status === "complete" && signUp.createdSessionId) {
       sendXSignupConversion();
       return finishOAuth(signUp.createdSessionId);
@@ -369,7 +448,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
         created.status === "missing_requirements"
         && (created.missingFields.includes("email_address") || created.unverifiedFields.includes("email_address"))
       ) {
-        return handToHostedPage();
+        return handToHostedPage(method);
       }
       reportSignUpIncomplete(created, "oauth");
       throw new ClerkApiError({
@@ -382,7 +461,8 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     const failure = signIn?.firstFactorVerification.errorMessage ?? signUp?.externalAccountVerification.errorMessage;
     const session = activeClerkSession(client);
     if (!failure && session) return finishOAuth(session.id);
-    throw new ClerkApiError({ code: "oauth_incomplete", message: failure ?? "Sign-in didn't complete. Try again.", status: 200 });
+    const failureCode = signIn?.firstFactorVerification.errorCode ?? signUp?.externalAccountVerification.errorCode;
+    throw new ClerkApiError({ code: failureCode ?? "oauth_incomplete", message: failure ?? "Sign-in didn't complete. Try again.", status: 200 });
   }, [api, createSignUp, finish, handToHostedPage]);
 
   /** Clears a session left from before so a new sign-in can start (Clerk keeps one session per browser). */
@@ -431,6 +511,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
         if (cancelled) return;
         if (!env.emailCodeEnabled && env.socialStrategies.length === 0) {
           reportUnavailable("no_sign_in_methods");
+          captureWebSignIn("handed_off", "hosted", { reason: "unavailable", code: "no_sign_in_methods" });
           setStep({ kind: "unavailable" });
           return;
         }
@@ -445,16 +526,16 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
             const directory = setupRef.current.directoryBaseUrl?.replace(/\/+$/, "");
             const pending = readPendingGithubAuth(githubAuthReturn.signInId);
             if (!directory || !pending) {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               throw new ClerkApiError({ code: "github_auth_missing", message: "That GitHub sign-in expired. Try again.", status: 0 });
             }
             if (githubAuthReturn.status === "denied") {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               if (pending.mode === "install") setShowDirectGithubFallback(true);
               throw new ClerkApiError({ code: "github_auth_denied", message: "GitHub sign-in was cancelled.", status: 0 });
             }
             if (githubAuthReturn.status === "requested") {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               setShowDirectGithubFallback(true);
               throw new ClerkApiError({
                 code: "github_auth_requested",
@@ -463,7 +544,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
               });
             }
             if (!githubAuthReturn.code) {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               throw new ClerkApiError({ code: "github_auth_missing_code", message: "GitHub sign-in didn't complete. Try again.", status: 0 });
             }
             const res = await fetch(`${directory}${GITHUB_APP_PATHS.authRedeem}`, {
@@ -478,7 +559,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
             });
             const data = await res.json().catch(() => null) as GithubAppAccountAuthRedeemResponse | null;
             if (data?.resultCode === "two_factor_required") {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               await startClerkOAuth("oauth_github", false);
               return;
             }
@@ -490,7 +571,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
                   handled: true,
                 });
               } else {
-                clearPendingGithubAuth();
+                clearPendingGithubAuth(githubAuthReturn.signInId);
               }
               const message = data?.resultCode === "no_verified_email"
                 ? "GitHub didn't share a verified email address. Verify your email on GitHub or sign in another way."
@@ -501,13 +582,13 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
                     : "GitHub sign-in didn't complete. Try again.";
               throw new ClerkApiError({ code: data?.resultCode ?? "github_auth_failed", message, status: res.status });
             }
-            clearPendingGithubAuth();
+            clearPendingGithubAuth(githubAuthReturn.signInId);
             if (initialClient.sessions.length > 0) await api.removeSessions();
             const signedIn = await api.createSignIn({ strategy: "ticket", ticket: data.ticket });
             if (signedIn.status === "complete" && signedIn.createdSessionId) {
               saveLastSignInProvider("oauth_github");
               if (data.isNewAccount) sendXSignupConversion();
-              await finish(signedIn.createdSessionId);
+              await finish(signedIn.createdSessionId, "github");
               return;
             }
             throw new ClerkApiError({ code: "ticket_incomplete", message: "Sign-in didn't complete. Try again.", status: 200 });
@@ -520,6 +601,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
                 handled: true,
               });
             }
+            captureWebSignIn("failed", "github", signInFailure(cause));
             setError(errorText(cause, "GitHub sign-in didn't complete. Try again."));
             setStep({ kind: "form" });
           }
@@ -532,6 +614,9 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
             await resumeOAuth(env, initialClient);
           } catch (cause) {
             if (cancelled) return;
+            const { signIn, signUp } = initialClient;
+            const strategy = signIn?.firstFactorVerification.strategy ?? signUp?.externalAccountVerification.strategy;
+            captureWebSignIn("failed", OAUTH_METHODS[strategy ?? ""] ?? "hosted", signInFailure(cause));
             setError(errorText(cause, "Sign-in didn't complete. Try again."));
             setStep({ kind: "form" });
           }
@@ -553,6 +638,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
         if (!(cause instanceof ClerkApiError && cause.code === "origin_invalid") && !isExpectedNetwork) {
           reportUnavailable("load_failed", cause);
         }
+        captureWebSignIn("handed_off", "hosted", signInFailure(cause));
         setStep({ kind: "unavailable" });
       }
     })();
@@ -572,7 +658,8 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
       setBusy(null);
       setStep((current) => (current.kind === "finishing" ? { kind: "form" } : current));
       // If the user pressed Back from GitHub's install screen, surface the direct sign-in link now.
-      if (readPendingGithubAuth()?.mode === "install") {
+      const leftFor = githubAuthLeftForRef.current;
+      if (leftFor && readPendingGithubAuth(leftFor)?.mode === "install") {
         setShowDirectGithubFallback(true);
       }
     };
@@ -580,12 +667,16 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     return () => window.removeEventListener("pageshow", onPageShow);
   }, []);
 
-  const run = useCallback(async (label: ClerkSignInBusy, work: () => Promise<void>, fallback: string) => {
+  /** `method` is the way in this step belongs to; null for one that is not a sign-in. */
+  const run = useCallback(async (label: ClerkSignInBusy, method: WebSignInMethod | null, work: () => Promise<void>, fallback: string) => {
     setBusy(label);
     setError(null);
     try {
       await work();
     } catch (cause) {
+      if (method && !(cause instanceof ClerkApiError && NOT_ATTEMPTS.has(cause.code))) {
+        captureWebSignIn("failed", method, signInFailure(cause));
+      }
       setError(errorText(cause, fallback));
     } finally {
       setBusy(null);
@@ -644,23 +735,28 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     // Hardened/private browsers that refuse both sessionStorage and localStorage
     // cannot preserve `redeemSecret` across the redirect; fall back to Clerk OAuth.
     if (!savePendingGithubAuth(data.signInId, data.redeemSecret, mode)) return false;
+    githubAuthLeftForRef.current = data.signInId;
     window.location.assign(data.authorizeUrl);
     await new Promise(() => undefined);
     return true;
   }, []);
 
-  const retryGithubDirectSignIn = useCallback(() => run("oauth_oauth_github", async () => {
+  const retryGithubDirectSignIn = useCallback(() => run("oauth_oauth_github", "github", async () => {
+    captureWebSignIn("started", "github");
     setShowDirectGithubFallback(false);
     const handled = await startGithubOneStep("authorize");
     if (!handled) await startClerkOAuth("oauth_github", false);
   }, "GitHub sign-in isn't available right now. Try another."), [run, startClerkOAuth, startGithubOneStep]);
 
   const continueWithProvider = useCallback((strategy: string) => {
+    const method = OAUTH_METHODS[strategy] ?? "hosted";
+    captureWebSignIn("started", method);
     if (strategy === "oauth_google" && isEmbeddedInAppBrowser()) {
+      captureWebSignIn("failed", method, { reason: "in_app_browser", code: "in_app_browser" });
       setError(IN_APP_BROWSER_GOOGLE_HINT);
       return Promise.resolve();
     }
-    return run(`oauth_${strategy}`, async () => {
+    return run(`oauth_${strategy}`, method, async () => {
       if (strategy === "oauth_github") {
         // Returning GitHub users go straight to 0-click authorize; new users hit 1-screen Install & Authorize.
         const mode: "install" | "authorize" = lastUsedProvider === "oauth_github" && !selectAccountRef.current ? "authorize" : "install";
@@ -677,9 +773,10 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     return await api.prepareSignUpEmailCode(created.id);
   }, [api, createSignUp, environment, needsCaptcha]);
 
-  const submitEmail = useCallback((rawEmail: string) => run("email", async () => {
+  const submitEmail = useCallback((rawEmail: string) => run("email", "email", async () => {
     const email = rawEmail.trim();
     if (!email) throw new ClerkApiError({ code: "email_required", message: "Enter your email address.", status: 0 });
+    captureWebSignIn("started", "email");
     let signIn: ClerkSignIn | null = null;
     try {
       signIn = await withFreshClient(() => api.createSignIn({ identifier: email }));
@@ -688,6 +785,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     }
     if (!signIn) {
       const signUp = await startSignUp(email);
+      captureWebSignIn("code_sent", "email");
       setStep({ kind: "code", email, flow: "sign_up", attemptId: signUp.id, sends: 1 });
       return;
     }
@@ -700,10 +798,11 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
       });
     }
     const prepared = await api.prepareSignInEmailCode(signIn.id, emailAddressId);
+    captureWebSignIn("code_sent", "email");
     setStep({ kind: "code", email, flow: "sign_in", attemptId: prepared.id, sends: 1 });
   }, "Couldn't send a code to that address. Check it and try again."), [api, run, startSignUp, withFreshClient]);
 
-  const submitCode = useCallback((rawCode: string) => run("code", async () => {
+  const submitCode = useCallback((rawCode: string) => run("code", "email", async () => {
     if (step.kind !== "code") return;
     const code = rawCode.replace(/\s+/g, "");
     if (!code) throw new ClerkApiError({ code: "code_required", message: "Enter the code from the email.", status: 0 });
@@ -711,9 +810,9 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
       const result = await api.attemptSignInEmailCode(step.attemptId, code);
       if (result.status === "complete" && result.createdSessionId) {
         saveLastSignInProvider("email");
-        return finish(result.createdSessionId);
+        return finish(result.createdSessionId, "email");
       }
-      if (result.status === "needs_second_factor") return handToHostedPage();
+      if (result.status === "needs_second_factor") return handToHostedPage("email");
       throw new ClerkApiError({ code: "sign_in_incomplete", message: "Your account needs another step. Try Google, GitHub or Apple.", status: 0 });
     }
     // The code box stays open while the email is checked: the account gets the promo code it shows now, not the one it had then.
@@ -732,13 +831,13 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
     if (result.status === "complete" && result.createdSessionId) {
       saveLastSignInProvider("email");
       sendXSignupConversion();
-      return finish(result.createdSessionId);
+      return finish(result.createdSessionId, "email");
     }
     reportSignUpIncomplete(result, "email");
     throw new ClerkApiError({ code: "sign_up_incomplete", message: "Your account needs another step. Try Google, GitHub or Apple.", status: 0 });
   }, "That code didn't work. Check it and try again."), [api, finish, handToHostedPage, run, step]);
 
-  const resendCode = useCallback(() => run("resend", async () => {
+  const resendCode = useCallback(() => run("resend", "email", async () => {
     if (step.kind !== "code") return;
     if (step.flow === "sign_up") {
       await api.prepareSignUpEmailCode(step.attemptId);
@@ -753,10 +852,10 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
 
   const continueAsCurrent = useCallback(() => {
     if (step.kind !== "choose") return;
-    void finish(step.session.id);
+    void finish(step.session.id, "existing_session");
   }, [finish, step]);
 
-  const switchAccount = useCallback(() => run("switch", async () => {
+  const switchAccount = useCallback(() => run("switch", null, async () => {
     await api.removeSessions();
     selectAccountRef.current = true;
     setStep({ kind: "form" });

@@ -3,6 +3,7 @@ import { Container } from "../../../components/dx/Section";
 import { AppStoreConnectPipeline } from "../../../components/dx/AppStoreConnectPipeline";
 import { IosPathRow, IosPhoneStage } from "../../../components/dx/pages2/IosHero";
 import { FILMS, FilmStage } from "../../../components/dx/pages/Film";
+import { MARKETING_SCREENS } from "../../../lib/marketingAnalytics";
 import { CloudCtas, CloudFinal } from "./common";
 import { Fit, RiseHero, StackCards, Title, type StackCard } from "./kit";
 
@@ -58,6 +59,7 @@ export function IosAppsPage() {
           </>
         }
         ctas={<CloudCtas />}
+        prompt={MARKETING_SCREENS.PRODUCT_IOS_APPS}
         extra={<IosPathRow />}
         media={<IosPhoneStage />}
       />

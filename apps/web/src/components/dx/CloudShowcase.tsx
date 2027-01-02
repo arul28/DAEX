@@ -61,7 +61,7 @@ export function CloudShowcase({ className }: { className?: string }) {
   };
 
   return (
-    <Sheet tone="char" id="cloud" className={className}>
+    <Sheet tone="char" id="cloud" section="cloud" className={className}>
       <div aria-hidden className="dx-sheet-bg dx-mist">
         <img src="/images/redesign/mist-dark.webp" alt="" loading="lazy" decoding="async" className="absolute inset-x-0 bottom-0 h-[80%] w-full object-cover" />
         <div className="absolute inset-0 bg-[linear-gradient(180deg,#110f1a_0%,rgba(17,15,26,0.7)_40%,rgba(17,15,26,0.15)_78%,rgba(17,15,26,0.55)_100%)]" />

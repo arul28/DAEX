@@ -52,6 +52,7 @@ export function mapRepository(value: unknown): GithubDirectRepository | null {
     private: bool(value.private),
     defaultBranch: str(value.default_branch),
     pushedAt: str(value.pushed_at),
+    archived: bool(value.archived),
     htmlUrl: str(value.html_url),
     permissions,
   };

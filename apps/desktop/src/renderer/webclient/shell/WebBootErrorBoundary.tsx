@@ -1,6 +1,7 @@
 import React from "react";
 import { BRAND } from "../../../shared/brand";
 import { captureError } from "../../../shared/sentry/capture";
+import { hasSitePromptHash } from "../../../shared/sitePrompt";
 import {
   cancelPendingStaleChunkReload,
   isChunkLoadFailure,
@@ -44,7 +45,9 @@ export function reportWebBootError(
   if (isGuardedChunk && typeof navigator !== "undefined" && navigator.onLine === false) {
     return;
   }
-  const route = window.location.hash || window.location.pathname;
+  // A prompt from daex.dev is no route, and never leaves this browser.
+  const { hash, pathname } = window.location;
+  const route = hash && !hasSitePromptHash(hash) ? hash : pathname;
   void withOptionalChunkImport(() => import("../sentry"))
     .then((sentryMod) => {
       sentryMod.initWebClientSentry();

@@ -31,7 +31,7 @@ import {
 } from "../../../lib/cloudPricing";
 import { useLivePricing } from "../../../lib/pricingView";
 import { planHref } from "../../../lib/planLinks";
-import { MARKETING_CTA_LABELS, MARKETING_FEATURES } from "../../../lib/marketingAnalytics";
+import { MARKETING_CTA_LABELS, MARKETING_FEATURES, MARKETING_SCREENS } from "../../../lib/marketingAnalytics";
 import { Container, Sheet } from "../../../components/dx/Section";
 import { Reveal } from "../../../components/dx/Reveal";
 import { AdVisitorCtas } from "../../../components/dx/ctas";
@@ -594,6 +594,7 @@ export function FreePage() {
           </>
         }
         ctas={<AdVisitorCtas position={POS} />}
+        prompt={MARKETING_SCREENS.PRODUCT_FREE}
         note="No GitHub or credit card required to start · Free Models available in US, Canada, UK & Australia"
         media={<HeroGlance />}
         mediaClass="w-full"

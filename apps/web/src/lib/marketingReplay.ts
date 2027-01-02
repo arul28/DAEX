@@ -102,6 +102,8 @@ function buildConfig(apiHost: string, distinctId: string, allowed: { value: bool
     session_recording: {
       maskAllInputs: true,
       maskInputOptions: { password: true },
+      // Always the same mask, so a replay never shows how long a typed prompt is.
+      maskInputFn: (text) => (text ? "*****" : ""),
       maskTextSelector: `[${MASK_ALL_TEXT_ATTRIBUTE}] *`,
       // On the link pages an "Open in ADE" `href` and similar attributes carry
       // repository, branch and path from the link: masked there. Layout and

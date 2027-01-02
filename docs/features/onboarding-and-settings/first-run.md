@@ -7,11 +7,25 @@ The default target is the main checkout on Small Linux in DAEX Cloud,
 subject to [Free access rules](../ade-cloud/README.md#free-access-without-github).
 Desktop can also start locally.
 
-With no projects, Home keeps its usual greeting and prompt box. Under them,
-half of accounts (`samplePromptsShownFor`, fixed per account) also see three
-sample prompts (`SamplePrompts.tsx`): an iPhone app, a browser game and a
-site built by a crew. Choosing one fills the prompt box and sends nothing.
-`home_landing_seen` carries the group and `home_sample_prompt_used` the sample.
+With no projects, half of accounts (`homeFirstPageGroupFor`, fixed per account)
+get the new first page: the greeting, the prompt box and two cards. The first
+lists GitHub repositories and, on the desktop, local folders. With neither, it
+is **Free for you**, with only what this account can use. Choosing a repository
+or folder opens Add project with it filled in, and Home then keeps the new
+project selected. **Get started** ticks itself from real state
+(`homeChecklist.ts`) and stays in the Contributions slot after the first
+project, until it is done or closed.
+
+The other half see the classic page. Under its prompt box, half of those
+accounts (`samplePromptsShownFor`, fixed per account) also see three sample
+prompts (`SamplePrompts.tsx`): an iPhone app, a browser game and a site built
+by a crew. Choosing one fills the prompt box and sends nothing.
+`home_landing_seen` carries both groups and `home_sample_prompt_used` the sample.
+
+On DAEX Cloud, Home starts on a free model when the account has no sign-in or
+key of its own there (`useCloudNothingSignedIn.ts`), for a new project and an
+existing one. A model picked in the box stays when the project changes, while
+the new destination can run it.
 
 Use [Add project](./README.md#add-project) to choose storage for a new
 project or open a GitHub repository or local folder. Work opens

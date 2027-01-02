@@ -765,6 +765,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         awaitingAuth: false,
       };
     }
+    if (target.kind === "free" && showsFreeEntry) return { rail: "free", awaitingAuth: false };
     // Smart target: favorites -> recents -> first signed-in provider -> free / first provider.
     if (favorites.length > 0) return { rail: "favorites", awaitingAuth: false };
     if (hasListedRecent) return { rail: "recents", awaitingAuth: false };
@@ -2180,8 +2181,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         // window (a laptop browser tab) shrinks the body instead of running it
         // off the bottom of the viewport. Outside a popover the variable is
         // unset and the viewport is the cap.
-        // The width cap divides out DAEX Web's zoom, which `vw` ignores.
-        "flex max-h-[var(--radix-popover-content-available-height,100vh)] w-[460px] max-w-[calc(100vw_/_var(--ade-web-zoom-factor,1)_-_32px)] flex-col overflow-hidden",
+        // Both caps divide out DAEX Web's zoom, which `vw` and Radix's number ignore.
+        "flex max-h-[calc(var(--radix-popover-content-available-height,100vh)_/_var(--ade-web-zoom-factor,1))] w-[460px] max-w-[calc(100vw_/_var(--ade-web-zoom-factor,1)_-_32px)] flex-col overflow-hidden",
         POPOVER_SURFACE_CLASS,
       )}
       onKeyDown={handleListKeyDown}

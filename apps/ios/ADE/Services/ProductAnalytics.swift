@@ -991,7 +991,13 @@ final class ProductAnalytics {
   static let firstOpenSentDefaultsKey = "ade.analytics.first-open-sent.v1"
   static let clerkIdSetForHashDefaultsKey = "ade.analytics.clerk-id-set-for-hash.v1"
   static let allowedEventNames = Set(ADEAnalyticsEventName.allCases.map(\.rawValue))
+  /// Screens and feature uses share this many a day. The key steps (an app
+  /// open, a sign-in, a computer connecting, an error) have only their own
+  /// limits below, so a busy day of screens cannot use up their room.
   static let dailyEventLimit = 20
+  private static let routineEvents: Set<String> = [
+    ADEAnalyticsEventName.screenViewed.rawValue, ADEAnalyticsEventName.featureUsed.rawValue,
+  ]
   /// PostHog's own name, so error tracking reads it. Not an `ade_mobile_*`
   /// event: it has its own allowance and its own builder.
   static let exceptionEventName = "$exception"
@@ -1005,7 +1011,8 @@ final class ProductAnalytics {
     .appOpened: 3,
     .screenViewed: 10,
     .featureUsed: 7,
-    .signInOutcome: 2,
+    // Someone who fails one way tries another: each way and its end counts.
+    .signInOutcome: 6,
     .machineAdoptionOutcome: 2,
     .pairingOutcome: 2,
     .quickConnectUsed: 2,
@@ -1405,7 +1412,7 @@ final class ProductAnalytics {
     capture(
       .signInOutcome,
       properties: properties,
-      foregroundDeduplicationKey: "sign_in:\(outcome.rawValue)"
+      foregroundDeduplicationKey: "sign_in:\(outcome.rawValue):\(provider ?? "")"
     )
   }
 
@@ -1600,8 +1607,8 @@ final class ProductAnalytics {
 
   private func reserve(name: String, limit: Int, in budget: inout DailyBudget) -> Bool {
     let eventCount = budget.counts[name, default: 0]
-    guard budget.total < Self.dailyEventLimit,
-          eventCount < limit else {
+    guard eventCount < limit,
+          !Self.routineEvents.contains(name) || budget.total < Self.dailyEventLimit else {
       return false
     }
     budget.total += 1
@@ -1654,7 +1661,7 @@ final class ProductAnalytics {
       pendingEvents.append(PendingEvent(
         name: .analyticsBudget,
         properties: [
-          "sent_count": min(max(previousBudget.total, 0), Self.dailyEventLimit),
+          "sent_count": min(max(previousBudget.total, 0), 9_999),
           "dropped_count": min(max(previousBudget.dropped, 0), 9_999),
           "drop_reason": dominantReason,
         ]

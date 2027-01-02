@@ -40,11 +40,13 @@ import {
   type PublishToGithubRequestCard,
 } from "../shared/publishToGithubRequest";
 import { listModelDescriptorsForProvider, type ModelProviderGroup } from "../shared/modelRegistry";
-import { CLOUD_REMOTE_SIGN_IN, type CloudAccountSignIns, type CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
+import { CLOUD_REMOTE_SIGN_IN, type CloudAccountSignIns, type CloudAccountSignInsWithCarried, type CloudModelCatalog } from "../../../account-directory/src/cloud/contract";
+import type { ProviderLoginStatus } from "../shared/types/providerLogins";
 import { OPEN_CODE_CONSOLE_BASE_URL, type ApiConnection, type ApiConnectionOperation } from "../shared/apiConnections";
 import { isOpenRouterApi } from "../shared/connectionCompatibility";
 import { nativeKeyEndpoint, sameNativeKey, type NativeKeySource } from "../shared/nativeKeyLink";
 import { applyConnectionChange, emptyConnectionPreferences } from "../shared/connectionPreferences";
+import { ADE_FREE_MODELS } from "../shared/adeFreeModels";
 import { DAEX_CLOUD_WHERE_KEY } from "../shared/whereScope";
 
 const SLOW_COPY_MS = 60_000;
@@ -270,6 +272,14 @@ function mockCloudLaunches() {
         defaultReasoningEffort: model.defaultReasoningEffort ?? null,
         fast: false,
       }));
+      // As the account server lists them for an account with DAEX Free Models.
+      if (row.provider === "opencode" && params.get("mockFreeModels") === "on") {
+        for (const model of ADE_FREE_MODELS) {
+          if (!model.paidOnly && !models.some(item => item.id === model.id)) {
+            models.push({ id: model.id, displayName: model.displayName, reasoningTiers: [], defaultReasoningEffort: null, fast: false });
+          }
+        }
+      }
       if (row.provider === "opencode" && params.get("mockApiConnections") === "routing") {
         for (const model of consoleModels) {
           if (!models.some(item => item.id === model.id)) {
@@ -288,7 +298,7 @@ function mockCloudLaunches() {
     id, label, providers: [id], method: "key", keyName, keyUrl: null, saved: false, savedAt: null,
     rejectedAt: null, eligibleForExplicitUse: false, eligibleForAutomaticUse: false, useForCloudChats: false,
   });
-  let signIns: CloudAccountSignIns = {
+  let signIns: CloudAccountSignInsWithCarried = {
     signIns: [
       agentKey("claude", "Claude", "Anthropic API key"),
       agentKey("codex", "Codex", "OpenAI API key"),
@@ -297,6 +307,8 @@ function mockCloudLaunches() {
       key("qwen", "Qwen Code", ["qwen"], "DashScope API key"),
     ],
     unknown: false,
+    // No sign-in came from a computer either, so the account's answer is known.
+    carried: { antigravity: false },
   };
   // A sign-in on a cloud computer: a link after a moment, a code to paste for Claude, Devin and Antigravity, and done a few reads later.
   let reads = 0;
@@ -512,7 +524,35 @@ export function applyBrowserMockProjectFlows(
     };
   }
   if (params.has("mockNoProjects")) {
-    ade.project.accountList = async () => ({ state: "ready", projects: [] });
+    // A new account: no key of its own, and no sign-in that reaches DAEX Cloud.
+    const accountCall = ade.adeCloud?.accountCall;
+    if (!params.has("mockApiConnections")) {
+      ade.adeCloud = { ...ade.adeCloud, accountCall: async (call: { call: string }) => call.call === "apiConnections"
+        ? { ok: true, result: { connections: [], nativeKeys: [], preferences: { version: 1, targets: [] }, preferencesRevision: "preview" } }
+        : accountCall?.(call) };
+    }
+    if (!params.has("mockSignIns")) {
+      ade.providerLogins = {
+        ...ade.providerLogins,
+        status: async (): Promise<ProviderLoginStatus> => ({
+          thisComputer: { capture: "on", reason: null, message: null, label: "This Mac", cloudComputer: false, lastPassAt: null },
+          cloud: { enabled: true, inUse: {} },
+          signIns: [],
+          providers: [],
+          applied: null,
+        }),
+      };
+      ade.cloud = { ...ade.cloud, cloudSignInStatus: async () => ({ saved: [], unknown: false }) };
+    }
+    const added: ReturnType<typeof accountProject>[] = [];
+    ade.project.accountList = async () => ({ state: "ready", projects: [...added] });
+    // A repository added from the first page joins the account, with no copy on a computer.
+    ade.project.accountAdd = async (repoUrl: string) => {
+      const [owner = "octo", name = "project"] = new URL(repoUrl).pathname.slice(1).replace(/\.git$/, "").split("/");
+      const project = accountProject(`n${added.length + 1}`, { storageKind: "github", owner, name });
+      added.push(project);
+      return { ok: true as const, project };
+    };
     // The first prompt creates a project, and Work opens on that one.
     ade.project.switchToPath = async (rootPath: string) => ({
       ...deps.openProject,
