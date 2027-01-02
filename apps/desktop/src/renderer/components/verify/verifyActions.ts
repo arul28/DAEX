@@ -42,6 +42,8 @@ export async function enableVerify(repo: string, options: EnableVerifyOptions, p
   const payload: VerifyRepoConfigChange = {
     enabled: true,
     trigger: options.trigger,
+    // "Every PR" explicitly includes drafts; clear the default ignoreDrafts filter so it matches the preset.
+    ...(options.trigger === "every_pr" ? { filters: { ignoreDrafts: false } } : {}),
     modelConfig: options.modelConfig,
     computeConfig: { target: options.target },
     ...proofModeConfigChange(options.proofMode, null),

@@ -27,9 +27,9 @@ type OpenPrOption = {
 type FetchState =
   | { kind: "idle" }
   | { kind: "loading" }
-  | { kind: "ready"; pulls: OpenPrOption[]; error: string | null };
+  | { kind: "ready"; pulls: OpenPrOption[]; error: string | null; truncated: boolean };
 
-async function fetchOpenPrs(repo: string, pin: OpenProjectBinding | null): Promise<{ pulls: OpenPrOption[]; error: string | null }> {
+async function fetchOpenPrs(repo: string, pin: OpenProjectBinding | null): Promise<{ pulls: OpenPrOption[]; error: string | null; truncated: boolean }> {
   const ref = verifyRepoRefOf(repo);
   let directError: string | null = null;
   if (ref && window.ade?.githubDirect) {
@@ -49,6 +49,7 @@ async function fetchOpenPrs(repo: string, pin: OpenProjectBinding | null): Promi
             updatedAt: pull.updatedAt ? Date.parse(pull.updatedAt) || null : null,
           })),
           error: null,
+          truncated: Boolean(answer.meta.truncated),
         };
       }
       directError = answer.error.message || "Couldn't load open pull requests from GitHub.";
@@ -78,6 +79,7 @@ async function fetchOpenPrs(repo: string, pin: OpenProjectBinding | null): Promi
             updatedAt: row.updatedAt ? Date.parse(row.updatedAt) || null : null,
           })),
           error: null,
+          truncated: false,
         };
       }
     } catch (error) {
@@ -90,7 +92,7 @@ async function fetchOpenPrs(repo: string, pin: OpenProjectBinding | null): Promi
     }
   }
 
-  return { pulls: [], error: directError ?? "Couldn't load open pull requests." };
+  return { pulls: [], error: directError ?? "Couldn't load open pull requests.", truncated: false };
 }
 
 /**
@@ -181,7 +183,7 @@ function VerifyPrPickerDialog({
     void fetchOpenPrs(repo, pin).then((result) => {
       if (!active) return;
       if (!result.error) loadedOkKeyRef.current = fetchKey;
-      setFetchState({ kind: "ready", pulls: result.pulls, error: result.error });
+      setFetchState({ kind: "ready", pulls: result.pulls, error: result.error, truncated: result.truncated });
     });
     return () => { active = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by pin identity.
@@ -212,6 +214,7 @@ function VerifyPrPickerDialog({
   const manualTrimmed = manualText.trim();
   const manualNumber = pullNumberOf(manualText, repo);
   const manualInvalid = manualTrimmed !== "" && !manualNumber;
+  const searchedNumber = pullNumberOf(query, repo);
 
   const start = async (prNumber: number) => {
     if (startingPr !== null) return;
@@ -307,50 +310,69 @@ function VerifyPrPickerDialog({
             <button type="button" className="kit-btn" data-size="sm" onClick={() => setAttempt((count) => count + 1)}>Try again</button>
           </div>
         ) : filtered.length ? (
-          <ul className="vf-pr-list" aria-label={`Open pull requests in ${repo}`}>
-            {filtered.map((pull) => {
-              const previous = latestRunByPr.get(pull.number);
-              const previousVerdict = previous ? verdictOf(previous, previous.bugs ?? null, config.proofPolicy) : null;
-              const busy = startingPr === pull.number;
-              const live = previous ? isVerifyRunLive(previous.status) : false;
-              const actionLabel = previous ? "Re-run" : "Check";
-              return (
-                <li key={pull.number}>
-                  <button
-                    type="button"
-                    className="kit-row vf-pr-item"
-                    disabled={startingPr !== null}
-                    title={live ? "Starts a fresh review and replaces the active one" : undefined}
-                    onClick={() => void start(pull.number)}
-                  >
-                    <GitPullRequest size={15} className="vf-pr-icon" data-draft={pull.draft || undefined} aria-hidden />
-                    <span className="vf-pr-item-main">
-                      <span className="vf-pr-item-title">
-                        <span className="kit-num vf-dim">#{pull.number}</span>
-                        <span className="vf-cut">{pull.title}</span>
-                        {pull.draft ? <span className="kit-tag">Draft</span> : null}
+          <>
+            <ul className="vf-pr-list" aria-label={`Open pull requests in ${repo}`}>
+              {filtered.map((pull) => {
+                const previous = latestRunByPr.get(pull.number);
+                const previousVerdict = previous ? verdictOf(previous, previous.bugs ?? null, config.proofPolicy) : null;
+                const busy = startingPr === pull.number;
+                const live = previous ? isVerifyRunLive(previous.status) : false;
+                const actionLabel = live ? "Check" : previous ? "Re-run" : "Check";
+                return (
+                  <li key={pull.number}>
+                    <button
+                      type="button"
+                      className="kit-row vf-pr-item"
+                      disabled={startingPr !== null}
+                      title={live ? "Opens the active review, or starts a fresh one if new commits were pushed" : undefined}
+                      onClick={() => void start(pull.number)}
+                    >
+                      <GitPullRequest size={15} className="vf-pr-icon" data-draft={pull.draft || undefined} aria-hidden />
+                      <span className="vf-pr-item-main">
+                        <span className="vf-pr-item-title">
+                          <span className="kit-num vf-dim">#{pull.number}</span>
+                          <span className="vf-cut">{pull.title}</span>
+                          {pull.draft ? <span className="kit-tag">Draft</span> : null}
+                        </span>
+                        <span className="vf-pr-item-meta">
+                          {pull.author ? <span className="vf-pr-meta-part"><User size={11} aria-hidden />{pull.author}</span> : null}
+                          <span className="vf-pr-meta-part vf-cut"><GitBranch size={11} aria-hidden /><span className="vf-cut">{pull.branch}</span></span>
+                          {pull.updatedAt ? <span>{formatAgo(pull.updatedAt, now)}</span> : null}
+                        </span>
                       </span>
-                      <span className="vf-pr-item-meta">
-                        {pull.author ? <span className="vf-pr-meta-part"><User size={11} aria-hidden />{pull.author}</span> : null}
-                        <span className="vf-pr-meta-part vf-cut"><GitBranch size={11} aria-hidden /><span className="vf-cut">{pull.branch}</span></span>
-                        {pull.updatedAt ? <span>{formatAgo(pull.updatedAt, now)}</span> : null}
+                      <span className="vf-pr-item-end">
+                        {previousVerdict ? <VerifyPill tone={previousVerdict.tone}>{previousVerdict.label}</VerifyPill> : null}
+                        <span className="vf-pr-go">
+                          {busy ? <CircleNotch size={12} className="animate-spin" aria-hidden /> : actionLabel}
+                        </span>
                       </span>
-                    </span>
-                    <span className="vf-pr-item-end">
-                      {previousVerdict ? <VerifyPill tone={previousVerdict.tone}>{previousVerdict.label}</VerifyPill> : null}
-                      <span className="vf-pr-go">
-                        {busy ? <CircleNotch size={12} className="animate-spin" aria-hidden /> : actionLabel}
-                      </span>
-                    </span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+            {fetchState.kind === "ready" && fetchState.truncated ? (
+              <p className="vf-pr-truncated" role="status">
+                Showing the {fetchState.pulls.length} newest open PRs. Enter a PR number or GitHub URL below to check an older one.
+              </p>
+            ) : null}
+          </>
         ) : (
           <div className="vf-pr-empty">
             <GitPullRequest size={18} aria-hidden />
-            <span>{query.trim() ? `No open pull request matches “${query.trim()}”.` : "No open pull requests in this repository right now."}</span>
+            <span>
+              {query.trim()
+                ? fetchState.kind === "ready" && fetchState.truncated
+                  ? `No match in the ${fetchState.pulls.length} newest open PRs. Enter its PR number or GitHub URL below.`
+                  : `No open pull request matches “${query.trim()}”.`
+                : "No open pull requests in this repository right now."}
+            </span>
+            {fetchState.kind === "ready" && fetchState.truncated && searchedNumber ? (
+              <button type="button" className="kit-btn kit-btn-primary" data-size="sm" disabled={startingPr !== null} onClick={() => void start(searchedNumber)}>
+                {startingPr === searchedNumber ? <CircleNotch size={12} className="animate-spin" aria-hidden /> : null}
+                Check PR #{searchedNumber}
+              </button>
+            ) : null}
           </div>
         )}
       </div>

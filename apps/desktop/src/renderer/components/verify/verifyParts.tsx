@@ -91,7 +91,7 @@ export function VerifyRunRow({
   const live = isVerifyRunLive(run.status);
   const computer = runComputerLabel(run, places);
   const took = runDurationMs(run, now);
-  const shownModel = modelName(run.modelId) ?? fallbackModel ?? null;
+  const shownModel = modelName(run.modelId) ?? (live ? fallbackModel : null) ?? null;
   return (
     <li>
       <button type="button" className="kit-row ade-welcome-item vf-run" onClick={() => navigate(verifyRunRoute(run.id))} title={`#${run.prNumber} ${run.prTitle}`}>

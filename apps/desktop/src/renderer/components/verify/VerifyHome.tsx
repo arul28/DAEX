@@ -362,13 +362,14 @@ function RebuildButton({ summary, places, label = "Rebuild" }: { summary: Verify
       const test = await window.ade.verify.testBoot({}, pin);
       if (!isAccountReadCurrent(stamp)) return;
       const failed = test.tiers.find((tier) => tier.status === "failed");
+      const cloud = target.kind === "cloud";
       showToast(test.ok
-        ? { tone: "success", title: "Snapshot rebuilt & verified" }
-        : { tone: "error", report: false, title: "Snapshot rebuild failed", message: test.detail ?? failed?.detail ?? undefined });
+        ? { tone: "success", title: cloud ? "Snapshot rebuilt & verified" : "Environment verified" }
+        : { tone: "error", report: false, title: cloud ? "Snapshot rebuild failed" : "Environment check failed", message: test.detail ?? failed?.detail ?? undefined });
       await readVerifyHome({ available: false });
     } catch (error) {
       if (!isAccountReadCurrent(stamp)) return;
-      showToast({ tone: "error", title: "Couldn't rebuild snapshot", message: ipcErrorMessage(error) });
+      showToast({ tone: "error", title: target.kind === "cloud" ? "Couldn't rebuild snapshot" : "Couldn't verify environment", message: ipcErrorMessage(error) });
     } finally {
       if (isAccountReadCurrent(stamp)) {
         rebuildingRepos.delete(key);

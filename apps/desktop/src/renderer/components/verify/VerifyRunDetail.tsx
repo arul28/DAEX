@@ -72,6 +72,22 @@ export function useVerifyRunDetail(runId: string | null): { detail: Detail | nul
   return { detail: current?.detail ?? null, error: current?.error ?? null, retry: load, set };
 }
 
+/** Walk chained `supersededBy` pointers (A -> B -> C) across known runs so "Open latest" lands on the newest review. */
+function resolveLatestRunId(run: VerifyRun | null, recentRuns: readonly VerifyRun[] | undefined): string | null {
+  const initial = run?.supersededBy;
+  if (!run || !initial || initial === run.id) return null;
+  const byId = new Map((recentRuns ?? []).map((entry) => [entry.id, entry]));
+  const seen = new Set<string>([run.id]);
+  let current = initial;
+  while (!seen.has(current)) {
+    seen.add(current);
+    const next = byId.get(current)?.supersededBy;
+    if (!next || seen.has(next)) break;
+    current = next;
+  }
+  return current;
+}
+
 export function VerifyRunDetail({ runId, home, places }: { runId: string; home: VerifyHome | null; places: VerifyPlaces }) {
   const navigate = useNavigate();
   const { detail, error, retry, set } = useVerifyRunDetail(runId);
@@ -82,19 +98,19 @@ export function VerifyRunDetail({ runId, home, places }: { runId: string; home: 
   const mounted = useMounted();
   // If the user is actively watching a live review when a newer commit supersedes it, jump cleanly to the latest run.
   const watchedLiveId = useRef<string | null>(null);
-  const supersededBy = run?.supersededBy ?? null;
+  const nextRunId = resolveLatestRunId(run, home?.recentRuns);
   useEffect(() => {
     if (!run) return;
     if (live) {
       watchedLiveId.current = run.id;
-    } else if (supersededBy && supersededBy !== run.id && watchedLiveId.current === run.id) {
+    } else if (nextRunId && watchedLiveId.current === run.id) {
       watchedLiveId.current = null;
       showToast({ tone: "info", title: "Switched to latest review", message: "A newer commit replaced the previous run." });
-      navigate(verifyRunRoute(supersededBy), { replace: true });
+      navigate(verifyRunRoute(nextRunId), { replace: true });
     } else if (watchedLiveId.current !== run.id) {
       watchedLiveId.current = null;
     }
-  }, [live, navigate, run, supersededBy]);
+  }, [live, navigate, nextRunId, run]);
   const answered = useLatestCallback((next: VerifyFinding) => {
     if (!detail) return;
     const withAnswer = (findings: readonly VerifyFinding[]) => findings.map((finding) => (finding.id === next.id ? next : finding));
@@ -120,7 +136,8 @@ export function VerifyRunDetail({ runId, home, places }: { runId: string; home: 
   const computer = runComputerLabel(run, places);
   const verdict = verdictOf(run, detail ? bugCounts(detail.findings) : run.bugs ?? null, policy);
   const took = runDurationMs(run, now);
-  const resolvedModel = modelName(run.modelId) ?? (summary ? configuredModelLabel(summary.config.modelConfig) : null);
+  // Only fall back to the repository's configured model while live so finished runs are never retroactively mislabeled.
+  const resolvedModel = modelName(run.modelId) ?? (live && summary ? configuredModelLabel(summary.config.modelConfig) : null);
 
   // Only show proof mode when recorded on the run itself or while live so historical runs aren't retroactively relabelled.
   const recordedProofMode = (run as VerifyRun & { proofMode?: unknown }).proofMode;
@@ -149,7 +166,6 @@ export function VerifyRunDetail({ runId, home, places }: { runId: string; home: 
 
   const ref = verifyRepoRefOf(run.repo);
   const showCredits = took !== null && (run.creditsMilli > 0 || run.target.kind === "cloud");
-  const nextRunId = run.supersededBy && run.supersededBy !== run.id ? run.supersededBy : null;
 
   return (
     <div className="vf-page vf-detail">

@@ -47,6 +47,7 @@ export function VerifyEnableSetup({
   }, [defaultMachineKey]);
 
   const userPickedModel = useRef(false);
+  const modelTargetKey = useRef<string | null>(null);
   const [modelConfig, setModelConfig] = useState<ModelConfig | null>(null);
   const [proofMode, setProofMode] = useState<VerifyProofMode>("auto");
   const [trigger, setTrigger] = useState<VerifyTriggerPreset>("ready_for_review");
@@ -57,23 +58,40 @@ export function VerifyEnableSetup({
     : null;
   const pin = selectedPlace?.pin ?? null;
   const pinKey = pin?.key ?? null;
+  const targetKey = target.kind === "own_machine" ? target.machineKey : "cloud";
   const cloudBlocked = target.kind === "cloud" && !VERIFY_CLOUD_COMPUTERS;
 
   // Explicitly pre-select a fast, accurate recommended model (e.g. Sonnet 5.6 High or Gemini 4 Neon Medium)
-  // once the selected computer's available models load — never silently falling back to heavy Opus.
+  // once the selected computer's available models load, and revalidate any manual pick when switching computers.
   const models = useModelsOf(pin);
-  const waitingForModels = pinKey !== null && models.state === "loading" && !userPickedModel.current;
+  const waitingForModels = pinKey !== null && models.state === "loading";
   useEffect(() => {
-    if (userPickedModel.current) return;
-    if (!pinKey || models.state !== "ready") {
-      setModelConfig(null);
+    if (!pinKey || models.state === "failed") {
+      if (modelTargetKey.current !== targetKey) {
+        modelTargetKey.current = targetKey;
+        userPickedModel.current = false;
+        setModelConfig(null);
+      }
       return;
     }
+    if (models.state !== "ready") return;
+    if (userPickedModel.current) {
+      if (modelTargetKey.current === targetKey) return;
+      modelTargetKey.current = targetKey;
+      setModelConfig((current) => {
+        if (current && models.ids.includes(current.modelId)) return current;
+        userPickedModel.current = false;
+        return pickRecommendedVerifyModel(models.ids);
+      });
+      return;
+    }
+    modelTargetKey.current = targetKey;
     setModelConfig(pickRecommendedVerifyModel(models.ids));
-  }, [models.ids, models.state, pinKey]);
+  }, [models.ids, models.state, pinKey, targetKey]);
 
   const chooseModel = (next: ModelConfig | null) => {
     userPickedModel.current = true;
+    modelTargetKey.current = targetKey;
     setModelConfig(next);
   };
 

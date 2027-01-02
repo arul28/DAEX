@@ -34,7 +34,10 @@ export function VerifyRulesSettings({ summary, config, save }: VerifySettingsPro
   const set = (change: Partial<typeof filters>) => save({ filters: change });
   const needsChecks = summary.lastRun?.publish?.checksPermissionMissing === true;
   const proofMode = readVerifyProofMode(config, summary.repo);
-  const proofHint = PROOF_MODE_OPTIONS.find((option) => option.id === proofMode)?.text;
+  const baseProofHint = PROOF_MODE_OPTIONS.find((option) => option.id === proofMode)?.text;
+  const proofHint = proofMode === "always" && !config.environmentConfig.bootRecipe?.start
+    ? `${baseProofHint ?? ""} Requires a start command under Snapshot & secrets.`
+    : baseProofHint;
   const used = [filters.targetBranches, filters.branches, filters.labels, filters.authors, filters.pathInclude, filters.pathExclude].filter((list) => list.length).length
     + Number(!filters.ignoreDrafts) + Number(!filters.ignoreBots) + Number(filters.forkPolicy !== "skip");
   const [open, setOpen] = useState(false);
@@ -44,7 +47,18 @@ export function VerifyRulesSettings({ summary, config, save }: VerifySettingsPro
       <Group title="When to check">
         <div className="vf-choices" role="radiogroup" aria-label="When to check" onKeyDown={onRadioKeys}>
           {VERIFY_TRIGGER_OPTIONS.map(({ id, title, text, icon: Glyph }) => (
-            <button key={id} type="button" role="radio" aria-checked={config.trigger === id} tabIndex={config.trigger === id ? 0 : -1} onClick={() => { if (config.trigger !== id) void save({ trigger: id }); }}>
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={config.trigger === id}
+              tabIndex={config.trigger === id ? 0 : -1}
+              onClick={() => {
+                if (config.trigger !== id) {
+                  void save(id === "every_pr" && filters.ignoreDrafts ? { trigger: id, filters: { ignoreDrafts: false } } : { trigger: id });
+                }
+              }}
+            >
               <Glyph size={18} weight={config.trigger === id ? "fill" : "regular"} aria-hidden /><b>{title}</b><span>{text}</span>
             </button>
           ))}

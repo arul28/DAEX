@@ -50,6 +50,9 @@ export function VerifyAppSettings(props: VerifySettingsProps) {
         hint="Control whether reviews boot your app to capture live screenshots and video proof."
       >
         <ProofModeChoices value={proofMode} onChange={(next) => void save(proofModeConfigChange(next, app))} />
+        {proofMode === "always" && !app.bootRecipe?.start ? (
+          <p className="vf-note">Add and verify a start command below so reviews can boot your app for visual proof.</p>
+        ) : null}
       </Group>
 
       {proofMode === "code_only" ? (
@@ -168,9 +171,9 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
         </div>
       </Group>
 
-      <Group title="Snapshot status" hint="Pre-installed environment on your main branch for faster runs and live UI proof.">
+      <Group title="Snapshot status" hint={`Checks that your install and start recipe boots cleanly for live UI proof (saved as a reusable snapshot on ${BRAND.CLOUD_NAME}).`}>
         <ModernRows>
-          <ModernRow title={<span className="vf-health">Status<VerifyPill tone={health.tone}>{health.label}</VerifyPill></span>} hint={summary.snapshot.health === "none" ? "Click Build & verify above to test and save your snapshot." : undefined}>
+          <ModernRow title={<span className="vf-health">Status<VerifyPill tone={health.tone}>{health.label}</VerifyPill></span>} hint={summary.snapshot.health === "none" ? "Click Build & verify above to test your start recipe." : undefined}>
             {summary.snapshot.detail ? <pre className="vf-detail-text" tabIndex={0}>{summary.snapshot.detail}</pre> : null}
           </ModernRow>
           <ModernRow title="Refresh schedule" hint={`Applies to ${BRAND.CLOUD_NAME} snapshots. Your own computers always use the latest checkout.`} control={<SettingsSelect ariaLabel="Refresh schedule" value={app.snapshotRefreshPolicy} options={POLICIES} onChange={(snapshotRefreshPolicy) => void set({ snapshotRefreshPolicy })} />} />
@@ -197,7 +200,7 @@ function BootResult({ test }: { test: VerifyBootTest | null }) {
           );
         })}
       </ol>
-      {test ? <p data-ok={test.ok || undefined}><b>{!test.ok ? "Your app didn't start." : byId.get("port")?.status === "passed" ? "Snapshot verified — your app starts cleanly." : "Installed. Add a start command and port to capture UI proof."}</b></p> : <p>Installing dependencies and starting your main branch. This can take a few minutes.</p>}
+      {test ? <p data-ok={test.ok || undefined}><b>{!test.ok ? "Your app didn't start." : byId.get("port")?.status === "passed" ? "Environment verified — your app starts cleanly." : "Installed. Add a start command and port to capture UI proof."}</b></p> : <p>Installing dependencies and starting your main branch. This can take a few minutes.</p>}
       {test?.detail ? <pre className="vf-detail-text" tabIndex={0}>{test.detail}</pre> : null}
     </div>
   );
