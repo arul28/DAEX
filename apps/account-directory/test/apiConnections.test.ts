@@ -1201,4 +1201,36 @@ describe("account API connections", () => {
       expect(ask).toHaveBeenCalledTimes(1);
     } finally { vi.unstubAllGlobals(); }
   });
+
+  it("checks public endpoints only, skipping names that embed a private or loopback address", async () => {
+    const { call } = accountFixture();
+    const ask = vi.fn(async () => Response.json({ data: [{ id: models[0] }] }));
+    vi.stubGlobal("fetch", ask);
+    try {
+      const address = async (baseUrl: string) => {
+        const draft = makeDraft({ baseUrl });
+        return (await call("POST", { draft }, "/models")).status;
+      };
+      for (const baseUrl of [
+        "https://127.0.0.1.nip.io",
+        "https://app-127-0-0-1.sslip.io",
+        "https://foo.traefik.me",
+        "https://foo.lvh.me",
+        "https://foo.local.gd",
+        "https://foo.localhost.direct",
+        "https://127-0-0-1.sslip.io",
+        "https://7f000001.sslip.io",
+        "https://fd00--1.sslip.io",
+        "https://--1.nip.io",
+        "https://10-0-0-1.traefik.me",
+      ]) expect(await address(baseUrl)).toBe(400);
+      expect(ask).not.toHaveBeenCalled();
+      // A public address embedded in a wildcard-DNS name, and ordinary HTTPS
+      // providers, are still checked from the Worker.
+      for (const baseUrl of ["https://8.8.8.8.sslip.io", "https://8.8.8.8.traefik.me", "https://api.example.com/v1", "https://api.example.com"]) {
+        expect(await address(baseUrl)).toBe(200);
+      }
+      expect(ask).toHaveBeenCalledTimes(4);
+    } finally { vi.unstubAllGlobals(); }
+  });
 });

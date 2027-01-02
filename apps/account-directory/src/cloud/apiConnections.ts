@@ -141,14 +141,41 @@ function fillCredentials(draft: ConnectionDraft, old?: StoredApiConnection): boo
     (!!draft.key || draft.headers.length > 0 || isLoopback(new URL(draft.baseUrl)));
 }
 
-// Wildcard DNS services whose names can point at loopback or private space inside the Worker.
-const PRIVATE_DNS_ALIAS_SUFFIX = /(^|\.)(nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|traefik\.me)$/i;
+// Defence in depth only: an attacker's own DNS name can still resolve to
+// loopback or private space inside the Worker. Refuse names that embed a
+// private/loopback address (wildcard-DNS services such as nip.io, sslip.io,
+// traefik.me) and the services that always resolve to loopback, while keeping
+// public-address embeddings (e.g. 8.8.8.8.sslip.io) and ordinary public names.
+const LOOPBACK_OR_PRIVATE_IPV4 = /(?:^|[.-])(?:127(?:-\d{1,3}){3}|10(?:-\d{1,3}){3}|192-168(?:-\d{1,3}){2}|172-(?:1[6-9]|2\d|3[01])(?:-\d{1,3}){2}|169-254(?:-\d{1,3}){2}|0(?:-\d{1,3}){3})(?:[.-]|$)/;
+const LOOPBACK_OR_PRIVATE_IPV4_DOTTED = /(?:^|[.-])(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|0\.\d{1,3}\.\d{1,3}\.\d{1,3})(?:[.-]|$)/;
+const EMBEDDED_IPV4 = /\d{1,3}[.-]\d{1,3}[.-]\d{1,3}[.-]\d{1,3}/;
+const HEX_IPV4_PRIVATE = /^(?:00|0a|7f|a9fe|ac1[0-9a-f]|c0a8)[0-9a-f]{5,6}$/;
+// Services that resolve to loopback unless the name embeds an explicit IP.
+const ALWAYS_LOOPBACK_DNS = /(^|\.)(localtest\.me|lvh\.me|lacolhost\.com|localhost\.direct)$/i;
+const TRAEFIK_ME_DNS = /(^|\.)traefik\.me$/i;
+const LOCAL_GD_DNS = /\.local\.gd$/i;
+
+function privateDnsAlias(hostname: string): boolean {
+  if (LOOPBACK_OR_PRIVATE_IPV4.test(hostname) || LOOPBACK_OR_PRIVATE_IPV4_DOTTED.test(hostname)) return true;
+  if (ALWAYS_LOOPBACK_DNS.test(hostname)) return true;
+  if (LOCAL_GD_DNS.test(hostname)) return true;
+  for (const label of hostname.toLowerCase().split(".")) {
+    // sslip.io/nip.io also accept an 8-hex-character IPv4 (7f000001 = 127.0.0.1).
+    if (HEX_IPV4_PRIVATE.test(label)) return true;
+    // IPv6 is written with dashes: --1 is ::1, fd/fc is ULA, fe8-feb is link-local.
+    if (label.includes("--") && (/^--/.test(label) || /^(?:f[cd]|fe[89ab])/.test(label))) return true;
+  }
+  // traefik.me points at loopback unless the name embeds an IPv4 (dotted or
+  // dash-separated, e.g. 8.8.8.8 or 10-0-0-1; private ones are caught above).
+  if (TRAEFIK_ME_DNS.test(hostname)) return !EMBEDDED_IPV4.test(hostname);
+  return false;
+}
 
 async function check(draft: ConnectionDraft, model: string | null): Promise<Response> {
   const base = apiBase(draft.baseUrl);
   if (!base || isLoopback(base) || base.protocol !== "https:" ||
       /(^|\.)(ade-app\.dev|daex\.dev)$/i.test(base.hostname) ||
-      PRIVATE_DNS_ALIAS_SUFFIX.test(base.hostname)) {
+      privateDnsAlias(base.hostname)) {
     return badRequest("Check this endpoint from the computer running the server.");
   }
   // No incoming cookies, account bearer or service binding is forwarded. Only

@@ -109,6 +109,8 @@ const CHECKOUT_IDEMPOTENCY_WINDOW_MS = 10 * 60_000;
 /** Stripe answers 409 while the same idempotency key is still in flight; wait briefly and replay it. */
 const CHECKOUT_IDEMPOTENCY_RETRIES = 3;
 const CHECKOUT_IDEMPOTENCY_RETRY_DELAY_MS = 250;
+/** A session this close to its end is not handed out again: Checkout would expire before the person pays. */
+const CHECKOUT_REUSE_MIN_LIFETIME_MS = 60 * 60_000;
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -257,15 +259,21 @@ function checkoutSessionMatches(
   const metadata = objectOf(session.metadata);
   if (textOf(metadata?.ade_price)) return textOf(metadata?.ade_price) === planPrice;
   const lineItems = (session.line_items as { data?: Array<{ price?: unknown }> } | undefined)?.data;
-  if (Array.isArray(lineItems)) {
-    if (lineItems.length !== 1) return false;
-    const price = lineItems[0]?.price;
-    const priceId = typeof price === "string" ? price : textOf(objectOf(price)?.id);
-    return priceId === planPrice;
+  if (!Array.isArray(lineItems) || lineItems.length !== 1) return false;
+  const price = lineItems[0]?.price;
+  const priceId = typeof price === "string" ? price : textOf(objectOf(price)?.id);
+  return priceId === planPrice;
+}
+
+/** The id of the customer's newest Checkout session (any status): it changes once a Checkout exists. */
+async function newestCheckoutSessionId(env: CloudEnv, customer: string): Promise<string> {
+  try {
+    const page = await stripeRequest(env, "GET", `/checkout/sessions?customer=${encodeURIComponent(customer)}&limit=1`);
+    const newest = Array.isArray(page.data) ? page.data[0] as StripeObject | undefined : undefined;
+    return textOf(newest?.id) ?? "";
+  } catch {
+    return "";
   }
-  // The local test fake keeps the prices in `_prices`.
-  const localPrices = session._prices;
-  return Array.isArray(localPrices) && localPrices.length === 1 && localPrices[0] === planPrice;
 }
 
 /**
@@ -279,6 +287,7 @@ async function reusableOpenCheckout(
   planPrice: string,
   successUrl: string,
   cancelUrl: string,
+  now: number,
 ): Promise<string | null> {
   const open = await stripeRequest(
     env,
@@ -291,7 +300,9 @@ async function reusableOpenCheckout(
     const id = textOf(session.id);
     if (!id) continue;
     const url = textOf(session.url);
-    if (reusable === null && url && checkoutSessionMatches(session, planPrice, successUrl, cancelUrl)) {
+    const expiresAt = typeof session.expires_at === "number" ? session.expires_at * 1000 : null;
+    const liveLongEnough = expiresAt === null || expiresAt - now >= CHECKOUT_REUSE_MIN_LIFETIME_MS;
+    if (reusable === null && url && liveLongEnough && checkoutSessionMatches(session, planPrice, successUrl, cancelUrl)) {
       reusable = url;
       continue;
     }
@@ -376,8 +387,14 @@ async function checkoutSessionFor(
   cancelUrl: string,
   now: number,
 ): Promise<StripeObject> {
+  // The newest session id in the key makes a later Checkout (after a plan
+  // switch and back, or a changed return URL) get its own key, while two
+  // simultaneous requests share one. Stripe keeps a key's answer for a day,
+  // a 500 or 409 included, so a 5xx is retried once under a fresh key, as
+  // `ensureExtraHoursItem` does.
+  const newestId = await newestCheckoutSessionId(env, customer);
   const idempotencyKey = `ade-checkout:${(await sha256Hex(
-    [userId, plan, planPrice, customer, successUrl, cancelUrl, Math.floor(now / CHECKOUT_IDEMPOTENCY_WINDOW_MS)].join("\n"),
+    [userId, plan, planPrice, customer, successUrl, cancelUrl, Math.floor(now / CHECKOUT_IDEMPOTENCY_WINDOW_MS), newestId].join("\n"),
   )).slice(0, 40)}`;
   const params = {
     mode: "subscription",
@@ -395,15 +412,30 @@ async function checkoutSessionFor(
     success_url: successUrl,
     cancel_url: cancelUrl,
   };
+  const reusable = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
+  if (reusable) return { url: reusable };
+  // Two tabs opening at once both saw the same newest session and share the
+  // key. The loser gets Stripe's 409 (in flight) or the winner's replay; after
+  // waiting it looks for the winner's open session before trying again.
+  let key = idempotencyKey;
   for (let attempt = 0; ; attempt += 1) {
-    const reusable = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl);
-    if (reusable) return { url: reusable };
     try {
-      return await stripeRequest(env, "POST", "/checkout/sessions", params, idempotencyKey);
+      return await stripeRequest(env, "POST", "/checkout/sessions", params, key);
     } catch (error) {
-      // Another request with this key is still being answered: wait and replay it.
-      if (error instanceof StripeRequestError && error.status === 409 && attempt < CHECKOUT_IDEMPOTENCY_RETRIES) {
+      if (!(error instanceof StripeRequestError)) throw error;
+      const retriesLeft = attempt < CHECKOUT_IDEMPOTENCY_RETRIES;
+      if (error.status === 409 && retriesLeft) {
         await pause(CHECKOUT_IDEMPOTENCY_RETRY_DELAY_MS);
+        const winner = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
+        if (winner) return { url: winner };
+        continue;
+      }
+      if (error.status >= 500 && attempt === 0) {
+        // A create that failed on Stripe's side may have landed; Stripe would
+        // replay the stored 500 for this key, so look, then try a key of its own.
+        const landed = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
+        if (landed) return { url: landed };
+        key = `${idempotencyKey}-${now}`;
         continue;
       }
       throw error;

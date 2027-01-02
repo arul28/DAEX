@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import zlib from "node:zlib";
 import type {
   DeletedChat,
   DeletedChatDetailArgs,
@@ -22,7 +21,7 @@ import {
   type ExternalSessionProvider,
 } from "../../../shared/types/externalSessions";
 import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../shared/connectionRoute";
-import { MAX_TRANSPARENT_HISTORY_BYTES } from "../storage/historyCompression";
+import { readHistoryFileSync } from "../storage/historyCompression";
 import type { AdeDb } from "../state/kvDb";
 import { providerPointersFromChatRecord } from "../externalSessions/liveChatProviderRefs";
 import { isWellFormedExternalSessionId } from "../externalSessions/sessionIds";
@@ -771,10 +770,8 @@ export type DeletedChatReopenSource = {
 function keptTranscriptDetail(row: DeletedChatRow, transcriptPath: string): ExternalSessionDetail {
   const messages: ExternalSessionDetail["messages"] = [];
   try {
-    const raw = fs.readFileSync(transcriptPath);
-    const text = transcriptPath.endsWith(".gz")
-      ? zlib.gunzipSync(raw, { maxOutputLength: MAX_TRANSPARENT_HISTORY_BYTES }).toString("utf8")
-      : raw.toString("utf8");
+    const raw = readHistoryFileSync(transcriptPath);
+    const text = raw.toString("utf8");
     const envelopes: Array<{ sessionId?: unknown; timestamp?: unknown; event?: { type?: unknown; text?: unknown; messageId?: unknown } }> = [];
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;

@@ -114,7 +114,7 @@ import {
 } from "../editors/openPathInEditor";
 import { resolveKnownProjectRoot } from "./knownProjectRoots";
 import type { AttemptedProjectRoots } from "./knownProjectRoots";
-import { pathOutsideAllowedDirsError, resolveWithinAllowedDirs } from "./allowedRendererPath";
+import { PATH_OUTSIDE_ALLOWED_DIRS_MESSAGE, pathOutsideAllowedDirsError, resolveWithinAllowedDirs } from "./allowedRendererPath";
 import type { FilesReadHarnessArtifactArgs, HarnessArtifactContent } from "../../../shared/harnessArtifactPaths";
 import { resolveWithinAllowedProjectRoots } from "./allowedProjectRoot";
 import { redactIpcArgsForChannel, redactIpcResultForChannel, shouldRedactIpcKey } from "./ipcChannelRedaction";
@@ -3938,7 +3938,7 @@ export function registerIpc({
     return path.resolve(projectRoot, inputPath.replace(/\\/g, "/"));
   };
 
-  const resolveAllowedRendererPath = (rawPath: string): string => {
+  const resolveRendererPathTarget = (rawPath: string): { normalized: string; canonical: string } => {
     const raw = typeof rawPath === "string" ? rawPath.trim() : "";
     if (!raw) throw new Error("Missing path.");
     const ctx = getCtx();
@@ -3952,7 +3952,22 @@ export function registerIpc({
     // `resolveWithinAllowedDirs` owns the allowlist loop and, crucially, which
     // failure earns which message: only a containment failure is "outside
     // allowed directories"; a missing file keeps the resolver's own reason.
-    return resolveWithinAllowedDirs(getAllowedDirs(getCtx), normalized);
+    // The lexical `normalized` is returned too: a link is revealed by its own
+    // name inside the folder the person can see (`appRevealPath`).
+    const canonical = resolveWithinAllowedDirs(getAllowedDirs(() => ctx), normalized);
+    return { normalized, canonical };
+  };
+
+  const resolveAllowedRendererPath = (rawPath: string): string => resolveRendererPathTarget(rawPath).canonical;
+
+  // Directories open in the file manager, whatever name they were given: only
+  // a file's extension chooses an OS handler.
+  const getTargetIsFile = (target: string): boolean => {
+    try {
+      return fs.statSync(target).isFile();
+    } catch {
+      return true;
+    }
   };
 
   // Both of these are the base64/in-memory ceiling, single-sourced from
@@ -4015,24 +4030,10 @@ export function registerIpc({
   handle(IPC.appRevealPath, async (_event, arg: { path: string }): Promise<void> => {
     const raw = typeof arg?.path === "string" ? arg.path.trim() : "";
     if (!raw) return;
-    const ctx = getCtx();
-    const normalized = resolveRendererSuppliedPath(raw, ctx.project.rootPath);
-    // Validate the path is within known safe directories only.
-    // Reject requests to reveal arbitrary paths (e.g. ~/.ssh, /etc, /System).
-    const allowedDirs = getAllowedDirs(getCtx);
-    let canonical: string | null = null;
-    for (const dir of allowedDirs) {
-      try {
-        canonical = resolvePathWithinRoot(dir, normalized);
-        break;
-      } catch {
-        // try the next allowed directory
-      }
-    }
-    if (!canonical) {
-      throw pathOutsideAllowedDirsError();
-    }
-    shell.showItemInFolder(canonical);
+    // A link inside an allowed folder is revealed by its own name; the
+    // resolver still follows the chain to prove the target is allowed.
+    const { normalized, canonical } = resolveRendererPathTarget(raw);
+    shell.showItemInFolder(pathsEqual(canonical, normalized) ? canonical : normalized);
   });
 
   handle(IPC.appOpenPath, async (_event, arg: { path: string }): Promise<void> => {
@@ -4040,15 +4041,11 @@ export function registerIpc({
     if (!raw) return;
     const ctx = getCtx();
     const normalized = resolveRendererSuppliedPath(raw, ctx.project.rootPath);
-    const allowedDirs = getAllowedDirs(getCtx);
     let target: string | null = null;
-    for (const dir of allowedDirs) {
-      try {
-        target = resolvePathWithinRoot(dir, normalized);
-        break;
-      } catch {
-        // try the next allowed directory
-      }
+    try {
+      target = resolveAllowedRendererPath(raw);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== PATH_OUTSIDE_ALLOWED_DIRS_MESSAGE) throw error;
     }
     // Pi keeps its user-owned profile outside the project roots. Permit only
     // the three known JSON config files, never arbitrary files under ~/.pi.
@@ -4067,6 +4064,18 @@ export function registerIpc({
     // Home artifacts require the chat-scoped, read-only preview endpoint.
     if (!target) {
       throw pathOutsideAllowedDirsError();
+    }
+    // The OS picks the program by extension. A link whose name and target
+    // disagree (`notes.txt` -> `run.cmd`) would launch a different handler
+    // than the name the renderer showed, so refuse it instead of guessing.
+    // Folders open in the file manager regardless of the name they had.
+    if (!pathsEqual(target, normalized)
+      && getTargetIsFile(target)
+      && path.extname(normalized).toLowerCase() !== path.extname(target).toLowerCase()) {
+      throw new AdeExpectedError(
+        "This link's name and target have different file types. Reveal it in its folder or open the target directly.",
+        "user",
+      );
     }
     const errorMessage = await shell.openPath(target);
     if (errorMessage) {

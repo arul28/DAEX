@@ -1572,6 +1572,43 @@ describe("ADE Cloud account", () => {
       expect(providerCalls(harness, /POST .*\/subscription_items\/si_extra$/).map((call) => [call.body?.price, call.body?.proration_behavior]))
         .toEqual([["price_extra_pro", "none"]]);
     }],
+    ["Plus to Pro and straight back to Plus never hands out an expired Checkout session or replays a dead one", async () => {
+      // A Checkout session is single-use: starting a second Checkout expires the
+      // first. Its Stripe answer under the idempotency key is still remembered,
+      // so the second Plus checkout must not replay the first (now expired) session.
+      seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });
+      const open = async (plan: string) => {
+        const response = await checkout(plan);
+        expect(response.status).toBe(200);
+        return (await response.json() as { url: string }).url;
+      };
+      const plusFirst = await open("plus");
+      const pro = await open("pro");
+      const plusAgain = await open("plus");
+      expect(new Set([plusFirst, pro, plusAgain]).size).toBe(3);
+      // A double-submit while one session is still open hands out the same URL
+      // and creates only one session: the second tab cannot buy twice.
+      const double = await open("plus");
+      expect(double).toBe(plusAgain);
+      expect(providerCalls(harness, /POST .*\/checkout\/sessions$/)).toHaveLength(3);
+    }],
+    ["a Stripe 5xx on Checkout is retried once under a new key, and a second click reuses the session that landed", async () => {
+      seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });
+      // The first create fails on Stripe's side: the key stores the 500, so a
+      // retry under the same key would replay it for a day.
+      harness.net.once.push({ match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ error: { message: "internal" } }, 500) });
+      const first = await checkout("plus");
+      expect(first.status).toBe(200);
+      const firstUrl = (await first.json() as { url: string }).url;
+      // Stripe saved the 500 under the first key; the retry under a fresh key
+      // created the session. A later click reuses that open session.
+      const again = await checkout("plus");
+      expect(again.status).toBe(200);
+      expect((await again.json() as { url: string }).url).toBe(firstUrl);
+      const creates = providerCalls(harness, /POST .*\/checkout\/sessions$/);
+      expect(creates).toHaveLength(2);
+      expect(creates[0]?.idempotencyKey).not.toBe(creates[1]?.idempotencyKey);
+    }],
   ])("plans and billing: %s", async (_label, run) => {
     Object.assign(harness.env, MONEY_ENV, { RESEND_API_KEY: "resend-key", CLOUD_ALERT_EMAIL: "owner@example.test" });
     await run();

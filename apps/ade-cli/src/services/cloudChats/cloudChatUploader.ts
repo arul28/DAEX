@@ -25,6 +25,7 @@ import {
   type CloudSavedChatList,
   type CloudSavedChatRowInput,
 } from "../../../../desktop/src/shared/cloudSavedChats";
+import { MAX_TRANSPARENT_HISTORY_BYTES } from "../../../../desktop/src/main/services/storage/historyCompression";
 import { CLOUD_INSTANCE_HEADER, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, CLOUD_PENDING_EDITS_MAX, type CloudPendingSessionEdit, type CloudPendingSessionEdits, type CloudSessionEditsAppliedRequest } from "../../../../account-directory/src/cloud/contract";
 import { PROOF_COMPARE_FENCE_LANGUAGE } from "../../../../desktop/src/shared/proofCitation";
 import { redactedSessionLead, type SessionLeadConfig } from "../../../../desktop/src/shared/lead";
@@ -552,7 +553,9 @@ function openTranscript(dir: string, sessionId: string): Reader | null {
     };
   } catch {
     try {
-      const raw = gunzipSync(fs.readFileSync(`${plain}.gz`));
+      // Same decompressed cap as the desktop history reader: a compressed
+      // transcript cannot expand past what a plain one may hold.
+      const raw = gunzipSync(fs.readFileSync(`${plain}.gz`), { maxOutputLength: MAX_TRANSPARENT_HISTORY_BYTES });
       return { size: raw.length, read: (position, length) => raw.subarray(position, position + length) };
     } catch {
       return null;

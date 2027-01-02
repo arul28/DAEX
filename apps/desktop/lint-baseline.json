@@ -83,9 +83,6 @@
     "apps/desktop/src/main/services/ai/acpExecutables.ts": {
       "ade-ui/no-cross-app-relative-import": 3
     },
-    "apps/desktop/src/main/services/ai/agentCliLoginRunner.ts": {
-      "ade-ui/no-handrolled-path-env-key": 1
-    },
     "apps/desktop/src/main/services/ai/agentCliLoginSetAside.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
@@ -171,9 +168,6 @@
     "apps/desktop/src/main/services/automations/automationRuleAccountStore.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
-    "apps/desktop/src/main/services/automations/cursorCloudRelayConfig.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/automations/linearRelayConfig.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
@@ -210,9 +204,6 @@
     "apps/desktop/src/main/services/chat/claudeSubprocessReaper.ts": {
       "ade-ui/no-cross-app-relative-import": 2
     },
-    "apps/desktop/src/main/services/chat/cloudAgents/cursorCloudAgents.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/chat/cloudAgents/devinCloudAgents.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
@@ -220,18 +211,6 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/chat/ctoThreadSettle.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/chat/cursorCloudCreateOptions.ts": {
-      "ade-ui/no-cross-app-relative-import": 2
-    },
-    "apps/desktop/src/main/services/chat/cursorCloudFleetService.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/chat/cursorSdkPool.ts": {
-      "ade-ui/no-direct-env-path": 2
-    },
-    "apps/desktop/src/main/services/chat/cursorSdkWorkerOrphans.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/chat/harnessKeySourceLaunch.ts": {
@@ -244,13 +223,13 @@
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/chat/harnessPresetLaunch.ts": {
-      "ade-ui/no-cross-app-relative-import": 4
+      "ade-ui/no-cross-app-relative-import": 3
     },
     "apps/desktop/src/main/services/chat/harnessPresetProxyConnection.ts": {
       "ade-ui/no-cross-app-relative-import": 4
     },
     "apps/desktop/src/main/services/chat/harnessRouteCatalog.ts": {
-      "ade-ui/no-cross-app-relative-import": 3
+      "ade-ui/no-cross-app-relative-import": 2
     },
     "apps/desktop/src/main/services/chat/harnessRouteLaunch.ts": {
       "ade-ui/no-cross-app-relative-import": 2
@@ -397,9 +376,6 @@
       "ade-ui/no-missing-windows-hide": 1
     },
     "apps/desktop/src/main/services/machineStats/memoryHogs.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/mcp/cursorMcpPluginDir.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/mcp/laneMcpConfigFile.ts": {

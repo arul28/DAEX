@@ -174,6 +174,8 @@ function frameBytesOverLimit(message: string | ArrayBuffer, limit: number): numb
   if (typeof message !== "string") {
     return message.byteLength > limit ? message.byteLength : null;
   }
+  // Each UTF-16 code unit is at least one UTF-8 byte, so the code-unit length is already a lower bound.
+  if (message.length > limit) return message.length;
   if (message.length * 3 <= limit) return null;
   const exact = textEncoder.encode(message).byteLength;
   return exact > limit ? exact : null;
@@ -1165,6 +1167,9 @@ export class TunnelDurableObject implements DurableObject {
         const oversizedControl = frameBytesOverLimit(message, MAX_CONTROL_FRAME_BYTES);
         if (oversizedControl !== null) {
           logTunnel("frame_too_large", { role: "control", bytes: oversizedControl, correlationId: att.correlationId ?? null });
+          // Settle pending MCP and Expo requests now; the host may never finish the close.
+          failMcpForControl(this.mcp, ws);
+          failExpoForControl(this.expo, ws);
           this.safeClose(ws, CLOSE_MESSAGE_TOO_BIG, "frame exceeds relay limit");
           return;
         }
