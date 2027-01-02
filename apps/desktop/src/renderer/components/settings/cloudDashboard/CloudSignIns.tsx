@@ -1,5 +1,5 @@
 import { CloudClaudeConnection, CloudClaudeSharingNote } from "../../chat/CloudClaudeConnection";
-import { useCloudClaude } from "../../../lib/cloudClaudeSwitch";
+import { useProviderPlan } from "../../../lib/providerPlanSwitch";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { CaretRight, GithubLogo, Key } from "@phosphor-icons/react";
@@ -146,7 +146,7 @@ export function CloudSignIns() {
   const perComputer = rows.filter((row) => isPerComputerTile(row.tile));
   const rest = rows.filter((row) => row.tile.state !== "connected" && !isPerComputerTile(row.tile));
   const on = cloudSignInsOn(account);
-  const cloudClaude = useCloudClaude();
+  const cloudClaude = useProviderPlan("claude");
   const claudeEverywhere = cloudClaude.enabled && cloudClaude.saved;
   const githubSummary = useMemo(() => {
     const vaultStatus = account.state === "ok" ? account.status : null;

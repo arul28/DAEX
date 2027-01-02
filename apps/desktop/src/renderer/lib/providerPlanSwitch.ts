@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { cloudClaudeRow, type CloudClaudeAccount } from "../../shared/cloudClaude";
+import { providerPlanRow, type PlanAccount } from "../../shared/cloudClaude";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../state/accountScopedStorage";
 import { isWebClientMode } from "./webClientMode";
 
@@ -8,47 +8,47 @@ import { isWebClientMode } from "./webClientMode";
  * setup token is saved, and the Claude accounts added beside it. The account server decides. Until it answers, and
  * from a server that does not send the row, the screens show the CLI-only rule.
  */
-export type CloudClaudeState = { enabled: boolean; saved: boolean; known: boolean; accounts: readonly CloudClaudeAccount[] };
+export type ProviderPlanState = { enabled: boolean; saved: boolean; known: boolean; accounts: readonly PlanAccount[] };
 
-const UNKNOWN: CloudClaudeState = { enabled: false, saved: false, known: false, accounts: [] };
+const UNKNOWN: ProviderPlanState = { enabled: false, saved: false, known: false, accounts: [] };
 let state = UNKNOWN;
 let scope: string | null | undefined;
 let read = 0;
 const listeners = new Set<() => void>();
 
-function set(next: CloudClaudeState): void {
+function set(next: ProviderPlanState): void {
   if (JSON.stringify(next) === JSON.stringify(state)) return;
   state = next;
   for (const listener of listeners) listener();
 }
 
 /** Takes the row of any sign-in list, so a save or removal shows at once. */
-export function noteCloudClaude(
-  rows: readonly { id: string; enabled?: boolean; saved?: boolean; accounts?: readonly CloudClaudeAccount[] }[] | null | undefined,
+export function noteProviderPlans(
+  rows: readonly { id: string; enabled?: boolean; saved?: boolean; accounts?: readonly PlanAccount[] }[] | null | undefined,
 ): void {
   if (!rows) return;
   read++;
-  const row = cloudClaudeRow(rows);
+  const row = providerPlanRow(rows, "claude");
   set({ enabled: row?.enabled === true, saved: row?.saved === true, known: true, accounts: row?.accounts ?? [] });
 }
 
 /** A failed read keeps the last answer. */
-export async function refreshCloudClaude(): Promise<void> {
+export async function refreshProviderPlans(): Promise<void> {
   const mine = ++read;
   const stamp = accountReadStamp();
   const rows = isWebClientMode()
     ? await window.ade.cloudLaunches?.signIns?.().then((answer) => (answer && !answer.unknown ? answer.signIns : null))
     : await window.ade.cloud?.providerKeys?.();
-  if (mine === read && isAccountReadCurrent(stamp)) noteCloudClaude(rows);
+  if (mine === read && isAccountReadCurrent(stamp)) noteProviderPlans(rows);
 }
 
 /** For code outside a component. */
-export function cloudClaudeOnNow(): boolean {
+export function providerPlanOnNow("claude"): boolean {
   return state.enabled;
 }
 
 const load = () => {
-  void refreshCloudClaude().catch((error: unknown) => {
+  void refreshProviderPlans().catch((error: unknown) => {
     console.warn("[cloud-claude] switch read failed", error);
   });
 };
@@ -73,7 +73,7 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-export function useCloudClaude(): CloudClaudeState {
+export function useProviderPlan("claude"): ProviderPlanState {
   const account = useAccountScope();
   useEffect(() => {
     if (scope === account) return;

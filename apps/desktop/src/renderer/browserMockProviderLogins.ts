@@ -30,7 +30,7 @@
  * while MacBook is off (the takeover).
  */
 import { BRAND } from "../shared/brand";
-import { isCloudClaudeAccountId, type CloudClaudeAccount } from "../shared/cloudClaude";
+import { isPlanAccountId, type PlanAccount } from "../shared/cloudClaude";
 import type { CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type {
   ProviderLoginApplied,
@@ -447,11 +447,11 @@ export function applyBrowserMockProviderLogins(ade: any): void {
   // Claude setup tokens: `?mockCloudClaude=off` (the server switch), `saved`, or `two` accounts.
   const claudeMode = new URLSearchParams(window.location.search).get("mockCloudClaude");
   let claudeSaved = claudeMode === "saved" || claudeMode === "two" || claudeMode === "off";
-  let claudeAccounts: CloudClaudeAccount[] = claudeMode === "two" ? [{ id: "claude-cloud-work1234", name: "Work", savedAt: Date.now() - 2 * DAY }] : [];
+  let claudeAccounts: PlanAccount[] = claudeMode === "two" ? [{ id: "claude-cloud-work1234", name: "Work", savedAt: Date.now() - 2 * DAY }] : [];
   const claudeRow = () => ({ id: "claude-setup" as const, enabled: claudeMode !== "off", saved: claudeSaved, accounts: claudeAccounts });
   const noteClaude = (id: CloudSignInId, saved: boolean, name?: string) => {
     if (id === "claude-setup") claudeSaved = saved;
-    if (!isCloudClaudeAccountId(id)) return;
+    if (!isPlanAccountId(id)) return;
     const held = claudeAccounts.find((row) => row.id === id);
     claudeAccounts = [
       ...claudeAccounts.filter((row) => row.id !== id),

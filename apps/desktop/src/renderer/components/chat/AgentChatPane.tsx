@@ -1,5 +1,5 @@
 import { runtimeCatalogModelIds } from "./runtimeCatalogModelIds";
-import { useCloudClaude } from "../../lib/cloudClaudeSwitch";
+import { useProviderPlan } from "../../lib/providerPlanSwitch";
 import { isProviderSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
@@ -10576,7 +10576,7 @@ function AgentChatPaneContent({
     if (!selectedSessionId && draftOpenCode) return "opencode";
     return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors));
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget, draftOpenCode, sessionRoutePick, activeLaunchTarget]);
-  const { enabled: claudePlanInCloud } = useCloudClaude();
+  const { enabled: claudePlanInCloud } = useProviderPlan("claude");
   const cloudSubscriptionProvider: "claude" | "codex" | null =
     (sessionProvider === "claude" || sessionProvider === "codex")
     && (selectedSessionId || !draftCredentialId || draftCredentialId === "default")

@@ -1,6 +1,6 @@
 import { Link as CloudSettingsLink } from "react-router-dom";
 import { settingsRouteFor as cloudRouteFor } from "../../../../../shared/settingsManifest";
-import { useCloudClaude } from "../../../../lib/cloudClaudeSwitch";
+import { useProviderPlan } from "../../../../lib/providerPlanSwitch";
 /**
  * Settings → Agents & Models → Claude Code / Codex CLI → Accounts.
  *
@@ -187,7 +187,7 @@ function ProviderAccountsView({
   onFocusHandled = null,
   routing = true,
 }: AccountsPanelProps & { accounts: ReturnType<typeof useMachineAccounts>; machineKeys?: ProviderKeyState | null; onSignInChanged?: () => void }) {
-  const cloudClaude = useCloudClaude();
+  const cloudClaude = useProviderPlan("claude");
   const machineFirst = machineKeys !== null;
   const inCloudLane = machineKeys?.place.kind === "cloud-computer";
   const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce, snapshot } = accounts;

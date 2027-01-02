@@ -23,11 +23,11 @@ import type { AcpSpawnPlan } from "./acpHost/acpHostTypes";
 import * as harnessLaunch from "./harnessPresetLaunch";
 
 it.each([[true, true], [true, false], [false, true]])("confines the setup token to interactive Cloud SDK starts (Cloud=%s, switch=%s)", async (cloud, enabled) => {
-  const { setCloudClaudeSwitchReader } = await import("../adeCloud/cloudClaudeSwitch");
+  const { setProviderPlanReader } = await import("../adeCloud/providerPlanSwitch");
   const health = await import("../ai/providerRuntimeHealth");
   const auth = await import("../ai/providerConnectionStatus");
   const login = vi.spyOn(auth, "savedSignInPresent").mockResolvedValue(false);
-  setCloudClaudeSwitchReader(async () => ({ signIns: [{ id: "claude-setup", enabled }] }));
+  setProviderPlanReader(async () => ({ signIns: [{ id: "claude-setup", enabled }] }));
   const token = "sk-ant-oat01-" + "x".repeat(48);
   const read = vi.fn(() => JSON.stringify({ v: 1, token, savedAt: 123 }));
   try {
@@ -60,7 +60,7 @@ it.each([[true, true], [true, false], [false, true]])("confines the setup token 
   } finally {
     health.resetProviderRuntimeHealth("claude");
     login.mockRestore();
-    setCloudClaudeSwitchReader(null);
+    setProviderPlanReader(null);
     vi.unstubAllEnvs();
   }
 });

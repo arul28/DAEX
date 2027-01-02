@@ -1,4 +1,4 @@
-import { cloudClaudeSwitchOn } from "../../../desktop/src/shared/cloudClaude";
+import { providerPlanSwitchOn } from "../../../desktop/src/shared/providerPlans";
 import { cliOnlySubscriptionSentence, cloudLaunchIsUnattended, unattendedCloudCliRefusal } from "../../../desktop/src/shared/cloudSignIns";
 import { allowsAutomaticCloudKey, cloudLaunchConnection, cloudConnectionPreset, hasCloudConnection, needsCloudConsoleKey, CLOUD_CONNECTION_MISMATCH, type CloudConnectionRoute } from "../../../desktop/src/shared/cloudConnectionRoute";
 import { isConnectionRoute } from "../../../desktop/src/shared/connectionRoute";
@@ -1648,10 +1648,15 @@ async function cloudChatStartRefusal(env: Pick<CloudEnv, "CLOUD_CLAUDE_SUBSCRIPT
     }
     return null;
   }
-  if (cloudClaudeSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION) && provider === "claude" && !explicit && !chat.expectedCloudKeyVersion && !chat.cloudKeyVersion) return null;
+  if (planRunsInCloudChat(env, provider) && !explicit && !chat.expectedCloudKeyVersion && !chat.cloudKeyVersion) return null;
   return explicit
     ? fail("key_unavailable", "The chosen API key is unavailable on DAEX Cloud. Check its computers, test it or replace it in Providers.", 400)
     : fail("cli_only", cliOnlySubscriptionSentence(provider), 400);
+}
+
+/** Whether this provider's subscription may run in Cloud Chat (`providerPlans.ts`). The computer signs in, or has the saved sign-in. */
+function planRunsInCloudChat(env: Pick<CloudEnv, "CLOUD_CLAUDE_SUBSCRIPTION" | "CLOUD_CODEX_SUBSCRIPTION">, provider: string): boolean {
+  return provider === "claude" ? providerPlanSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION) : provider === "codex" && providerPlanSwitchOn(env.CLOUD_CODEX_SUBSCRIPTION);
 }
 
 export async function startServerLaunch(
@@ -3833,8 +3838,9 @@ async function handleSwitchModel(request: Request, env: CloudEnv, row: LaunchRow
     if (refusal) return fail("key_required", refusal, 400);
   }
   let cloudKeyVersion: string | undefined;
-  const claudePlan = nextProvider === "claude" && !explicit && cloudClaudeSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION);
-  if (!stored.cli && ((nextProvider === "claude" && !claudePlan) || nextProvider === "codex" || (explicit && (nextProvider === "antigravity" || nextProvider === "grok")))) {
+  const planProvider = nextProvider === "claude" || nextProvider === "codex";
+  if (!stored.cli && ((planProvider && (explicit || !planRunsInCloudChat(env, nextProvider)))
+    || (explicit && (nextProvider === "antigravity" || nextProvider === "grok")))) {
     if (!explicit) return fail("cli_only", cliOnlySubscriptionSentence(nextProvider), 400);
     cloudKeyVersion = await deps.cloudKeyVersion?.(nextProvider, true).catch(() => undefined);
     if (cloudKeyVersion) {

@@ -38055,9 +38055,23 @@ async function runServe(
     });
   };
   if (isAdeCloudComputer()) {
-    const { setCloudClaudeSwitchReader } = await import("../../desktop/src/main/services/adeCloud/cloudClaudeSwitch");
+    const { setProviderPlanReader } = await import("../../desktop/src/main/services/adeCloud/providerPlanSwitch");
+    const { createCloudCodexPlans, setCloudCodexPlans } = await import("../../desktop/src/main/services/adeCloud/cloudCodexPlan");
     const { getMachineProviderInstanceStore } = await import("./services/providerInstances/providerInstanceStore");
-    setCloudClaudeSwitchReader(async () => await (await accountCloudApi())?.accountSignIns(), (tokens) => getMachineProviderInstanceStore().syncCloudTokens(tokens));
+    const codexPlans = createCloudCodexPlans({
+      fetchToken: async (accountId, rejectedSha256) => (cloudInstanceId
+        ? await (await accountCloudApi())?.codexPlanToken(accountId, cloudInstanceId, rejectedSha256) ?? null
+        : null),
+      onError: (error) => headlessProjectLogger.warn("cloud_codex_plan.token_unread", { error: error instanceof Error ? error.message : String(error) }),
+    });
+    setCloudCodexPlans(codexPlans);
+    setProviderPlanReader(async () => await (await accountCloudApi())?.accountSignIns(), async (provider, saved) => {
+      const store = getMachineProviderInstanceStore();
+      if (provider === "codex") await store.syncCodexPlans(saved, codexPlans);
+      else store.syncSavedPlans(provider, saved);
+    });
+    // A long turn outlives the check before it, so the file is renewed under a running Codex. Reads local files unless one is due.
+    setInterval(() => void codexPlans.renewDue(), 5 * 60_000).unref();
   }
   if (readCloudBusy && cloudInstanceId) {
     const { createCloudActivityReporter, createSystemResourceReader, readDriveSpace } = await import("./services/account/cloudActivityReporter");

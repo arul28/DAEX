@@ -2,7 +2,7 @@ import { CloudClaudeConnection } from "../CloudClaudeConnection";
 import { ONLY_CLOUD, ProviderApiKeySheet } from "../../settings/providers/keys/ProviderApiKeySheet";
 import { useCloudKeyStatus } from "../useCloudChatRecovery";
 import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
-import { useCloudClaude } from "../../../lib/cloudClaudeSwitch";
+import { useProviderPlan } from "../../../lib/providerPlanSwitch";
 import { captureError } from "../../../../shared/sentry/capture";
 import { readRecord } from "../../../../shared/guards";
 import type { AuthTerminalProvider, PendingInputRequest } from "../../../../shared/types";
@@ -236,7 +236,7 @@ function CloudSignInStepBody({
 }) {
   const terminal = signIn.kind === "terminal" || signIn.provider === "claude" || signIn.provider === "codex";
   const terminalProvider: AuthTerminalProvider = signIn.provider === "codex" ? "codex" : "claude";
-  const { enabled: claudePlanInChat } = useCloudClaude();
+  const { enabled: claudePlanInChat } = useProviderPlan("claude");
   const [signedIn, setSignedIn] = useState(false);
   const [mountedAt] = useState(() => Date.now());
   const [codeActive, setCodeActive] = useState(false);
@@ -777,7 +777,7 @@ export function CloudClaudeSignIn({ offerSetupToken = false, provider = "claude"
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState(false);
   const waitingForComputer = connecting;
-  const { enabled: claudePlanInChat } = useCloudClaude();
+  const { enabled: claudePlanInChat } = useProviderPlan("claude");
   const showChoice = claudePlanInChat && offerSetupToken && provider === "claude" && (!accountId || accountId === "claude") && !expectedEmail;
   useEffect(() => {
     if (!target && !machineKey && instanceId) void refreshCloudMachines();

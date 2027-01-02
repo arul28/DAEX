@@ -1,4 +1,4 @@
-import { refreshCloudClaudeSwitch } from "../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch";
+import { refreshProviderPlan } from "../../../../desktop/src/main/services/adeCloud/providerPlanSwitch";
 import { cloudClaudeSetupToken, type CloudClaudeVault } from "../../../../desktop/src/main/services/adeCloud/cloudClaudeSetup";
 /**
  * A server launch's wait for its chat's provider sign-in (C8), on the cloud
@@ -8,7 +8,7 @@ import { cloudClaudeSetupToken, type CloudClaudeVault } from "../../../../deskto
  */
 
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { isCloudClaudeAccountId } from "../../../../desktop/src/shared/cloudClaude";
+import { isPlanAccountId } from "../../../../desktop/src/shared/providerPlans";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { stripUnboundCloudKeys } from "../../../../desktop/src/main/services/adeCloud/cloudSignInBoot";
 import { readEnvCaseInsensitive } from "../../../../desktop/src/main/services/shared/providerConfigHomes";
@@ -84,11 +84,17 @@ type InvalidRoute = { kind: "failed"; error: string; reasonCode?: string };
 export type ProviderReadiness = "ready" | "missing" | "unknown" | InvalidRoute;
 
 /**
- * A signed-in subscription on an SDK route is a refusal, not a sign-in to
- * wait for: signing in again can't unblock it, so the launch fails at boot.
+ * With the provider's plan switch off, a signed-in subscription on an SDK
+ * route is a refusal, not a sign-in to wait for: signing in again can't
+ * unblock it, so the launch fails at boot.
  */
 function cliOnlySubscriptionRefusal(provider: string): InvalidRoute {
   return { kind: "failed", reasonCode: "subscription-cli-only", error: cliOnlySubscriptionSentence(provider) };
+}
+
+/** An added account that is not on this Cloud computer. Never start on another one instead. */
+function planAccountGone(label: string): InvalidRoute {
+  return { kind: "failed", error: `That ${label} account isn't available on ${BRAND.CLOUD_NAME}. Check it in Settings › Providers, or choose another account.` };
 }
 
 /**
@@ -506,8 +512,14 @@ export function createProviderReady(
     if (provider === "codex") {
       const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
       const store = getMachineProviderInstanceStore(env);
+      // The read puts the DAEX account's ChatGPT sign-ins in place, also one saved while a launch waits.
+      if (!useKey && !options?.presetId) await refreshProviderPlan("codex", undefined, 5_000);
+      const added = isPlanAccountId(instanceId);
+      if (added && instanceId && !store.get(instanceId)) await refreshProviderPlan("codex", undefined, 0);
       const resolved = instanceId ? store.get(instanceId) : store.getDefault("codex");
-      if (instanceId && (resolved?.provider !== "codex" || resolved.id !== instanceId)) return "missing";
+      if (instanceId && (resolved?.provider !== "codex" || resolved.id !== instanceId)) {
+        return added ? planAccountGone("Codex") : "missing";
+      }
       const target = resolved ?? store.getDefault("codex");
       codexTarget = {
         configHome: target.configHome,
@@ -555,17 +567,17 @@ export function createProviderReady(
           instanceId = getMachineProviderInstanceStore(env).getDefault("claude").id;
         }
         if (instanceId && instanceId !== "claude") {
-          // An added account exists here only once its saved token was read. Never start on another one instead.
-          const added = isCloudClaudeAccountId(instanceId);
-          let planOn = added && await refreshCloudClaudeSwitch();
+          // An added account exists here only once its saved token was read.
+          const added = isPlanAccountId(instanceId);
+          let planOn = added && await refreshProviderPlan("claude");
           let instance = getMachineProviderInstanceStore(env).get(instanceId);
           if (added && !instance) {
             // It may have been saved after the last read.
-            planOn = await refreshCloudClaudeSwitch(undefined, 0);
+            planOn = await refreshProviderPlan("claude", undefined, 0);
             instance = getMachineProviderInstanceStore(env).get(instanceId);
           }
           if (instance?.provider !== "claude" || instance.id !== instanceId) {
-            return added ? { kind: "failed", error: `That Claude account isn't available on ${BRAND.CLOUD_NAME}. Check it in Settings › Providers, or choose another account.` } : "missing";
+            return added ? planAccountGone("Claude") : "missing";
           }
           if (planOn && !options?.presetId) {
             const accountEnv: NodeJS.ProcessEnv = { ...env, CLAUDE_CONFIG_DIR: instance.configHome };
@@ -577,7 +589,7 @@ export function createProviderReady(
             || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present");
           if (!loggedIn) return "missing";
           // Chat creation still refuses an account preset, so it is not ready here either.
-          if (options?.cli !== false || (!options.presetId && await refreshCloudClaudeSwitch())) return "ready";
+          if (options?.cli !== false || (!options.presetId && await refreshProviderPlan("claude"))) return "ready";
           // A named subscription cannot take the base account's API route.
           return cliOnlySubscriptionRefusal(provider);
         }
@@ -590,7 +602,7 @@ export function createProviderReady(
       const signedIn = await savedSignInPresent(provider, loginEnv);
       if (provider === "claude" && !options?.presetId && !signedIn
         && await cloudClaudeSetupToken(loginEnv, options?.projectRoot, getVault, { maxAgeMs: 5_000 })) return "ready";
-      if (provider === "claude" && options?.cli === false && !options.presetId && signedIn && await refreshCloudClaudeSwitch()) return "ready";
+      if (options?.cli === false && !options.presetId && signedIn && await refreshProviderPlan(provider)) return "ready";
       if (options?.cli === false) {
         // A subscription that cannot run in SDK Chat is still a login. Never
         // substitute a paid key for it. Existing non-subscription routes work.
@@ -842,8 +854,8 @@ export async function waitForSignIn(
       return fresh ? "unknown" : "missing";
     }
   };
-  // Claude's setup token is read over the network. A launch cancelled during a slow read never starts.
-  const cancelledSince = async (began: number): Promise<boolean> => provider === "claude"
+  // The saved sign-in is read over the network. A launch cancelled during a slow read never starts.
+  const cancelledSince = async (began: number): Promise<boolean> => terminalProvider
     && (hooks.signal?.aborted === true || (Date.now() - began > 2_000 && await hooks.isCancelled?.() === true));
   let began = Date.now();
   let state = await readiness(true);

@@ -354,7 +354,8 @@ import {
 } from "./cliLaunchArgs";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { stripUnboundCloudKeys } from "../adeCloud/cloudSignInBoot";
-import { readCliLaunchSignIn, signedOutScreenIn, SIGN_IN_REFUSALS, SIGNED_OUT_SCREENS } from "./cliSignInGate";
+import { readCliLaunchSignIn, signedOutScreenIn, SAVED_CODEX_REFUSAL, SIGN_IN_REFUSALS, SIGNED_OUT_SCREENS } from "./cliSignInGate";
+import { codexHomeSignedInByDaex, readyCodexPlan, replaceRejectedCodexPlan } from "../adeCloud/cloudCodexPlan";
 import { reportProviderRuntimeAuthFailure } from "../ai/providerRuntimeHealth";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
 import { holdToolInstalls } from "../../../../../ade-cli/src/services/tools/inUse";
@@ -9116,6 +9117,14 @@ export function createPtyService({
     });
   };
 
+  /** The Codex home a CLI session runs on, when the DAEX account signed it in (`cloudCodexPlan.ts`). */
+  const savedCodexHome = (sessionId: string): string | null => {
+    const launch = sessionService.get(sessionId)?.resumeMetadata;
+    if (!isAdeCloudComputer() || launch?.launch?.presetId || launch?.launch?.credentialId) return null;
+    const home = resolveProviderInstanceForLaunch("codex", trackedCliResumeInstanceId(launch))?.configHome;
+    return home && codexHomeSignedInByDaex(home) ? home : null;
+  };
+
   // The message went in, and the CLI may still refuse it (FIRST_MESSAGE_REFUSALS).
   const watchFirstMessageRefusal = (
     entry: PtyEntry, ptyId: string, cli: TerminalResumeProvider, submitted: string,
@@ -9126,7 +9135,8 @@ export function createPtyService({
     const pattern = FIRST_MESSAGE_REFUSALS[cli];
     // A refusal on the CLI's sign-in (`SIGN_IN_REFUSALS`): the sign-in
     // card takes the terminal and the message goes again after it.
-    const signInPattern = SIGN_IN_REFUSALS[cli];
+    const planHome = cli === "codex" ? savedCodexHome(sessionId) : null;
+    const signInPattern = planHome ? SAVED_CODEX_REFUSAL : SIGN_IN_REFUSALS[cli];
     if (!pattern && !signInPattern) return;
     const prompt = stripAnsi(submitted).replace(/\s+/g, " ").toLowerCase();
     let settle!: PtySignInHold["settle"];
@@ -9180,6 +9190,12 @@ export function createPtyService({
           : "Sign in below, then retry the automation.";
         entry.processOutputData?.(`\r\n${BRAND.NAME} sent your message, but ${label} did not take it: ${refusal}\r\n${label} is not signed in on this machine. ${next}\r\n`);
         holdRunningCliForSignIn(entry, cli, "refused", refusal);
+        if (planHome) {
+          // A new token from the DAEX account ends the wait by itself.
+          void replaceRejectedCodexPlan(planHome)
+            .then((replaced) => (replaced ? service.releaseSignInHold({ sessionId, action: "signed-in" }) : undefined))
+            .catch((error: unknown) => logger.warn("pty.codex_plan_retry_failed", { sessionId, error: error instanceof Error ? error.message : String(error) }));
+        }
         return stop();
       }
       stop();
@@ -12143,6 +12159,7 @@ export function createPtyService({
           }
         }
         if (cloudLogin && pinnedCliProvider === "codex") {
+          await readyCodexPlan(codexConfigHome({ env: launchEnv, homeDir: os.homedir() }));
           const { cloudCodexKeyFileRefusal } = await import("../ai/providerConnectionStatus");
           const reason = await cloudCodexKeyFileRefusal(launchEnv);
           if (reason) throw new AdeExpectedError(reason, "user");

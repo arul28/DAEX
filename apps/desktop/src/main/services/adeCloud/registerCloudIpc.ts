@@ -1,4 +1,4 @@
-import { CLAUDE_SETUP_ID, cloudClaudeAccountName, cloudClaudeSaved, isClaudeSetupToken, isCloudClaudeAccountId } from "../../../shared/cloudClaude";
+import { CLAUDE_SETUP_ID, cloudClaudeAccountName, providerPlanSaved, isClaudeSetupToken, isPlanAccountId } from "../../../shared/cloudClaude";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";
@@ -648,7 +648,7 @@ export function registerCloudIpc(args: {
   for (const [channel, action, toArgs] of cloudSignInHandlers) {
     ipcMain.handle(channel, async (event, arg?: Record<string, unknown>): Promise<CloudSignInStatus | null> => {
       if (!isTrustedAdeRendererSenderOrWarn(event, logger, channel)) return null;
-      const claudeId = arg?.id === CLAUDE_SETUP_ID || isCloudClaudeAccountId(arg?.id) ? arg.id : null;
+      const claudeId = arg?.id === CLAUDE_SETUP_ID || isPlanAccountId(arg?.id) ? arg.id : null;
       if (claudeId && (channel === IPC.cloudSignInSaveKey || channel === IPC.cloudSignInRemove)) {
         const remove = channel === IPC.cloudSignInRemove;
         if (!remove && !isClaudeSetupToken(arg?.key)) return null;
@@ -664,7 +664,7 @@ export function registerCloudIpc(args: {
           : await api.saveAccountSignIn(claudeId, String(arg?.key), cloudClaudeAccountName(arg?.name) ?? undefined);
         if (account().getStatus().userId !== owner) return null;
         sendToAllWindows(IPC.cloudSignInChanged);
-        const savedAs = cloudClaudeSaved(result.signIns, claudeId);
+        const savedAs = providerPlanSaved(result.signIns, claudeId);
         return { unknown: result.unknown, saved: savedAs === undefined ? [] : [{ id: claudeId, saved: savedAs, savedAt: null }] };
       }
       return await cloudSignIn(action, toArgs(arg));

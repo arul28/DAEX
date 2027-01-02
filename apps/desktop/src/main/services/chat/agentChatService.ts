@@ -2,8 +2,9 @@ import {
   agentSkillShimRoot,
   resolveAgentSkillDirsAsync,
 } from "../skills/agentSkillShim";
-import { isCloudClaudeAccountId } from "../../../shared/cloudClaude";
-import { cloudClaudeMayBeOn, cloudClaudeOn, refreshCloudClaudeSwitch } from "../adeCloud/cloudClaudeSwitch";
+import { isPlanAccountId, isPlanProvider, planAccountProvider } from "../../../shared/providerPlans";
+import { providerPlanMayBeOn, providerPlanOn, refreshProviderPlan } from "../adeCloud/providerPlanSwitch";
+import { codexHomeSignedInByDaex, readyCodexPlan, replaceRejectedCodexPlan } from "../adeCloud/cloudCodexPlan";
 import { cloudClaudeSetupToken, type CloudClaudeVault } from "../adeCloud/cloudClaudeSetup";
 import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
 import { parseLaneGitHubIssueValue } from "../../../shared/laneGitHubIssue";
@@ -3580,8 +3581,8 @@ function openCodeCliHandoffRoute(row: TerminalSessionSummary) {
 type SavedChatConnection = {
   credentialId?: string;
   presetId?: string;
-  /** An added Claude account (`cloudClaude.ts`). */
-  claudeAccount?: string;
+  /** An added Claude or Codex account (`providerPlans.ts`). */
+  cloudAccount?: string;
   openCodeSelection?: AgentChatSession["openCodeSelection"];
   connectionKeyVersion?: string;
 };
@@ -16076,9 +16077,9 @@ export function createAgentChatService(args: {
       if (found.fellBack) return { email: null, accountId: null };
       return {
         email: found.instance.account?.email?.trim() || null,
-        // An added Cloud account has no email to go by, and the same id on every Cloud computer.
-        accountId: isCloudClaudeAccountId(found.instance.id) ? found.instance.id
-          : provider === "codex" ? found.instance.account?.id?.trim() || null : null,
+        // An added Claude account has no email to go by, but the same id on every Cloud computer.
+        accountId: (provider === "codex" && found.instance.account?.id?.trim())
+          || (isPlanAccountId(found.instance.id) ? found.instance.id : null),
       };
     } catch (error) {
       logger.warn("agent_chat.cross_machine_account_resolve_failed", { provider, error: getErrorMessage(error) });
@@ -16094,7 +16095,7 @@ export function createAgentChatService(args: {
   ): string | null => {
     if (!isProviderInstanceProvider(provider)) return null;
     try {
-      if (isCloudClaudeAccountId(accountId)) return getMachineProviderInstanceStore().get(accountId)?.id ?? null;
+      if (isPlanAccountId(accountId)) return getMachineProviderInstanceStore().get(accountId)?.id ?? null;
       const signedIn = getMachineProviderInstanceStore().list(provider).filter((instance) => instance.signedIn);
       const wantedId = accountId?.trim();
       const wantedEmail = email?.trim().toLowerCase();
@@ -16120,8 +16121,9 @@ export function createAgentChatService(args: {
   const movedAccountInstance = (provider: string, email?: string | null, accountId?: string | null) => {
     if (!email && !accountId) return null;
     const local = localProviderAccountByEmail(provider, email, accountId);
-    // Only a Cloud computer with Claude subscriptions on has the added accounts. Elsewhere its own login goes on.
-    if (!local && isCloudClaudeAccountId(accountId) && !cloudClaudeOn()) return null;
+    // Only a Cloud computer with that provider's plan switch on has the added accounts. Elsewhere its own login goes on.
+    const addedTo = planAccountProvider(accountId);
+    if (!local && addedTo && !providerPlanOn(addedTo)) return null;
     if (!local && provider === "claude") throw new AdeExpectedError("Sign in to the original Claude account on the destination computer before moving this chat.", "user");
     if (!local && provider === "codex") {
       throw new AdeExpectedError("Could not match the original Codex workspace. Sign in to that account on the destination computer before moving this chat.", "user");
@@ -16879,8 +16881,8 @@ export function createAgentChatService(args: {
   };
 
   const cloudSubscriptionRefusalSync = (provider: string, presetId: string, credentialId: string, instanceId?: string | null, root = args.projectRoot): string | null => {
-    if ((provider !== "claude" && provider !== "codex") || !isAdeCloudComputer()) return null;
-    if (provider === "claude" && !presetId && !credentialId && cloudClaudeOn()) return null;
+    if (!isPlanProvider(provider) || !isAdeCloudComputer()) return null;
+    if (!presetId && !credentialId && providerPlanOn(provider)) return null;
     if (presetId || credentialId) {
       if (!presetId && credentialId === DEFAULT_API_CREDENTIAL_ID) return nativeKeyRefusal(provider);
       const source = presetId && !isConnectionRoute(presetId) ? readPresetLaunchTarget(presetId, resolveMachineAdeDir())?.source : null;
@@ -16905,8 +16907,9 @@ export function createAgentChatService(args: {
   };
 
   const cloudSubscriptionRefusal = async (provider: string, presetId: string, credentialId: string, instanceId?: string | null, root = args.projectRoot): Promise<string | null> => {
-    if ((provider !== "claude" && provider !== "codex") || !isAdeCloudComputer()) return null;
-    if (provider === "claude" && !presetId && !credentialId && await refreshCloudClaudeSwitch()) return null;
+    if (!isPlanProvider(provider) || !isAdeCloudComputer()) return null;
+    const planOn = !presetId && !credentialId && await refreshProviderPlan(provider);
+    if (planOn && provider === "claude") return null;
     // Resolve on this host. An account preset still uses a subscription, and a
     // credential id alone is not evidence that an API key will be used.
     if (presetId || credentialId) {
@@ -16929,9 +16932,26 @@ export function createAgentChatService(args: {
       stripUnboundCloudKeys("codex", checkEnv);
       const staleLogin = await cloudCodexKeyFileRefusal(checkEnv);
       if (staleLogin) return staleLogin;
-      if (!(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return null;
+      if (planOn || !(await unattendedSubscriptionTurnRefusal("codex", checkEnv))) return null;
     }
     return cloudSubscriptionRefusalMessage(provider);
+  };
+
+  /** The Codex home whose sign-in the DAEX account can supply on a Cloud computer. A key or a custom provider brings its own. */
+  const cloudCodexHome = (managed: ManagedChatSession): string | null => (
+    isAdeCloudComputer() && managed.session.provider === "codex" && !managed.session.presetId && !managed.session.credentialId
+      ? resolveSessionInstance(managed)?.configHome ?? null : null);
+
+  /**
+   * ChatGPT refused the token in this chat's Codex home. Codex reads the file
+   * again at each of its own retries, so a new token put there now lets the
+   * turn that is running go on. Returns whether the home is one DAEX signs in.
+   */
+  const replaceRefusedCodexToken = (managed: ManagedChatSession, error: string): boolean => {
+    const home = /\b401\b|\bunauthorized\b/i.test(error) ? cloudCodexHome(managed) : null;
+    if (!home || !codexHomeSignedInByDaex(home)) return false;
+    void replaceRejectedCodexPlan(home);
+    return true;
   };
 
   // All Scout entry points, including relayed asks, must agree with the
@@ -43358,6 +43378,8 @@ export function createAgentChatService(args: {
     const runtime = managed.runtime;
     runtime.skillCatalogSettle ??= settleCodexSkillCatalog(managed, runtime);
     await runtime.skillCatalogSettle;
+    const planHome = cloudCodexHome(managed);
+    if (planHome) await readyCodexPlan(planHome);
     // No command below waits before its request, so this holds for `/review` and a shell command too.
     assertCodexStartNotStopped(managed);
     const attachments = args.attachments ?? [];
@@ -61574,9 +61596,17 @@ export function createAgentChatService(args: {
       requestedModel: managed.session.model,
     });
     // A refusal fall-forward can answer keeps its own notice, not "model not available".
+    const savedSignInRefused = !versionRejection && replaceRefusedCodexToken(managed, `${message} ${formatCodexErrorInfo(input.errorInfo) ?? ""} ${detail ?? ""}`);
     const typedPresentation = versionRejection
       ? null
-      : presentCodexTurnError({ errorInfo: input.errorInfo, message, detail, model: managed.session.model });
+      : savedSignInRefused
+        ? {
+          title: "ChatGPT refused the saved sign-in",
+          body: `The ChatGPT sign-in saved for ${BRAND.CLOUD_NAME} no longer works.`,
+          nextAction: `Connect it again in Settings › Providers › ${BRAND.CLOUD_NAME}, then retry.`,
+          technicalDetail: [message, detail].filter(Boolean).join("\n"),
+        }
+        : presentCodexTurnError({ errorInfo: input.errorInfo, message, detail, model: managed.session.model });
     const lookupHost = versionRejection || typedPresentation
       ? null
       : codexFailedLookupHost(managed, runtime, `${message} ${detail ?? ""}`);
@@ -61586,7 +61616,7 @@ export function createAgentChatService(args: {
     const presentation = typedPresentation ?? lookupPresentation;
     const errorInfo = presentation
       ? {
-        category: lookupPresentation ? "network" as const : "unknown" as const,
+        category: lookupPresentation ? "network" as const : savedSignInRefused ? "auth" as const : "unknown" as const,
         provider: "Codex",
         ...(managed.session.model ? { model: managed.session.model } : {}),
         presentation,
@@ -62745,6 +62775,7 @@ export function createAgentChatService(args: {
         const providerError = String(error?.message ?? "The provider request failed.");
         // The cause rides in `additionalDetails` ("Reconnecting... 2/5" says none).
         const classificationText = `${providerError} ${String(error?.codexErrorInfo ?? "")} ${stringOrNull(error?.additionalDetails) ?? ""}`;
+        replaceRefusedCodexToken(managed, classificationText);
         const lookupHost = codexFailedLookupHost(managed, runtime, classificationText);
         if (lookupHost) noteCodexHostLookupFailure(managed, runtime, lookupHost, turnId ?? null);
         emitLiveOnlyChatEvent(managed, {
@@ -63469,6 +63500,8 @@ export function createAgentChatService(args: {
     const codexDownload = chatPinnedToolDownload(managed, "codex");
     if (codexDownload) await codexDownload;
     if (isConnectionRoute(managed.session.presetId)) await prepareSessionLaunch(managed);
+    const planHome = cloudCodexHome(managed);
+    if (planHome) await readyCodexPlan(planHome);
     assertChatGoesOn();
     logger.info("agent_chat.codex_runtime_start", {
       sessionId: managed.session.id,
@@ -67399,7 +67432,7 @@ export function createAgentChatService(args: {
 
   const prewarmClaudeQuery = (managed: ManagedChatSession): void => {
     // Resolve a Cloud subscription only for an actual interactive start.
-    if (cloudClaudeMayBeOn() && !managed.session.presetId && !managed.session.credentialId) return;
+    if (providerPlanMayBeOn("claude") && !managed.session.presetId && !managed.session.credentialId) return;
     const runtime = managed.runtime;
     if (!runtime || runtime.kind !== "claude") return;
     if (runtime.query || runtime.warmQuery || runtime.warmupDone) return;
@@ -77709,7 +77742,7 @@ export function createAgentChatService(args: {
       // Moving a native key chat never authorizes a fallback to a working login.
       return !preset && !route.targetAccount && credential === DEFAULT_API_CREDENTIAL_ID ? nativeKeyRefusal(provider) : null;
     }
-    const refusal = route.targetAccount && !(provider === "claude" && await refreshCloudClaudeSwitch())
+    const refusal = route.targetAccount && !await refreshProviderPlan(provider)
       ? cloudSubscriptionRefusalMessage(provider)
       : credential === DEFAULT_API_CREDENTIAL_ID ? nativeKeyRefusal(provider)
       : await cloudSubscriptionRefusal(provider, preset, credential);
@@ -78433,11 +78466,11 @@ export function createAgentChatService(args: {
     const target = capsule?.target ?? null;
     const handoffId = `cloud-restore:${sessionId}`;
     const reused = Boolean(sessionService.get(sessionId));
-    const claudeAccount = provider === "claude" ? movedAccountInstance(provider, null, restoreArgs.claudeAccount) : null;
+    const cloudAccount = isPlanProvider(provider) ? movedAccountInstance(provider, null, restoreArgs.cloudAccount) : null;
     const session = await createSessionInternal({
       sessionId,
       laneId: restoreArgs.laneId,
-      ...(claudeAccount ? { instanceId: claudeAccount } : {}),
+      ...(cloudAccount ? { instanceId: cloudAccount } : {}),
       disableAutomaticApiKey: true,
       inheritedUnattended: restoreArgs.inheritedUnattended ?? restoreArgs.capsule?.source.inheritedUnattended,
       credentialId: restoreArgs.credentialId,
@@ -78767,7 +78800,7 @@ export function createAgentChatService(args: {
     const lane = await laneService.getSummary(restoreArgs.laneId);
     if (!lane?.worktreePath) throw new Error(`${BRAND.NAME} couldn't find the lane on this computer, so it can't continue the CLI.`);
     const title = restoreArgs.title?.trim() || cliProviderName(provider);
-    const instanceId = routed ? null : movedAccountInstance(provider, cli?.accountEmail, cli?.accountId ?? route.claudeAccount) ?? currentDefaultInstanceId(provider) ?? null;
+    const instanceId = routed ? null : movedAccountInstance(provider, cli?.accountEmail, cli?.accountId ?? route.cloudAccount) ?? currentDefaultInstanceId(provider) ?? null;
     let home = routed ? null : cliMoveConfigHome(provider, instanceId);
     if (routed) {
       const plan = await checkSavedCliRoute(provider, route);
@@ -78818,7 +78851,7 @@ export function createAgentChatService(args: {
           startedAt: restoreArgs.startedAt ?? null,
         })
       : null);
-    const { nativeKeyVersion, claudeAccount: _account, ...savedRoute } = route;
+    const { nativeKeyVersion, cloudAccount: _account, ...savedRoute } = route;
     const restoredRoute = nativeKeyVersion ? { ...savedRoute, connectionKeyVersion: nativeKeyVersion } : savedRoute;
     const launched = await cliLifecycle.launchMovedCli({
       id: sessionId,
@@ -116210,7 +116243,7 @@ ${schedule.prompt}`
         ? nativeKeyRefusal(provider)
         : await cloudSubscriptionRefusal(provider, presetId, credentialId);
       if (refusal) throw new AdeExpectedError(refusal, "user");
-      if (provider === "claude") movedAccountInstance(provider, null, route.claudeAccount);
+      if (isPlanProvider(provider)) movedAccountInstance(provider, null, route.cloudAccount);
       return pin;
     },
     restoreSavedCloudChat,

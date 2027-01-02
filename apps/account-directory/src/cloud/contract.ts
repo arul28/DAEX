@@ -1,5 +1,5 @@
 import { BRAND } from "../../../desktop/src/shared/brand";
-import { isCloudClaudeAccountId, type CloudClaudeAccount } from "../../../desktop/src/shared/cloudClaude";
+import { planAccountProvider, type PlanAccount, type PlanAccountId } from "../../../desktop/src/shared/providerPlans";
 import { parseOpenCodeSelection, type ConnectionSelection } from "../../../desktop/src/shared/connectionPreferences";
 import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../desktop/src/shared/connectionRoute";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
@@ -2531,8 +2531,8 @@ export type CloudChatRowSettings = Partial<Record<CloudChatRowTextSetting, strin
   connectionKeyVersion?: string;
   /** Account key selection only. Never copy a secret or a device-specific credential id. */
   credentialId?: "default" | null;
-  /** An added Claude account (`cloudClaude.ts`): every Cloud computer has it under this id. */
-  claudeAccount?: string;
+  /** An added Claude or ChatGPT account (`providerPlans.ts`): every Cloud computer has it under this id. */
+  cloudAccount?: string;
   /** A device-only key must be reselected on the destination. */
   requiresLocalKey?: true;
   /** A restore must not turn automation work into a personal subscription chat. */
@@ -2603,9 +2603,10 @@ export function cloudChatRowSettingsOf(value: unknown, row?: { provider?: unknow
     // even when it isn't a token in the regular registry.
     else if (record.modelId != null) settings.modelId = direct.model;
   }
-  const claudeAccount = record.claudeAccount ?? record.instanceId;
-  if ((!provider || provider === "claude") && isCloudClaudeAccountId(claudeAccount) && !record.presetId && !record.credentialId) {
-    settings.claudeAccount = claudeAccount;
+  const cloudAccount = record.cloudAccount ?? record.instanceId;
+  const accountProvider = planAccountProvider(cloudAccount);
+  if (accountProvider && (!provider || provider === accountProvider) && !record.presetId && !record.credentialId) {
+    settings.cloudAccount = cloudAccount as string;
   }
   if (typeof record.fastMode === "boolean") settings.fastMode = record.fastMode;
   if (record.fastTier === "ultrafast" || record.fastTier === null) settings.fastTier = record.fastTier;
@@ -5221,7 +5222,7 @@ export type CloudLaunchStagesUpdate = {
 export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
-export type CloudAccountSignInId = `claude-cloud-${string}` | "claude-setup" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+export type CloudAccountSignInId = PlanAccountId | "claude-setup" | "codex-plan" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 export type CloudRemoteSignInRow = {
   provider: string;
   label: string;
@@ -5415,17 +5416,21 @@ export type CloudAccountSignIn = {
   label: string;
   /** The providers it signs in. */
   providers: string[];
-  method: "key";
+  /** `device`: a sign-in on the provider's own page (Codex). */
+  method: "key" | "device";
   /** What the key is called where the person makes it, and where that is. */
   keyName: string;
   keyUrl: string | null;
   saved: boolean;
   /** When it was saved (epoch ms), when known. */
   savedAt: number | null;
-  /** Only on `claude-setup`: whether Claude subscriptions run in Cloud Chat and the setup token is used. */
+  /** Only on `claude-setup` and `codex-plan` (`providerPlans.ts`): whether the subscription runs in Cloud Chat and the saved sign-in is used. */
   enabled?: boolean;
-  /** Only on `claude-setup`: the Claude accounts added by name, each with its own token. `saved` is the main one. */
-  accounts?: CloudClaudeAccount[];
+  /** Only on those two: the accounts added beside the main one, which `saved` is about. */
+  accounts?: PlanAccount[];
+  /** Only on `codex-plan`: the main account's email, and whether ChatGPT ended its sign-in. */
+  name?: string;
+  needsSignIn?: boolean;
 };
 /**
  * `GET /cloud/sign-ins`, and the answer to a save or a removal. `unknown`:

@@ -1,4 +1,4 @@
-import { cloudClaudeOn } from "../adeCloud/cloudClaudeSwitch";
+import { providerPlanOn } from "../adeCloud/providerPlanSwitch";
 import { unknownModelHint } from "../../../shared/launchModelRule";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -2324,7 +2324,7 @@ export function createAiIntegrationService(args: {
             ]),
             providerConnections,
             runtimeConnections,
-            ...(cloudClaudeOn() ? { cloudClaudePlanInChat: true } : {}),
+            ...(providerPlanOn("claude") ? { cloudClaudePlanInChat: true } : {}),
             availableModelIds: mergedAvailableIds,
             opencodeBinaryInstalled,
             opencodeBinarySource,

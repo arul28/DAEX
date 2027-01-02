@@ -1,4 +1,5 @@
-import { cloudClaudeOn, refreshCloudClaudeSwitch } from "../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch";
+import { providerPlanOn, refreshProviderPlan } from "../../../../desktop/src/main/services/adeCloud/providerPlanSwitch";
+import { isPlanProvider } from "../../../../desktop/src/shared/providerPlans";
 /**
  * A server launch, run by the new computer itself (docs/features/ade-cloud/
  * README.md, "A new lane with no computer of your own"). ADE's server made this computer for a caller with
@@ -913,18 +914,17 @@ function beginLaunchSignIn(
 ) {
   // Native SDK chats wait for scoped keys without opening a terminal
   // subscription sign-in sheet. The host still enforces billing policy.
-  const claudeControls = request.launch as Partial<ChatLaunchArgs> | undefined;
-  const claudePlanChat = cloudClaudeOn() && request.chat?.provider === "claude"
+  const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
+  const planChat = isPlanProvider(request.chat?.provider) && providerPlanOn(request.chat.provider)
     && !request.chat.automaticCloudKey && !request.chat.credentialId && !request.chat.cloudKeyVersion
-    && !claudeControls?.chat?.create?.credentialId && !claudeControls?.chat?.create?.presetId;
-  const isNativeSdkChat = (request.chat?.automaticCloudKey || (request.chat?.provider === "claude" && !claudePlanChat) || request.chat?.provider === "codex")
+    && !launch?.chat?.create?.credentialId && !launch?.chat?.create?.presetId;
+  const isNativeSdkChat = (request.chat?.automaticCloudKey || (isPlanProvider(request.chat?.provider) && !planChat))
     && request.continueChat?.kind !== "cli";
   // A continued CLI copy is a CLI route too (its `cli` is left out): its subscription is the CLI's to use.
   const cliRoute = Boolean(request.cli) || request.continueChat?.kind === "cli";
   const target = request.chat ?? request.cli;
   const controller = new AbortController();
   let progress = startStages;
-  const launch = request.launch as Partial<ChatLaunchArgs> | undefined;
   let storedKey: string | undefined;
   // A signed-in Google account is never evidence for a pinned Gemini key.
   // Require positive selection of the exact default slot on both reads.
@@ -982,7 +982,7 @@ function beginLaunchSignIn(
       const refusal = unattendedCloudCliRefusal(target.provider, target.switchedFrom ? undefined : launch?.cli);
       if (refusal) throw new Error(refusal);
     }
-    const allowNewKey = !claudePlanChat && !unattended && !cliRoute && !existing && !target.switchedFrom && !request.launch?.parentGrant
+    const allowNewKey = !planChat && !unattended && !cliRoute && !existing && !target.switchedFrom && !request.launch?.parentGrant
       && !request.disableAutomaticApiKey && !launch?.chat?.create?.disableAutomaticApiKey
       && !request.continueChat && (!request.madeBy || request.madeBy.kind === "person");
     // Scheduled launches have no account bearer at provisioning. Capture the
@@ -1050,7 +1050,7 @@ function beginLaunchSignIn(
       if (!signal.aborted) storedKey = "default";
       return;
     }
-    if (isNativeSdkChat || (claudePlanChat && !cliRoute)) {
+    if (isNativeSdkChat || (planChat && !cliRoute)) {
       const controls = target.switchedFrom ? undefined : launch?.chat?.create;
       // A continued chat restores on its saved route only (`continueChat` names no account), so a named
       // account here would silently come back on the default one. Refused at boot, ready or not.
@@ -1135,7 +1135,7 @@ function beginLaunchSignIn(
           if (route?.requiresLocalKey) throw new Error("Choose a sign-in on this computer before continuing.");
           presetId = route?.presetId ?? undefined;
           credentialId = route?.credentialId ?? undefined;
-          accountId = route?.claudeAccount;
+          accountId = route?.cloudAccount;
           if (target.provider === "copilot" && route && "disableAutomaticApiKey" in route && route.disableAutomaticApiKey === true) {
             githubOnly = true;
           }
@@ -1171,8 +1171,9 @@ function beginLaunchSignIn(
           request.chat.cloudKeyVersion = outcome.cloudKeyVersion;
           request.chat.effort = null;
           request.chat.fast = false;
-          const claudePlan = target.provider === "claude" && !outcome.credentialId && await refreshCloudClaudeSwitch();
-          if (request.continueChat?.kind !== "cli" && ((target.provider === "claude" && !claudePlan) || target.provider === "codex"
+          const planProvider = isPlanProvider(target.provider) ? target.provider : null;
+          const plan = planProvider !== null && !outcome.credentialId && await refreshProviderPlan(planProvider);
+          if (request.continueChat?.kind !== "cli" && ((planProvider && !plan)
             || (outcome.credentialId === "default" && (target.provider === "antigravity" || target.provider === "grok")))) {
             storedKey = undefined;
             await syncLogin();
@@ -1190,8 +1191,8 @@ function beginLaunchSignIn(
             }
             const refusal = typeof nextState === "object"
               ? nextState.error
-              : target.provider === "claude" || target.provider === "codex"
-                ? cliOnlySubscriptionSentence(target.provider)
+              : planProvider
+                ? cliOnlySubscriptionSentence(planProvider)
                 : "The selected Cloud API key is unavailable.";
             throw new Error(refusal);
           }
@@ -1469,9 +1470,9 @@ export async function runCloudBootLaunch(deps: CloudBootLaunchDeps): Promise<voi
     const startStages: CloudLaunchStage[] = [computerStage, joinStage, { id: "clone", status: "running", detail: repository }];
     // A restart during sign-in must not report success (and charge the wait) before rechecking.
     if (record.state !== "waiting_for_sign_in") await report({ state: "joined", stages: startStages });
-    // The account is signed in here by now. Without this read a Claude plan would be refused as CLI-only.
-    if (request.chat?.provider === "claude") {
-      await refreshCloudClaudeSwitch((error) => logger.warn("cloud_boot_launch.claude_switch_unread", { launchId, error: errorText(error) }));
+    // The account is signed in here by now. Without this read a subscription would be refused as CLI-only.
+    if (isPlanProvider(request.chat?.provider)) {
+      await refreshProviderPlan(request.chat.provider, (error) => logger.warn("cloud_boot_launch.provider_plan_unread", { launchId, error: errorText(error) }));
     }
     const providerGate = beginLaunchSignIn(deps, request, startStages, record.state === "waiting_for_sign_in" ? record.signIn : null, report, sleep);
     const { controller, setupReport } = providerGate;

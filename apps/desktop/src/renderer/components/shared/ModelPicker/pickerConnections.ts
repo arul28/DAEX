@@ -189,7 +189,7 @@ export type PickerConnectionInputs = {
   /** A live remote reports null until its current handshake finishes. */
   supportsConnectionRoutes?: boolean | null;
   mode: "chat" | "cli";
-  /** Claude subscriptions run in Chat on DAEX Cloud (`useCloudClaude`). Absent: CLI only. */
+  /** Claude subscriptions run in Chat on DAEX Cloud (`useProviderPlan`). Absent: CLI only. */
   claudePlanInChat?: boolean;
   preferences: ConnectionPreferences;
   connections: readonly ApiConnection[];

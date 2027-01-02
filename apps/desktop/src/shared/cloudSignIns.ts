@@ -1,12 +1,13 @@
-/** Cloud API keys may follow the account. Claude signs in separately on each computer. */
+/** The sign-ins the account keeps for DAEX Cloud: API keys here, subscriptions in `providerPlans.ts`. */
 import { CLAUDE_PASS_KEY_PREFIX, type ProviderLoginProvider } from "./types/providerLogins";
 import { BRAND } from "./brand";
-import type { CloudClaudeAccount } from "./cloudClaude";
+import type { PlanAccount, PlanAccountId } from "./providerPlans";
 import { DAEX_CLOUD_WHERE_KEY, intersectWhereScopes, type WhereScope } from "./whereScope";
 
 /**
- * The sentence for a Claude or Codex subscription that Cloud Chat (an SDK
- * route) cannot run: those run only in a CLI session on Cloud.
+ * The sentence for a Claude or Codex subscription in Cloud Chat (an SDK route)
+ * while its switch is off (`providerPlans.ts`): it then runs only in a CLI
+ * session on Cloud.
  */
 export function cliOnlySubscriptionSentence(provider: string): string {
   return provider === "codex"
@@ -44,7 +45,7 @@ export function unattendedCloudCliRefusal(provider: unknown, controls?: unknown)
 
 /** Cloud key ids, plus "claude" for legacy refusal and removal only. */
 export type CloudSignInId =
-  `claude-cloud-${string}` | "claude-setup" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+  PlanAccountId | "claude-setup" | "codex-plan" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 
 export type CloudSignInSpec = {
   id: CloudSignInId;
@@ -72,9 +73,8 @@ export const CLOUD_SIGN_INS: readonly CloudSignInSpec[] = [
     env: "OPENAI_API_KEY",
     keyName: "OpenAI API key",
     keyUrl: "https://platform.openai.com/api-keys",
-    // A ChatGPT sign-in can't be copied: each machine refreshes it, and
-    // OpenAI then refuses the copies ("refresh token was already used").
-    note: "Billed to your OpenAI API account. A ChatGPT sign-in can't be shared between machines, so sign in on the machine to use your plan.",
+    // The ChatGPT plan is a separate row (`providerPlans.ts`).
+    note: "Billed to your OpenAI API account, not your ChatGPT plan.",
   },
   {
     id: "antigravity",
@@ -394,7 +394,10 @@ export type CloudProviderKeySummary = {
   useForCloudChats?: boolean;
   eligibleForExplicitUse?: boolean;
   eligibleForAutomaticUse?: boolean;
-  /** Only on `claude-setup` (`CloudAccountSignIn.enabled` and `.accounts`). */
+  /** Only on `claude-setup` and `codex-plan` (`CloudAccountSignIn`). */
   enabled?: boolean;
-  accounts?: CloudClaudeAccount[];
+  accounts?: PlanAccount[];
+  savedAt?: number | null;
+  name?: string;
+  needsSignIn?: boolean;
 };

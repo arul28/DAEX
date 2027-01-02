@@ -80,7 +80,7 @@ export type ProviderInstance = {
   apiKeyLogin?: true;
   /** Non-key environment access without a named account, e.g. CLAUDE_CODE_OAUTH_TOKEN. */
   environmentLogin?: true;
-  /** On a DAEX Cloud computer: the login is a setup token saved on the DAEX account, for every Cloud computer. */
+  /** On a DAEX Cloud computer: the login comes from the DAEX account (`providerPlans.ts`), for every Cloud computer. */
   cloudToken?: true;
   /** A secondary Claude account whose login was cleared. Keep its card distinct from an unused config home. */
   previouslySignedIn?: true;
@@ -189,8 +189,8 @@ export function providerAccountDisplayName(
 }
 
 /**
- * A working login of its own, so a new chat can start on it: signed in (or on
- * a Cloud setup token), not broken, and not a copy of another account's login.
+ * A working login of its own, so a new chat can start on it: signed in (or by
+ * the DAEX account), not broken, and not a copy of another account's login.
  * The one rule every account picker uses.
  */
 export function providerAccountCanTakeChats(

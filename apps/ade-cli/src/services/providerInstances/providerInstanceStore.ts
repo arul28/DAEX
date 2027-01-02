@@ -14,7 +14,9 @@ import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCom
 import { isAdeProviderHomePath } from "../../../../desktop/src/shared/parentAgentEnv";
 import { isClaudePassAccountId, isClaudePassKey } from "../../../../desktop/src/shared/types/providerLogins";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { isCloudClaudeAccountId, type CloudClaudeAccount } from "../../../../desktop/src/shared/cloudClaude";
+import { planAccountProvider, type PlanProvider } from "../../../../desktop/src/shared/providerPlans";
+import { codexHomeSignedInByDaex, codexPlanHomes, type CloudCodexPlans } from "../../../../desktop/src/main/services/adeCloud/cloudCodexPlan";
+import type { SavedPlans } from "../../../../desktop/src/main/services/adeCloud/providerPlanSwitch";
 import { OWN_LOGIN_CODE_PATTERN, ownLoginCode, ownLoginIdentity } from "../../../../desktop/src/main/services/providerLogins/removedOwnLogins";
 import { harnessAccountProviderLabel } from "../../../../desktop/src/shared/harnessPresets";
 import { resolveMachineAdeDir } from "../projects/machineLayout";
@@ -153,9 +155,9 @@ type RegistryFile = {
    */
   restoredOwnLogins: Partial<Record<ProviderInstanceProvider, RemovedOwnLogin[]>>;
   /**
-   * On a DAEX Cloud computer: the Claude accounts with a setup token on the
-   * DAEX account, and the name the person gave each (`syncCloudTokens`).
-   * Never the token.
+   * On a DAEX Cloud computer: the Claude and Codex accounts whose sign-in is
+   * saved on the DAEX account, with each one's name (`syncSavedPlans`). Never
+   * a token.
    */
   cloudTokens: Record<string, string>;
 };
@@ -697,14 +699,18 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     const known = hasKnownAccount(stored.provider, stored.account);
     const loginDead = known && loginBrokenOf(stored);
     const signedIn = known && !loginDead;
-    // A working login here comes before the DAEX account's setup token.
-    const cloudToken = !signedIn && stored.provider === "claude" ? file.cloudTokens[stored.id] : undefined;
-    const loginBroken = loginDead && cloudToken === undefined;
+    // A working login here comes before what the DAEX account saved. A Claude
+    // token is never on disk; a ChatGPT sign-in is a login file DAEX marked.
+    const savedName = file.cloudTokens[stored.id];
+    const cloudToken = savedName !== undefined
+      && (stored.provider === "claude" ? !signedIn : codexHomeSignedInByDaex(stored.configHome)) ? savedName : undefined;
+    const claudeToken = stored.provider === "claude" && cloudToken !== undefined;
+    const loginBroken = loginDead && !claudeToken;
     const base = isDefaultProviderInstanceId(stored.id) && !inheritsAccountHome(stored.provider);
     const envKey = stored.provider === "claude"
       ? env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim()
       : env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim();
-    const environmentLogin = cloudToken !== undefined || (!known && base && stored.provider === "claude" && env.CLAUDE_CODE_OAUTH_TOKEN?.trim());
+    const environmentLogin = claudeToken || (!known && base && stored.provider === "claude" && env.CLAUDE_CODE_OAUTH_TOKEN?.trim());
     const apiKeyLogin = !known && !environmentLogin && (keyLoginHomes.has(stored.configHome) || (base && envKey));
     const siblings = allRecords(file).filter((record) => record.provider === stored.provider);
     const login = providerLoginKey(stored.provider, stored.account);
@@ -728,7 +734,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       ...(stored.onExtraUsage ? { onExtraUsage: stored.onExtraUsage } : {}),
       ...(stored.claudeLoginEndsAt ? { claudeLoginEndsAt: stored.claudeLoginEndsAt } : {}),
       provider: stored.provider,
-      label: !known && cloudToken ? cloudToken : providerAccountName(stored),
+      label: !known && savedName ? savedName : providerAccountName(stored),
       ...(stored.accentColor ? { accentColor: stored.accentColor } : {}),
       configHome: stored.configHome,
       isDefault: defaultIdFor(stored.provider, file) === stored.id,
@@ -1142,17 +1148,19 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
   }
 
   /**
-   * Makes this Cloud computer's Claude accounts match the setup tokens saved on
-   * the DAEX account: `main` is the computer's own account, and each added one
-   * gets its own config home. An account whose token is gone leaves, with its
-   * folder kept for its chats, unless someone signed in to it here.
+   * Makes this Cloud computer's accounts of one provider match the sign-ins
+   * saved on the DAEX account (`providerPlans.ts`): `main` is the computer's own
+   * account, and each added one gets its own config home. An account that is no
+   * longer saved leaves, with its folder kept for its chats, unless someone
+   * signed in to it here.
    */
-  function syncCloudTokens(tokens: { main: boolean; accounts: readonly CloudClaudeAccount[] }): void {
+  function syncSavedPlans(provider: PlanProvider, saved: SavedPlans): void {
     const file = readFile();
-    const base = defaultProviderInstanceId("claude");
-    const next: Record<string, string> = tokens.main ? { [base]: "Claude" } : {};
-    for (const account of tokens.accounts) if (isCloudClaudeAccountId(account.id)) next[account.id] = account.name;
-    const before = file.cloudTokens;
+    const base = defaultProviderInstanceId(provider);
+    const next: Record<string, string> = saved.main ? { [base]: saved.main.name || "Claude" } : {};
+    for (const account of saved.accounts) if (planAccountProvider(account.id) === provider) next[account.id] = account.name;
+    const ofProvider = (id: string) => id === base || planAccountProvider(id) === provider;
+    const before = Object.fromEntries(Object.entries(file.cloudTokens).filter(([id]) => ofProvider(id)));
     const ids = new Set([...Object.keys(before), ...Object.keys(next)]);
     const changed = [...ids].filter((id) => before[id] !== next[id]
       || (id !== base && next[id] !== undefined && !file.instances.some((entry) => entry.id === id)));
@@ -1161,18 +1169,29 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       const record = file.instances.find((entry) => entry.id === id);
       if (id === base) continue;
       if (next[id] !== undefined && !record) {
-        file.instances = [...file.instances, accountRecord("claude", id, next[id])];
+        file.instances = [...file.instances, accountRecord(provider, id, next[id])];
         file.removed = file.removed.filter((entry) => entry.id !== id);
-      } else if (next[id] === undefined && record && !hasKnownAccount("claude", record.account)) {
+      } else if (next[id] === undefined && record && !hasKnownAccount(provider, record.account)) {
         file.instances = file.instances.filter((entry) => entry.id !== id);
         file.removed = [...file.removed.filter((entry) => entry.id !== id), {
-          id, provider: "claude" as const, label: before[id] || id, configHome: record.configHome, removedAt: now().toISOString(),
+          id, provider, label: before[id] || id, configHome: record.configHome, removedAt: now().toISOString(),
         }].slice(-MAX_REMOVED_RECORDS);
       }
     }
-    file.cloudTokens = next;
+    file.cloudTokens = { ...Object.fromEntries(Object.entries(file.cloudTokens).filter(([id]) => !ofProvider(id))), ...next };
     writeFile(file);
-    for (const id of changed) emit({ reason: "login", provider: "claude", instanceId: id });
+    for (const id of changed) emit({ reason: "login", provider, instanceId: id });
+  }
+
+  /** The same for Codex, whose sign-in is a file in each account's home. */
+  async function syncCodexPlans(saved: SavedPlans, plans: CloudCodexPlans): Promise<void> {
+    const homes = () => codexPlanHomes(saved, get(defaultProviderInstanceId("codex"))?.configHome ?? "", (id) => get(id)?.configHome ?? null);
+    const kept = new Set(homes().map(({ home }) => home));
+    // What left goes first. Its account then reads as signed out, so it also leaves the list.
+    const left = allRecords(readFile()).filter((record) => record.provider === "codex" && !kept.has(record.configHome));
+    if (await plans.signOut(left.map((record) => record.configHome))) await refreshAccounts("codex");
+    syncSavedPlans("codex", saved);
+    if (await plans.signIn(homes())) await refreshAccounts("codex");
   }
 
   /** Forget the login an account held before a different sign-in replaced it. */
@@ -1644,7 +1663,8 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     snapshot,
     create,
     remove,
-    syncCloudTokens,
+    syncSavedPlans,
+    syncCodexPlans,
     rename,
     setDefault,
     setAccent,

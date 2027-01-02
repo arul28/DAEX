@@ -228,7 +228,7 @@ export async function cloudCodexKeyFileRefusal(env: NodeJS.ProcessEnv): Promise<
   const launchEnv = { ...env };
   stripUnboundCloudKeys("codex", launchEnv);
   if (await codexCustomProviderRouteConfigured(launchEnv)) return null;
-  return "Codex on this Cloud computer has an API key in its login file. Choose an API key for Chat in Providers or sign in with ChatGPT for a CLI session.";
+  return "Codex on this Cloud computer has an API key in its login file. Choose an API key in Providers, or sign in to Codex with ChatGPT on this computer.";
 }
 
 /**

@@ -1,4 +1,4 @@
-import { useCloudClaude } from "../../../lib/cloudClaudeSwitch";
+import { useProviderPlan } from "../../../lib/providerPlanSwitch";
 import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
 import { useCallback, useEffect, useState } from "react";
 import { BRAND } from "../../../../shared/brand";
@@ -72,7 +72,7 @@ export function CloudChatKeyNotice({ states, onChoose }: {
   states: readonly CloudChatKeyState[];
   onChoose: (provider: UnattendedProvider, on: boolean) => void;
 }) {
-  const { enabled: claudePlanInChat } = useCloudClaude();
+  const { enabled: claudePlanInChat } = useProviderPlan("claude");
   if (states.length === 0) return null;
   return (
     <div data-cloud-key-notice="true" className="mx-2.5 mb-2 grid shrink-0 gap-1">

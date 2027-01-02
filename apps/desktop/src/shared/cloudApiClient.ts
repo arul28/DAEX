@@ -17,6 +17,7 @@ import { apiConnectionId, apiConnectionPath, connectionPreferencesPath, type Api
 
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
 import { KNOWN_ADE_FREE_MODEL_ALIASES } from "./adeFreeModels";
+import type { CodexPlanSignIn, CodexPlanSignInStatus, CodexPlanToken } from "./providerPlans";
 import type { RoutineEventFilter } from "./routineEventFilter";
 import type {
   AgentLedgerDeleteResponse,
@@ -815,6 +816,16 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       request<CloudAccountSignIns>("PUT", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`, { body: { key, ...(name ? { name } : {}) } }),
     removeAccountSignIn: (signInId: string) =>
       request<CloudAccountSignIns>("DELETE", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`),
+    /** Starts (or shows again) the ChatGPT sign-in for a Codex account: `codex-plan` or an added one (`providerPlans.ts`). */
+    startCodexSignIn: (accountId: string) =>
+      request<CodexPlanSignIn>("POST", `${CLOUD_PATHS.signIns}/${encodeURIComponent(accountId)}/sign-in`, { body: {} }),
+    readCodexSignIn: (accountId: string, signInId: string) =>
+      request<CodexPlanSignInStatus>("POST", `${CLOUD_PATHS.signIns}/${encodeURIComponent(accountId)}/sign-in/${encodeURIComponent(signInId)}`, { body: {} }),
+    /** From a Cloud computer: the account's current access token. `rejectedSha256`: the one ChatGPT just refused. */
+    codexPlanToken: (accountId: string, instanceId: string, rejectedSha256?: string) =>
+      request<CodexPlanToken>("POST", `${CLOUD_PATHS.signIns}/${encodeURIComponent(accountId)}/token`, {
+        body: rejectedSha256 ? { rejectedSha256 } : {}, headers: { [CLOUD_INSTANCE_HEADER]: instanceId },
+      }),
     /** Models per provider, for a picker before any computer exists. This app knows free models (their Free page and consent), so it asks for them. */
     modelCatalog: () => request<CloudModelCatalog>("GET", `${CLOUD_PATHS.models}?${CLOUD_MODELS_FREE_QUERY}=1&${knownFreeModels}`),
     /* ---- Lanes kept without a computer (impl-renderer-core; ADE Web) ---- */

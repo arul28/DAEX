@@ -727,7 +727,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
               ...(settings?.connectionKeyVersion ? { connectionKeyVersion: settings.connectionKeyVersion } : {}),
               presetId: settings?.presetId ?? portable?.presetId ?? undefined,
               credentialId: settings?.credentialId ?? portable?.credentialId ?? undefined,
-              claudeAccount: settings?.claudeAccount,
+              cloudAccount: settings?.cloudAccount,
               requiresLocalKey: settings?.requiresLocalKey,
               inheritedUnattended: settings?.inheritedUnattended || legacy?.source.inheritedUnattended,
             };

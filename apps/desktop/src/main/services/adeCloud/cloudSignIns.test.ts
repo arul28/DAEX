@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeCloudSignIn } from "../../../shared/cloudSignIns";
 import { readCloudKeyToken } from "../providerLogins/providerLoginSyncShared";
 import { cloudClaudeSetupToken, setCloudClaudeFirstRun } from "./cloudClaudeSetup";
-import { setCloudClaudeSwitchReader } from "./cloudClaudeSwitch";
+import { setProviderPlanReader } from "./providerPlanSwitch";
 import { applyCloudSignIns } from "./cloudSignInBoot";
 import { buildCloudSignInActions } from "./cloudSignInActions";
 
@@ -150,7 +150,7 @@ describe("Claude setup tokens on a Cloud computer", () => {
     tempDirs.push(dir);
   });
   afterEach(() => {
-    setCloudClaudeSwitchReader(null);
+    setProviderPlanReader(null);
     vi.unstubAllEnvs();
   });
 
@@ -164,16 +164,16 @@ describe("Claude setup tokens on a Cloud computer", () => {
     const read = (instanceId?: string, env: NodeJS.ProcessEnv = {}) =>
       cloudClaudeSetupToken({ HOME: dir, CLAUDE_CONFIG_DIR: dir, ...env }, null, async () => vault, { instanceId });
     vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "cloudbox01");
-    setCloudClaudeSwitchReader(async () => ({ signIns: [{ id: "claude-setup", enabled: true }] }));
+    setProviderPlanReader(async () => ({ signIns: [{ id: "claude-setup", enabled: true }] }));
     expect(await read()).toBe(token("m"));
     expect(await read("claude")).toBe(token("m"));
     expect(await read("claude-cloud-work1234")).toBe(token("w"));
     expect(await read("claude-cloud-gone1234"), "no token saved").toBeNull();
     expect(await read("claude-3"), "an account with its own login").toBeNull();
     expect(await read("claude-cloud-work1234", { ANTHROPIC_API_KEY: "key" }), "a key comes first").toBeNull();
-    setCloudClaudeSwitchReader(async () => ({ signIns: [{ id: "claude-setup", enabled: false }] }));
+    setProviderPlanReader(async () => ({ signIns: [{ id: "claude-setup", enabled: false }] }));
     expect(await read(), "switched off").toBeNull();
-    setCloudClaudeSwitchReader(async () => ({ signIns: [{ id: "claude-setup", enabled: true }] }));
+    setProviderPlanReader(async () => ({ signIns: [{ id: "claude-setup", enabled: true }] }));
     vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "");
     expect(await read(), "a personal computer").toBeNull();
   });

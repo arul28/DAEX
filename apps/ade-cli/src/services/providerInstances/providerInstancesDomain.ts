@@ -1,5 +1,5 @@
 import { normalizeCompactionSettings } from "../../../../desktop/src/shared/compactionSettings";
-import { refreshCloudClaudeSwitch } from "../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch";
+import { refreshProviderPlan } from "../../../../desktop/src/main/services/adeCloud/providerPlanSwitch";
 import { isProviderInstanceProvider } from "../../../../desktop/src/shared/types/providerInstances";
 import { getMachineProviderLoginRunner } from "../../../../desktop/src/main/services/providerAccounts/machineProviderLoginRunner";
 import { refreshProviderAccounts } from "../../../../desktop/src/main/services/providerAccounts/refreshProviderAccounts";
@@ -71,8 +71,8 @@ export function buildProviderInstancesDomainService(
           // list below still returns them, marked not signed in.
         });
       }
-      // A token saved or removed elsewhere reaches this Cloud computer's list; a change is pushed to readers.
-      void refreshCloudClaudeSwitch();
+      // A sign-in saved or removed elsewhere reaches this Cloud computer's list; a change is pushed to readers. One read covers both providers.
+      void refreshProviderPlan("claude");
       return { instances: withAccountUsage(store.list(provider)) };
     },
     create(args: unknown) {

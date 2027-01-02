@@ -67,8 +67,10 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   WEBHOOK_RELAY?: { fetch: typeof fetch };
   /** `1`: ADE Cloud makes no new computers or launches (the owner's kill switch); existing computers keep working. */
   CLOUD_CREATES_PAUSED?: string;
-  /** `0`: Claude subscriptions on ADE Cloud go back to the CLI only and saved setup tokens stay locked (`cloudClaude.ts`). Unset: on. */
+  /** `0`: Claude subscriptions on ADE Cloud go back to the CLI only and saved setup tokens stay locked (`providerPlans.ts`). Unset: on. */
   CLOUD_CLAUDE_SUBSCRIPTION?: string;
+  /** The same for ChatGPT subscriptions in Codex; saved sign-ins are also not renewed while it is `0` (`codexPlan/`). */
+  CLOUD_CODEX_SUBSCRIPTION?: string;
   /** `1`: disables automatic per-repo snapshot building and snapshot-born creates (`repoSnapshots.ts`). */
   CLOUD_REPO_SNAPSHOTS_DISABLED?: string;
   /** Secret. The bearer of the owner's block and unblock routes (`safety.ts`). Unset: those routes answer 503. */
@@ -584,6 +586,8 @@ const REQUESTS_PER_MINUTE = {
   /** Per-computer reads/brain telemetry callbacks and user-triggered Agent37 actions (`routes.ts` `routeInstance`). */
   instance_read: 300,
   instance_action: 60,
+  /** Codex device-code sign-ins started (`codexPlan/`): each asks ChatGPT for a code. */
+  codex_plan_sign_ins: 10,
   /** Account vault proxy reads (`sign-ins`, `account-secrets`, `cto`). */
   vault_reads: 120,
   /** Composio Platform routes (`composio/routes.ts`): reads, writes, and MCP tool gateway. */

@@ -1,4 +1,4 @@
-import { useCloudClaude } from "../../lib/cloudClaudeSwitch";
+import { useProviderPlan } from "../../lib/providerPlanSwitch";
 import { CloudClaudeConnection } from "./CloudClaudeConnection";
 /**
  * The sign-in card: a chat whose provider is signed out on the chat's machine.
@@ -658,7 +658,7 @@ export function ProviderSignInComposer({
   onOpenSettings: () => void;
 }) {
   const spec = providerSignInSpec(need.provider) ?? { label: need.provider, via: need.provider, kind: "settings" as const };
-  const cloudClaude = useCloudClaude();
+  const cloudClaude = useProviderPlan("claude");
   const computerName = useCloudComputerName({ pin }, machineName);
   // The machine inside a sentence or the chip: "this computer" for the local
   // one (never its stored "This computer"), else its own name.

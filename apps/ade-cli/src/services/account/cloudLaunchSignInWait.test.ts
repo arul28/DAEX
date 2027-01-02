@@ -933,8 +933,8 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-only-"));
   });
   afterEach(async () => {
-    const { setCloudClaudeSwitchReader } = await import("../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch");
-    setCloudClaudeSwitchReader(null);
+    const { setProviderPlanReader } = await import("../../../../desktop/src/main/services/adeCloud/providerPlanSwitch");
+    setProviderPlanReader(null);
     vi.unstubAllEnvs();
     resetSharedProviderInstanceStoresForTests();
     vi.restoreAllMocks();
@@ -942,9 +942,9 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
   });
 
   const claudeSwitch = async (enabled: boolean) => {
-    const { setCloudClaudeSwitchReader } = await import("../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch");
+    const { setProviderPlanReader } = await import("../../../../desktop/src/main/services/adeCloud/providerPlanSwitch");
     vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "cloudbox01");
-    setCloudClaudeSwitchReader(async () => ({ signIns: [{ id: "claude-setup", enabled }] }));
+    setProviderPlanReader(async () => ({ signIns: [{ id: "claude-setup", enabled }] }));
   };
   const claudeEnv = (): NodeJS.ProcessEnv => ({
     HOME: dir, ADE_HOME: dir, CODEX_HOME: path.join(dir, ".codex"), CLAUDE_CONFIG_DIR: path.join(dir, ".claude"),
@@ -1196,7 +1196,7 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
   it("starts on the added Claude account that was chosen, and never on another one", async () => {
     const work = "claude-cloud-work1234";
     const { encodeCloudSignIn } = await import("../../../../desktop/src/shared/cloudSignIns");
-    const { setCloudClaudeSwitchReader } = await import("../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch");
+    const { setProviderPlanReader } = await import("../../../../desktop/src/main/services/adeCloud/providerPlanSwitch");
     const env = claudeEnv();
     await claudeSwitch(true);
     await noKeychainLogin();
@@ -1216,7 +1216,7 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     expect(missing.reports).toContainEqual(expect.objectContaining({ state: "failed", error: expect.stringContaining("choose another account") }));
 
     fs.rmSync(path.join(dir, "cloud-launch-cli-only.json"), { force: true });
-    setCloudClaudeSwitchReader(
+    setProviderPlanReader(
       async () => ({ signIns: [{ id: "claude-setup", enabled: true, accounts: [{ id: work, name: "Work", savedAt: 1 }] }] }),
       getMachineProviderInstanceStore(env).syncCloudTokens,
     );

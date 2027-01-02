@@ -2,11 +2,11 @@ import { useRef, useState } from "react";
 import { ArrowLeft, CaretRight, CheckCircle, Cloud, Copy, Desktop, LockSimple, Plus } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import {
-  CLAUDE_SETUP_ID, MAX_CLOUD_CLAUDE_ACCOUNTS, cloudClaudeAccountName, cloudClaudeSaved, isClaudeSetupToken, newCloudClaudeAccountId, type CloudClaudeAccount,
+  CLAUDE_SETUP_ID, MAX_PLAN_ACCOUNTS, cloudClaudeAccountName, providerPlanSaved, isClaudeSetupToken, newPlanAccountId, type PlanAccount,
 } from "../../../shared/cloudClaude";
 import type { CloudSignInId } from "../../../shared/cloudSignIns";
 import { captureError } from "../../../shared/sentry/capture";
-import { noteCloudClaude, refreshCloudClaude, useCloudClaude } from "../../lib/cloudClaudeSwitch";
+import { noteProviderPlans, refreshProviderPlans, useProviderPlan } from "../../lib/providerPlanSwitch";
 import { openExternalUrl } from "../../lib/openExternal";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../../state/accountScopedStorage";
@@ -18,8 +18,8 @@ async function change(id: CloudSignInId, token: string | null, name?: string): P
   if (isWebClientMode() && web) {
     const status = token === null ? await web.removeSignIn(id) : await web.saveSignIn(id, token, name);
     if (!status || status.unknown) return undefined;
-    noteCloudClaude(status.signIns);
-    return cloudClaudeSaved(status.signIns, id);
+    noteProviderPlans(status.signIns);
+    return providerPlanSaved(status.signIns, id);
   }
   const api = window.ade.cloud;
   const status = token === null ? await api?.cloudSignInRemove?.(id) : await api?.cloudSignInSaveKey?.(id, token, name);
@@ -30,7 +30,7 @@ type Props = { onboarding?: boolean; computer?: string; signIn?: () => void; bus
 
 export function CloudClaudeConnection(props: Props) {
   const owner = useAccountScope();
-  const { enabled, saved, accounts } = useCloudClaude();
+  const { enabled, saved, accounts } = useProviderPlan("claude");
   // While the switch is off, Settings still lets a person disconnect a saved token.
   if (!enabled && (!(saved || accounts.length) || props.onboarding || props.signIn)) return null;
   return <Connection key={JSON.stringify([owner, props.computer])} {...props} saved={saved} accounts={accounts} locked={!enabled} />;
@@ -38,7 +38,7 @@ export function CloudClaudeConnection(props: Props) {
 
 /** The sharing switch does not cover the setup token, so its Off text says what does. */
 export function CloudClaudeSharingNote() {
-  const { enabled, saved } = useCloudClaude();
+  const { enabled, saved } = useProviderPlan("claude");
   return enabled && saved ? <> Your Claude setup token still works there. Use Disconnect to stop it.</> : null;
 }
 
@@ -46,7 +46,7 @@ type Target = { id: CloudSignInId; name?: string; adding?: boolean };
 const MAIN: Target = { id: CLAUDE_SETUP_ID };
 
 function Connection({ onboarding, computer, signIn, busy, onSaved, saved, accounts, locked }: Props & {
-  saved: boolean; accounts: readonly CloudClaudeAccount[]; locked: boolean;
+  saved: boolean; accounts: readonly PlanAccount[]; locked: boolean;
 }) {
   const [step, setStep] = useState<"start" | "setup" | "remove" | "saved">("start");
   const [target, setTarget] = useState(MAIN);
@@ -86,7 +86,7 @@ function Connection({ onboarding, computer, signIn, busy, onSaved, saved, accoun
       const next = await change(target.id, remove ? null : value, name ?? undefined);
       if (!isAccountReadCurrent(stamp)) return;
       if (next !== !remove) throw new Error("The account did not confirm the setup token change.");
-      await refreshCloudClaude();
+      await refreshProviderPlans();
       if (!isAccountReadCurrent(stamp)) return;
       go(chat ? "saved" : "start");
       onSaved?.();
@@ -155,8 +155,8 @@ function Connection({ onboarding, computer, signIn, busy, onSaved, saved, accoun
       </ul> :
       <div className="ccc-row">{!locked && <button type="button" className="kit-btn" onClick={() => go("setup")}>{saved ? "Replace token" : onboarding ? "Set up Claude" : "Connect for all Cloud computers"}</button>}
       {saved && <button type="button" className="ccc-back" onClick={() => go("remove")}>Disconnect</button>}</div>}
-      {!locked && !onboarding && (accounts.length > 0 || saved) && accounts.length < MAX_CLOUD_CLAUDE_ACCOUNTS - 1
-        && <button type="button" className="ccc-back" onClick={() => go("setup", saved ? { id: newCloudClaudeAccountId(), adding: true } : MAIN)}>
+      {!locked && !onboarding && (accounts.length > 0 || saved) && accounts.length < MAX_PLAN_ACCOUNTS - 1
+        && <button type="button" className="ccc-back" onClick={() => go("setup", saved ? { id: newPlanAccountId("claude"), adding: true } : MAIN)}>
           <Plus />{saved ? "Add another account" : "Connect your main account"}</button>}
     </>}
     {error && <small role="alert">{error}</small>}

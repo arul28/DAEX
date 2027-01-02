@@ -4,7 +4,7 @@ import path from "node:path";
 import { cloudClaudeVaultKey, isClaudeSetupToken } from "../../../shared/cloudClaude";
 import { parseCloudSignIn } from "../../../shared/cloudSignIns";
 import { claudeRouteConfigured, savedSignInPresent } from "../ai/providerConnectionStatus";
-import { refreshCloudClaudeSwitch } from "./cloudClaudeSwitch";
+import { refreshProviderPlan } from "./providerPlanSwitch";
 import { writeTextAtomic } from "../shared/utils";
 import { isAdeCloudComputer } from "./cloudComputerRules";
 
@@ -47,7 +47,7 @@ export async function cloudClaudeSetupToken(
     || await claudeRouteConfigured(env, root ?? undefined)) return null;
   // Keep a working computer login. A rejected login may still leave credentials on disk.
   if (await savedSignInPresent("claude", env) && !loginRejected?.()) return null;
-  if (!await refreshCloudClaudeSwitch()) return null;
+  if (!await refreshProviderPlan("claude")) return null;
   const vault = await getVault();
   if (!vault || !await syncedInTime(vault, maxAgeMs)) return null;
   return parseCloudSignIn(vault.get("all", "integration", key), isClaudeSetupToken)?.token ?? null;

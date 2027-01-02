@@ -1,4 +1,4 @@
-import { useCloudClaude } from "../../../lib/cloudClaudeSwitch";
+import { useProviderPlan } from "../../../lib/providerPlanSwitch";
 import { useMemo, useState } from "react";
 import { ArrowsLeftRight } from "@phosphor-icons/react";
 import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
@@ -40,7 +40,7 @@ export function CloudSignInModelSwitcher({
   /** The server took the switch: the caller shows it in this step's place. */
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
-  const { enabled: claudePlanInChat } = useCloudClaude();
+  const { enabled: claudePlanInChat } = useProviderPlan("claude");
   const keys = useCloudKeyStatus(cli ? null : launchId);
   const codexAllowedInChat = keys.codex === "saved" || keys.codex === "manual";
   const claudeAllowedInChat = claudePlanInChat || keys.claude === "saved" || keys.claude === "manual";

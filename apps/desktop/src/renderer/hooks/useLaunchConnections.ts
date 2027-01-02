@@ -28,7 +28,7 @@ import {
   onAccountMachinesRead,
 } from "../lib/account";
 import { isAdeAvailable } from "../lib/adeAvailability";
-import { useCloudClaude } from "../lib/cloudClaudeSwitch";
+import { useProviderPlan } from "../lib/providerPlanSwitch";
 import type { CloudKeyStatus } from "../lib/readCloudKeys";
 import { useStreamerMode } from "../lib/streamerMode";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
@@ -181,7 +181,7 @@ export function useLaunchConnections({
     preferences, connections, nativeKeys: nativeKeySources, loading, loaded, error, refresh: refreshPreferences,
   } = useConnectionPreferences();
   const owner = useAccountScope();
-  const { enabled: claudePlanInChat, accounts: cloudClaudeAccounts } = useCloudClaude();
+  const { enabled: claudePlanInChat, accounts: cloudClaudeAccounts } = useProviderPlan("claude");
   const hasConsoleKey = connections.some(row => row.openCodeConsole);
   // Mentions can open without the picker, even on a local computer. Only
   // prefetch for saved Console keys. The picker also loads the missing plans.
