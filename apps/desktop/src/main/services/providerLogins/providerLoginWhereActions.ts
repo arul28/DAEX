@@ -25,7 +25,7 @@ import { isRecord } from "../shared/utils";
 import { ANTIGRAVITY_LOGIN_CARRY_RETIRED, CLAUDE_PASS_RETIRED, OPENCODE_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
 import { carryRow } from "./providerLoginCarry";
 import type { ProviderOwnSignOut } from "../ai/providerOwnSignOut";
-import { readBackLoginHashes, removeLocalLogins, restoreLocalLoginFiles, snapshotLocalLoginFiles, type LocalLoginFileBackup } from "./providerLoginApply";
+import { oldGrokLoginFile, readBackLoginHashes, removeLocalLogins, restoreLocalLoginFiles, snapshotLocalLoginFiles, type LocalLoginFileBackup } from "./providerLoginApply";
 import { countProviderLoginInUse, notifyProviderLoginPass, notifyProviderLoginsChanged } from "./providerLoginHooks";
 import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, type ProviderLoginMachine } from "./providerLoginPayload";
 import type { ProviderLoginStateFile } from "./providerLoginState";
@@ -250,7 +250,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     const { vault, accountUserId, state } = at;
     const row = loginRows(vault).get(current);
     const account = row ? metaFor(vault, row)?.account : null;
-    const label = account?.email ?? account?.id ?? null;
+    const label = account?.email ?? (provider === "grok" ? null : account?.id) ?? null;
     if (!args.replace) {
       return {
         result: "other_account",
@@ -321,6 +321,7 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
         return local.state !== "not_signed_in" && local.state !== "not_checked" && local.state !== "settling" && local.state !== "from_saved_key";
       })
       || readBackLoginHashes(provider, localSlot, s.ctx).length > 0
+      || oldGrokLoginFile(provider, s.ctx) !== null
     );
     if (hasUntrackedLocal) {
       if (!args.replace) {

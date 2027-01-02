@@ -214,7 +214,7 @@ function PiMachineSettings() {
 /** What a picture costs, where the provider says so. */
 const PICTURE_COST: Partial<Record<ImageSettingProvider, string>> = {
   codex: "Each one uses more of your Codex limits than a normal reply.",
-  grok: "Each one counts toward your Grok usage.",
+  grok: "Each one counts toward your Grok Build usage.",
   copilot: "Each one uses Copilot AI credits.",
 };
 

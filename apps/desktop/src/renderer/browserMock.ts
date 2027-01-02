@@ -8862,6 +8862,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         ]),
     ],
     pacing: browserMockPacing(48, 42, 151),
+    providerMessages: [{ provider: "grok", id: "grok-pay-as-you-go", kind: "headline", message: "$4.20 pay-as-you-go used" }],
     providerStatus: {
       claude: {
         state: "ok",

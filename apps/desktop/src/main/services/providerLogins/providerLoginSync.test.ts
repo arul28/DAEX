@@ -1364,6 +1364,31 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     expect(fs.readFileSync(grokFile(target.home), "utf8")).toContain("live-key");
   });
 
+  it("keeps a Grok 1.x login until the person replaces it, and never copies it", async () => {
+    const relay = makeRelay();
+    const settings = new Map<string, unknown>();
+    const expires_at = "2099-01-01T00:00:00.000Z";
+    const target = await makeComputer("target", { relay, device: "device-target", machineKey: "machine-target", cloud: false, settings });
+    target.writeGrok(JSON.stringify({ "https://auth.x.ai::client": { key: "old-key", refresh_token: "old", expires_at, email: "ada@example.test" } }));
+    await target.sync.pass();
+    await target.vault.sync();
+    expect([...relay.rows.values()].some((row) => row.key.startsWith("grok/"))).toBe(false);
+    const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false, settings });
+    owner.writeGrok(JSON.stringify({ "cursor::session": { key: "live-key", expires_at, email: null, user_id: "42" } }));
+    await owner.sync.pass();
+    await owner.vault.sync();
+    await target.vault.sync();
+    await target.sync.pass();
+    const turnOn = async (replace: boolean) => (await target.sync.setOnComputer({
+      provider: "grok", key: [...relay.rows.values()].find((row) => row.key.startsWith("grok/"))!.key, machineKey: "machine-target", on: true, replace,
+    })).change?.result;
+    const held = () => fs.readFileSync(path.join(target.home, ".grok", "auth.json"), "utf8");
+    expect(await turnOn(false)).toBe("other_account");
+    expect(held()).toContain("old-key");
+    expect(await turnOn(true)).toBe("done");
+    expect(held()).toContain("live-key");
+  });
+
   it.each([
     { provider: "grok" as const, rel: path.join(".grok", "auth.json"), encode: (t: string, e: string) => JSON.stringify({ "cursor::session": { key: `key-${t}`, expires_at: "2099-01-01T00:00:00.000Z", email: e } }) },
     { provider: "pi" as const, rel: path.join(".pi", "agent", "auth.json"), encode: (t: string, e: string) => JSON.stringify({ openai: { type: "api_key", key: `key-${t}`, email: e }, google: { type: "api_key", key: "keep-google-slot" } }) },

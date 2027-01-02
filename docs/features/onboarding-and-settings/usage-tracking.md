@@ -100,7 +100,7 @@ Copilot meter shows one account at a time, even when several are connected.
 | Provider | Credential | Request |
 |---|---|---|
 | Copilot | The active GitHub OAuth account selected for this computer or DAEX Cloud, or an eligible stored fine-grained PAT. Local credentials can also supply the meter. | OAuth and PAT use `api.github.com/copilot_internal/user`. For local sign-ins the meter checks the SDK account quota, then tries GitHub credentials from the environment, Copilot `hosts.json` or `gh auth token`. |
-| Grok Build | none sent by DAEX; Grok uses its own sign-in (`grokLiveQuota.ts`) | `grok usage --json`, headless from the pinned copy, 20 s with a tree kill; `grok whoami --format json` once per login for its email |
+| Grok Build | none sent by DAEX; Grok uses its own sign-in (`grokLiveQuota.ts`) | `grok usage --json`, headless from the pinned copy, one 12 s budget with a tree kill; `grok whoami --format json` first, once per login, for its email |
 | Kimi | Kimi Code's own token file, found as Kimi does (`shared/kimiCodeLogin.ts`); keyring logins not read | `{base}/usages` and `{base}/me` |
 | Muse | none; readings arrive over MSP from a running Muse chat (`usage/read`, `usage/changed`) | none (in-process only) |
 | Antigravity | none read by DAEX; agy uses its own sign-in (`antigravityLiveQuota.ts`) | `agy -p /usage` then `agy -p /credits` (`--output-format json`), headless from the pinned copy, 20 s each with a tree kill |

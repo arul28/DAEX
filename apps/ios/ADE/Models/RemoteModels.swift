@@ -12045,6 +12045,15 @@ struct MobileUsageQuotaSnapshot: Codable, Equatable {
   /// The account smart balance would give the next new chat, per provider.
   /// Absent while balance is off or skipped, and on older hosts.
   var balanceNext: [MobileUsageBalanceNext]? = nil
+  /// Lines a provider adds to its limits, such as Grok Build's pay-as-you-go
+  /// spend. Older hosts omit it.
+  var providerMessages: [MobileUsageProviderMessage]? = nil
+}
+
+struct MobileUsageProviderMessage: Codable, Equatable {
+  var provider: String
+  var id: String
+  var message: String
 }
 
 struct MobileUsageBalanceNext: Codable, Equatable {

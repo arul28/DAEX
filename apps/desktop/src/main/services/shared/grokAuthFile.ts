@@ -14,6 +14,11 @@ export function grokBuildLogins(auth: unknown): Array<{ scope: string; entry: Re
     scope.startsWith("cursor::") && isRecord(entry) ? [{ scope, entry }] : []);
 }
 
+/** Holds only logins Grok Build refuses (1.x). The person's own terminal Grok 1.x may still use them. */
+export function hasOnlyOldGrokLogins(auth: unknown): boolean {
+  return isRecord(auth) && Object.values(auth).some(isRecord) && grokBuildLogins(auth).length === 0;
+}
+
 /** The account login (not a key), the only one with a plan. */
 export function grokBuildSession(auth: unknown): Record<string, unknown> | null {
   return grokBuildLogins(auth).find((login) => login.scope === "cursor::session")?.entry ?? null;

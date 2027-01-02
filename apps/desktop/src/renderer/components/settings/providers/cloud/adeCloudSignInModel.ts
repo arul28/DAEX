@@ -297,7 +297,7 @@ function carriedTile(input: AdeCloudTileInput, row: ProviderLoginProviderStatus 
     if (endsSoon) {
       return signedIn("T12", [{ text: `${originLine(inUse, signIns)} · Ends on ${shortDate(expiresAt, now)}`, tone: "warn" }], action);
     }
-    const email = inUse.account?.email?.trim() || inUse.account?.id?.trim() || null;
+    const email = inUse.account?.email?.trim() || (inUse.provider === "grok" ? null : inUse.account?.id?.trim()) || null;
     const inUseFact: ProviderTileFact = { text: email ? `${email} · ${originLine(inUse, signIns)}` : originLine(inUse, signIns) };
     if (pickGone) {
       return signedIn("T15", [inUseFact, { text: PICK_GONE_IN_PLACE_TEXT, tone: "warn" }], action);

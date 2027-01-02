@@ -40,6 +40,7 @@ import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, inspectAntigravityCredentials, storedAntigravityGeminiKey } from "../ai/antigravityAuth";
 import { writeFileAtomic } from "../state/durableFile";
 import { pathsEqual } from "../shared/pathCompare";
+import { hasOnlyOldGrokLogins } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import {
   accessOnlyFile,
@@ -451,6 +452,13 @@ export function entryOfLocalLogin(provider: ProviderLoginProvider, key: string, 
   return entry.files.length || entry.pi ? entry : null;
 }
 
+/** A Grok `auth.json` with only 1.x logins: no sign-in for DAEX, but a file a copy would replace. */
+export function oldGrokLoginFile(provider: ProviderLoginProvider, ctx: CarryContext): string | null {
+  if (provider !== "grok") return null;
+  const file = path.join(carryRootDir("grokHome", ctx)!, "auth.json");
+  return hasOnlyOldGrokLogins(readJsonObject(file)) ? file : null;
+}
+
 export type LocalLoginFileBackup = ReadonlyArray<
   | { kind: "file"; path: string; bytes: Buffer; mode: number }
   | { kind: "piSlot"; authPath: string; slot: string; value: unknown }
@@ -473,6 +481,8 @@ export function snapshotLocalLoginFiles(provider: ProviderLoginProvider, slot: s
     for (const file of entry.files) paths.add(file.abs);
     if (entry.qwen) paths.add(entry.qwen.path);
   }
+  const oldGrok = oldGrokLoginFile(provider, ctx);
+  if (oldGrok) paths.add(oldGrok);
   const backup: Array<{ kind: "file"; path: string; bytes: Buffer; mode: number }> = [];
   for (const filePath of paths) {
     try {
@@ -525,6 +535,11 @@ export async function removeLocalLogins(provider: ProviderLoginProvider, slot: s
       pi: { authPath, slot, entryHash: shortHash(JSON.stringify(current[slot])) },
     }];
   } else {
+    const oldGrok = oldGrokLoginFile(provider, ctx);
+    if (oldGrok) {
+      fs.rmSync(oldGrok, { force: true });
+      return "removed";
+    }
     entries = readBackLogins(provider, null, ctx).map((login) => entryOfLocalLogin(provider, "", login, ctx, now));
   }
   if (!entries.length) return "none";

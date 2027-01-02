@@ -35,14 +35,15 @@ import { grokConfigHome } from "../shared/providerConfigHomes";
 import { runReapedCommand } from "../shared/runReapedCommand";
 import { asRecord, sha256Hex, toOptionalString } from "../shared/utils";
 import { isoField, quotaWindow, wholePercent } from "./providerQuotaParsers";
+import { usageAccountId } from "./usageAccountId";
 import type { OnDemandQuotaReader, UsageProviderPollContext, UsageProviderPollResult } from "./usageProviderStrategies";
 
 const WEEK_MS = 7 * 24 * 60 * 60_000;
 /** Background reads continue this long after a Grok turn. */
 const ACTIVE_TURN_WINDOW_MS = 15 * 60_000;
-/** A cold start takes about 6 s. */
-const USAGE_TIMEOUT_MS = 20_000;
-const WHOAMI_TIMEOUT_MS = 8_000;
+/** One budget for the whole read: a cold start takes about 6 s, and a Refresh answers all providers together within 20 s. */
+const READ_TIMEOUT_MS = 12_000;
+const WHOAMI_TIMEOUT_MS = 4_000;
 /** A reading (or a failed read) is kept this long before a surface on screen reads again. */
 const CACHE_MS = 5 * 60_000;
 /** A person's Refresh reads again unless the reading is this new. */
@@ -51,9 +52,12 @@ const USER_MIN_AGE_MS = 60_000;
 const REMOTE_REQUEST_TTL_MS = 60_000;
 
 export type GrokUsage =
-  /** `percentUsed` null: an account with no plan limit to draw. */
-  | { kind: "ok"; plan: string | null; period: "weekly" | "monthly"; percentUsed: number | null; resetsAt: string | null; payAsYouGo: { usedCents: number; limitCents: number | null } | null }
+  | { kind: "ok"; plan: string | null; period: "weekly" | "monthly"; percentUsed: number; resetsAt: string | null; payAsYouGo: { usedCents: number; limitCents: number | null } | null }
+  /** An account with no plan limit to draw. */
   | { kind: "no_plan" };
+
+/** What Grok prints when it refuses the saved login. */
+const SIGNED_OUT = /not (signed|logged) in/i;
 
 const NO_PLAN_STATUSES = new Set(["managedByTeam", "apiKey", "modelEndpoint", "selfMetered", "noBillingData"]);
 
@@ -72,16 +76,17 @@ export function parseGrokUsage(stdout: string): GrokUsage | null {
   if (!root || !status) return null;
   if (NO_PLAN_STATUSES.has(status)) return { kind: "no_plan" };
   if (status !== "ok") return null;
+  // No percent because part of the read failed is not "no limit".
+  if (root.usedPercent == null) return root.partialFailure == null ? { kind: "no_plan" } : null;
   const percentUsed = wholePercent(root.usedPercent);
-  const period = root.period === "weekly" || root.period === "monthly" ? root.period : null;
-  // A percent with no known period, or none because part of the read failed, is not a reading.
-  if (percentUsed != null ? !period : root.usedPercent != null || root.partialFailure != null) return null;
+  const period = root.period;
+  if (percentUsed == null || (period !== "weekly" && period !== "monthly")) return null;
   const spend = asRecord(root.payAsYouGo);
   const usedCents = cents(spend?.usedCents);
   return {
     kind: "ok",
     plan: toOptionalString(root.plan) ?? null,
-    period: period ?? "monthly",
+    period,
     percentUsed,
     resetsAt: isoField(root, "resetsAt"),
     payAsYouGo: usedCents == null ? null : { usedCents, limitCents: cents(spend?.limitCents) },
@@ -105,13 +110,16 @@ function payAsYouGoMessages(usage: Extract<GrokUsage, { kind: "ok" }>): UsagePro
 
 type Login = { id: string; email: string | null };
 
-/** The saved account login, without its tokens; null when Grok Build 2.x has none. */
-async function readLogin(env: NodeJS.ProcessEnv): Promise<Login | null> {
+/**
+ * The saved account login, without its tokens; null when Grok Build 2.x has
+ * none, "unreadable" for a file caught half-written, which is not a sign-out.
+ */
+async function readLogin(env: NodeJS.ProcessEnv): Promise<Login | null | "unreadable"> {
   let session: Record<string, unknown> | null;
   try {
     session = grokBuildSession(JSON.parse(await readFile(path.join(grokConfigHome({ env }), "auth.json"), "utf8")));
-  } catch {
-    return null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "unreadable";
   }
   const secret = toOptionalString(session?.refresh_token) ?? toOptionalString(session?.key);
   if (!session || !secret) return null;
@@ -145,11 +153,15 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
   let lastActivityAtMs = 0;
   let remoteRequestedAtMs = 0;
   let forceNextRead = false;
+  /** Another login was here: what the snapshot holds is its reading until this one has its own. */
+  let switched = false;
   /** A read for an earlier login never overwrites this one. */
   let generation = 0;
 
   const reset = (next: Login | null): void => {
+    if (next?.id !== login?.id) switched = login !== null;
     generation += 1;
+    inFlight = null;
     login = next;
     reading = null;
     outcome = null;
@@ -157,20 +169,23 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
     lastAttemptAtMs = 0;
   };
 
-  const due = (reason: UsageProviderPollContext["reason"], now: number): boolean =>
-    now - lastAttemptAtMs >= (reason === "user" ? USER_MIN_AGE_MS : CACHE_MS);
+  const due = (byPerson: boolean, now: number): boolean =>
+    now - lastAttemptAtMs >= (byPerson ? USER_MIN_AGE_MS : CACHE_MS);
 
-  const wantsRead = (now: number): boolean => !inFlight && (forceNextRead || due("automatic", now));
+  const wantsRead = (now: number): boolean => !inFlight && (forceNextRead || due(false, now));
 
-  const failed = (detail: string, errorKind: UsageProviderErrorKind, report = false): Outcome => {
-    if (report) {
-      captureError(new Error(`Grok Build usage: ${detail}`), {
-        fingerprint: ["usage", "grok_live_quota", errorKind],
-        tags: { area: "grok_live_quota", step: errorKind },
-        handled: true,
-        level: "warning",
-      });
-    }
+  const report = (step: string, detail: string): void => {
+    captureError(new Error(`Grok Build usage: ${detail}`), {
+      fingerprint: ["usage", "grok_live_quota", step],
+      tags: { area: "grok_live_quota", step },
+      handled: true,
+      level: "warning",
+    });
+  };
+
+  const failed = (detail: string, errorKind: UsageProviderErrorKind): Outcome => {
+    // Once per run of failures, so an offline evening is one report.
+    if (outcome?.kind !== "failed") report(errorKind, detail);
     return { kind: "failed", detail, errorKind };
   };
 
@@ -186,21 +201,26 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
       [...(resolved.args ?? []), GROK_NO_AUTO_UPDATE_ARG, ...args],
       { cwd: os.tmpdir(), env: childEnv, timeoutMs, maxBuffer: 256 * 1024 },
     );
-    // 2.x leaves `email` empty in its file. Machines pool a login by email, so ask once per login.
-    const [usage, email] = await Promise.all([
-      run(["usage", "--json"], USAGE_TIMEOUT_MS),
-      current.email ?? run(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS)
-        .then((result) => (result.exitCode === 0 ? parseWhoamiEmail(result.stdout) : null)),
-    ]);
-    current.email = email;
-    if (usage.timedOut) return failed("the usage command timed out", "timeout", true);
+    const deadline = Date.now() + READ_TIMEOUT_MS;
+    // 2.x leaves `email` empty in its file. Machines pool a login by email, so
+    // ask once per login, before the numbers and never beside them: two Grok
+    // processes could renew one login at once.
+    if (!current.email) {
+      const whoami = await run(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS);
+      current.email = whoami.exitCode === 0 ? parseWhoamiEmail(whoami.stdout) : null;
+      if (!current.email && !SIGNED_OUT.test(`${whoami.stdout}${whoami.stderr}`)) report("whoami", "the account lookup gave no email");
+    }
+    const email = current.email;
+    const usage = await run(["usage", "--json"], Math.max(1, deadline - Date.now()));
+    if (usage.timedOut) return failed("the usage command timed out", "timeout");
+    if (usage.error) return failed("the usage command could not run", "unavailable");
     if (usage.exitCode !== 0) {
-      if (/not (signed|logged) in/i.test(usage.stderr)) return { kind: "absent" };
+      if (SIGNED_OUT.test(usage.stderr)) return { kind: "absent" };
       return failed(`the usage command failed (exit ${usage.exitCode ?? "none"})`, "unavailable");
     }
     const parsed = parseGrokUsage(usage.stdout);
-    if (!parsed) return failed("the usage answer had no usage percent", "invalid_response", true);
-    if (parsed.kind === "no_plan" || parsed.percentUsed == null) return { kind: "absent" };
+    if (!parsed) return failed("the usage answer had no usage percent", "invalid_response");
+    if (parsed.kind === "no_plan") return { kind: "absent" };
     const now = Date.now();
     return {
       kind: "reading",
@@ -227,20 +247,30 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
     remoteRequestedAtMs = 0;
     const readGeneration = generation;
     const task = readUsage(current, env)
-      .catch((): Outcome => failed("the usage command could not run", "unavailable", true))
+      .catch((): Outcome => failed("the usage read stopped", "unknown"))
       .then((next) => {
         if (readGeneration !== generation) return;
         lastAttemptAtMs = Date.now();
         if (!next) return;
         outcome = next;
         unpublished = true;
-        if (next.kind !== "failed") reading = next.kind === "reading" ? next : null;
+        if (next.kind === "failed") return;
+        reading = next.kind === "reading" ? next : null;
+        switched = false;
       })
       .finally(() => {
         if (inFlight === task) inFlight = null;
       });
     inFlight = task;
     return task;
+  };
+
+  /** The snapshot's Grok accounts that are not this login's; their numbers never stand in for it. */
+  const otherAccounts = (context: UsageProviderPollContext): string[] => {
+    const own = login?.email ? usageAccountId({ provider: "grok", email: login.email }) : null;
+    const unnamed = usageAccountId({ provider: "grok" });
+    return (context.previousSnapshot?.windows ?? []).flatMap(({ provider, accountId }) =>
+      provider === "grok" && accountId && accountId !== own && (switched || (own && accountId !== unnamed)) ? [accountId] : []);
   };
 
   const absent: UsageProviderPollResult = { disposition: "not_signed_in", windows: [], errors: [] };
@@ -259,19 +289,14 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
       return true;
     },
     invalidate() {
-      reset(null);
-      inFlight = null;
+      reset(login);
       forceNextRead = true;
     },
     async poll(context) {
       const env = userProcessEnv();
       const saved = await readLogin(env);
-      if (saved?.id !== login?.id) {
-        const keepForced = forceNextRead;
-        reset(saved);
-        inFlight = null;
-        forceNextRead = keepForced;
-      }
+      if (saved === "unreadable") return preserve;
+      if (saved?.id !== login?.id) reset(saved);
       const now = Date.now();
       if (!login) {
         lastAttemptAtMs = now;
@@ -279,22 +304,42 @@ export function createGrokQuotaReader(): OnDemandQuotaReader {
         return absent;
       }
       if (context.localOnly) {
-        // Nothing asks Grok now: a current reading of this login stays, an old one goes.
+        // Nothing asks Grok now: a current reading of this login stays. An old
+        // one goes, and so does one from before a restart, which has no login to match.
         return reading?.windows.every((window) => Date.parse(window.resetsAt) > now) ? preserve : absent;
       }
+      // `remote` with `explicitRefresh` is a person's Refresh on the phone or Web.
+      const byPerson = context.reason === "user" || context.explicitRefresh === true;
       const asked = forceNextRead
         || now - remoteRequestedAtMs < REMOTE_REQUEST_TTL_MS
-        || context.reason === "user"
+        || byPerson
         || context.onScreen === true
         || now - lastActivityAtMs < ACTIVE_TURN_WINDOW_MS;
-      if (asked && !inFlight && (forceNextRead || due(context.reason, now))) void startRead(login, env);
+      // The limit reset and nobody is looking: the old percent is no longer true.
+      // No card until the next look reads the new one, never an empty ring.
+      const shown = (context.previousSnapshot?.windows ?? []).filter((window) => window.provider === "grok");
+      if (!asked && shown.length && shown.every((window) => Date.parse(window.resetsAt) <= now)) return absent;
+      if (asked && !inFlight && (forceNextRead || due(byPerson, now))) void startRead(login, env);
       if (asked && inFlight) await inFlight;
       const latest = outcome as Outcome | null;
       if (latest?.kind === "absent") return absent;
-      if (!latest || !unpublished) return preserve;
+      const others = otherAccounts(context);
+      if (!latest) return others.length ? absent : preserve;
+      // The snapshot can lose a published reading (the provider switched off and on).
+      const lost = latest.kind === "reading" && context.previousSnapshot != null && now - lastAttemptAtMs < CACHE_MS
+        && !context.previousSnapshot.windows.some((window) => window.provider === "grok")
+        && latest.windows.every((window) => Date.parse(window.resetsAt) > now);
+      if (!unpublished && !lost) return preserve;
       unpublished = false;
       if (latest.kind === "failed") {
-        return { windows: [], errors: [`grok: ${latest.detail}`], errorKind: latest.errorKind, source: "cli" };
+        return {
+          windows: [],
+          errors: [`grok: ${latest.detail}`],
+          errorKind: latest.errorKind,
+          source: "cli",
+          ...(login.email ? { accountEmail: login.email } : {}),
+          ...(others.length ? { absentAccounts: others.map((accountId) => ({ accountId, isDefault: true })) } : {}),
+        };
       }
       return {
         windows: latest.windows,

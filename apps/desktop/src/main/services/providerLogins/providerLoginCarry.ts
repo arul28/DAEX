@@ -34,7 +34,7 @@ import {
 } from "../shared/providerConfigHomes";
 import { kimiCodeLoginInKeyring, parseProviderConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { parseQwenUserSettings } from "../ai/qwenUserSettings";
-import { grokBuildLogins, grokBuildSession } from "../shared/grokAuthFile";
+import { grokBuildLogins, grokBuildSession, hasOnlyOldGrokLogins } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import { OPENCODE_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
 import { BRAND } from "../../../shared/brand";
@@ -313,20 +313,26 @@ const ROWS: CarryRow[] = [
         const refresh = Object.entries(entry).find(([name, field]) => /refresh/i.test(name) && typeof field === "string" && field.trim());
         const expires = Date.parse(str(entry, "expires_at") ?? "");
         const email = str(entry, "email");
+        // 2.x leaves `email` empty: the user id still tells two accounts apart.
+        const id = email ? null : str(entry, "user_id");
         return {
           logins: [{
             slot: "base",
             class: "renewing",
             familySecret: (refresh?.[1] as string | undefined) ?? key,
-            account: email ? { email, id: null } : null,
+            account: email || id ? { email, id } : null,
             expiresAt: Number.isNaN(expires) ? null : expires,
             files: carriedFiles(bundle, contents),
           }],
           skipped: [],
         };
       }
-      // Only a Grok 1.x login, which Grok Build refuses: not signed in.
-      return { logins: [], skipped: [] };
+      // Only a Grok 1.x login, which Grok Build refuses: no sign-in to copy, and
+      // no "signed out here" either, so the sync down never writes over it.
+      if (hasOnlyOldGrokLogins(data)) return { logins: [], skipped: [] };
+      return grokBuildLogins(data).length
+        ? { unreadable: true }
+        : { logins: [], skipped: [{ slot: "base", state: "not_signed_in" }] };
     },
   },
   {

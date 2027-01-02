@@ -336,9 +336,9 @@ export function createAntigravityQuotaReader(): OnDemandQuotaReader {
 
   const lastAttemptAtMs = (): number => Math.max(latest?.readAtMs ?? 0, failedAtMs);
 
-  const due = (reason: UsageProviderPollContext["reason"], now: number): boolean => {
+  const due = (byPerson: boolean, now: number): boolean => {
     const age = now - lastAttemptAtMs();
-    return reason === "user" ? age >= USER_MIN_AGE_MS : age >= CACHE_MS;
+    return byPerson ? age >= USER_MIN_AGE_MS : age >= CACHE_MS;
   };
 
   /** A failure the reading shows as "no reading"; reported so it is not silent. */
@@ -420,7 +420,7 @@ export function createAntigravityQuotaReader(): OnDemandQuotaReader {
   };
 
   const wantsRead = (nowMs: number): boolean =>
-    !inFlight && (forceNextRead || (!noQuota() && due("automatic", nowMs)));
+    !inFlight && (forceNextRead || (!noQuota() && due(false, nowMs)));
 
   return {
     wantsRead(nowMs = Date.now()) {
@@ -457,8 +457,10 @@ export function createAntigravityQuotaReader(): OnDemandQuotaReader {
       const recentlyActive = lastActivityAtMs > 0 && now - lastActivityAtMs < ACTIVE_TURN_WINDOW_MS;
       const forced = forceNextRead;
       const remoteAsked = remoteRequestedAtMs > 0 && now - remoteRequestedAtMs < REMOTE_REQUEST_TTL_MS;
-      const asked = forced || remoteAsked || context.reason === "user" || context.onScreen === true || recentlyActive;
-      if (asked && !inFlight && (forced || due(context.reason, now))) {
+      // `remote` with `explicitRefresh` is a person's Refresh on the phone or Web.
+      const byPerson = context.reason === "user" || context.explicitRefresh === true;
+      const asked = forced || remoteAsked || byPerson || context.onScreen === true || recentlyActive;
+      if (asked && !inFlight && (forced || due(byPerson, now))) {
         forceNextRead = false;
         remoteRequestedAtMs = 0;
         const readGen = generation;
@@ -485,7 +487,10 @@ export function createAntigravityQuotaReader(): OnDemandQuotaReader {
       // Nothing new since the last poll published it, no reading yet, or the
       // read failed: keep what the snapshot shows (its age included), never an
       // error row. With no reading the band links to Google's page instead.
-      if (!reading || reading.readAtMs <= publishedReadAtMs) {
+      // A snapshot that lost the reading (the provider switched off and on) gets it again.
+      const lost = context.previousSnapshot != null && reading != null && now - reading.readAtMs < CACHE_MS
+        && !context.previousSnapshot.windows.some((window) => window.provider === "antigravity");
+      if (!reading || (reading.readAtMs <= publishedReadAtMs && !lost)) {
         return { disposition: "preserve_previous", windows: [], errors: [] };
       }
       publishedReadAtMs = reading.readAtMs;

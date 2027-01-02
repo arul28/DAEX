@@ -10,7 +10,11 @@ vi.mock("../ai/acpExecutables", () => ({
   resolveGrokExecutable: () => ({ path: "/pinned/grok", args: [], source: "pinned" }),
 }));
 
+import type { UsageSnapshot } from "../../../shared/types";
 import { createGrokQuotaReader, parseGrokUsage } from "./grokLiveQuota";
+
+const snapshotOf = (...accountIds: string[]) =>
+  ({ windows: accountIds.map((accountId) => ({ provider: "grok", accountId })) }) as unknown as UsageSnapshot;
 
 /** A 2.0.31 answer, with a later reset. */
 const USAGE = {
@@ -76,6 +80,34 @@ describe("Grok Build usage reader", () => {
     // Another account's login does not inherit it.
     signIn({ "cursor::session": { ...LOGIN["cursor::session"], user_id: "user-2" } });
     expect((await reader.poll({ reason: "automatic", localOnly: true })).disposition).toBe("not_signed_in");
+  });
+
+  it("never leaves one account's percent standing for another", async () => {
+    signIn(LOGIN);
+    const reader = createGrokQuotaReader();
+    await reader.poll({ reason: "user" });
+    const previousSnapshot = snapshotOf("grok:ada@example.test");
+    // Another login, signed in outside DAEX while nobody looks.
+    signIn({ "cursor::session": { ...LOGIN["cursor::session"], user_id: "user-2", email: "bob@example.test" } });
+    expect((await reader.poll({ reason: "automatic", previousSnapshot })).disposition).toBe("not_signed_in");
+    usage = { exitCode: 1, stdout: "", stderr: "Error: service unavailable" };
+    expect(await reader.poll({ reason: "user", previousSnapshot })).toMatchObject({
+      errorKind: "unavailable",
+      accountEmail: "bob@example.test",
+      absentAccounts: [{ accountId: "grok:ada@example.test" }],
+    });
+    // A file caught half-written is not a sign-out.
+    fs.writeFileSync(path.join(home, "auth.json"), "{\"cursor::ses");
+    expect((await reader.poll({ reason: "automatic" })).disposition).toBe("preserve_previous");
+  });
+
+  it("reads on a phone's Refresh, and restores a reading the snapshot lost", async () => {
+    signIn(LOGIN);
+    const reader = createGrokQuotaReader();
+    expect((await reader.poll({ reason: "remote", explicitRefresh: true })).windows).toHaveLength(1);
+    // Grok switched off, then on again.
+    expect((await reader.poll({ reason: "automatic", previousSnapshot: snapshotOf() })).windows).toHaveLength(1);
+    expect(usageRuns()).toHaveLength(1);
   });
 
   it("reports a failed read once, and hides an account Grok refuses", async () => {

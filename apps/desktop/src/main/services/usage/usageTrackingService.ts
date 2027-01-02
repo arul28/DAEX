@@ -5840,7 +5840,13 @@ export function createUsageTrackingService({
           advanceAuthRevision(id);
         }
       }
-      for (const entry of onDemandReaders) if (entry.provider === provider) entry.reader.invalidate();
+      for (const entry of onDemandReaders) {
+        if (entry.provider !== provider) continue;
+        // The earlier login's failures must not hold back this one's first read.
+        providerFailureCount[entry.provider] = 0;
+        providerNextRetryAtMs[entry.provider] = 0;
+        entry.reader.invalidate();
+      }
       if (!pollingEnabled || extraPollsDisabled()) return;
       peerQuota.refresh({ force: true });
       void (async () => {
@@ -5951,7 +5957,7 @@ export function createUsageTrackingService({
       // ran before `requestRead()`), follow it with one automatic poll if a
       // reader still wants its read.
       void task.finally(() => {
-        if (!disposed && started.some((reader) => !reader.isReading() && reader.wantsRead())) {
+        if (!disposed && readableOnDemand().some(({ reader }) => started.includes(reader) && !reader.isReading() && reader.wantsRead())) {
           void poll({ reason: "automatic" }).catch(() => {});
         }
       }).catch(() => {});

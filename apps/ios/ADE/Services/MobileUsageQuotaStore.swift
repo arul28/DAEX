@@ -218,7 +218,8 @@ final class MobileUsageQuotaStore: ObservableObject {
   }
 
   private static let noteDemandTimeoutNanoseconds: UInt64 = 8_000_000_000
-  private static let demandFollowUpNanoseconds: UInt64 = 8_000_000_000
+  /// Most background reads are done in 8 s; a Grok Build cold start can take 12 s.
+  private static let demandFollowUpNanoseconds: [UInt64] = [8_000_000_000, 12_000_000_000]
   private var demandFollowUpTask: Task<Void, Never>?
 
   deinit {
@@ -228,8 +229,8 @@ final class MobileUsageQuotaStore: ObservableObject {
   /// Tells the host a usage surface is on screen, so its adaptive poller reads
   /// the providers it only reads while someone watches (Antigravity). Best
   /// effort: a host that predates the command does not advertise it, and any
-  /// failure leaves the snapshot already shown in place. Schedules one bounded
-  /// follow-up read so the background poll's result reaches the phone.
+  /// failure leaves the snapshot already shown in place. Schedules two bounded
+  /// follow-up reads so the background poll's result reaches the phone.
   private func noteDemand(using syncService: SyncService, hostIdentity: String, generation: Int) async {
     let action = "usage.noteQuotaDemand"
     guard syncService.supportsRemoteAction(action) else { return }
@@ -247,17 +248,19 @@ final class MobileUsageQuotaStore: ObservableObject {
     }
     demandFollowUpTask?.cancel()
     demandFollowUpTask = Task { [weak self, weak syncService] in
-      try? await Task.sleep(nanoseconds: Self.demandFollowUpNanoseconds)
-      guard !Task.isCancelled,
-            let self,
-            let syncService,
-            self.loadGeneration == generation,
-            self.currentHostIdentity(syncService) == hostIdentity else { return }
-      guard let fresh = try? await syncService.fetchUsageQuotaSnapshot(refresh: false),
-            !Task.isCancelled,
-            self.loadGeneration == generation,
-            self.currentHostIdentity(syncService) == hostIdentity else { return }
-      self.apply(fresh, hostIdentity: hostIdentity)
+      for pause in Self.demandFollowUpNanoseconds {
+        try? await Task.sleep(nanoseconds: pause)
+        guard !Task.isCancelled,
+              let self,
+              let syncService,
+              self.loadGeneration == generation,
+              self.currentHostIdentity(syncService) == hostIdentity else { return }
+        guard let fresh = try? await syncService.fetchUsageQuotaSnapshot(refresh: false) else { continue }
+        guard !Task.isCancelled,
+              self.loadGeneration == generation,
+              self.currentHostIdentity(syncService) == hostIdentity else { return }
+        self.apply(fresh, hostIdentity: hostIdentity)
+      }
     }
   }
 

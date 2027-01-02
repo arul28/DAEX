@@ -6321,21 +6321,25 @@ enum WorkNewChatPreviewFixtures {
         window("antigravity", "five_hour", used: 2.7, resetsIn: 3 * 3_600 + 56 * 60, duration: fiveHours, account: "antigravity-local", label: "5-hour · Gemini"),
         window("antigravity", "weekly", used: 0, resetsIn: week, duration: week, account: "antigravity-local", label: "Weekly · Claude & GPT"),
         window("antigravity", "five_hour", used: 0, resetsIn: fiveHours, duration: fiveHours, account: "antigravity-local", label: "5-hour · Claude & GPT"),
+        window("grok", "weekly", used: 17.640581279898907, resetsIn: 4 * 86_400 + 17 * 3_600, duration: week, account: "grok-local"),
       ],
       accounts: [
         MobileUsageAccount(id: "claude-personal", provider: "claude", email: "arul@example.com", plan: "Claude Max", machines: machine, url: "https://claude.ai/settings/usage"),
         MobileUsageAccount(id: "claude-work", provider: "claude", email: "ada@work.example", plan: "Claude Team", machines: machine, url: "https://claude.ai/settings/usage"),
         MobileUsageAccount(id: "codex-personal", provider: "codex", email: "arul@example.com", plan: "ChatGPT Pro", machines: machine, url: "https://chatgpt.com/codex/settings/usage"),
         MobileUsageAccount(id: "antigravity-local", provider: "antigravity", email: "arul@example.com", plan: "Antigravity Starter Quota", machines: machine, url: "https://one.google.com/ai/credits"),
+        MobileUsageAccount(id: "grok-local", provider: "grok", email: "ada.lovelace@example.com", plan: "Ultra", machines: machine, url: "https://grok.com?_s=usage"),
       ],
       providerStatus: [
         "claude": MobileUsageProviderStatus(state: "ok", lastSuccessAt: iso(Date()), source: "oauth", updatedAt: iso(Date()), accountUrl: "https://claude.ai/settings/usage"),
         "codex": MobileUsageProviderStatus(state: "ok", lastSuccessAt: iso(Date()), source: "oauth", updatedAt: iso(Date()), accountUrl: "https://chatgpt.com/codex/settings/usage"),
         "antigravity": MobileUsageProviderStatus(state: "ok", lastSuccessAt: iso(Date()), source: "cli", updatedAt: iso(Date()), accountUrl: "https://one.google.com/ai/credits"),
+        "grok": MobileUsageProviderStatus(state: "ok", lastSuccessAt: iso(Date()), source: "cli", updatedAt: iso(Date()), accountUrl: "https://grok.com?_s=usage"),
       ],
       lastPolledAt: iso(Date().addingTimeInterval(-40)),
       errors: [],
-      spendControlReached: false
+      spendControlReached: false,
+      providerMessages: [MobileUsageProviderMessage(provider: "grok", id: "grok-pay-as-you-go", message: "$4.20 pay-as-you-go used")]
     )
   }
 
