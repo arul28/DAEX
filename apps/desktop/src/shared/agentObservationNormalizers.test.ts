@@ -425,4 +425,107 @@ describe("action effect", () => {
     expect((stateA.inputState as { elementKey: string }).elementKey)
       .not.toBe((stateB.inputState as { elementKey: string }).elementKey);
   });
+
+  it("prefers visible text over aria-label-only icon buttons and searches the whole page in findByText", () => {
+    const rect = (y: number) => ({ x: 10, y, left: 10, top: y, right: 150, bottom: y + 32, width: 140, height: 32 });
+    const makeControl = (opts: { id: string; tagName: string; text?: string; ariaLabel?: string; y: number; clickable?: boolean; cursor?: string }) => {
+      const attrs: Record<string, string> = { id: opts.id };
+      if (opts.ariaLabel) attrs["aria-label"] = opts.ariaLabel;
+      const node = makeEl({
+        tagName: opts.tagName,
+        id: opts.id,
+        textContent: opts.text ?? "",
+        innerText: opts.text ?? "",
+        attrs,
+        matches: (sel?: string) => (opts.clickable !== false ? Boolean(sel) : false),
+        getBoundingClientRect: () => rect(opts.y),
+      });
+      return Object.assign(node, {
+        childElementCount: 0,
+        childNodes: opts.text ? [{ nodeType: 3, textContent: opts.text }] : [],
+        contains: (other: unknown) => other === node,
+        querySelectorAll: () => [],
+        _cursor: opts.cursor ?? "auto",
+      });
+    };
+
+    const runTextLocate = (controls: FakeNode[], allNodes: FakeNode[], text: string, visibilityOnly = false) => {
+      const body = { innerText: "", nodeType: 1, tagName: "BODY" };
+      const documentElement = { nodeType: 1, tagName: "HTML" };
+      const fakeDoc = {
+        nodeType: 9,
+        readyState: "complete",
+        title: "Test",
+        body,
+        documentElement,
+        activeElement: body,
+        querySelectorAll: (sel: string) => {
+          if (sel === "body *" || sel === "*") return allNodes;
+          if (sel.startsWith("iframe")) return [];
+          if (sel.includes("button") || sel.includes("input")) return controls;
+          return [];
+        },
+        querySelector: () => null,
+        getElementById: () => null,
+        elementFromPoint: (x: number, y: number) => allNodes.find((n) => {
+          const r = n.getBoundingClientRect();
+          return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        }) ?? controls[0] ?? body,
+      };
+      for (const n of allNodes) n.ownerDocument = fakeDoc;
+      const fakeWin = {
+        innerWidth: 1280,
+        innerHeight: 800,
+        scrollX: 0,
+        scrollY: 0,
+        getComputedStyle: (n: { _cursor?: string }) => ({
+          display: "block",
+          visibility: "visible",
+          pointerEvents: "auto",
+          opacity: "1",
+          cursor: n?._cursor ?? "auto",
+        }),
+      };
+      const runner = new Function(
+        "document", "window", "location", "Node", "Element", "InputEvent", "Event", "NodeFilter", "arg",
+        `return (${AGENT_DOM_COLLECTOR_FUNCTION})(arg);`,
+      );
+      return runner(
+        fakeDoc,
+        fakeWin,
+        { href: "https://app.test/" },
+        { ELEMENT_NODE: 1, TEXT_NODE: 3, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 },
+        class {},
+        class { constructor(public type: string) {} },
+        class { constructor(public type: string) {} },
+        {},
+        { locate: { text }, visibilityOnly },
+      ) as { target?: { selector?: string; label?: string; text?: string } | null; error?: string };
+    };
+
+    // 1. aria-label-only icon button (empty ownText) must NOT outscore a visible-text button.
+    const iconBtn = makeControl({ id: "icon-save", tagName: "BUTTON", text: "", ariaLabel: "Save settings", y: 20 });
+    const textBtn = makeControl({ id: "text-save", tagName: "BUTTON", text: "Save draft", y: 80 });
+    const res1 = runTextLocate([iconBtn, textBtn], [iconBtn, textBtn], "Save");
+    expect(res1.error).toBeFalsy();
+    expect(res1.target?.selector).toBe("button#text-save");
+
+    // 2. aria-label-only icon button must NOT short-circuit smallestShownText from finding visible text elsewhere on the page.
+    const filterIcon = makeControl({ id: "icon-filter", tagName: "BUTTON", text: "", ariaLabel: "Filter items", y: 20 });
+    const pointerRow = makeControl({ id: "row-items", tagName: "DIV", text: "Items", y: 120, clickable: false, cursor: "pointer" });
+    const res2 = runTextLocate([filterIcon], [filterIcon, pointerRow], "Items");
+    expect(res2.error).toBeFalsy();
+    expect(res2.target?.selector).toBe("div#row-items");
+
+    // 3. visibilityOnly (browser wait --text-match) finds visible heading text instead of returning an aria-label-only icon button.
+    const heading = makeControl({ id: "heading-items", tagName: "H2", text: "Items ready", y: 160, clickable: false });
+    const res3 = runTextLocate([filterIcon], [filterIcon, heading], "Items", true);
+    expect(res3.error).toBeFalsy();
+    expect(res3.target?.selector).toBe("h2#heading-items");
+
+    // 4. When ONLY the aria-label-only icon button matches, it still resolves cleanly.
+    const res4 = runTextLocate([filterIcon], [filterIcon], "Filter");
+    expect(res4.error).toBeFalsy();
+    expect(res4.target?.selector).toBe("button#icon-filter");
+  });
 });

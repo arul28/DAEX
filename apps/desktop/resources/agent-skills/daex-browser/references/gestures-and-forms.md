@@ -6,6 +6,7 @@ Prefer `--handle`, `--selector`, `--text-match`, `--test-id`, or `--element`. Us
 
 ```bash
 daex browser click --tab <id> --handle obs-...:e:1 --text
+daex browser click --tab <id> --handle obs-...:e:1 --button right --text  # or `daex browser right-click` for context menus
 daex browser fill --tab <id> --selector "input[name=email]" "me@example.com" --text
 daex browser fill --tab <id> --selector "input[type=date]" "2026-12-20" --text
 daex browser fill --tab <id> --selector "[contenteditable=true]" "Hello world" --text

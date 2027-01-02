@@ -898,4 +898,32 @@ describe("built-in browser permissions", () => {
     expect(session.check(webContents, "media", "https://example.com", { mediaType: "video" })).toBe(false);
     expect(session.check(webContents, "media", "https://example.com", { mediaType: "audio" })).toBe(true);
   });
+
+  it("allows clipboard-sanitized-write in agent-driven tabs without prompting while keeping clipboard-read and explicit blocks enforced", async () => {
+    const prompt = vi.fn(async () => ({ granted: false, remember: true }));
+    const agentTab = fakeWebContents("https://app.example.com/copy");
+    const humanTab = fakeWebContents("https://human.example.com/copy");
+    const controller = createBuiltInBrowserPermissionController({
+      filePath: permissionPath(),
+      isManagedWebContents: () => true,
+      resolveParentWindow: () => null,
+      getAutoGrant: (wc) => (wc === agentTab ? { geolocation: false, camera: false, microphone: false } : null),
+      prompt,
+    });
+    const session = createPermissionSessionHarness();
+    controller.configureSession(session.session);
+
+    // Agent-driven tab: sanitized clipboard writes succeed without hanging on a modal prompt.
+    expect(session.check(agentTab, "clipboard-sanitized-write", "https://app.example.com")).toBe(true);
+    await expect(session.request(agentTab, "clipboard-sanitized-write")).resolves.toBe(true);
+    expect(prompt).not.toHaveBeenCalled();
+
+    // Sensitive clipboard-read still prompts even in an agent-driven tab.
+    await expect(session.request(agentTab, "clipboard-read")).resolves.toBe(false);
+    expect(prompt).toHaveBeenCalledTimes(1);
+
+    // Non-agent (human) tab still prompts for clipboard-sanitized-write, and a remembered Block persists.
+    await expect(session.request(humanTab, "clipboard-sanitized-write")).resolves.toBe(false);
+    expect(prompt).toHaveBeenCalledTimes(2);
+  });
 });

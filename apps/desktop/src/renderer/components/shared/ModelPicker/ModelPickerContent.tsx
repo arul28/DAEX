@@ -2223,7 +2223,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
           >
           {showPanelHeader ? (
             <div
-              className="flex shrink-0 items-center px-3.5 pb-1 pt-2.5 font-mono text-[10.5px] leading-none text-muted-fg/60"
+              className="flex shrink-0 items-center px-3.5 pb-1 pt-2.5 font-mono text-[10.5px] leading-snug text-muted-fg/60"
               data-model-picker-panel-label="true"
             >
               <span className="truncate">{panelLabel}</span>

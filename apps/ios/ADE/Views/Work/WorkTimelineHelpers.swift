@@ -4505,8 +4505,8 @@ private func aggregateChangedFiles(from members: [WorkToolGroupMember]) -> [Work
 /// is good enough — we're only using it to surface the path on the row, not
 /// for any execution-critical decision.
 private let workCodeChangeFilePathRegexes: [NSRegularExpression] = [
-  #""file_path"\s*:\s*"([^"]+)""#,
-  #""path"\s*:\s*"([^"]+)""#,
+  #""file_path"\s*:\s*"((?:[^"\\]|\\.)+)""#,
+  #""path"\s*:\s*"((?:[^"\\]|\\.)+)""#,
 ].compactMap { try? NSRegularExpression(pattern: $0) }
 
 private func extractCodeChangeFilePath(fromArgsText argsText: String?) -> String? {
@@ -4517,7 +4517,18 @@ private func extractCodeChangeFilePath(fromArgsText argsText: String?) -> String
   for regex in workCodeChangeFilePathRegexes {
     if let match = regex.firstMatch(in: argsText, range: range), match.numberOfRanges >= 2,
        let pathRange = Range(match.range(at: 1), in: argsText) {
-      let value = String(argsText[pathRange])
+      let raw = String(argsText[pathRange])
+      guard !raw.isEmpty else { continue }
+      // Foundation's `JSONSerialization` escapes `/` as `\/` by default; decode
+      // JSON string escapes (falling back to `\/` -> `/`) so paths render cleanly.
+      let value: String
+      if raw.contains("\\"),
+         let data = "\"\(raw)\"".data(using: .utf8),
+         let decoded = try? JSONDecoder().decode(String.self, from: data) {
+        value = decoded
+      } else {
+        value = raw.replacingOccurrences(of: "\\/", with: "/")
+      }
       if !value.isEmpty { return value }
     }
   }

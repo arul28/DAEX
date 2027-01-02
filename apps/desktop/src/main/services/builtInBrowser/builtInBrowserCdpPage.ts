@@ -94,12 +94,61 @@ export const readTextSource = (selector: string | null): string => `(() => {
     if (!node) return { error: "No element matches " + selector + "." };
     return { source: "selector", text: readNodeText(node, node.ownerDocument?.defaultView || window) };
   }
+  const isDialogVisible = (node, win) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (String(node.tagName || "").toUpperCase() === "DIALOG" && !node.open) return false;
+    let cur = node;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hidden || cur.getAttribute("aria-hidden") === "true") return false;
+      try {
+        const st = (win || window).getComputedStyle(cur);
+        if (st) {
+          const opacity = parseFloat(st.opacity);
+          if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse" || (Number.isFinite(opacity) && opacity === 0)) {
+            return false;
+          }
+        }
+      } catch {}
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    return true;
+  };
+  const collectVisibleDialogTexts = (mainNode, mainText) => {
+    const dialogs = [];
+    const seen = new Set();
+    const visit = (root, win, depth) => {
+      if (!root || depth > 5 || typeof root.querySelectorAll !== "function") return;
+      for (const el of Array.from(root.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"]'))) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        if (mainNode && mainNode.contains(el)) continue;
+        if (!isDialogVisible(el, win)) continue;
+        dialogs.push({ el, win });
+      }
+      for (const el of Array.from(root.querySelectorAll("*"))) {
+        if (el.shadowRoot) visit(el.shadowRoot, win, depth + 1);
+      }
+    };
+    visit(document, window, 0);
+    // Drop nested dialog elements already contained inside an outer visible dialog.
+    const topDialogs = dialogs.filter((entry) => !dialogs.some(
+      (other) => other.el !== entry.el && typeof other.el.contains === "function" && other.el.contains(entry.el)
+    ));
+    const chunks = [];
+    for (const { el, win } of topDialogs) {
+      const text = readNodeText(el, win);
+      if (text && !mainText.includes(text) && !chunks.includes(text)) chunks.push(text);
+    }
+    return chunks;
+  };
   const body = document.body || document.documentElement;
   const bodyText = readNodeText(body, window);
   const main = document.querySelector("main, [role=main], article");
   const mainText = main ? readNodeText(main, window) : "";
   if (mainText.length >= 500 || (mainText && mainText.length >= bodyText.length * 0.5)) {
-    return { source: "main", text: mainText };
+    const dialogTexts = collectVisibleDialogTexts(main, mainText);
+    const text = dialogTexts.length ? clean([mainText, ...dialogTexts].join("\\n\\n")) : mainText;
+    return { source: "main", text };
   }
   return { source: "body", text: bodyText };
 })()`;

@@ -156,6 +156,34 @@ export function cloudMentionChipLabel(mention: CloudMention): string {
 
 export const CLOUD_MENTION_MAX_PER_MESSAGE = 4;
 
+export type ExplicitCloudRunnerMention =
+  | { os: "mac"; size: null; token: string }
+  | { os: "linux"; size: CloudSizeId; token: string };
+
+/**
+ * Extract explicit `@cloud:` mentions that pin a concrete runner spec
+ * (`@cloud:mac` or `@cloud:linux?size=<validSize>`). Unqualified `@cloud:linux`
+ * (`size === "auto"`) and unrecognized size parameters are excluded so naming
+ * Cloud alone without choosing a size never pre-approves spend.
+ */
+export function extractExplicitCloudRunnerMentions(text: string): ExplicitCloudRunnerMention[] {
+  if (!text || !text.includes("@cloud:")) return [];
+  const seen = new Set<string>();
+  const out: ExplicitCloudRunnerMention[] = [];
+  for (const mention of parseCloudMentions(text)) {
+    if (seen.has(mention.token)) continue;
+    seen.add(mention.token);
+    if (mention.ignoredSize) continue;
+    if (mention.os === "mac") {
+      out.push({ os: "mac", size: null, token: mention.token });
+    } else if (mention.size && mention.size !== "auto") {
+      out.push({ os: "linux", size: mention.size, token: mention.token });
+    }
+    if (out.length >= CLOUD_MENTION_MAX_PER_MESSAGE) break;
+  }
+  return out;
+}
+
 /**
  * Detail for one `<ade-mention kind="cloud">` block expanded at send time.
  * Gives the agent the exact flags for borrowing a DAEX Cloud runner from this

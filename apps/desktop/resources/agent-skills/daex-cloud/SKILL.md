@@ -8,7 +8,10 @@ description: "Before DAEX Cloud work (`daex cloud`): account plan prices/feature
 DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 DAEX Cloud gives a lane its own Linux computer on the person's DAEX account. The
-computer sleeps when idle. The person manages lanes, not computers.
+computer sleeps when idle. The person manages lanes, not computers. On Cloud
+Linux computers, `/tmp` is wiped on restart and there is no passwordless `sudo`
+or `apt` (install tools in user space under `$HOME`, or use Docker on a Full
+computer).
 
 It also has systems the person may lack, for when none of their own computers fits:
 - **Windows** (free 90-day trial, nothing to buy): `references/windows-vm.md`.
@@ -58,14 +61,15 @@ tool runs (the next build is a full one), and a chat in use hears when it does.
 The agent gets a note as the drive passes 20%, 12% and 7% free. When the drive
 is nearly full, DAEX pauses new agent work; a shell on the lane still works.
 
-What a plan includes (read the numbers from `plans` in the status, never from
+What a plan includes (read the numbers from `plans` and `pricing` in the status, never from
 here or memory):
-- Unlimited Small Linux hours. They never use the plan's credits.
+- Small Linux hours: unlimited (uses no credits) on paid plans, and free on the
+  Free plan while ads / sponsored cards are on; on Free with ads off, Small
+  uses credits at the rate reported in `daex cloud status` (`sizes` / `pricing`).
 - A number of cloud computers, asleep or not (`plan.includes.computers`).
   Every computer counts, Small too; each new lane needs one.
-- Credits for the bigger sizes (the status calls them `hours`). A Medium uses
-  one credit an hour; Large and X-Large use more an hour
-  (`sizes[].hoursRate`), Small none. Credits are spent only while a computer
+- Credits for paid sizes (the status reports live full and ad-discounted rates
+  in `pricing` and `sizes[].hoursRate`). Credits are spent only while a computer
   is awake.
 - Disk: each size has its own maximum. On Free, all the account's cloud
   computers together hold up to 60 GB; paid plans have no such limit.
@@ -82,7 +86,7 @@ Consider DAEX Cloud when requested or when this computer and approved personal m
 - If `canStartLane.ok` is false, tell the person `canStartLane.reason` as it is, and go on with other work.
 - Never work around a limit: no other size, no copy, no delete to make room.
 - Take sizes, credit rates, credits, computers, limits and prices from this answer, never from memory. Plan questions: `plans` lists each plan's price, computers, credits (`hoursOnSizes` says them as time on each size), whether outside agents may use it and the price of an extra hour (`current` is theirs).
-- Say credits as time on a size ("50 hours on a Medium, 20 on a Large"), never as a multiplier, and never say Small uses "0 credits": Small computers never use credits.
+- Say credits as time on a size ("50 hours on a Medium, 20 on a Large") or using the live rates in `pricing` / `sizes[]`, never as a multiplier, and when Small uses no credits on this account say it uses no credits (not "0 credits").
 - It wakes nothing and costs nothing. Read it again before each new lane.
 
 ## 2. Start a lane
@@ -133,7 +137,7 @@ Over DAEX MCP: `chat_start` and `lanes_create` accept `machine: "cloud"` with `s
 | The sentence says | Next step |
 |---|---|
 | You're using all N of your cloud computers | Tell the person the sentence as it is. The three ways out are theirs: free up a computer from another lane (`daex cloud lanes free <lane>`, with its card), delete a lane (`daex cloud lanes delete <lane>`, with its card), or move to the next plan in Settings › DAEX Cloud. Propose which lane (section 5); never pick a smaller size or delete to make room on your own. |
-| out of DAEX Cloud credits | Tell the person. Credits come back on `hours.resetsAt`. A Small computer keeps working: a lane at `--size small` still starts. |
+| out of DAEX Cloud credits | Tell the person. Credits come back on `hours.resetsAt`. If Small uses no credits on this account (paid plan, or Free with ads on — check `daex cloud status`), a lane at `--size small` still starts. |
 | DAEX Cloud can't be started by outside agents on the Free plan | Pass the sentence on to the person as it is, and stop. Only a paid plan lets outside agents use DAEX Cloud. |
 | too many of your computers are awake at once | Put a computer you aren't using to sleep (`daex cloud sleep`), then try again. |
 | Connect GitHub / GitHub account is new / add a card | Free needs only a DAEX account (a new GitHub counts like none; never tell them to connect GitHub, add a card or buy a plan for install links or TestFlight). Only if the server returns this refusal, pass it on: connect an older GitHub or add a card (no charge) in Settings › DAEX Cloud. |
@@ -287,7 +291,7 @@ On a lane's cloud computer with a full disk, `daex actions run cloud.clear_cache
 deletes package and build caches there (never a repository or dependencies). It
 asks the person with a card first; with nobody watching the answer is no. A computer sleeps after the idle period shown in `daex cloud status` and wakes on use, so you rarely need `sleep` or `wake`. `daex chat send`
 or `daex chat message` to a chat on a sleeping cloud computer wakes it and sends
-(a wake uses credits, except on a Small); a read (`daex chat read`) does not, and
+(a wake uses credits when that size is billed on this account); a read (`daex chat read`) does not, and
 names the `daex cloud wake <id>` to run. A subagent's report to its parent on a
 sleeping cloud computer wakes it too.
 Is a computer usable? `daex cloud health <machine> --text` (read-only, wakes

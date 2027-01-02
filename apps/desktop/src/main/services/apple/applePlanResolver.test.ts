@@ -755,60 +755,49 @@ describe("applePlanResolver topologies & safety contracts", () => {
   });
 
   it("classifies non-ready local Mac states accurately instead of treating them as ready", () => {
-    expect(
-      classifyMacReadiness({
-        developerDir: "/Library/Developer/CommandLineTools",
-        xcodeVersion: null,
-        xcodeStderr: "xcode-select: error: tool 'xcodebuild' requires Xcode",
-        firstLaunchOk: false,
-        iosRuntimeCount: 0,
-        minXcodeVersion: null,
-      }).readiness,
-    ).toBe("xcode-select->CLT");
+    const dev = "/Applications/Xcode.app/Contents/Developer";
+    const clt = "/Library/Developer/CommandLineTools";
+    expect(classifyMacReadiness({ developerDir: clt, xcodeVersion: null, xcodeStderr: "xcode-select: error: tool 'xcodebuild' requires Xcode", firstLaunchOk: false, iosRuntimeCount: 0, minXcodeVersion: null }).readiness).toBe("xcode-select->CLT");
+    expect(classifyMacReadiness({ developerDir: dev, xcodeVersion: "27.1", xcodeStderr: "Agreeing to the Xcode/Apple SDKs license requires admin privileges", firstLaunchOk: false, iosRuntimeCount: 1, minXcodeVersion: null }).readiness).toBe("license-unaccepted");
+    expect(classifyMacReadiness({ developerDir: dev, xcodeVersion: "27.1", xcodeStderr: "", firstLaunchOk: false, iosRuntimeCount: 1, minXcodeVersion: null }).readiness).toBe("first-launch-needed");
+    expect(classifyMacReadiness({ developerDir: dev, xcodeVersion: "27.1", xcodeStderr: "", firstLaunchOk: true, iosRuntimeCount: 0, minXcodeVersion: null }).readiness).toBe("no-runtime");
+    expect(classifyMacReadiness({ developerDir: dev, xcodeVersion: "16.0", xcodeStderr: "", firstLaunchOk: true, iosRuntimeCount: 1, minXcodeVersion: "26.0" }).readiness).toBe("xcode-too-old");
+    const missingMetal = classifyMacReadiness({ developerDir: dev, xcodeVersion: "26.3", xcodeStderr: "", firstLaunchOk: true, iosRuntimeCount: 1, minXcodeVersion: null, needsMetalToolchain: true, metalToolchainAvailable: false });
+    expect(missingMetal.readiness).toBe("first-launch-needed");
+    expect(missingMetal.detail).toContain("MetalToolchain");
+  });
 
-    expect(
-      classifyMacReadiness({
-        developerDir: "/Applications/Xcode.app/Contents/Developer",
-        xcodeVersion: "27.1",
-        xcodeStderr: "Agreeing to the Xcode/Apple SDKs license requires admin privileges",
-        firstLaunchOk: false,
-        iosRuntimeCount: 1,
-        minXcodeVersion: null,
-      }).readiness,
-    ).toBe("license-unaccepted");
+  it("detects .metal shader projects and flags Macs missing the Metal Toolchain instead of recommending them ready", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "apple-plan-metal-"));
+    try {
+      fs.mkdirSync(path.join(dir, "Shaders"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "project.yml"), "name: ShaderApp\ntargets:\n  ShaderApp:\n    type: application\n    platform: iOS\n");
+      fs.writeFileSync(path.join(dir, "Shaders", "Glow.metal"), "#include <metal_stdlib>\n");
+      const app = await detectAppleAppFact({ rootPath: dir });
+      expect(app.capabilityEvidence.some((entry) => entry.startsWith("metal:"))).toBe(true);
+      const resolver = createApplePlanResolver({
+        projectId: "proj-metal",
+        projectRoot: dir,
+        prefs: createApplePlanPrefsStore({ db: null }),
+        probeHost: async () => ({ platform: "darwin", readiness: "ready", machineName: "MacBook Pro", xcodeVersion: "26.3", iosSdkVersion: "26.3", metalToolchainAvailable: false, detail: null }),
+      });
+      const plan = await resolver.plan({ intent: "preview" });
+      expect(plan.facts.host.readiness).toBe("first-launch-needed");
+      expect(plan.facts.host.detail).toContain("MetalToolchain");
+      expect(plan.options.some((opt) => opt.id === "local-mac")).toBe(false);
 
-    expect(
-      classifyMacReadiness({
-        developerDir: "/Applications/Xcode.app/Contents/Developer",
-        xcodeVersion: "27.1",
-        xcodeStderr: "",
-        firstLaunchOk: false,
-        iosRuntimeCount: 1,
-        minXcodeVersion: null,
-      }).readiness,
-    ).toBe("first-launch-needed");
-
-    expect(
-      classifyMacReadiness({
-        developerDir: "/Applications/Xcode.app/Contents/Developer",
-        xcodeVersion: "27.1",
-        xcodeStderr: "",
-        firstLaunchOk: true,
-        iosRuntimeCount: 0,
-        minXcodeVersion: null,
-      }).readiness,
-    ).toBe("no-runtime");
-
-    expect(
-      classifyMacReadiness({
-        developerDir: "/Applications/Xcode.app/Contents/Developer",
-        xcodeVersion: "16.0",
-        xcodeStderr: "",
-        firstLaunchOk: true,
-        iosRuntimeCount: 1,
-        minXcodeVersion: "26.0",
-      }).readiness,
-    ).toBe("xcode-too-old");
+      // Missing Metal must not clobber "no-runtime" readiness.
+      const noRuntimeResolver = createApplePlanResolver({
+        projectId: "proj-metal-no-rt",
+        projectRoot: dir,
+        prefs: createApplePlanPrefsStore({ db: null }),
+        probeHost: async () => ({ platform: "darwin", readiness: "no-runtime", machineName: "MacBook Pro", xcodeVersion: "26.3", iosSdkVersion: "26.3", metalToolchainAvailable: false, detail: "No iOS Simulator runtime is installed." }),
+      });
+      const noRuntimePlan = await noRuntimeResolver.plan({ intent: "preview" });
+      expect(noRuntimePlan.facts.host.readiness).toBe("no-runtime");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("asks before it uses another of the person's Macs, and highlights a free one over the paid Cloud iPhone", () => {

@@ -1103,6 +1103,10 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.dismissSubagentTakeoverPrompt",
   "chat.endSideChat",
   "chat.acknowledgeCrossMachineHandoff",
+  "chat.cancelCrossMachineHandoff",
+  "chat.cancelWait",
+  "chat.cancelScheduledWork",
+  "chat.revokeMcpAppGrant",
   "chat.cancelLaunch",
   "chat.completeLaunchClient",
   "chat.setParallelLaunchState",
@@ -1172,6 +1176,10 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   // Cloud iPhone stop / keepAlive must never wake a sleeping computer
   "cloud_phone.stop",
   "cloud_phone.keepAlive",
+  "cloud_phone.tunnelStop",
+  "cloud_phone.expoStop",
+  // Remote work cleanup must never wake a sleeping computer
+  "remote_work.delete",
   // Simulator / Desktop / Emulator / App Control / Browser passive UI, stops, releases
   "ios_simulator.deviceStop",
   "ios_simulator.shutdown",
@@ -1186,6 +1194,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "ios_simulator.expoPreviewStop",
   "ios_simulator.expoTunnelStop",
   "mac_desktop.stop",
+  "mac_desktop.stopRecording",
   "mac_desktop.unwatch",
   "mac_desktop.releaseWindow",
   "mac_desktop.returnControl",

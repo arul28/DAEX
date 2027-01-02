@@ -210,6 +210,44 @@ describe("the model and runtime a lane device gets", () => {
       expect(pick({ runtime: "iOS 27.2", lastDeviceType: STANDARD_TYPES[2]!.identifier }, [...runtimes].reverse())).toEqual([IOS_27_2.identifier, "iPhone 17 Pro"]);
       expect(() => pickAppleDeviceSpec({ runtimes, runtime: "iOS 27.2", deviceType: "iPad Air" })).toThrow(/Device type iPad Air/);
     });
+
+    it("prefers stable iOS runtimes over beta/seed runtimes when auto-creating, falling back to beta only if no stable runtime exists", () => {
+      const IOS_26_3_STABLE = {
+        identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-3",
+        name: "iOS 26.3",
+        version: "26.3",
+        buildversion: "23D127",
+        platform: "iOS",
+        isAvailable: true,
+        supportedDeviceTypes: STANDARD_TYPES,
+      };
+      const IOS_26_4_BETA_BY_BUILD = {
+        identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-4",
+        name: "iOS 26.4",
+        version: "26.4",
+        buildversion: "23E5207q",
+        platform: "iOS",
+        isAvailable: true,
+        supportedDeviceTypes: STANDARD_TYPES,
+      };
+      const IOS_27_0_BETA_BY_NAME = {
+        identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-0-Beta",
+        name: "iOS 27.0 beta",
+        version: "27.0",
+        buildversion: "24A5260u",
+        platform: "iOS",
+        isAvailable: true,
+        supportedDeviceTypes: STANDARD_TYPES,
+      };
+      const mixed = mac(IOS_26_3_STABLE, IOS_26_4_BETA_BY_BUILD, IOS_27_0_BETA_BY_NAME);
+      // Auto-creation picks stable iOS 26.3 even though newer beta runtimes are installed.
+      expect(pick({}, mixed)).toEqual([IOS_26_3_STABLE.identifier, "iPhone 18 Pro"]);
+      // Explicit --runtime still allows selecting the beta runtime.
+      expect(pick({ runtime: "iOS 27.0 beta" }, mixed)).toEqual([IOS_27_0_BETA_BY_NAME.identifier, "iPhone 18 Pro"]);
+      // When only beta runtimes exist, falls back to the newest beta runtime.
+      const betaOnly = mac(IOS_26_4_BETA_BY_BUILD, IOS_27_0_BETA_BY_NAME);
+      expect(pick({}, betaOnly)).toEqual([IOS_27_0_BETA_BY_NAME.identifier, "iPhone 18 Pro"]);
+    });
   });
 });
 

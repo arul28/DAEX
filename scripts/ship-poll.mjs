@@ -1016,13 +1016,15 @@ export function parseArgs(argv) {
 export function formatText(summary) {
   const mergeSuffix = summary.merged || summary.next === "closed"
     ? ""
-    : summary.mergeStateStatus === "UNKNOWN"
-      ? " (mergeability computing)"
-      : summary.mergeStateStatus === "BLOCKED"
-        ? " (blocked by branch protection)"
-        : summary.behindBase
-          ? " (behind base)"
-          : "";
+    : summary.conflicting
+      ? " (conflicts with base)"
+      : summary.mergeStateStatus === "UNKNOWN"
+        ? " (mergeability computing)"
+        : summary.mergeStateStatus === "BLOCKED"
+          ? " (blocked by branch protection)"
+          : summary.behindBase
+            ? " (behind base)"
+            : "";
   const lines = [`next: ${summary.next}  head ${summary.headSha.slice(0, 9)} → ${summary.baseBranch}${mergeSuffix}`];
   if (summary.ciDispatch) lines.push(`ci: no CI on this head (base is not ${CI_PR_BASE}); start it: ${summary.ciDispatch}`);
   if (summary.ciSeen && !summary.ciPassed) lines.push("ci-pass has not succeeded on this head");

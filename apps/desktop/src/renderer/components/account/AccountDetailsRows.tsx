@@ -37,7 +37,9 @@ export function AccountDetailsRows({ status }: { status: AdeAccountStatus }) {
     if (!api?.signOut) return;
     const confirmed = await confirmDialog({
       title: `Sign out of ${BRAND.NAME}?`,
-      message: "Signing out removes this computer's access to your account and its account-connected machines. Devices paired directly with a code stay connected.",
+      message: isWebClientMode()
+        ? "Signing out removes this browser's access to your account and its account-connected machines. Your computers and phones stay signed in."
+        : "Signing out removes this computer's access to your account and its account-connected machines. Devices paired directly with a code stay connected.",
       confirmLabel: "Sign out",
       destructive: true,
     });

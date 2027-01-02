@@ -1136,6 +1136,18 @@ export class AmbiguousAccountMachineError extends Error {
   readonly code = "machine_ambiguous";
 }
 
+const CLOUD_LABEL_PREFIX_RE = new RegExp(
+  `^(?:${BRAND.CLOUD_NAME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}|ADE Cloud)\\s*·\\s*`,
+  "i",
+);
+
+function stripCloudLabelPrefix(query: string): { hadPrefix: boolean; stripped: string | null } {
+  const trimmed = query.trim();
+  if (!CLOUD_LABEL_PREFIX_RE.test(trimmed)) return { hadPrefix: false, stripped: null };
+  const stripped = trimmed.replace(CLOUD_LABEL_PREFIX_RE, "").trim();
+  return { hadPrefix: true, stripped: stripped || null };
+}
+
 export function selectAccountMachine(
   machines: AdeAccountMachine[],
   query: string,
@@ -1143,7 +1155,8 @@ export function selectAccountMachine(
 ): AdeAccountMachine {
   const needle = query.trim().toLowerCase();
   if (!needle) throw new Error("Machine selection is required.");
-  const nameNeedle = exactMachineName(query);
+  const { hadPrefix, stripped } = stripCloudLabelPrefix(query);
+  if (hadPrefix && !stripped) throw new Error(`Account machine not found: ${query}`);
   // One machine, or none; more than one is the caller's to choose between.
   const unique = (hits: AdeAccountMachine[], what: string): AdeAccountMachine | null => {
     if (hits.length > 1) {
@@ -1154,24 +1167,33 @@ export function selectAccountMachine(
     }
     return hits[0] ?? null;
   };
-  const byStableId = unique(machines.filter((machine) =>
-    machine.machineKey.toLowerCase() === needle
-    || machine.deviceId?.toLowerCase() === needle
-  ), "identifier");
-  if (byStableId) return byStableId;
-  // The name people see wins over the host name under it: a second install on
-  // one Mac ("Arul’s Mac Studio (dev tabs)") keeps the host name "Arul’s Mac
-  // Studio", so a match on raw names alone would call the plain name
-  // ambiguous. Only two machines that show the same name are.
-  const byDisplayName = unique(machines.filter((machine) =>
-    exactMachineName(accountMachineDisplayName(machine) ?? "") === nameNeedle
-  ), "name");
-  if (byDisplayName) return byDisplayName;
-  const byName = unique(machines.filter((machine) =>
-    exactMachineName(machine.customName ?? "") === nameNeedle
-    || exactMachineName(machine.name ?? "") === nameNeedle
-  ), "name");
-  if (byName) return byName;
+  const cloudMachines = machines.filter((machine) => Boolean(machine.cloud));
+  const matchExact = (candidateQuery: string, roster: AdeAccountMachine[]): AdeAccountMachine | null => {
+    const idNeedle = candidateQuery.trim().toLowerCase();
+    const nameNeedle = exactMachineName(candidateQuery);
+    const byStableId = unique(roster.filter((machine) =>
+      machine.machineKey.toLowerCase() === idNeedle
+      || machine.deviceId?.toLowerCase() === idNeedle
+    ), "identifier");
+    if (byStableId) return byStableId;
+    // The name people see wins over the host name under it: a second install on
+    // one Mac ("Arul’s Mac Studio (dev tabs)") keeps the host name "Arul’s Mac
+    // Studio", so a match on raw names alone would call the plain name
+    // ambiguous. Only two machines that show the same name are.
+    const byDisplayName = unique(roster.filter((machine) =>
+      exactMachineName(accountMachineDisplayName(machine) ?? "") === nameNeedle
+    ), "name");
+    if (byDisplayName) return byDisplayName;
+    return unique(roster.filter((machine) =>
+      exactMachineName(machine.customName ?? "") === nameNeedle
+      || exactMachineName(machine.name ?? "") === nameNeedle
+    ), "name");
+  };
+  // Literal full-name matches can target any machine; stripping a Cloud label
+  // prefix (`DAEX Cloud · …`) must stay scoped to verified Cloud computers so
+  // a stale Cloud selector can never fall through to a personal machine.
+  const exactHit = matchExact(query, machines) ?? (stripped ? matchExact(stripped, cloudMachines) : null);
+  if (exactHit) return exactHit;
 
   // No exact name: try again with typing differences folded away (macOS names
   // carry a curly apostrophe, "Arul’s Mac Studio", that nobody types), then as
@@ -1184,10 +1206,12 @@ export function selectAccountMachine(
     // Whole names before words inside a name; the shown name before raw names at each step.
     const shown = (machine: AdeAccountMachine) => [accountMachineDisplayName(machine)];
     const raw = (machine: AdeAccountMachine) => [machine.customName, machine.name];
-    const hit = unique(looseMachineNameMatches(machines, query, shown, { wholeNameOnly: true }), "name")
-      ?? unique(looseMachineNameMatches(machines, query, raw, { wholeNameOnly: true }), "name")
-      ?? unique(looseMachineNameMatches(machines, query, shown), "name")
-      ?? unique(looseMachineNameMatches(machines, query, raw), "name");
+    const matchLoose = (candidateQuery: string, roster: AdeAccountMachine[]): AdeAccountMachine | null =>
+      unique(looseMachineNameMatches(roster, candidateQuery, shown, { wholeNameOnly: true }), "name")
+      ?? unique(looseMachineNameMatches(roster, candidateQuery, raw, { wholeNameOnly: true }), "name")
+      ?? unique(looseMachineNameMatches(roster, candidateQuery, shown), "name")
+      ?? unique(looseMachineNameMatches(roster, candidateQuery, raw), "name");
+    const hit = matchLoose(query, machines) ?? (stripped ? matchLoose(stripped, cloudMachines) : null);
     if (hit) return hit;
   }
   throw new Error(`Account machine not found: ${query}`);

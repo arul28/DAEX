@@ -3977,6 +3977,7 @@ function parseGitSyncArgs(value: Record<string, unknown>): GitSyncArgs {
     laneId: requireString(value.laneId, "git.sync requires laneId."),
     ...(asTrimmedString(value.mode) ? { mode: value.mode as GitSyncArgs["mode"] } : {}),
     ...(asTrimmedString(value.baseRef) ? { baseRef: asTrimmedString(value.baseRef)! } : {}),
+    ...(value.failOnConflict === true ? { failOnConflict: true } : {}),
   };
 }
 
@@ -5824,6 +5825,7 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
   });
   register("work.sendToSession", { viewerAllowed: true, queueable: true }, async (payload, context) => {
     const parsed = parseSendToSessionArgs(payload);
+    const trustedOpening = trustedCliOpening(context);
     const result = await args.ptyService.sendToSession({
       sessionId: parsed.sessionId,
       text: parsed.attachments?.length || (payload.expandMentions === true && args.agentChatService)
@@ -5838,7 +5840,10 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
       ...(parsed.codexApprovalPolicy != null ? { codexApprovalPolicy: parsed.codexApprovalPolicy } : {}),
       ...(parsed.codexSandbox != null ? { codexSandbox: parsed.codexSandbox } : {}),
       ...(parsed.codexConfigSource != null ? { codexConfigSource: parsed.codexConfigSource } : {}),
-    }, undefined, trustedCliOpening(context)?.openingSubmit.origin);
+    }, undefined, trustedOpening?.openingSubmit.origin);
+    if (trustedOpening && (parsed.attachments?.length || payload.expandMentions === true) && parsed.text.includes("@cloud:")) {
+      args.agentChatService?.recordCliPersonCloudMentions?.({ sessionId: parsed.sessionId, text: parsed.text });
+    }
     if (result.resumed) {
       try {
         args.agentChatService?.notifyParentOfCliChildSpawn?.(result.sessionId, { resumed: true });

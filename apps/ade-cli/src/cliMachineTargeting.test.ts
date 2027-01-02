@@ -842,10 +842,9 @@ describe("mobile v2 machine targeting: apple build verbs, link, asc, and expo sk
     expect(refusal).not.toMatch(/fixture-secret|evil\.test/);
   });
 
-  it("preserves asc flags when targeting one machine", () => {
-    const targeted = extractMachineTargeting(parseCliArgs(["asc", "apps", "list", "--output", "json", "--machine", "Mac"]));
-    expect(targeted.options.machine).toBe("Mac");
-    expect(targeted.command).toEqual(["asc", "apps", "list", "--output", "json"]);
+  it("preserves asc flags and accepts proof commands when targeting one machine", () => {
+    expect(extractMachineTargeting(parseCliArgs(["asc", "apps", "list", "--output", "json", "--machine", "Mac"]))).toMatchObject({ options: { machine: "Mac" }, command: ["asc", "apps", "list", "--output", "json"] });
+    expect(extractMachineTargeting(parseCliArgs(["proof", "list", "--machine", "Studio"]))).toMatchObject({ options: { machine: "Studio" }, command: ["proof", "list"] });
   });
 
   it("daex link --machine forwards actions to the remote machine and mints its real ownership + envelope", async () => {

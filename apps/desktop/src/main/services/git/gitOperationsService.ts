@@ -114,6 +114,36 @@ function localBranchNameForConfig(ref: string): string {
   return ref.trim().replace(/^refs\/heads\//, "");
 }
 
+/**
+ * True when `upstream` points at a base branch on `origin` (for example after
+ * `git switch -c feat origin/main`), rather than the branch's own remote ref or
+ * an intentional cross-remote / custom upstream mapping (e.g. `fork/review`).
+ */
+function upstreamTracksOriginBaseBranch(upstream: string | null, branchRef: string, baseRef: string): boolean {
+  if (!upstream) return false;
+  const trimmed = upstream.trim();
+  const normalizedBranch = localBranchNameForConfig(branchRef);
+  if (!normalizedBranch) return false;
+  let remote: string | null = null;
+  let remoteBranch: string | null = null;
+  if (trimmed.startsWith("refs/remotes/")) {
+    const rest = trimmed.slice("refs/remotes/".length);
+    const slash = rest.indexOf("/");
+    if (slash < 1) return false;
+    remote = rest.slice(0, slash);
+    remoteBranch = rest.slice(slash + 1);
+  } else if (!trimmed.startsWith("refs/")) {
+    const slash = trimmed.indexOf("/");
+    if (slash >= 1) {
+      remote = trimmed.slice(0, slash);
+      remoteBranch = trimmed.slice(slash + 1);
+    }
+  }
+  if (remote !== "origin" || !remoteBranch || remoteBranch === normalizedBranch) return false;
+  const normalizedBase = localBranchNameFromRemoteRef(baseRef);
+  return remoteBranch === normalizedBase || remoteBranch === "main" || remoteBranch === "master";
+}
+
 function configuredUpstreamRef(remote: string, mergeRef: string): string | null {
   const normalizedRemote = remote.trim();
   const branch = mergeRef.trim().replace(/^refs\/heads\//, "");
@@ -691,15 +721,7 @@ export function createGitOperationsService({
       }
     });
 
-    try {
-      const result = await fn(lane);
-      const postHeadSha = await getHeadSha(lane.worktreePath);
-      operationService.finish({
-        operationId: operation.operationId,
-        status: "succeeded",
-        postHeadSha
-      });
-
+    const notifyWorktreeAndHeadChanged = (postHeadSha: string | null) => {
       if (onWorktreeChanged) {
         try {
           onWorktreeChanged({
@@ -727,6 +749,18 @@ export function createGitOperationsService({
           // Never fail git operation due to callback issues.
         }
       }
+    };
+
+    try {
+      const result = await fn(lane);
+      const postHeadSha = await getHeadSha(lane.worktreePath);
+      operationService.finish({
+        operationId: operation.operationId,
+        status: "succeeded",
+        postHeadSha
+      });
+
+      notifyWorktreeAndHeadChanged(postHeadSha);
 
       return {
         result,
@@ -745,6 +779,10 @@ export function createGitOperationsService({
         postHeadSha,
         metadataPatch: { error: message }
       });
+      const errorCode = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+      if (errorCode === "git_rebase_conflict" || errorCode === "git_merge_conflict") {
+        notifyWorktreeAndHeadChanged(postHeadSha);
+      }
       logger.warn("git.operation_failed", { laneId, kind, reason, error: message });
       throw error;
     } finally {
@@ -834,7 +872,12 @@ export function createGitOperationsService({
     return false;
   };
 
-  const maybeFetchAndSync = async (lane: LaneInfo, mode: GitSyncMode, requestedBase: string): Promise<void> => {
+  const maybeFetchAndSync = async (
+    lane: LaneInfo,
+    mode: GitSyncMode,
+    requestedBase: string,
+    failOnConflict = false,
+  ): Promise<void> => {
     const dirty = await isWorktreeDirty(lane.worktreePath);
     if (dirty) {
       throw new AdeExpectedError("Lane has uncommitted changes. Commit or stash before sync.", "user");
@@ -866,12 +909,28 @@ export function createGitOperationsService({
       }
     }
 
-    const treatConflictAsSuccess = async (expected: Exclude<GitConflictState["kind"], null>): Promise<boolean> => {
+    const readUnresolvedConflictFiles = async (expected: Exclude<GitConflictState["kind"], null>): Promise<string[]> => {
       const gitDir = await getAbsoluteGitDir(lane.worktreePath);
-      if (!gitDir) return false;
+      if (!gitDir) return [];
       const kind = detectConflictKind(gitDir);
-      if (kind !== expected) return false;
-      return (await listUnmergedFiles(lane.worktreePath, 10_000)).length > 0;
+      if (kind !== expected) return [];
+      return await listUnmergedFiles(lane.worktreePath, 10_000);
+    };
+
+    const throwConflictError = (kind: "rebase" | "merge", conflictedFiles: string[]): never => {
+      const verb = kind === "rebase" ? "Rebase" : "Merge";
+      const preview = conflictedFiles.slice(0, 5).join(", ");
+      const more = conflictedFiles.length > 5 ? `, and ${conflictedFiles.length - 5} more` : "";
+      const fileCount = `${conflictedFiles.length} ${conflictedFiles.length === 1 ? "file" : "files"}`;
+      const err = new AdeExpectedError(
+        `${verb} stopped with unresolved conflicts in ${fileCount} (${preview}${more}). Resolve the conflicts and continue, or abort the ${kind}.`,
+        "user",
+      );
+      throw Object.assign(err, {
+        code: kind === "rebase" ? "git_rebase_conflict" : "git_merge_conflict",
+        conflictKind: kind,
+        conflictedFiles,
+      });
     };
 
     // A stacked lane's parent branch can be gone (merged and deleted, then
@@ -887,8 +946,10 @@ export function createGitOperationsService({
     if (mode === "rebase") {
       const res = await runGit(["rebase", baseRef], { cwd: lane.worktreePath, timeoutMs: 60_000 });
       if (res.exitCode === 0) return;
-      if (await treatConflictAsSuccess("rebase")) {
-        logger.info("git.sync_rebase_conflict", { laneRef: lane.branchRef, baseRef });
+      const conflictedFiles = await readUnresolvedConflictFiles("rebase");
+      if (conflictedFiles.length > 0) {
+        logger.info("git.sync_rebase_conflict", { laneRef: lane.branchRef, baseRef, conflictedFiles });
+        if (failOnConflict) throwConflictError("rebase", conflictedFiles);
         return;
       }
       throw new Error((res.stderr || res.stdout).trim() || "Failed to rebase");
@@ -898,8 +959,10 @@ export function createGitOperationsService({
     let res = await merge();
     if (res.exitCode !== 0 && await emptyStartRelation(lane, baseRef) === "apart") res = await merge("--allow-unrelated-histories");
     if (res.exitCode === 0) return;
-    if (await treatConflictAsSuccess("merge")) {
-      logger.info("git.sync_merge_conflict", { laneRef: lane.branchRef, baseRef });
+    const conflictedFiles = await readUnresolvedConflictFiles("merge");
+    if (conflictedFiles.length > 0) {
+      logger.info("git.sync_merge_conflict", { laneRef: lane.branchRef, baseRef, conflictedFiles });
+      if (failOnConflict) throwConflictError("merge", conflictedFiles);
       return;
     }
     throw new Error((res.stderr || res.stdout).trim() || "Failed to merge");
@@ -1918,7 +1981,7 @@ export function createGitOperationsService({
         metadata: { mode, baseRefOverride: args.baseRef ?? null },
         fn: async (lane) => {
           const targetBase = args.baseRef?.trim() || lane.baseRef;
-          await maybeFetchAndSync(lane, mode, targetBase);
+          await maybeFetchAndSync(lane, mode, targetBase, args.failOnConflict === true);
         }
       });
       return action;
@@ -2027,11 +2090,15 @@ export function createGitOperationsService({
         reason: forceWithLease ? "push_force_with_lease" : "push",
         metadata: { forceWithLease },
         fn: async (lane) => {
-          const uploaded = await upstreamOf(lane) !== null;
+          const upstream = await upstreamOf(lane);
           // Like the "to push" count beside the button, a first upload is about the branch that is checked out, which
           // a terminal can change. With none checked out (a rebase, a commit) it is the lane's own.
-          const head = uploaded ? null : await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 10_000 });
-          const branchRef = head?.exitCode === 0 ? localBranchNameForConfig(head.stdout) : lane.branchRef;
+          const head = await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 10_000 });
+          const branchRef = head.exitCode === 0 ? localBranchNameForConfig(head.stdout) : lane.branchRef;
+          // If the branch tracks a base branch on `origin` (e.g. `origin/main` from `git switch -c feat origin/main`),
+          // plain `git push` fails under `push.default = simple`; push and set upstream to `origin/<branchRef>`.
+          // Preserve intentional non-base or non-origin upstreams (e.g. `fork/review`).
+          const uploaded = upstream !== null && !upstreamTracksOriginBaseBranch(upstream, branchRef, lane.baseRef);
           const cmd = uploaded ? ["push", "--porcelain"] : ["push", "--porcelain", "-u", "origin", branchRef];
           if (forceWithLease) cmd.push("--force-with-lease");
           const push = () => runGitPushOrThrow(cmd, { cwd: lane.worktreePath, timeoutMs: 60_000, branch: branchRef });

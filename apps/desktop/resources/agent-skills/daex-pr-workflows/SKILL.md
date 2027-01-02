@@ -51,6 +51,10 @@ daex prs labels remove <pr> needs-review                 # remove only these lab
 `prs labels add` over `set`: `set` replaces every label, including ones another
 tool just added.
 
+`prs create` refuses when the lane has uncommitted or untracked files so work is
+not silently left behind. Pass `--allow-dirty` to open the PR anyway — the PR
+contains the lane's committed history only.
+
 `--lane` takes the lane's id or its name from `daex lanes list`; run inside a
 lane's worktree, it defaults to that lane. When GitHub's rate limit refuses a
 call, the error names the bucket (REST or GraphQL) and when it resets;

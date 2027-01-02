@@ -65,6 +65,8 @@ export type GitSyncArgs = {
   laneId: string;
   mode?: GitSyncMode;
   baseRef?: string;
+  /** When true (CLI `daex git sync`), reject with a conflict error instead of returning silently for UI conflict banners. */
+  failOnConflict?: boolean;
 };
 
 export type GitPullArgs = {
