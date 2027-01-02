@@ -1401,7 +1401,7 @@ import type { AppPackageChannel } from "../shared/packageChannel";
 import type {
   ProductAnalyticsCapture,
   ProductAnalyticsCaptureResult,
-  ProductAnalyticsReplayConfig,
+  ProductAnalyticsReplayConfigResult,
   ProductAnalyticsStatus,
 } from "../shared/types/productAnalytics";
 
@@ -1419,10 +1419,11 @@ declare global {
         /** This desktop app's in-app survey. Absent on the web client, which shows none. */
         surveys?: ProductSurveyBridge;
         /**
-         * Session replay settings for this desktop window, null while analytics
-         * is off. Absent on the web client, which records no replay.
+         * Session replay settings for this desktop window, `{ busy: true }` when
+         * consent is on but the state lock is briefly busy, or null while
+         * analytics is off. Absent on the web client, which records no replay.
          */
-        getReplayConfig?: () => Promise<ProductAnalyticsReplayConfig | null>;
+        getReplayConfig?: () => Promise<ProductAnalyticsReplayConfigResult>;
         /** Shares this desktop window's active PostHog replay `$session_id` with main-process events. */
         setReplaySessionId?: (sessionId: string | null) => Promise<void>;
       };

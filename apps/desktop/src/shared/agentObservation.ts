@@ -812,7 +812,7 @@ function(inputArg) {
     const label = labelFor(hit);
     const sel = selectorFor(hit);
     const parts = [role || tag, label ? JSON.stringify(label.slice(0, 60)) : null, sel ? "(" + sel + ")" : null].filter(Boolean);
-    return { reachable: false, blocker: parts.join(" ") || tag, blockerFading: isFadingOut(hit, ctx) };
+    return { reachable: false, blocker: parts.join(" ").replace(/\s+/g, " ").trim() || tag, blockerFading: isFadingOut(hit, ctx) };
   };
   const centerReachable = (node, ctx) => targetReachability(node, ctx).reachable;
   const findByIdInRoot = (node, id) => {

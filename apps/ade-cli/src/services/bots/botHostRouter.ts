@@ -2357,7 +2357,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   const attachChatService = (chat: ScoutChatEvents): (() => void) => {
     try {
       const stopStatus = chat.onBotStatusChange((botId, change) => noteStatus(botId, change));
-      const stopTexts = texting && chat.subscribeToEvents ? chat.subscribeToEvents(texting.noteEvent) : null;
+      const stopTexts = texting && chat.subscribeToEvents
+        ? chat.subscribeToEvents(texting.noteEvent, { includeInternalLifecycle: true })
+        : null;
       return () => {
         stopStatus();
         stopTexts?.();

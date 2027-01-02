@@ -26,7 +26,7 @@ import { codedError } from "../codedError";
 import { AdeExpectedError, markExpected } from "../expectedError";
 import { runtimeActionReplyError } from "../runtimeActionReplyError";
 import { isExpectedOutcome } from "./expectedFailure";
-import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString } from "./scrub";
+import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString, scrubValue } from "./scrub";
 
 type TestEvent = Record<string, any>;
 
@@ -115,6 +115,54 @@ describe("createSentryEventHooks", () => {
     }
     expect(mirrored).toHaveLength(2);
     expect(mirrored.join("")).not.toContain("private-");
+
+    // Truncated covered-control messages that contain a page-supplied suffix
+    // must still fail closed and never leak text after the spoofed suffix.
+    const spoofed = `The observed control is covered by dialog. Observe again before clicking. private-leak ${"x".repeat(4_100)}. Observe again before clicking.`;
+    expect(scrubString(spoofed)).toBe("The observed control is covered by [redacted]");
+    expect(scrubString(spoofed.slice(0, 120))).toBe("The observed control is covered by [redacted]");
+
+    // Multi-line stderr tails keep later fatal lines after a covered-control
+    // warning while failing closed on covered-control lines (including truncated ones).
+    const singleLineBlocker = 'private-role "private-label" (#private-selector)';
+    const tail = scrubOutputTail(
+      [
+        `[warn] The observed control is covered by ${singleLineBlocker}. Observe again before clicking.`,
+        "[error] FATAL: driver crashed with signal 11",
+      ].join("\n"),
+      { maxLines: 5, lineChars: 200 },
+    );
+    expect(tail).toEqual([
+      "[warn] The observed control is covered by [redacted]",
+      "[error] FATAL: driver crashed with signal 11",
+    ]);
+    const truncatedTail = scrubOutputTail(
+      [
+        `[warn] The observed control is covered by ${singleLineBlocker}. Observe again before clicking.`,
+        `[warn] The observed control is covered by div. Observe again before clicking. private-leak`,
+      ].join("\n"),
+      { maxLines: 5, lineChars: 200 },
+    );
+    expect(truncatedTail.join("\n")).not.toContain("private-");
+    // Credentials wrapped across newlines are still redacted before splitting stderr tails.
+    const wrappedCredTail = scrubOutputTail(
+      ["Authorization: Bearer\nsuper_secret_token_123456", "api_key:\nmy_secret_key_7890", "[error] FATAL: crash"].join("\n"),
+      { maxLines: 5, lineChars: 200 },
+    );
+    expect(wrappedCredTail.join("\n")).not.toContain("super_secret_token_123456");
+    expect(wrappedCredTail.join("\n")).not.toContain("my_secret_key_7890");
+    expect(wrappedCredTail.at(-1)).toBe("[error] FATAL: crash");
+    // Error stacks preserve frames for both complete and truncated covered-control messages.
+    const completeErr = new Error(`The observed control is covered by ${blocker}. Observe again before clicking.`);
+    completeErr.stack = `Error: ${completeErr.message}\n    at clickTarget (app.ts:42:5)`;
+    const scrubbedCompleteErr = scrubValue(completeErr) as { message: string; stack?: string };
+    expect(scrubbedCompleteErr.stack).toContain("at clickTarget (app.ts:42:5)");
+    expect(scrubbedCompleteErr.stack).not.toContain("private-");
+    const truncatedErr = new Error(`The observed control is covered by ${blocker}`);
+    truncatedErr.stack = `Error: ${truncatedErr.message}\n    at clickTarget (app.ts:43:5)`;
+    const scrubbedTruncatedErr = scrubValue(truncatedErr) as { message: string; stack?: string };
+    expect(scrubbedTruncatedErr.stack).toContain("at clickTarget (app.ts:43:5)");
+    expect(scrubbedTruncatedErr.stack).not.toContain("private-");
   });
 
   it("redacts the media server's path token in URLs and span paths", () => {

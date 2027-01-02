@@ -206,9 +206,19 @@ final class WindowControl {
     /// user's screen, by window id. Read by `observe` as a warning, and
     /// dropped as soon as the window ends or reaches the lane's display.
     var offLaneWindows: [CGWindowID: OffLaneWindow] = [:]
+    /// A window that left the screen while a lane held it, with the original
+    /// frame and origin preserved so re-parking it on return does not overwrite
+    /// its home frame with the lane's display frame.
+    struct HiddenWindowHold {
+        var laneId: String
+        var pid: pid_t
+        var originalFrame: CGRect?
+        var origin: String?
+    }
+
     /// The windows that left the screen while a lane held them, but did not end: a palette
     /// that its app hides, or a window on another Space. See `returnHiddenWindows`.
-    var hiddenWindows: [CGWindowID: (laneId: String, pid: pid_t)] = [:]
+    var hiddenWindows: [CGWindowID: HiddenWindowHold] = [:]
     private var placements: [String: DisplayPlacement] = [:]
     private var displayIds: [String: CGDirectDisplayID] = [:]
     /// Lanes bound to the Mac's primary display (DAEX Cloud Mac). Their
@@ -1267,7 +1277,12 @@ final class WindowControl {
     // Parking
     // -----------------------------------------------------------------------
 
-    func park(laneId: String, windowId: CGWindowID, origin: String = "claimed") throws -> DesktopWindow {
+    func park(
+        laneId: String,
+        windowId: CGWindowID,
+        origin: String = "claimed",
+        originalFrame: CGRect? = nil
+    ) throws -> DesktopWindow {
         if let refusal = stopGate.refusal(laneId: laneId, action: "take a window") { throw refusal }
         guard let placementAtStart = lanePlacement(forLane: laneId) else {
             throw DriverError(
@@ -1319,7 +1334,7 @@ final class WindowControl {
 
         lock.lock()
         if originalFrames[windowId] == nil {
-            originalFrames[windowId] = window.frame
+            originalFrames[windowId] = originalFrame ?? window.frame
         }
         windowOrigins[windowId] = origin
         windowPids[windowId] = window.pid
@@ -1494,14 +1509,19 @@ final class WindowControl {
     /// Drops a lane's hold on a window that ended. The lane's watch of an app that the
     /// user started ends with the last window that the lane holds of it: a watch that
     /// stayed parked the next windows of the user or of another lane.
-    func forgetEnded(windowId: CGWindowID, laneId: String) {
+    @discardableResult
+    func forgetEnded(windowId: CGWindowID, laneId: String) -> (originalFrame: CGRect?, origin: String?) {
         lock.lock()
         let pid = windowPids[windowId]
+        let origin = windowOrigins[windowId]
         lock.unlock()
-        forgetParked(windowId: windowId)
+        let originalFrame = forgetParked(windowId: windowId)
         guard let pid, !newWindows.isLaunched(pid: pid),
-              holds(ownership.windows(forLane: laneId), ofApp: pid).isEmpty else { return }
+              holds(ownership.windows(forLane: laneId), ofApp: pid).isEmpty else {
+            return (originalFrame, origin)
+        }
         stopWatching(pid: pid, forLane: laneId)
+        return (originalFrame, origin)
     }
 
     /// Drops the lane's hold on a window and the driver's notes about it.
