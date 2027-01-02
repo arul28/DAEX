@@ -15,12 +15,16 @@ import { pathsEqual } from "../shared/pathCompare";
 
 export { gitCommonDirOf, readLinkedWorktreeParentRoot };
 
+const MAX_GIT_DIR_POINTER_BYTES = 64 * 1024;
+
 export async function resolveGitMetadataDirectoryAsync(projectRoot: string): Promise<string | null> {
   try {
     const gitPath = path.join(projectRoot, ".git");
     const stat = await fs.promises.stat(gitPath);
     return stat.isDirectory() ? gitPath
-      : stat.isFile() ? parseGitDirPointer(await fs.promises.readFile(gitPath, "utf8"), projectRoot) : null;
+      : stat.isFile() && stat.size > 0 && stat.size <= MAX_GIT_DIR_POINTER_BYTES
+        ? parseGitDirPointer(await fs.promises.readFile(gitPath, "utf8"), projectRoot)
+        : null;
   } catch {
     return null;
   }
