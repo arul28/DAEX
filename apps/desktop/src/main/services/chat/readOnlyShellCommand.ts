@@ -245,7 +245,7 @@ const READING_OPTIONS = {
 /** Options that make a listing go through links it meets on its way, to names outside a checkout. GNU programs take a shortened `--dereference`, PowerShell any parameter. */
 const POWERSHELL_THROUGH_LINKS = /^-fol/i;
 const LISTS_THROUGH_LINKS: Readonly<Record<string, RegExp>> = {
-  ls: /^(-[^-]*L|--de|-fol)/, du: /^(-[^-]*L|--de)/, find: /^-(L|follow)$/, tree: /^-[^-]*l/,
+  ls: /^(-[^-]*L|--de|-[Ff][Oo][Ll])/, du: /^(-[^-]*L|--de)/, find: /^-(L|follow)$/, tree: /^-[^-]*l/,
   "get-childitem": POWERSHELL_THROUGH_LINKS, gci: POWERSHELL_THROUGH_LINKS, dir: POWERSHELL_THROUGH_LINKS,
 };
 /** `gh auth status -t` prints the GitHub token. */

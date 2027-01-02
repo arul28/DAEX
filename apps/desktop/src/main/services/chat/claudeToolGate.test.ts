@@ -327,7 +327,7 @@ describe("claude tool CALL fences", () => {
       ["Bash", { command: "cd && cat .ssh/id_rsa" }], ["Bash", { command: "rg foo d:" }], ["Bash", { command: "rg -fd:secret a" }], ["PowerShell", { command: "Get-Content -Path:\\Windows\\win.ini" }],
       // `..` as the shell reads it, not as it is written.
       ...["cat .''./x", 'cat ."".'  + "/x", "cat .\\./x", "cat src/.\\./.\\./x", "rg foo .''.", "cat .?/x", "cat {.,}./x", "cat .{.,x}/x", "ls {..,src}"].map((command) => ["Bash", { command }] as const),
-      ["Bash", { command: "node a.js" }],
+      ["Bash", { command: "node a.js" }], ["PowerShell", { command: "ls -FollowSymlink -Recurse" }], ["PowerShell", { command: "Get-ChildItem -Fol -Recurse" }],
       ["WebFetch", { url: "https://x.test" }], ["WebSearch", {}], ["Skill", {}], ["Agent", {}], ["Write", { file_path: "a" }], ["mcp__mail__read", {}],
     ] as const) expect(may(tool, input), JSON.stringify(input)).toBe(false);
   });
