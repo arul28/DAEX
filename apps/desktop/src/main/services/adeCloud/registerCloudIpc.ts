@@ -1,4 +1,4 @@
-import { CLAUDE_SETUP_ID, isClaudeSetupToken } from "../../../shared/cloudClaude";
+import { CLAUDE_SETUP_ID, cloudClaudeAccountName, cloudClaudeSaved, isClaudeSetupToken, isCloudClaudeAccountId } from "../../../shared/cloudClaude";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { encodeCodedErrorMessage } from "../../../shared/codedError";
 import { hostname } from "node:os";
@@ -635,8 +635,8 @@ export function registerCloudIpc(args: {
     });
     if (!answer || answer.unknown || account().getStatus().userId !== owner) return null;
     return answer.signIns.filter(row => row.id === CLAUDE_SETUP_ID || row.id === "claude" || row.id === "codex" || row.id === "antigravity" || row.id === "grok")
-      .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse, enabled }) =>
-        ({ enabled, id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
+      .map(({ id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse, enabled, accounts }) =>
+        ({ enabled, accounts, id, saved, keyVersion, rejectedAt, useForCloudChats, eligibleForExplicitUse, eligibleForAutomaticUse }));
   });
   // The models a chat on ADE Cloud can run, for the composer's picker while
   // ADE Cloud is the destination: no computer of the person's own needs to be
@@ -648,9 +648,10 @@ export function registerCloudIpc(args: {
   for (const [channel, action, toArgs] of cloudSignInHandlers) {
     ipcMain.handle(channel, async (event, arg?: Record<string, unknown>): Promise<CloudSignInStatus | null> => {
       if (!isTrustedAdeRendererSenderOrWarn(event, logger, channel)) return null;
-      if (arg?.id === CLAUDE_SETUP_ID && (channel === IPC.cloudSignInSaveKey || channel === IPC.cloudSignInRemove)) {
+      const claudeId = arg?.id === CLAUDE_SETUP_ID || isCloudClaudeAccountId(arg?.id) ? arg.id : null;
+      if (claudeId && (channel === IPC.cloudSignInSaveKey || channel === IPC.cloudSignInRemove)) {
         const remove = channel === IPC.cloudSignInRemove;
-        if (!remove && !isClaudeSetupToken(arg.key)) return null;
+        if (!remove && !isClaudeSetupToken(arg?.key)) return null;
         const owner = account().getStatus().userId;
         if (!owner) return null;
         // A retry asks for the bearer again. After an account change it gets none, so the
@@ -659,12 +660,12 @@ export function registerCloudIpc(args: {
           const token = account().getStatus().userId === owner ? await getAccountToken(options) : null;
           return account().getStatus().userId === owner ? token : null;
         });
-        const result = remove ? await api.removeAccountSignIn(CLAUDE_SETUP_ID)
-          : await api.saveAccountSignIn(CLAUDE_SETUP_ID, String(arg.key));
+        const result = remove ? await api.removeAccountSignIn(claudeId)
+          : await api.saveAccountSignIn(claudeId, String(arg?.key), cloudClaudeAccountName(arg?.name) ?? undefined);
         if (account().getStatus().userId !== owner) return null;
         sendToAllWindows(IPC.cloudSignInChanged);
-        return { unknown: result.unknown, saved: result.signIns.filter(row => row.id === CLAUDE_SETUP_ID)
-          .map(({ saved, savedAt }) => ({ id: CLAUDE_SETUP_ID, saved, savedAt })) };
+        const savedAs = cloudClaudeSaved(result.signIns, claudeId);
+        return { unknown: result.unknown, saved: savedAs === undefined ? [] : [{ id: claudeId, saved: savedAs, savedAt: null }] };
       }
       return await cloudSignIn(action, toArgs(arg));
     });

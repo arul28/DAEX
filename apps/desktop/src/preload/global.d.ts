@@ -5867,7 +5867,7 @@ declare global {
          * computer's brain, so no pin: every computer answers the same.
          */
         cloudSignInStatus?: () => Promise<CloudSignInStatus | null>;
-        cloudSignInSaveKey?: (id: CloudSignInId, key: string) => Promise<CloudSignInStatus | null>;
+        cloudSignInSaveKey?: (id: CloudSignInId, key: string, name?: string) => Promise<CloudSignInStatus | null>;
         cloudSignInRemove?: (id: CloudSignInId) => Promise<CloudSignInStatus | null>;
         onCloudSignInChanged?: (cb: () => void) => () => void;
         /** The account's always-allow rules (account vault; no pin). */

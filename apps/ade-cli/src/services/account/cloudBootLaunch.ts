@@ -1115,6 +1115,7 @@ function beginLaunchSignIn(
         // choice onto a switched model. Restore reads the authoritative row.
         let presetId = controls?.presetId;
         let credentialId = request.chat?.credentialId ?? controls?.credentialId;
+        let accountId = controls?.instanceId;
         let githubOnly = target.provider === "copilot" && controls?.disableAutomaticApiKey === true;
         const pending = request.continueChat;
         if (pending && !target.switchedFrom && !credentialId && !presetId && !controls?.instanceId) {
@@ -1134,6 +1135,7 @@ function beginLaunchSignIn(
           if (route?.requiresLocalKey) throw new Error("Choose a sign-in on this computer before continuing.");
           presetId = route?.presetId ?? undefined;
           credentialId = route?.credentialId ?? undefined;
+          accountId = route?.claudeAccount;
           if (target.provider === "copilot" && route && "disableAutomaticApiKey" in route && route.disableAutomaticApiKey === true) {
             githubOnly = true;
           }
@@ -1145,7 +1147,7 @@ function beginLaunchSignIn(
             ...keyRoute(),
             cli: cliRoute,
             ...(githubOnly && !credentialId && !presetId ? { githubOnly: true } : {}),
-            presetId, credentialId, instanceId: controls?.instanceId,
+            presetId, credentialId, instanceId: accountId,
             useStoredKey: !allowNewKey || switches > 0 ? undefined : (credentialId) => {
               // Launch on the route that actually passed readiness, even when the key arrived mid-wait.
               if (!signal.aborted) storedKey = credentialId;

@@ -1,5 +1,8 @@
 import { DAEX_CLOUD_WHERE_KEY } from "../whereScope";
-import { CLAUDE_SETUP_ID, CLAUDE_SETUP_VAULT_KEY, cloudClaudeSwitchOn, isClaudeSetupToken } from "../../../desktop/src/shared/cloudClaude";
+import {
+  CLAUDE_SETUP_ID, CLAUDE_SETUP_VAULT_KEY, MAX_CLOUD_CLAUDE_ACCOUNTS, cloudClaudeAccountName, cloudClaudeAccountOfKey, cloudClaudeSwitchOn,
+  cloudClaudeVaultKey, isClaudeSetupToken, isClaudeSetupVaultKey, isCloudClaudeAccountId, type CloudClaudeAccount,
+} from "../../../desktop/src/shared/cloudClaude";
 import {
   nativeKeyProvider, cloudProviderKeyEligible, providerKeyMetadataKey, readProviderKeySettings,
 } from "../../../desktop/src/shared/types/apiCredentials";
@@ -169,7 +172,6 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   if (!listed.ok && listed.reason === "failed") return { items: null, carried: null };
   if (listed.ok) {
     const signInKeys = new Set(CLOUD_SIGN_INS.map((spec) => cloudSignInVaultKey(spec.id)));
-    signInKeys.add(CLAUDE_SETUP_VAULT_KEY);
     const apiStoreKeys = new Set<string>(["anthropic"]);
     for (const provider of ["anthropic", "openai", "antigravity-gemini", "copilot", "xai"]) signInKeys.add(providerKeyMetadataKey(provider));
     for (const spec of CLOUD_SIGN_INS) {
@@ -181,7 +183,7 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
       }
     }
     const wanted = listed.value.filter((row: VaultKeyRecord) =>
-      (row.kind === KEY_KIND && signInKeys.has(row.key))
+      (row.kind === KEY_KIND && (signInKeys.has(row.key) || isClaudeSetupVaultKey(row.key)))
       || (row.kind === CLOUD_KEY_API_STORE_KIND && apiStoreKeys.has(row.key)),
     );
     const carried = carriedKeysOf(listed.value);
@@ -205,6 +207,7 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
   const carried = carriedKeys ? carriedOf(carriedKeys) : null;
   const carriedOn = carriedKeys && setting ? carriedOnOf(carriedKeys, setting) : null;
   const found = new Map<string, number | null>();
+  const claudeAccounts: CloudClaudeAccount[] = [];
   const apiStoreFound = new Set<string>();
   const withheld = new Set<string>();
   for (const item of items ?? []) {
@@ -213,7 +216,9 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
       withheld.add(item.key);
     } else if (item.kind === KEY_KIND && item.key !== LEGACY_CLAUDE_SIGN_IN_KEY) {
       const stored = parseCloudSignIn(item.value, (token) => token.trim().length > 0);
-      if (stored) found.set(item.key, stored.savedAt);
+      const claudeAccount = cloudClaudeAccountOfKey(item.key);
+      if (stored && claudeAccount) claudeAccounts.push({ id: claudeAccount, name: stored.name ?? "Claude", savedAt: stored.savedAt });
+      else if (stored) found.set(item.key, stored.savedAt);
     } else if (item.kind === CLOUD_KEY_API_STORE_KIND && typeof item.value === "string" && item.value.trim().length > 0) {
       apiStoreFound.add(item.key);
     }
@@ -271,6 +276,7 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
     enabled: cloudClaudeSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION),
     id: CLAUDE_SETUP_ID, label: "Claude subscription", providers: [], method: "key", keyName: "Setup token",
     keyUrl: null, saved: found.has(CLAUDE_SETUP_VAULT_KEY), savedAt: found.get(CLAUDE_SETUP_VAULT_KEY) ?? null,
+    accounts: claudeAccounts.sort((a, b) => (a.savedAt ?? 0) - (b.savedAt ?? 0) || a.id.localeCompare(b.id)),
   });
   if (apiStoreFound.has("anthropic")) signIns.push({
     id: "claude", label: "Claude Code", providers: ["claude"], method: "key", keyName: "Anthropic API key",
@@ -423,9 +429,10 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
   if (rest.length === 0) {
     return request.method === "GET" ? json(await statusOf(env, authorization)) : fail("not_found", "DAEX Cloud has no such sign-in.", 404);
   }
-  if (rest.length === 1 && rest[0] === CLAUDE_SETUP_ID) {
+  const claudeKey = rest.length === 1 && (rest[0] === CLAUDE_SETUP_ID || isCloudClaudeAccountId(rest[0])) ? cloudClaudeVaultKey(rest[0]) : null;
+  if (claudeKey) {
     if (request.method === "DELETE") {
-      if (!await deleteItem(env, authorization, KEY_KIND, CLAUDE_SETUP_VAULT_KEY)) return unavailable();
+      if (!await deleteItem(env, authorization, KEY_KIND, claudeKey)) return unavailable();
       return json(await statusOf(env, authorization));
     }
     if (request.method === "PUT") {
@@ -435,8 +442,25 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       const body = await readJson(request);
       const token = typeof body?.key === "string" ? body.key.trim() : "";
       if (!isClaudeSetupToken(token)) return fail("bad_request", "Use the token printed by claude setup-token.", 400);
+      let name: string | undefined;
+      if (claudeKey !== CLAUDE_SETUP_VAULT_KEY) {
+        const held = await readOneValue(env, authorization, KEY_KIND, claudeKey, { forCloud: true });
+        if (held === undefined) return unavailable();
+        // A new token for an account that is already there keeps its name.
+        name = cloudClaudeAccountName(body?.name) ?? parseCloudSignIn(held)?.name;
+        if (!name) return fail("bad_request", "Give this Claude account a name of up to 40 characters.", 400);
+        if (held === null) {
+          const listed = await readVaultKeyList(env, authorization, SCOPE, KEY_KIND);
+          const keys = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization) : null;
+          if (!keys) return unavailable();
+          const added = keys.filter((row) => row.kind === KEY_KIND && typeof row.key === "string" && cloudClaudeAccountOfKey(row.key)).length;
+          if (added >= MAX_CLOUD_CLAUDE_ACCOUNTS - 1) {
+            return fail("bad_request", `You can save up to ${MAX_CLOUD_CLAUDE_ACCOUNTS} Claude accounts. Disconnect one first.`, 400);
+          }
+        }
+      }
       if (!await writeItem(env, authorization, {
-        kind: KEY_KIND, key: CLAUDE_SETUP_VAULT_KEY, value: encodeCloudSignIn(token, now),
+        kind: KEY_KIND, key: claudeKey, value: encodeCloudSignIn(token, now, name),
         where: { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] },
       })) return unavailable();
       return json(await statusOf(env, authorization));

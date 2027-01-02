@@ -2035,7 +2035,7 @@ export async function createAdeRuntime(args: {
       ? () => borrowedVaultBridge
       : accountRuntimeLifecycle.getAccountVault;
     const keyVault = effectiveVaultStore || embeddedRuntime ? null : resolvedArgs.computerKeyVault?.() ?? null;
-    const readCloudClaudeVault = isAdeCloudComputer() && !isBotsScope
+    const readCloudClaudeVault = isAdeCloudComputer()
       ? async () => effectiveVaultStore ?? keyVault : undefined;
     const keyVaultBridge = keyVault ? createHeadlessAccountVaultBridge(() => keyVault) : null;
     if (computerSettings) {
@@ -2468,9 +2468,9 @@ export async function createAdeRuntime(args: {
       ...(isAdeCloudComputer() ? { launchRefusal: () => cloudDeleteFreezeRefusal() } : {}),
       // The account's Claude setup token, for a CLI a person opens on a Cloud computer.
       ...(readCloudClaudeVault ? {
-        cloudClaudeToken: async (env: NodeJS.ProcessEnv, root: string | null) => {
+        cloudClaudeToken: async (env: NodeJS.ProcessEnv, root: string | null, instanceId: string | null) => {
           const { cloudClaudeCliToken } = await import("../../desktop/src/main/services/adeCloud/cloudClaudeSetup");
-          return await cloudClaudeCliToken(env, root, readCloudClaudeVault, 5_000);
+          return await cloudClaudeCliToken(env, root, readCloudClaudeVault, { instanceId, maxAgeMs: 5_000 });
         },
       } : {}),
       // The spend cap warns a CLI (it can't be stopped mid-turn); late-bound, made below.

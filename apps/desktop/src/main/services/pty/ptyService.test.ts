@@ -1172,10 +1172,17 @@ describe("ptyService", () => {
 
     it.each([
       ["a person's CLI on a Cloud computer", true, null, true],
-      ["an added account", true, "acct-work", false],
+      ["an added account", true, "claude-cloud-work1234", true],
       ["a personal computer", false, null, false],
-    ] as const)("gives the Claude setup token only to the default account on Cloud: %s", async (_case, cloud, instanceId, expected) => {
+    ] as const)("asks for the setup token of the account that starts, on Cloud only: %s", async (_case, cloud, instanceId, expected) => {
       const cloudClaudeToken = vi.fn(async () => "setup-token");
+      const registry = path.join(adeHome, "provider-instances.json");
+      const seeded = JSON.parse(mocks.fileContents.get(registry)!);
+      mocks.fileContents.set(registry, JSON.stringify({
+        ...seeded,
+        instances: [{ ...seeded.instances[0], id: "claude-cloud-work1234" }],
+        cloudTokens: { "claude-cloud-work1234": "Work" },
+      }));
       const { service, loadPty } = createHarness({ cloudClaudeToken });
       vi.stubEnv("ADE_CLOUD_INSTANCE_ID", cloud ? "cloudbox01" : "");
       vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "");
@@ -1193,6 +1200,7 @@ describe("ptyService", () => {
         const env = (loadPty.mock.results.at(-1)?.value as { spawn: ReturnType<typeof vi.fn> }).spawn.mock.calls.at(-1)?.[2]?.env;
         expect(env?.ADE_LANE_ID, "the launch env reached the spawn").toBe("lane-1");
         expect(env?.CLAUDE_CODE_OAUTH_TOKEN || null).toBe(expected ? "setup-token" : null);
+        if (expected) expect(cloudClaudeToken).toHaveBeenCalledWith(expect.anything(), expect.anything(), instanceId);
         // The scrub forces every permission mode back to "default".
         expect(env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined();
         expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("");

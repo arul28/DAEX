@@ -1,33 +1,35 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { cloudClaudeRow } from "../../shared/cloudClaude";
+import { cloudClaudeRow, type CloudClaudeAccount } from "../../shared/cloudClaude";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope } from "../state/accountScopedStorage";
 import { isWebClientMode } from "./webClientMode";
 
 /**
- * Whether Claude subscriptions run in Cloud Chat for this account, and whether
- * its setup token is saved. The account server decides. Until it answers, and
+ * Whether Claude subscriptions run in Cloud Chat for this account, whether its
+ * setup token is saved, and the Claude accounts added beside it. The account server decides. Until it answers, and
  * from a server that does not send the row, the screens show the CLI-only rule.
  */
-export type CloudClaudeState = { enabled: boolean; saved: boolean; known: boolean };
+export type CloudClaudeState = { enabled: boolean; saved: boolean; known: boolean; accounts: readonly CloudClaudeAccount[] };
 
-const UNKNOWN: CloudClaudeState = { enabled: false, saved: false, known: false };
+const UNKNOWN: CloudClaudeState = { enabled: false, saved: false, known: false, accounts: [] };
 let state = UNKNOWN;
 let scope: string | null | undefined;
 let read = 0;
 const listeners = new Set<() => void>();
 
 function set(next: CloudClaudeState): void {
-  if (next.enabled === state.enabled && next.saved === state.saved && next.known === state.known) return;
+  if (JSON.stringify(next) === JSON.stringify(state)) return;
   state = next;
   for (const listener of listeners) listener();
 }
 
 /** Takes the row of any sign-in list, so a save or removal shows at once. */
-export function noteCloudClaude(rows: readonly { id: string; enabled?: boolean; saved?: boolean }[] | null | undefined): void {
+export function noteCloudClaude(
+  rows: readonly { id: string; enabled?: boolean; saved?: boolean; accounts?: readonly CloudClaudeAccount[] }[] | null | undefined,
+): void {
   if (!rows) return;
   read++;
   const row = cloudClaudeRow(rows);
-  set({ enabled: row?.enabled === true, saved: row?.saved === true, known: true });
+  set({ enabled: row?.enabled === true, saved: row?.saved === true, known: true, accounts: row?.accounts ?? [] });
 }
 
 /** A failed read keeps the last answer. */

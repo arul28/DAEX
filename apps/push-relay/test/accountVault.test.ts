@@ -262,8 +262,8 @@ describe("account vault", () => {
     expect(await read(false)).not.toMatchObject({ keyRevision: first.keyRevision });
   });
 
-  it("withholds the Claude Cloud setup credential on personal computers and other accounts", async () => {
-    const entry = sealed({ kind: "integration", key: "cloud-claude-setup-v1", value: "test-cloud-subscription" });
+  it.each(["cloud-claude-setup-v1", "cloud-claude-setup-v1.claude-cloud-ab12cd34"])("withholds the Claude Cloud setup credential on personal computers and other accounts (%s)", async (key) => {
+    const entry = sealed({ kind: "integration", key, value: "test-cloud-subscription" });
     expect((await put([entry])).status).toBe(200);
     const read = async (kind: string, user = USER) => (await call("GET", "/attention/account/vault", undefined, user, {
       "x-ade-machine-key": "computer", "x-ade-vault-where": "1", "x-ade-machine-kind": kind,

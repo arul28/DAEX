@@ -1193,6 +1193,38 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     expect(reports.some(entry => /can only run in a CLI session/.test(String(entry.error ?? "")))).toBe(false);
   });
 
+  it("starts on the added Claude account that was chosen, and never on another one", async () => {
+    const work = "claude-cloud-work1234";
+    const { encodeCloudSignIn } = await import("../../../../desktop/src/shared/cloudSignIns");
+    const { setCloudClaudeSwitchReader } = await import("../../../../desktop/src/main/services/adeCloud/cloudClaudeSwitch");
+    const env = claudeEnv();
+    await claudeSwitch(true);
+    await noKeychainLogin();
+    // This computer's own login works, and must not stand in for the chosen account.
+    writeClaudeLogin(path.join(dir, ".claude"));
+    const request = chatRequest("claude", {
+      launch: { kind: "chat", chat: { create: { instanceId: work }, message: { text: "Fix it" } } },
+    });
+    const vault = {
+      sync: async () => "ready",
+      get: (_scope: string, _kind: string, key: string) =>
+        key === "cloud-claude-setup-v1." + work ? encodeCloudSignIn("sk-ant-oat01-" + "w".repeat(48), 1, "Work") : null,
+    };
+    const ready = createProviderReady(async () => [], env, undefined, undefined, async () => vault);
+    const missing = await bootLaunch(request, ready);
+    expect(missing.started).toEqual([]);
+    expect(missing.reports).toContainEqual(expect.objectContaining({ state: "failed", error: expect.stringContaining("choose another account") }));
+
+    fs.rmSync(path.join(dir, "cloud-launch-cli-only.json"), { force: true });
+    setCloudClaudeSwitchReader(
+      async () => ({ signIns: [{ id: "claude-setup", enabled: true, accounts: [{ id: work, name: "Work", savedAt: 1 }] }] }),
+      getMachineProviderInstanceStore(env).syncCloudTokens,
+    );
+    const { started } = await bootLaunch(request, ready);
+    expect(started).toHaveLength(1);
+    expect(started[0]?.chat?.create?.instanceId).toBe(work);
+  });
+
   it.each([true, false])("refuses a continued chat on a named account at boot (subscription chat=%s)", async (enabled) => {
     await claudeSwitch(enabled);
     await noKeychainLogin();

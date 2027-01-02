@@ -14,6 +14,7 @@ import { pathsEqual } from "../../../../desktop/src/main/services/shared/pathCom
 import { isAdeProviderHomePath } from "../../../../desktop/src/shared/parentAgentEnv";
 import { isClaudePassAccountId, isClaudePassKey } from "../../../../desktop/src/shared/types/providerLogins";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isCloudClaudeAccountId, type CloudClaudeAccount } from "../../../../desktop/src/shared/cloudClaude";
 import { OWN_LOGIN_CODE_PATTERN, ownLoginCode, ownLoginIdentity } from "../../../../desktop/src/main/services/providerLogins/removedOwnLogins";
 import { harnessAccountProviderLabel } from "../../../../desktop/src/shared/harnessPresets";
 import { resolveMachineAdeDir } from "../projects/machineLayout";
@@ -151,6 +152,12 @@ type RegistryFile = {
    * sync takes them out of the account's list too (`restoredOwnLoginCodes`).
    */
   restoredOwnLogins: Partial<Record<ProviderInstanceProvider, RemovedOwnLogin[]>>;
+  /**
+   * On a DAEX Cloud computer: the Claude accounts with a setup token on the
+   * DAEX account, and the name the person gave each (`syncCloudTokens`).
+   * Never the token.
+   */
+  cloudTokens: Record<string, string>;
 };
 
 type RemovedOwnLogin = { code: string; removedAt: string };
@@ -394,6 +401,7 @@ function emptyFile(): RegistryFile {
     removed: [],
     removedOwnLogins: {},
     restoredOwnLogins: {},
+    cloudTokens: {},
   };
 }
 
@@ -540,7 +548,9 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       .filter((record): record is RemovedInstanceRecord => record !== null);
     const removedOwnLogins = decodeRemovedOwnLogins(parsed.removedOwnLogins);
     const restoredOwnLogins = decodeRemovedOwnLogins(parsed.restoredOwnLogins);
-    return { version: REGISTRY_VERSION, instances, defaults, settings, presetBindings, removed, removedOwnLogins, restoredOwnLogins };
+    const cloudTokens = Object.fromEntries(Object.entries(isRecord(parsed.cloudTokens) ? parsed.cloudTokens : {})
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    return { version: REGISTRY_VERSION, instances, defaults, settings, presetBindings, removed, removedOwnLogins, restoredOwnLogins, cloudTokens };
   }
 
   function writeFile(file: RegistryFile): void {
@@ -685,13 +695,16 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       };
     }
     const known = hasKnownAccount(stored.provider, stored.account);
-    const loginBroken = known && loginBrokenOf(stored);
-    const signedIn = known && !loginBroken;
+    const loginDead = known && loginBrokenOf(stored);
+    const signedIn = known && !loginDead;
+    // A working login here comes before the DAEX account's setup token.
+    const cloudToken = !signedIn && stored.provider === "claude" ? file.cloudTokens[stored.id] : undefined;
+    const loginBroken = loginDead && cloudToken === undefined;
     const base = isDefaultProviderInstanceId(stored.id) && !inheritsAccountHome(stored.provider);
     const envKey = stored.provider === "claude"
       ? env.ANTHROPIC_API_KEY?.trim() || env.ANTHROPIC_AUTH_TOKEN?.trim()
       : env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim();
-    const environmentLogin = !known && base && stored.provider === "claude" && env.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+    const environmentLogin = cloudToken !== undefined || (!known && base && stored.provider === "claude" && env.CLAUDE_CODE_OAUTH_TOKEN?.trim());
     const apiKeyLogin = !known && !environmentLogin && (keyLoginHomes.has(stored.configHome) || (base && envKey));
     const siblings = allRecords(file).filter((record) => record.provider === stored.provider);
     const login = providerLoginKey(stored.provider, stored.account);
@@ -715,7 +728,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       ...(stored.onExtraUsage ? { onExtraUsage: stored.onExtraUsage } : {}),
       ...(stored.claudeLoginEndsAt ? { claudeLoginEndsAt: stored.claudeLoginEndsAt } : {}),
       provider: stored.provider,
-      label: providerAccountName(stored),
+      label: !known && cloudToken ? cloudToken : providerAccountName(stored),
       ...(stored.accentColor ? { accentColor: stored.accentColor } : {}),
       configHome: stored.configHome,
       isDefault: defaultIdFor(stored.provider, file) === stored.id,
@@ -724,6 +737,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       signedIn,
       ...(apiKeyLogin ? { apiKeyLogin: true as const } : {}),
       ...(environmentLogin ? { environmentLogin: true as const } : {}),
+      ...(cloudToken !== undefined ? { cloudToken: true as const } : {}),
       ...(loginBroken ? { loginBroken: true } : {}),
       ...(sameLoginAs ? { sameLoginAs } : {}),
       ...(replacedAccount ? { replacedAccount } : {}),
@@ -987,7 +1001,10 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
 
   /** A new account with its own empty config home, not yet in `file`. */
   function newAccountRecord(provider: ProviderInstanceProvider, typedLabel: string | null, file: RegistryFile): StoredInstance {
-    const id = uniqueInstanceId(provider, typedLabel, file);
+    return accountRecord(provider, uniqueInstanceId(provider, typedLabel, file), typedLabel);
+  }
+
+  function accountRecord(provider: ProviderInstanceProvider, id: string, label: string | null): StoredInstance {
     const configHome = path.join(options.adeDir, INSTANCE_HOMES_DIR, provider, id);
     // 0o700: the provider CLI is about to write its own credentials in here.
     // Use the same best-effort POSIX and owner-only Windows policy as every
@@ -998,7 +1015,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
       aclRunner: options.aclRunner,
       currentUser: options.currentWindowsUser,
     });
-    return { id, provider, label: typedLabel ?? id, configHome, createdAt: now().toISOString() };
+    return { id, provider, label: label ?? id, configHome, createdAt: now().toISOString() };
   }
 
   function mutateRecord(
@@ -1095,6 +1112,9 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     if (record.cloudPass || isClaudePassAccountId(record.id)) {
       throw new Error(CLAUDE_PASS_ACCOUNT_MANAGED_MESSAGE);
     }
+    if (file.cloudTokens[trimmed] !== undefined) {
+      throw new Error(`This account comes from your ${BRAND.NAME} account. Disconnect it in Settings › Providers › ${BRAND.CLOUD_NAME}.`);
+    }
     if (defaultIdFor(record.provider, file) === trimmed) {
       throw new Error("This account is the default. Make another account the default first.");
     }
@@ -1119,6 +1139,40 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     brokenLogins.delete(trimmed);
     emit({ reason: "remove", provider: record.provider, instanceId: trimmed });
     return { removed: true, configHome: record.configHome };
+  }
+
+  /**
+   * Makes this Cloud computer's Claude accounts match the setup tokens saved on
+   * the DAEX account: `main` is the computer's own account, and each added one
+   * gets its own config home. An account whose token is gone leaves, with its
+   * folder kept for its chats, unless someone signed in to it here.
+   */
+  function syncCloudTokens(tokens: { main: boolean; accounts: readonly CloudClaudeAccount[] }): void {
+    const file = readFile();
+    const base = defaultProviderInstanceId("claude");
+    const next: Record<string, string> = tokens.main ? { [base]: "Claude" } : {};
+    for (const account of tokens.accounts) if (isCloudClaudeAccountId(account.id)) next[account.id] = account.name;
+    const before = file.cloudTokens;
+    const ids = new Set([...Object.keys(before), ...Object.keys(next)]);
+    const changed = [...ids].filter((id) => before[id] !== next[id]
+      || (id !== base && next[id] !== undefined && !file.instances.some((entry) => entry.id === id)));
+    if (!changed.length) return;
+    for (const id of changed) {
+      const record = file.instances.find((entry) => entry.id === id);
+      if (id === base) continue;
+      if (next[id] !== undefined && !record) {
+        file.instances = [...file.instances, accountRecord("claude", id, next[id])];
+        file.removed = file.removed.filter((entry) => entry.id !== id);
+      } else if (next[id] === undefined && record && !hasKnownAccount("claude", record.account)) {
+        file.instances = file.instances.filter((entry) => entry.id !== id);
+        file.removed = [...file.removed.filter((entry) => entry.id !== id), {
+          id, provider: "claude" as const, label: before[id] || id, configHome: record.configHome, removedAt: now().toISOString(),
+        }].slice(-MAX_REMOVED_RECORDS);
+      }
+    }
+    file.cloudTokens = next;
+    writeFile(file);
+    for (const id of changed) emit({ reason: "login", provider: "claude", instanceId: id });
   }
 
   /** Forget the login an account held before a different sign-in replaced it. */
@@ -1590,6 +1644,7 @@ export function createProviderInstanceStore(options: CreateProviderInstanceStore
     snapshot,
     create,
     remove,
+    syncCloudTokens,
     rename,
     setDefault,
     setAccent,

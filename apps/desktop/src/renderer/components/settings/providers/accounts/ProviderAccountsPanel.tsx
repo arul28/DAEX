@@ -640,7 +640,7 @@ function ProviderAccountsView({
     const id = accountConnectionId(instance.id);
     return {
       id, off: !connections.enabled(id),
-      label: instance.nickname ?? (providerInstanceHasAccount(instance) ? providerAccountDisplayName(instance)
+      label: instance.nickname ?? (providerInstanceHasAccount(instance) || instance.cloudToken ? providerAccountDisplayName(instance)
         : `${instance.apiKeyLogin ? "API key" : "Login token"} set outside ${BRAND.NAME}`),
     };
   });
@@ -910,14 +910,14 @@ function ProviderAccountsView({
               const row = instance.apiKeyLogin ? environmentKeys[0] : undefined;
               const inUse = !conflictingDefault && outsideInUse(instance);
               const connectionId = accountConnectionId(instance.id);
-              const name = instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name;
+              const name = instance.cloudToken ? instance.label : instance.environmentLogin ? `${providerLabel} login token` : machineKeys.spec.name;
               return (
-                <EnvironmentKeyCard key={instance.id} inUse={inUse} detectedOnCloud={inCloudLane && instance.apiKeyLogin}
+                <EnvironmentKeyCard key={instance.id} inUse={inUse} fromAccount={instance.cloudToken === true} detectedOnCloud={inCloudLane && instance.apiKeyLogin}
                   off={!connections.enabled(connectionId)}
                   control={<ConnectionSwitch connections={connections} id={connectionId} name={name} />}
                   note={<ConnectionOffNote connections={connections} id={connectionId} />}
                   name={name}
-                  envVar={instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
+                  envVar={instance.cloudToken ? null : instance.environmentLogin ? "CLAUDE_CODE_OAUTH_TOKEN" : row?.envVar ?? null}
                   tail={row?.maskedTail ?? null}
                   onSelect={instance.isDefault && !settings.preferApiKey && !choice?.smartBalance && !apiDefault ? null : () => void selectAccount(instance)}
                   blockedReason={choice?.smartBalance ? "Turn off Smart balance to use this login for new chats." : null} />

@@ -7,6 +7,8 @@ import { cloudClaudeSetupToken, type CloudClaudeVault } from "../../../../deskto
  * chat starts.
  */
 
+import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isCloudClaudeAccountId } from "../../../../desktop/src/shared/cloudClaude";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { stripUnboundCloudKeys } from "../../../../desktop/src/main/services/adeCloud/cloudSignInBoot";
 import { readEnvCaseInsensitive } from "../../../../desktop/src/main/services/shared/providerConfigHomes";
@@ -553,8 +555,23 @@ export function createProviderReady(
           instanceId = getMachineProviderInstanceStore(env).getDefault("claude").id;
         }
         if (instanceId && instanceId !== "claude") {
-          const instance = getMachineProviderInstanceStore(env).get(instanceId);
-          if (instance?.provider !== "claude" || instance.id !== instanceId) return "missing";
+          // An added account exists here only once its saved token was read. Never start on another one instead.
+          const added = isCloudClaudeAccountId(instanceId);
+          let planOn = added && await refreshCloudClaudeSwitch();
+          let instance = getMachineProviderInstanceStore(env).get(instanceId);
+          if (added && !instance) {
+            // It may have been saved after the last read.
+            planOn = await refreshCloudClaudeSwitch(undefined, 0);
+            instance = getMachineProviderInstanceStore(env).get(instanceId);
+          }
+          if (instance?.provider !== "claude" || instance.id !== instanceId) {
+            return added ? { kind: "failed", error: `That Claude account isn't available on ${BRAND.CLOUD_NAME}. Check it in Settings › Providers, or choose another account.` } : "missing";
+          }
+          if (planOn && !options?.presetId) {
+            const accountEnv: NodeJS.ProcessEnv = { ...env, CLAUDE_CONFIG_DIR: instance.configHome };
+            if (isAdeCloudComputer(env)) stripUnboundCloudKeys(provider, accountEnv);
+            if (await cloudClaudeSetupToken(accountEnv, options?.projectRoot, getVault, { instanceId, maxAgeMs: 5_000 })) return "ready";
+          }
           const { readClaudeFileLogin, probeClaudeKeychainLogin } = await import("../../../../desktop/src/main/services/ai/providerCredentialSources");
           const loggedIn = await readClaudeFileLogin(instance.configHome)
             || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present");
@@ -572,7 +589,7 @@ export function createProviderReady(
       if (isAdeCloudComputer(env)) stripUnboundCloudKeys(provider, loginEnv);
       const signedIn = await savedSignInPresent(provider, loginEnv);
       if (provider === "claude" && !options?.presetId && !signedIn
-        && await cloudClaudeSetupToken(loginEnv, options?.projectRoot, getVault, 5_000)) return "ready";
+        && await cloudClaudeSetupToken(loginEnv, options?.projectRoot, getVault, { maxAgeMs: 5_000 })) return "ready";
       if (provider === "claude" && options?.cli === false && !options.presetId && signedIn && await refreshCloudClaudeSwitch()) return "ready";
       if (options?.cli === false) {
         // A subscription that cannot run in SDK Chat is still a login. Never

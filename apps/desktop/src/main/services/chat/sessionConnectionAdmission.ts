@@ -17,6 +17,7 @@ import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
 import { resolveMachineAdeDir } from "../../../shared/adeDirNames";
 import { getOrCreateLocalAccountMachineIdentity } from "../account/localMachineIdentity";
+import { cloudClaudeOn } from "../adeCloud/cloudClaudeSwitch";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { antigravityMachineLaunchMethod } from "../ai/antigravityAuth";
 import { currentProviderKeyAccount, getApiCredentialSummary } from "../ai/apiKeyStore";
@@ -444,7 +445,7 @@ export async function assertNewSessionConnection(
       const { instance, fellBack } = resolveHarnessAccount(harness, input.instanceId);
       if (fellBack || instance.ownLoginRemoved || `account:${instance.id}` !== id
         || (input.mode === "chat" && instance.loginBroken)
-        || (selection && !providerAccountCanTakeChats(instance))) {
+        || (selection && !providerAccountCanTakeChats(instance) && !(harness === "claude" && cloudClaudeOn()))) {
         throw new AdeExpectedError("The selected account is no longer available here. Choose an account before starting this session.", "user");
       }
     }
@@ -474,10 +475,10 @@ export function nativeConnectionSwitch(provider: string, choice: { id: Connectio
     antigravityMachineLaunchMethod(process.env, "google");
     return { clearCredential: true };
   }
-  if (isAdeCloudComputer()) throw invalid();
+  if (isAdeCloudComputer() && !(provider === "claude" && cloudClaudeOn())) throw invalid();
   if (!isProviderInstanceProvider(provider)) throw invalid();
   const instanceId = id.slice("account:".length);
   const { instance, fellBack } = resolveHarnessAccount(provider, instanceId);
-  if (fellBack || instance.id !== instanceId || !instance.signedIn || instance.loginBroken || instance.ownLoginRemoved) throw invalid();
+  if (fellBack || instance.id !== instanceId || !providerAccountCanTakeChats(instance) || instance.ownLoginRemoved) throw invalid();
   return { instanceId, clearCredential: true };
 }

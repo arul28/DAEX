@@ -996,7 +996,7 @@ export function createWebCloudLaunchesNamespace(accountClient: WebCloudApiHost):
   };
   return {
     signIns: () => api().accountSignIns(),
-    saveSignIn: (signInId, key) => api().saveAccountSignIn(signInId, key),
+    saveSignIn: (signInId, key, name) => api().saveAccountSignIn(signInId, key, name),
     removeSignIn: (signInId) => api().removeAccountSignIn(signInId),
     models: () => api().modelCatalog(),
     startSignIn: (instanceId, provider) => api().startSignIn(instanceId, provider),

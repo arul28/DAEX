@@ -38056,7 +38056,8 @@ async function runServe(
   };
   if (isAdeCloudComputer()) {
     const { setCloudClaudeSwitchReader } = await import("../../desktop/src/main/services/adeCloud/cloudClaudeSwitch");
-    setCloudClaudeSwitchReader(async () => await (await accountCloudApi())?.accountSignIns());
+    const { getMachineProviderInstanceStore } = await import("./services/providerInstances/providerInstanceStore");
+    setCloudClaudeSwitchReader(async () => await (await accountCloudApi())?.accountSignIns(), (tokens) => getMachineProviderInstanceStore().syncCloudTokens(tokens));
   }
   if (readCloudBusy && cloudInstanceId) {
     const { createCloudActivityReporter, createSystemResourceReader, readDriveSpace } = await import("./services/account/cloudActivityReporter");

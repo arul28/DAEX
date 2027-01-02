@@ -103,6 +103,49 @@ describe("Claude CLI launch sign-in", () => {
     expect(items).toHaveLength(0);
   });
 
+  it("keeps added Claude accounts apart from the main one, Cloud-only and off with the switch", async () => {
+    const token = (letter: string) => "sk-ant-oat01-" + letter.repeat(48);
+    const route = (id: string) => "/cloud/sign-ins/" + id;
+    const vault = new Map<string, Record<string, any>>();
+    Object.assign(harness.env, { PUSH_RELAY_URL: "https://relay.test", ACTIVITY_RELAY: {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input));
+        if (pathname === "/attention/account/settings") return Response.json({ settings: [] });
+        if (pathname === "/attention/account/vault/keys") return Response.json({}, { status: 404 });
+        const key = decodeURIComponent(pathname.split("/attention/account/vault/all/integration/")[1] ?? "");
+        if (key && init?.method === "DELETE") vault.delete(key);
+        if (key) return Response.json({ ok: true, item: vault.get(key) ?? null });
+        if (init?.method === "PUT") for (const item of JSON.parse(String(init.body)).items) vault.set(item.key, item);
+        return Response.json({ ok: true, items: [...vault.values()], truncated: false });
+      },
+    } });
+    const send = async (method: string, id: string, body?: Record<string, unknown>) => {
+      const response = await harness.send(OWNER, method, id ? route(id) : "/cloud/sign-ins", body);
+      const text = await response.text();
+      expect(text).not.toContain("sk-ant-oat01-");
+      return { status: response.status, row: (JSON.parse(text).signIns ?? []).find((row: { id: string }) => row.id === "claude-setup") };
+    };
+    const work = "claude-cloud-ab12cd34";
+    const workKey = "cloud-claude-setup-v1." + work;
+    expect((await send("PUT", work, { key: token("a") })).status, "a new account needs a name").toBe(400);
+    expect((await send("PUT", "claude-cloud-nope", { key: token("a"), name: "Work" })).status).toBe(404);
+    expect(vault.size).toBe(0);
+    const added = await send("PUT", work, { key: token("a"), name: "Work" });
+    expect(added.row).toMatchObject({ saved: false, accounts: [{ id: work, name: "Work" }] });
+    expect(vault.get(workKey)?.where).toEqual({ mode: "only", machines: ["__ade_cloud__"] });
+    // A new token keeps the name.
+    await send("PUT", work, { key: token("b") });
+    expect(vault.get(workKey)?.value).toContain(token("b"));
+    expect((await send("GET", "")).row.accounts).toMatchObject([{ id: work, name: "Work" }]);
+    for (let n = 0; n < 8; n += 1) expect((await send("PUT", "claude-cloud-0000000" + n, { key: token("c"), name: "Extra " + n })).status).toBe(200);
+    expect((await send("PUT", "claude-cloud-00000009", { key: token("c"), name: "Too many" })).status).toBe(400);
+    expect((await send("PUT", work, { key: token("d") })).status, "the limit does not stop a replacement").toBe(200);
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+    expect((await send("PUT", work, { key: token("e") })).status).toBe(410);
+    expect((await send("DELETE", work)).row.accounts).toHaveLength(8);
+    expect(vault.has(workKey)).toBe(false);
+  });
+
   it("admits an interactive Cloud Claude subscription without granting an unattended launch or key fallback", async () => {
     const body = {
       launchId: "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21", kind: "chat", sizeId: "medium", project: request.project,

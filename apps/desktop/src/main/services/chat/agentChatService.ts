@@ -2,6 +2,7 @@ import {
   agentSkillShimRoot,
   resolveAgentSkillDirsAsync,
 } from "../skills/agentSkillShim";
+import { isCloudClaudeAccountId } from "../../../shared/cloudClaude";
 import { cloudClaudeMayBeOn, cloudClaudeOn, refreshCloudClaudeSwitch } from "../adeCloud/cloudClaudeSwitch";
 import { cloudClaudeSetupToken, type CloudClaudeVault } from "../adeCloud/cloudClaudeSetup";
 import { parseLaneLinearIssueValue } from "../../../shared/laneLinearIssue";
@@ -3577,6 +3578,8 @@ function openCodeCliHandoffRoute(row: TerminalSessionSummary) {
 type SavedChatConnection = {
   credentialId?: string;
   presetId?: string;
+  /** An added Claude account (`cloudClaude.ts`). */
+  claudeAccount?: string;
   openCodeSelection?: AgentChatSession["openCodeSelection"];
   connectionKeyVersion?: string;
 };
@@ -16062,7 +16065,9 @@ export function createAgentChatService(args: {
       if (found.fellBack) return { email: null, accountId: null };
       return {
         email: found.instance.account?.email?.trim() || null,
-        accountId: provider === "codex" ? found.instance.account?.id?.trim() || null : null,
+        // An added Cloud account has no email to go by, and the same id on every Cloud computer.
+        accountId: isCloudClaudeAccountId(found.instance.id) ? found.instance.id
+          : provider === "codex" ? found.instance.account?.id?.trim() || null : null,
       };
     } catch (error) {
       logger.warn("agent_chat.cross_machine_account_resolve_failed", { provider, error: getErrorMessage(error) });
@@ -16078,6 +16083,7 @@ export function createAgentChatService(args: {
   ): string | null => {
     if (!isProviderInstanceProvider(provider)) return null;
     try {
+      if (isCloudClaudeAccountId(accountId)) return getMachineProviderInstanceStore().get(accountId)?.id ?? null;
       const signedIn = getMachineProviderInstanceStore().list(provider).filter((instance) => instance.signedIn);
       const wantedId = accountId?.trim();
       const wantedEmail = email?.trim().toLowerCase();
@@ -16103,6 +16109,8 @@ export function createAgentChatService(args: {
   const movedAccountInstance = (provider: string, email?: string | null, accountId?: string | null) => {
     if (!email && !accountId) return null;
     const local = localProviderAccountByEmail(provider, email, accountId);
+    // Only a Cloud computer with Claude subscriptions on has the added accounts. Elsewhere its own login goes on.
+    if (!local && isCloudClaudeAccountId(accountId) && !cloudClaudeOn()) return null;
     if (!local && provider === "claude") throw new AdeExpectedError("Sign in to the original Claude account on the destination computer before moving this chat.", "user");
     if (!local && provider === "codex") {
       throw new AdeExpectedError("Could not match the original Codex workspace. Sign in to that account on the destination computer before moving this chat.", "user");
@@ -17058,7 +17066,6 @@ export function createAgentChatService(args: {
     if (resolveSessionInstance(managed)?.id !== "claude") return null;
     if (await savedSignInPresent("claude")) return null;
     if (!isLightweightSession(managed.session)
-      && !isUnattendedSession(managed.session, lookupChatAncestor) && !sessionTurnCollectors.get(managed.session.id)?.unattended
       && await cloudClaudeSetupToken(cloudClaudeEnv(managed.laneWorktreePath), managed.laneWorktreePath, args.cloudClaudeVault)) return null;
     // Read again after the await: a sign-in may have landed meanwhile.
     const current = getProviderRuntimeHealth("claude");
@@ -24492,7 +24499,7 @@ export function createAgentChatService(args: {
     if (!kept || !isProviderInstanceProvider(provider)) return null;
     try {
       const found = getMachineProviderInstanceStore().resolve(provider, kept);
-      return !found.fellBack && found.instance.id === kept && found.instance.signedIn !== false ? kept : null;
+      return !found.fellBack && found.instance.id === kept && (found.instance.signedIn !== false || found.instance.environmentLogin) ? kept : null;
     } catch (error) {
       logger.warn("agent_chat.parked_thread_account_lookup_failed", {
         sessionId: managed.session.id,
@@ -34026,7 +34033,7 @@ export function createAgentChatService(args: {
     } catch {
       target = null;
     }
-    if (target && !target.signedIn) {
+    if (target && !target.signedIn && !target.environmentLogin) {
       return { ok: false, reason: "signed_out", message: "That account is signed out." };
     }
     const requestedInstance = managed.session.instanceId?.trim();
@@ -66528,11 +66535,15 @@ export function createAgentChatService(args: {
       ? { model: managed.session.model }
       : buildClaudeQueryOptions(managed, servers, runtime);
     if (!startsWarm) runtime.usingCloudSetup = false;
-    if (isAdeCloudComputer() && !startsWarm && options.env && runtime.quotaInstanceId === defaultProviderInstanceId("claude")
-      && !managed.session.credentialId && !managed.session.presetId && !isLightweightSession(managed.session)
-      && !isUnattendedSession(managed.session, lookupChatAncestor) && !sessionTurnCollectors.get(managed.session.id)?.unattended) {
-      const token = await cloudClaudeSetupToken(options.env, managed.laneWorktreePath, args.cloudClaudeVault, 0,
-        () => getMachineProviderInstanceStore().get("claude")?.loginBroken === true);
+    if (isAdeCloudComputer() && !startsWarm && options.env
+      && !managed.session.credentialId && !managed.session.presetId && !isLightweightSession(managed.session)) {
+      const instanceId = runtime.quotaInstanceId || defaultProviderInstanceId("claude");
+      const token = await cloudClaudeSetupToken(options.env, managed.laneWorktreePath, args.cloudClaudeVault, {
+        instanceId, loginRejected: () => {
+          const account = getMachineProviderInstanceStore().get(instanceId);
+          return account?.loginBroken === true || account?.cloudToken === true;
+        },
+      });
       assertCurrentStart();
       if (token) {
         runtime.usingCloudSetup = true;
@@ -68877,7 +68888,7 @@ export function createAgentChatService(args: {
         instance = null;
       }
       if (!instance || instance.provider !== provider) return null;
-      return { id: instance.id, signedIn: instance.signedIn, label: instance.account?.email?.trim() || instance.label || instance.id };
+      return { id: instance.id, signedIn: instance.signedIn || instance.environmentLogin === true, label: instance.account?.email?.trim() || instance.label || instance.id };
     },
     copyConversationToAccount: async ({ provider, conversationId, fromInstanceId, toInstanceId }) => {
       // The newest copy in any home, as for a chat (`moveChatToAccount`): the
@@ -78100,9 +78111,11 @@ export function createAgentChatService(args: {
     const target = capsule?.target ?? null;
     const handoffId = `cloud-restore:${sessionId}`;
     const reused = Boolean(sessionService.get(sessionId));
+    const claudeAccount = provider === "claude" ? movedAccountInstance(provider, null, restoreArgs.claudeAccount) : null;
     const session = await createSessionInternal({
       sessionId,
       laneId: restoreArgs.laneId,
+      ...(claudeAccount ? { instanceId: claudeAccount } : {}),
       disableAutomaticApiKey: true,
       inheritedUnattended: restoreArgs.inheritedUnattended ?? restoreArgs.capsule?.source.inheritedUnattended,
       credentialId: restoreArgs.credentialId,
@@ -78432,7 +78445,7 @@ export function createAgentChatService(args: {
     const lane = await laneService.getSummary(restoreArgs.laneId);
     if (!lane?.worktreePath) throw new Error(`${BRAND.NAME} couldn't find the lane on this computer, so it can't continue the CLI.`);
     const title = restoreArgs.title?.trim() || cliProviderName(provider);
-    const instanceId = routed ? null : movedAccountInstance(provider, cli?.accountEmail, cli?.accountId) ?? currentDefaultInstanceId(provider) ?? null;
+    const instanceId = routed ? null : movedAccountInstance(provider, cli?.accountEmail, cli?.accountId ?? route.claudeAccount) ?? currentDefaultInstanceId(provider) ?? null;
     let home = routed ? null : cliMoveConfigHome(provider, instanceId);
     if (routed) {
       const plan = await checkSavedCliRoute(provider, route);
@@ -78483,7 +78496,7 @@ export function createAgentChatService(args: {
           startedAt: restoreArgs.startedAt ?? null,
         })
       : null);
-    const { nativeKeyVersion, ...savedRoute } = route;
+    const { nativeKeyVersion, claudeAccount: _account, ...savedRoute } = route;
     const restoredRoute = nativeKeyVersion ? { ...savedRoute, connectionKeyVersion: nativeKeyVersion } : savedRoute;
     const launched = await cliLifecycle.launchMovedCli({
       id: sessionId,
@@ -115748,6 +115761,7 @@ ${schedule.prompt}`
         ? nativeKeyRefusal(provider)
         : await cloudSubscriptionRefusal(provider, presetId, credentialId);
       if (refusal) throw new AdeExpectedError(refusal, "user");
+      if (provider === "claude") movedAccountInstance(provider, null, route.claudeAccount);
       return pin;
     },
     restoreSavedCloudChat,

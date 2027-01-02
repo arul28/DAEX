@@ -1,4 +1,5 @@
 import type { TerminalSessionSummary } from "./types/sessions";
+import { isCloudClaudeAccountId } from "./cloudClaude";
 import { isCloudKeyVersion } from "../../../account-directory/src/cloud/contract";
 import { openCodeConsoleModelSource } from "./apiConnections";
 import { isCopilotGithubUserId } from "./types/copilotAccounts";
@@ -19,6 +20,8 @@ export type CliSessionRoute = {
   /** Claude or Codex account key. Cloud reserves connectionKeyVersion for OpenCode. */
   nativeKeyVersion?: string;
   presetId?: string;
+  /** An added Claude account (`cloudClaude.ts`): every Cloud computer has it under this id. */
+  claudeAccount?: string;
   requiresLocalKey?: true;
   inheritedUnattended?: true;
 };
@@ -86,6 +89,9 @@ export function readCliSessionRoute(value: unknown): CliSessionRoute {
     if (typeof record.presetId === "string" && record.presetId.length <= 1_024 && /^[^\s\p{C}]+$/u.test(record.presetId)) {
       route.presetId = record.presetId;
     } else route.requiresLocalKey = true;
+  } else {
+    const claudeAccount = record.claudeAccount ?? record.instanceId;
+    if (isCloudClaudeAccountId(claudeAccount)) route.claudeAccount = claudeAccount;
   }
   return route;
 }

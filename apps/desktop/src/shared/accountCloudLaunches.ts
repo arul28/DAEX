@@ -34,7 +34,8 @@ import { CloudApiError, type CloudApiClient } from "./cloudApiClient";
 
 export type AccountCloudLaunchesBridge = {
   signIns: () => Promise<CloudAccountSignInsWithCarried>;
-  saveSignIn: (signInId: string, key: string) => Promise<CloudAccountSignIns>;
+  /** `name`: what the person calls an added Claude account (`cloudClaude.ts`). */
+  saveSignIn: (signInId: string, key: string, name?: string) => Promise<CloudAccountSignIns>;
   removeSignIn: (signInId: string) => Promise<CloudAccountSignIns>;
   models: () => Promise<CloudModelCatalog>;
   /**

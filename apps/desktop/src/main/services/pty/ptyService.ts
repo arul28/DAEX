@@ -3657,7 +3657,7 @@ export function createPtyService({
    */
   launchRefusal?: (() => string | null) | null;
   /** The account's Claude setup token on a Cloud computer. Null where the CLI uses the computer's own sign-in. */
-  cloudClaudeToken?: ((env: NodeJS.ProcessEnv, root: string | null) => Promise<string | null>) | null;
+  cloudClaudeToken?: ((env: NodeJS.ProcessEnv, root: string | null, instanceId: string | null) => Promise<string | null>) | null;
   /**
    * The spend cap's sentence for a tracked agent CLI that just started, or
    * null. DAEX can't stop a CLI's turn, so a reached cap is said in the
@@ -12133,9 +12133,8 @@ export function createPtyService({
           if (automated && pinnedCliProvider !== "grok") await checkRoute(launchEnv);
         }
         const claudeAccount = initialResumeMetadata?.launch?.instanceId?.trim() || initialResumeMetadata?.instanceId?.trim() || "";
-        if (cloudLogin && !automated && pinnedCliProvider === "claude" && cloudClaudeToken
-          && (!claudeAccount || isDefaultProviderInstanceId(claudeAccount))) {
-          const token = await cloudClaudeToken(launchEnv, cwd || projectRoot).catch((error: unknown) => {
+        if (cloudLogin && pinnedCliProvider === "claude" && cloudClaudeToken) {
+          const token = await cloudClaudeToken(launchEnv, cwd || projectRoot, claudeAccount || null).catch((error: unknown) => {
             logger.warn("pty.cloud_claude_token_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
             return null;
           });

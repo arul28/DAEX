@@ -811,8 +811,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     accountSignIns: (options?: { deadlineAtMs: number }) =>
       request<CloudAccountSignInsWithCarried>("GET", CLOUD_PATHS.signIns, { deadlineAtMs: options?.deadlineAtMs }),
     /** An API key saved to the account vault. */
-    saveAccountSignIn: (signInId: string, key: string) =>
-      request<CloudAccountSignIns>("PUT", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`, { body: { key } }),
+    saveAccountSignIn: (signInId: string, key: string, name?: string) =>
+      request<CloudAccountSignIns>("PUT", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`, { body: { key, ...(name ? { name } : {}) } }),
     removeAccountSignIn: (signInId: string) =>
       request<CloudAccountSignIns>("DELETE", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`),
     /** Models per provider, for a picker before any computer exists. This app knows free models (their Free page and consent), so it asks for them. */

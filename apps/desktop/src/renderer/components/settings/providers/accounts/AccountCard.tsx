@@ -133,7 +133,7 @@ export function AccountCard({
   const nickname = machineFirst ? instance.nickname : undefined;
   const name = nickname || email?.trim()
     || (providerInstanceHasAccount(instance) ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL
-      : outsideLogin ? (instance.apiKeyLogin ? "API key" : "Login token") : PROVIDER_ACCOUNT_NOT_SIGNED_IN);
+      : instance.cloudToken ? instance.label : outsideLogin ? (instance.apiKeyLogin ? "API key" : "Login token") : PROVIDER_ACCOUNT_NOT_SIGNED_IN);
   // The usage row carries its own signed-out pill when the poller saw the
   // broken login on this computer; the header says it only when the row cannot.
   const rowSaysSignedOut = limitRow?.account?.login === "signed_out" && !limitRow?.account?.notSignedInHere;

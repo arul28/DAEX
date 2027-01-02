@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CLAUDE_SETUP_VAULT_KEY, isClaudeSetupToken } from "../../../shared/cloudClaude";
+import { cloudClaudeVaultKey, isClaudeSetupToken } from "../../../shared/cloudClaude";
 import { parseCloudSignIn } from "../../../shared/cloudSignIns";
 import { claudeRouteConfigured, savedSignInPresent } from "../ai/providerConnectionStatus";
 import { refreshCloudClaudeSwitch } from "./cloudClaudeSwitch";
@@ -28,13 +28,21 @@ async function syncedInTime(vault: CloudClaudeVault, maxAgeMs: number): Promise<
   }
 }
 
+type TokenOptions = {
+  /** The Claude account on this computer that starts. Absent: the computer's own. */
+  instanceId?: string | null;
+  maxAgeMs?: number;
+  loginRejected?: () => boolean;
+};
+
 // The machine account supplies the reader, including during pre-project boot.
 // Never install a token into the brain's environment or a project file.
 export async function cloudClaudeSetupToken(
-  env: NodeJS.ProcessEnv, root?: string | null, getVault?: () => Promise<CloudClaudeVault | null | undefined>, maxAgeMs = 0,
-  loginRejected?: () => boolean,
+  env: NodeJS.ProcessEnv, root?: string | null, getVault?: () => Promise<CloudClaudeVault | null | undefined>,
+  { instanceId, maxAgeMs = 0, loginRejected }: TokenOptions = {},
 ): Promise<string | null> {
-  if (!getVault || !isAdeCloudComputer() || env.CLAUDE_CODE_OAUTH_TOKEN
+  const key = cloudClaudeVaultKey(instanceId);
+  if (!key || !getVault || !isAdeCloudComputer() || env.CLAUDE_CODE_OAUTH_TOKEN
     || env.ANTHROPIC_BASE_URL || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN
     || await claudeRouteConfigured(env, root ?? undefined)) return null;
   // Keep a working computer login. A rejected login may still leave credentials on disk.
@@ -42,7 +50,7 @@ export async function cloudClaudeSetupToken(
   if (!await refreshCloudClaudeSwitch()) return null;
   const vault = await getVault();
   if (!vault || !await syncedInTime(vault, maxAgeMs)) return null;
-  return parseCloudSignIn(vault.get("all", "integration", CLAUDE_SETUP_VAULT_KEY), isClaudeSetupToken)?.token ?? null;
+  return parseCloudSignIn(vault.get("all", "integration", key), isClaudeSetupToken)?.token ?? null;
 }
 
 /**

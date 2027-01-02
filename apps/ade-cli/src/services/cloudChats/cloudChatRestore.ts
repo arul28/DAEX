@@ -48,7 +48,7 @@ const MAX_CAPSULE_JSON_BYTES = 96 * 1024 * 1024;
 const PAGE_LIMIT = 50;
 
 type SavedConsoleRoute = { openCodeSelection?: ConnectionSelection; connectionKeyVersion?: string };
-export type SavedChatRoute = SavedConsoleRoute & { presetId?: string; credentialId?: string; requiresLocalKey?: true; inheritedUnattended?: true };
+export type SavedChatRoute = SavedConsoleRoute & { presetId?: string; credentialId?: string; claudeAccount?: string; requiresLocalKey?: true; inheritedUnattended?: true };
 
 /** Older runtimes accept extra arguments but only check the global OpenCode
  * login. Require an explicit plan acknowledgement before moving saved data. */
@@ -577,6 +577,7 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
     ...(settings?.connectionKeyVersion ? { connectionKeyVersion: settings.connectionKeyVersion } : {}),
     ...(savedRoute?.presetId ? { presetId: savedRoute.presetId } : {}),
     ...(savedRoute?.credentialId ? { credentialId: savedRoute.credentialId } : {}),
+    ...(settings?.claudeAccount ? { claudeAccount: settings.claudeAccount } : {}),
     ...(settings?.requiresLocalKey ? { requiresLocalKey: true } : {}),
   };
   // A stale transcript is unsafe to resume, but its origin still applies.

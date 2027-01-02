@@ -1,6 +1,7 @@
 /** Cloud API keys may follow the account. Claude signs in separately on each computer. */
 import { CLAUDE_PASS_KEY_PREFIX, type ProviderLoginProvider } from "./types/providerLogins";
 import { BRAND } from "./brand";
+import type { CloudClaudeAccount } from "./cloudClaude";
 import { DAEX_CLOUD_WHERE_KEY, intersectWhereScopes, type WhereScope } from "./whereScope";
 
 /**
@@ -43,7 +44,7 @@ export function unattendedCloudCliRefusal(provider: unknown, controls?: unknown)
 
 /** Cloud key ids, plus "claude" for legacy refusal and removal only. */
 export type CloudSignInId =
-  "claude-setup" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+  `claude-cloud-${string}` | "claude-setup" | "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 
 export type CloudSignInSpec = {
   id: CloudSignInId;
@@ -335,21 +336,24 @@ export function cleanCloudCloudKey(raw: unknown, id: string): { ok: true; key: s
 }
 
 /** A pasted key's stored value. */
-export type StoredCloudSignIn = { v: 1; token: string; savedAt: number };
+export type StoredCloudSignIn = { v: 1; token: string; savedAt: number; name?: string };
 
-export function encodeCloudSignIn(token: string, savedAt: number): string {
-  const stored: StoredCloudSignIn = { v: 1, token, savedAt };
+export function encodeCloudSignIn(token: string, savedAt: number, name?: string): string {
+  const stored: StoredCloudSignIn = { v: 1, token, savedAt, ...(name ? { name } : {}) };
   return JSON.stringify(stored);
 }
 
-/** A stored key and its save time. Never throws. */
-export function parseCloudSignIn(raw: unknown, accept: (token: string) => boolean = () => true): { token: string; savedAt: number | null } | null {
+/** A stored key, its save time and the name a person gave it. Never throws. */
+export function parseCloudSignIn(raw: unknown, accept: (token: string) => boolean = () => true): { token: string; savedAt: number | null; name?: string } | null {
   if (typeof raw !== "string" || !raw) return null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown> | null;
     if (parsed?.v !== 1 || typeof parsed.token !== "string" || !parsed.token || !accept(parsed.token)) return null;
     const at = parsed.savedAt ?? parsed.renewedAt ?? parsed.createdAt;
-    return { token: parsed.token, savedAt: typeof at === "number" && Number.isFinite(at) ? at : null };
+    return {
+      token: parsed.token, savedAt: typeof at === "number" && Number.isFinite(at) ? at : null,
+      ...(typeof parsed.name === "string" && parsed.name ? { name: parsed.name } : {}),
+    };
   } catch {
     return null;
   }
@@ -390,6 +394,7 @@ export type CloudProviderKeySummary = {
   useForCloudChats?: boolean;
   eligibleForExplicitUse?: boolean;
   eligibleForAutomaticUse?: boolean;
-  /** Only on `claude-setup` (`CloudAccountSignIn.enabled`). */
+  /** Only on `claude-setup` (`CloudAccountSignIn.enabled` and `.accounts`). */
   enabled?: boolean;
+  accounts?: CloudClaudeAccount[];
 };

@@ -1,4 +1,4 @@
-import { cloudClaudeRow } from "../../../shared/cloudClaude";
+import { cloudClaudeRow, type CloudClaudeAccount } from "../../../shared/cloudClaude";
 import { isAdeCloudComputer } from "./cloudComputerRules";
 
 /**
@@ -7,18 +7,25 @@ import { isAdeCloudComputer } from "./cloudComputerRules";
  * one read lands it is off, which is the CLI-only rule. A read that fails keeps
  * the last answer, so a short outage does not stop a chat that was working.
  */
-type ReadSignIns = () => Promise<{ signIns: readonly { id: string; enabled?: boolean }[] } | null | undefined>;
+type ReadSignIns = () => Promise<{
+  signIns: readonly { id: string; enabled?: boolean; saved?: boolean; accounts?: readonly CloudClaudeAccount[] }[];
+  unknown?: boolean;
+} | null | undefined>;
+/** Which Claude accounts have a setup token now. None while the switch is off. */
+type TokensChanged = (tokens: { main: boolean; accounts: readonly CloudClaudeAccount[] }) => void;
 
 const FRESH_MS = 30_000;
 const READ_TIMEOUT_MS = 8_000;
 
 let reader: ReadSignIns | null = null;
+let onTokens: TokensChanged | null = null;
 let enabled = false;
 let readAt = 0;
 let inFlight: Promise<void> | null = null;
 
-export function setCloudClaudeSwitchReader(next: ReadSignIns | null): void {
+export function setCloudClaudeSwitchReader(next: ReadSignIns | null, tokensChanged: TokensChanged | null = null): void {
   reader = next;
+  onTokens = tokensChanged;
   enabled = false;
   readAt = 0;
   inFlight = null;
@@ -34,9 +41,9 @@ export function cloudClaudeMayBeOn(): boolean {
   return reader !== null && (readAt === 0 || enabled) && isAdeCloudComputer();
 }
 
-export async function refreshCloudClaudeSwitch(onError?: (error: unknown) => void): Promise<boolean> {
+export async function refreshCloudClaudeSwitch(onError?: (error: unknown) => void, maxAgeMs = FRESH_MS): Promise<boolean> {
   if (!reader || !isAdeCloudComputer()) return false;
-  if (readAt && Date.now() - readAt < FRESH_MS) return cloudClaudeOn();
+  if (readAt && Date.now() - readAt < maxAgeMs) return cloudClaudeOn();
   const read = reader;
   inFlight ??= (async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -48,7 +55,12 @@ export async function refreshCloudClaudeSwitch(onError?: (error: unknown) => voi
         }),
       ]);
       if (!answer || read !== reader) return;
-      enabled = cloudClaudeRow(answer.signIns)?.enabled === true;
+      const row = cloudClaudeRow(answer.signIns);
+      enabled = row?.enabled === true;
+      // An unreadable vault says nothing about which tokens are saved.
+      if (!enabled || !answer.unknown) {
+        onTokens?.({ main: enabled && row?.saved === true, accounts: enabled ? row?.accounts ?? [] : [] });
+      }
       readAt = Date.now();
     } catch (error) {
       onError?.(error);

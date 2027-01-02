@@ -118,7 +118,7 @@ function pickerAccount(row: ProviderInstance): PickerAccount {
   return {
     id: row.id,
     label: providerAccountDisplayName(row),
-    ...(localAccess ? { detail: row.apiKeyLogin ? "Local API key" : "Environment login" }
+    ...(localAccess && !row.cloudToken ? { detail: row.apiKeyLogin ? "Local API key" : "Environment login" }
       : row.account?.plan ? { detail: row.account.plan } : {}),
     ...(row.isDefault ? { isDefault: true } : {}),
     signedIn: Boolean(row.signedIn || localAccess) && row.loginBroken !== true,
@@ -181,7 +181,7 @@ export function useLaunchConnections({
     preferences, connections, nativeKeys: nativeKeySources, loading, loaded, error, refresh: refreshPreferences,
   } = useConnectionPreferences();
   const owner = useAccountScope();
-  const { enabled: claudePlanInChat } = useCloudClaude();
+  const { enabled: claudePlanInChat, accounts: cloudClaudeAccounts } = useCloudClaude();
   const hasConsoleKey = connections.some(row => row.openCodeConsole);
   // Mentions can open without the picker, even on a local computer. Only
   // prefetch for saved Console keys. The picker also loads the missing plans.
@@ -331,8 +331,14 @@ export function useLaunchConnections({
     };
     for (const provider of ACCOUNT_PROVIDERS) {
       const rows = machine?.accounts[provider];
-      // A new DAEX Cloud computer has one sign-in for each provider, the account's own.
-      if (cloud && !readsMachine) accounts[provider] = [{ id: provider, label: provider === "claude" ? "Claude" : "ChatGPT", isDefault: true }];
+      // A new DAEX Cloud computer has one sign-in for each provider, the account's own, and the Claude accounts added to it.
+      if (cloud && !readsMachine) {
+        accounts[provider] = [
+          { id: provider, label: provider === "claude" ? "Claude" : "ChatGPT", isDefault: true },
+          ...(provider === "claude" && claudePlanInChat
+            ? cloudClaudeAccounts.map((row, index) => ({ id: row.id, label: streamerMode ? `Account ${index + 2}` : row.name })) : []),
+        ];
+      }
       // A copy of another account's login is not one more choice.
       else if (rows) {
         accounts[provider] = rows
@@ -376,7 +382,7 @@ export function useLaunchConnections({
     return choices;
     // The two keys stand for `cloudKeys` and `active`, which are new objects on each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeKey, claudePlanInChat, cloud, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, hasConsoleKey, keptSeparate, listing, listingError, load, loaded, loading, machine, machineKey, mode, nativeKeySources, needsKeptSeparate, preferences, readKey, readsMachine, retryConsoleCatalog, retryKeptSeparate, streamerMode, supportsConnectionRoutes, waiting]);
+  }, [activeKey, claudePlanInChat, cloud, cloudClaudeAccounts, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, hasConsoleKey, keptSeparate, listing, listingError, load, loaded, loading, machine, machineKey, mode, nativeKeySources, needsKeptSeparate, preferences, readKey, readsMachine, retryConsoleCatalog, retryKeptSeparate, streamerMode, supportsConnectionRoutes, waiting]);
 
   const refresh = useCallback(() => {
     refreshPreferences();
