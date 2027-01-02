@@ -195,7 +195,7 @@ async function test(assignment: VerifyRunAssignment, io: VerifyPipelineIo, candi
     const head = await side.runTwice(answer.script) ?? [];
     if (!head.length) return { ...tested, outcome: "static", untested: true };
     const verdict = verdictOfPair(head);
-    if (verdict === "bug") return { ...tested, outcome: "on_head", script: answer.script, head };
+    if (verdict === "bug") return { ...tested, outcome: "on_head", script: answer.script, head, untested: false };
     // Ran to its end twice and saw the right behavior: after a second try that is an answer. Without the
     // dependencies or the app it is none: there may have been nothing to look at.
     const settled = verdict === "ok" && !side.problem();

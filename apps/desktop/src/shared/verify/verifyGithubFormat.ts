@@ -58,8 +58,8 @@ function safeProse(text: string): string {
   // A lone \r ends a line for GitHub too, and two of them a paragraph, code span or not.
   return text.replace(/\r\n?/g, "\n").split(/(?<![`\\])`([^`\n]+)`(?!`)/).map((part, at) => (at % 2
     ? `<code>${part.replace(/[^\w\s,()/-]|_/g, (char) => (char.charCodeAt(0) < 128 ? entity(char) : char))}</code>`
-    : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/([@#]|\bGH-)(?=[A-Za-z0-9])/gi, "$1\u200b")
-      .replace(/(:)(?=\/\/)|(\bwww)(?=\.)/gi, "$&\u200b").replace(/[[`]|~{3,}/g, (run) => [...run].map(entity).join("")))).join("");
+    : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/([@#]|(?<![a-z0-9])GH-)(?=[A-Za-z0-9])/gi, "$1\u200b")
+      .replace(/(:)(?=\/\/)|((?<![a-z0-9])www)(?=\.)/gi, "$&\u200b").replace(/[[`]|~{3,}/g, (run) => [...run].map(entity).join("")))).join("");
 }
 const oneLine = (text: string): string => safeProse(text.replace(/\s+/g, " ").trim());
 const cell = (text: string): string => oneLine(text).replace(/\|/g, "\\|");

@@ -192,15 +192,18 @@ export async function startVerifyApp(options: {
   const taken = `Something else on this computer already uses port ${options.port}.`;
   if (portsTaken.has(options.port)) throw new Error(taken);
   portsTaken.add(options.port);
-  if (await probeLocalhostPort(options.port)) {
+  let child: ChildProcess;
+  try {
+    if (await probeLocalhostPort(options.port)) throw new Error(taken);
+    const shell = shellOf(options.command);
+    child = spawn(shell.file, shell.args, {
+      cwd: options.cwd, env: verifyCommandEnv({ ...options.secrets, PORT: String(options.port), BROWSER: "none" }), stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32", windowsHide: true, windowsVerbatimArguments: shell.verbatim,
+    });
+  } catch (error) {
     portsTaken.delete(options.port);
-    throw new Error(taken);
+    throw error;
   }
-  const shell = shellOf(options.command);
-  const child: ChildProcess = spawn(shell.file, shell.args, {
-    cwd: options.cwd, env: verifyCommandEnv({ ...options.secrets, PORT: String(options.port), BROWSER: "none" }), stdio: ["ignore", "pipe", "pipe"],
-    detached: process.platform !== "win32", windowsHide: true, windowsVerbatimArguments: shell.verbatim,
-  });
   let output = "";
   let ended: string | null = null;
   const keep = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-OUTPUT_KEPT); };

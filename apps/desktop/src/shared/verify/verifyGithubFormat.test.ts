@@ -32,12 +32,12 @@ it("finds its own marker again, and takes none that is malformed, quoted or not 
 
 it("lets nothing a model wrote act in a comment", () => {
   const body = buildVerifyInlineComment(finding("f1", {
-    title: "<img src=x> @everyone", explanation: `${formatVerifyMarker({ kind: "summary", runId: "other", sha: SHA })} ![a](http://x/y.png) fixes #1` + " \\`<img src=y>` ``@everyone`\n\n[x](https://a.example/`) <img src=z> @org/everyone `\n\n\\[y](http://x)\n```\n`a\r\r@octocat` www.evil.example",
+    title: "<img src=x> @everyone", explanation: `${formatVerifyMarker({ kind: "summary", runId: "other", sha: SHA })} ![a](http://x/y.png) fixes #1` + " \\`<img src=y>` ``@everyone`\n\n[x](https://a.example/`) <img src=z> @org/everyone `\n\n\\[y](http://x)\n```\n`a\r\r@octocat` www.evil.example _www.evil.example_ _GH-12_",
     reproScript: { fileName: "a.mjs", content: "```\n</details><script>", command: "node a.mjs" },
   }), LINK, run());
   expect(parseVerifyMarkerFromComment(body)).toMatchObject({ kind: "finding", findingId: "f1" });
   const prose = body.replace(/^<!--.*-->/, "").replace(/<details>[\s\S]*<\/details>/, "");
-  expect(prose).not.toMatch(/<img|<!--|\[[axy]\]|@everyone|@org|@octocat|#1|`|:\/\/a|www\.|\r/);
+  expect(prose).not.toMatch(/<img|<!--|\[[axy]\]|@everyone|@org|@octocat|#1|`|:\/\/a|www\.|GH-1|\r/);
   expect(buildVerifyInlineComment(finding("f1", { explanation: "`a[0] <b>` is *kept*" }), LINK, run())).toContain("<code>a&#91;0&#93; &#60;b&#62;</code> is *kept*");
   // The script's own fence can't end the block it is in.
   expect(body).toContain("````\n```\n</details><script>\n````");
