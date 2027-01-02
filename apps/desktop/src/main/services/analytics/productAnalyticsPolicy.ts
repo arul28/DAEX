@@ -1339,7 +1339,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // the existing completed/success buckets.
     "enabled", "disabled", "nothing_to_reset", "no_credit", "already_redeemed",
     // Which machine-level top tab was opened, prefixed like the Work tool ids.
-    "tab_browser", "tab_music",
+    "tab_browser", "tab_music", "tab_verify",
     // Which player the Music tab was switched to (action "music_player_chosen").
     "player_apple", "player_spotify",
     // Where a Home prompt went (action "prompt_sent"), prefixed like the others.

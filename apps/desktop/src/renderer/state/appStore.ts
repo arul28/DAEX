@@ -3798,7 +3798,10 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     set({ browserTabOpen });
   },
   setUpstreamTabOpen: (upstreamTabOpen) => set({ upstreamTabOpen }),
-  setVerifyTabOpen: (verifyTabOpen) => set({ verifyTabOpen }),
+  setVerifyTabOpen: (verifyTabOpen) => {
+    if (verifyTabOpen && !get().verifyTabOpen) captureHomeTabOpened("verify");
+    set({ verifyTabOpen });
+  },
   setMusicTabOpen: (musicTabOpen) => {
     if (musicTabOpen && !get().musicTabOpen) captureHomeTabOpened("music");
     set({ musicTabOpen });

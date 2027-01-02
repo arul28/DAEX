@@ -69,8 +69,8 @@ const firstPageProps = (): { first_page_group?: HomeFirstPageGroup } => (firstPa
 /** Marks what a prompt from daex.dev did, apart from one typed here. */
 const sitePromptProps = (): { site_prompt?: true } => (sitePromptInBox() ? { site_prompt: true } : {});
 
-/** The Browser or Music top tab joined the tab strip. */
-export function captureHomeTabOpened(tab: "browser" | "music"): void {
+/** The Browser, Music or Verify top tab joined the tab strip. */
+export function captureHomeTabOpened(tab: "browser" | "music" | "verify"): void {
   const outcome = `tab_${tab}`;
   capture("tab_opened", { outcome }, `home_tab_opened:${outcome}`, DAY_MS);
 }
