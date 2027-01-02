@@ -677,12 +677,14 @@ describe("copilot chat runtime", () => {
     expect(events.some(({ event }) => event.type === "user_message" && event.text === "second")).toBe(true);
   });
 
-  // Copilot's plan mode is all that makes a side chat read-only.
-  it("keeps a side chat in plan mode and refuses what does not read, with no card", async () => {
-    const { harness: { service }, session: { id: sessionId }, cards, events } = await openCopilotChat("plan");
+  // Copilot's plan mode is all that makes a side chat read-only. A Verify reviewer reads what a stranger
+  // wrote, so it is held in any mode, and to its own checkout without the person's sign-ins.
+  it.each(["side chat", "Verify reviewer"])("keeps a %s read-only and refuses what does not read, with no card", async (kind) => {
+    const verify = kind === "Verify reviewer";
+    const { harness: { service }, session: { id: sessionId }, cards, events } = await openCopilotChat(verify ? "full-auto" : "plan");
     const main = await service.createSession({ laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto" });
     await service.dispose({ sessionId });
-    writePersistedChatState(sessionId, { ...readPersistedChatState(sessionId), sideChatParentSessionId: main.id, copilotSdkSessionId: "forked" });
+    writePersistedChatState(sessionId, { ...readPersistedChatState(sessionId), copilotSdkSessionId: "forked", ...(verify ? { surface: "verify", verifyRunId: "run-1" } : { sideChatParentSessionId: main.id }) });
     const turns = events.filter(({ event }) => event.type === "done").length;
     await service.sendMessage({ sessionId, text: "Why?" });
     await waitFor(() => events.filter(({ event }) => event.type === "done").length > turns);
@@ -690,14 +692,16 @@ describe("copilot chat runtime", () => {
     const { bridge } = mockState.copilotPooled;
     const ask = (request: Record<string, unknown>) => bridge.onPermissionRequest(sessionId, "waiter-1", request);
     const exit = await bridge.onExitPlanRequest(sessionId, "waiter-1", { summary: "Build it", actions: ["interactive", "autopilot"] });
-    expect(exit).toEqual({ approved: false, feedback: SIDE_CHAT_READ_ONLY_MESSAGE });
-    expect(readPersistedChatState(sessionId)).toMatchObject({ copilotPermissionMode: "plan" });
+    const feedback = verify ? expect.stringContaining("only reads files in this checkout") : SIDE_CHAT_READ_ONLY_MESSAGE;
+    expect(exit).toEqual({ approved: false, feedback });
+    if (!verify) expect(readPersistedChatState(sessionId)).toMatchObject({ copilotPermissionMode: "plan" });
     for (const refused of [
       { kind: "write", fileName: "src/a.ts" },
       { kind: "shell", fullCommandText: "npm test" },
       { kind: "shell", fullCommandText: "daex chat note hi" },
       { kind: "mcp", serverName: "linear", toolName: "create_issue" },
-    ]) await expect(ask(refused), JSON.stringify(refused)).resolves.toEqual({ kind: "reject", feedback: SIDE_CHAT_READ_ONLY_MESSAGE });
+      ...(verify ? ["gh pr view 7", "cat /etc/passwd"].map((fullCommandText) => ({ kind: "shell", fullCommandText })) : []),
+    ]) await expect(ask(refused), JSON.stringify(refused)).resolves.toEqual({ kind: "reject", feedback });
     await expect(ask({ kind: "shell", fullCommandText: "cat notes.md" })).resolves.toMatchObject({ kind: "approve-once" });
     expect(cards()).toEqual([]);
   });

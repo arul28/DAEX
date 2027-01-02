@@ -9,6 +9,7 @@
 
 import { INVITE_SETTINGS_ENTRY_ID, botRoutePath, type DeeplinkTarget } from "../../../shared/deeplinks";
 import { openPlaceById } from "../../../shared/openPlaces";
+import { verifyRouteOf } from "../../../shared/verify/verifyRoutes";
 import { settingsLinkRoute, settingsRouteFor } from "../../../shared/settingsManifest";
 
 /** Map a deeplink target to the shared App route that renders it. */
@@ -66,6 +67,8 @@ export function targetToWebPath(target: DeeplinkTarget): string {
     case "bot":
       // The Scouts page's route for one scout (account data: no machine needed).
       return botRoutePath(target.botId);
+    case "verify":
+      return verifyRouteOf(target.verify);
     case "call":
       if (target.targetKind === "bot") {
         params.set("call", "1");

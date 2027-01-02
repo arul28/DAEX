@@ -104,6 +104,16 @@ export class CloudBillingError extends Error {
 /** A plan switch retried inside this window reuses its Stripe idempotency key, so it switches once. */
 const PLAN_CHANGE_RETRY_WINDOW_MS = 10 * 60_000;
 
+/** A Checkout retried inside this window shares one Stripe idempotency key, so a double-submit opens one session. */
+const CHECKOUT_IDEMPOTENCY_WINDOW_MS = 10 * 60_000;
+/** Stripe answers 409 while the same idempotency key is still in flight; wait briefly and replay it. */
+const CHECKOUT_IDEMPOTENCY_RETRIES = 3;
+const CHECKOUT_IDEMPOTENCY_RETRY_DELAY_MS = 250;
+/** A session this close to its end is not handed out again: Checkout would expire before the person pays. */
+const CHECKOUT_REUSE_MIN_LIFETIME_MS = 60 * 60_000;
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 export const unavailable = () => new CloudBillingError("billing_unavailable", "DAEX Cloud can't reach billing right now. Try again soon.", 503);
 
 export class StripeRequestError extends Error {
@@ -238,13 +248,63 @@ async function fillCustomerEmail(env: CloudEnv, customerId: string, email: strin
   }
 }
 
-/** A person with two open Checkout tabs must not be able to buy twice. */
-async function expireOpenCheckouts(env: CloudEnv, customer: string): Promise<void> {
-  const open = await stripeRequest(env, "GET", `/checkout/sessions?customer=${encodeURIComponent(customer)}&status=open&limit=10`);
-  for (const session of (open.data as StripeObject[] | undefined) ?? []) {
+/** Whether an open Checkout session is the one this request would create (same plan price and return URLs). */
+function checkoutSessionMatches(
+  session: StripeObject,
+  planPrice: string,
+  successUrl: string,
+  cancelUrl: string,
+): boolean {
+  if (textOf(session.success_url) !== successUrl || textOf(session.cancel_url) !== cancelUrl) return false;
+  const metadata = objectOf(session.metadata);
+  if (textOf(metadata?.ade_price)) return textOf(metadata?.ade_price) === planPrice;
+  const lineItems = (session.line_items as { data?: Array<{ price?: unknown }> } | undefined)?.data;
+  if (!Array.isArray(lineItems) || lineItems.length !== 1) return false;
+  const price = lineItems[0]?.price;
+  const priceId = typeof price === "string" ? price : textOf(objectOf(price)?.id);
+  return priceId === planPrice;
+}
+
+/** The id of the customer's newest Checkout session (any status): it changes once a Checkout exists. */
+async function newestCheckoutSessionId(env: CloudEnv, customer: string): Promise<string> {
+  const page = await stripeRequest(env, "GET", `/checkout/sessions?customer=${encodeURIComponent(customer)}&limit=1`);
+  const newest = Array.isArray(page.data) ? page.data[0] as StripeObject | undefined : undefined;
+  return textOf(newest?.id) ?? "";
+}
+
+/**
+ * Reuses the customer's open Checkout session for this exact plan and return
+ * destination (so a double-submit, or a concurrent pair, hands out one URL)
+ * and expires every other open session so two tabs can't buy twice.
+ */
+async function reusableOpenCheckout(
+  env: CloudEnv,
+  customer: string,
+  planPrice: string,
+  successUrl: string,
+  cancelUrl: string,
+  now: number,
+): Promise<string | null> {
+  const open = await stripeRequest(
+    env,
+    "GET",
+    `/checkout/sessions?customer=${encodeURIComponent(customer)}&status=open&limit=10`,
+  );
+  const sessions = Array.isArray(open.data) ? open.data as StripeObject[] : [];
+  let reusable: string | null = null;
+  for (const session of sessions) {
     const id = textOf(session.id);
-    if (id) await stripeRequest(env, "POST", `/checkout/sessions/${id}/expire`, {});
+    if (!id) continue;
+    const url = textOf(session.url);
+    const expiresAt = typeof session.expires_at === "number" ? session.expires_at * 1000 : null;
+    const liveLongEnough = expiresAt === null || expiresAt - now >= CHECKOUT_REUSE_MIN_LIFETIME_MS;
+    if (reusable === null && url && liveLongEnough && checkoutSessionMatches(session, planPrice, successUrl, cancelUrl)) {
+      reusable = url;
+      continue;
+    }
+    await stripeRequest(env, "POST", `/checkout/sessions/${encodeURIComponent(id)}/expire`, {});
   }
+  return reusable;
 }
 
 /** The account, for what Stripe is asked for it. A deleted one's sign-in token works for up to an hour more: refused before Stripe is asked anything. */
@@ -291,21 +351,9 @@ export async function createCheckoutUrl(
   }
   try {
     const customer = await ensureCustomer(env, account, now);
-    await expireOpenCheckouts(env, customer);
-    const session = await stripeRequest(env, "POST", "/checkout/sessions", {
-      mode: "subscription",
-      customer,
-      client_reference_id: userId,
-      "managed_payments[enabled]": "true",
-      // Only the plan: extra hours join the subscription when the person turns
-      // them on (`setExtraHours`), so Checkout and the portal show one price.
-      "line_items[0][price]": planPrice,
-      "line_items[0][quantity]": "1",
-      "metadata[ade_user_id]": userId,
-      "subscription_data[metadata][ade_user_id]": userId,
-      success_url: back("done", plan),
-      cancel_url: back("cancelled"),
-    });
+    const successUrl = back("done", plan);
+    const cancelUrl = back("cancelled");
+    const session = await checkoutSessionFor(env, userId, plan, planPrice, customer, successUrl, cancelUrl, now);
     const url = textOf(session.url);
     if (!url) throw unavailable();
     await noteCheckoutOpened(env, userId, now);
@@ -321,6 +369,104 @@ export async function createCheckoutUrl(
       throw unavailable();
     }
     throw error;
+  }
+}
+
+/** A person with two open Checkout tabs must not be able to buy twice. */
+async function checkoutSessionFor(
+  env: CloudEnv,
+  userId: string,
+  plan: CloudPaidPlanId,
+  planPrice: string,
+  customer: string,
+  successUrl: string,
+  cancelUrl: string,
+  now: number,
+): Promise<StripeObject> {
+  // The newest session id in the key makes a later Checkout (after a plan
+  // switch and back, or a changed return URL) get its own key, while two
+  // simultaneous requests share one. Stripe keeps a key's answer for a day
+  // (a 5xx too: docs say 409 is not stored), so a 5xx is retried once under a
+  // fresh key, as `ensureExtraHoursItem` does, and a 409 followed by a 5xx
+  // gets that same fresh-key retry.
+  const newestId = await newestCheckoutSessionId(env, customer);
+  const idempotencyKey = `ade-checkout:${(await sha256Hex(
+    [userId, plan, planPrice, customer, successUrl, cancelUrl, Math.floor(now / CHECKOUT_IDEMPOTENCY_WINDOW_MS), newestId].join("\n"),
+  )).slice(0, 40)}`;
+  const params = {
+    mode: "subscription",
+    customer,
+    client_reference_id: userId,
+    "managed_payments[enabled]": "true",
+    // Only the plan: extra hours join the subscription when the person turns
+    // them on (`setExtraHours`), so Checkout and the portal show one price.
+    "line_items[0][price]": planPrice,
+    "line_items[0][quantity]": "1",
+    "metadata[ade_user_id]": userId,
+    "metadata[ade_plan]": plan,
+    "metadata[ade_price]": planPrice,
+    "subscription_data[metadata][ade_user_id]": userId,
+    success_url: successUrl,
+    cancel_url: cancelUrl,
+  };
+  const reusable = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
+  if (reusable) return { url: reusable };
+  // Two tabs opening at once both saw the same newest session and share the
+  // key. The loser gets Stripe's 409 (in flight) or the winner's replay; after
+  // waiting it looks for the winner's open session before trying again. A 5xx
+  // gets one retry under a key of its own, even if a 409 came first.
+  let key = idempotencyKey;
+  let usedFreshKey = false;
+  for (let attempt = 0; ; attempt += 1) {
+    let created: StripeObject;
+    try {
+      created = await stripeRequest(env, "POST", "/checkout/sessions", params, key);
+    } catch (error) {
+      if (!(error instanceof StripeRequestError)) throw error;
+      const retriesLeft = attempt < CHECKOUT_IDEMPOTENCY_RETRIES;
+      if (error.status === 409 && retriesLeft) {
+        await pause(CHECKOUT_IDEMPOTENCY_RETRY_DELAY_MS);
+        const winner = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
+        if (winner) return { url: winner };
+        continue;
+      }
+      if (error.status >= 500 && !usedFreshKey) {
+        // Report the first failure even when the fresh-key retry recovers.
+        reportCloudFailure(
+          "cloud.checkout_create_5xx",
+          { status: error.status, message: error.stripeMessage },
+          "cloud",
+          { status: error.status, stripeMessage: sanitizeStripeDetail(error.stripeMessage) },
+        );
+        // A create that failed on Stripe's side may have landed; Stripe would
+        // replay the stored 500 for this key, so look, then try a key of its
+        // own. The retry key is shared for the minute, so two tabs that both
+        // hit the 500 create one session between them, not one each.
+        const landed = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
+        if (landed) return { url: landed };
+        usedFreshKey = true;
+        key = `${idempotencyKey}-retry-${Math.floor(now / 60_000)}`;
+        // The retry has its own 409 budget (the loop's += 1 makes this 0).
+        attempt = -1;
+        continue;
+      }
+      throw error;
+    }
+    if (!usedFreshKey) return created;
+    // The fresh key can create a second open session beside one that was
+    // already open for another plan (or one that landed late): reconcile so
+    // only one payable session stays open and return the one that survives.
+    // A failed listing must not turn a created session into a refusal.
+    try {
+      const reconciled = await reusableOpenCheckout(env, customer, planPrice, successUrl, cancelUrl, now);
+      if (reconciled) return { url: reconciled };
+    } catch (error) {
+      reportCloudFailure("cloud.checkout_reconcile_failed", {
+        status: error instanceof StripeRequestError ? error.status : 0,
+        message: error instanceof Error ? error.message : "unknown",
+      });
+    }
+    return created;
   }
 }
 

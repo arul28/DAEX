@@ -1201,4 +1201,57 @@ describe("account API connections", () => {
       expect(ask).toHaveBeenCalledTimes(1);
     } finally { vi.unstubAllGlobals(); }
   });
+
+  it("checks public endpoints only, skipping names that embed a private or loopback address", async () => {
+    const { call } = accountFixture();
+    const ask = vi.fn(async () => Response.json({ data: [{ id: models[0] }] }));
+    vi.stubGlobal("fetch", ask);
+    try {
+      const address = async (baseUrl: string) => {
+        const draft = makeDraft({ baseUrl });
+        return (await call("POST", { draft }, "/models")).status;
+      };
+      for (const baseUrl of [
+        "https://127.0.0.1.nip.io",
+        "https://app-127-0-0-1.sslip.io",
+        "https://foo.traefik.me",
+        "https://foo.lvh.me",
+        "https://foo.local.gd",
+        "https://foo.localhost.direct",
+        "https://127-0-0-1.sslip.io",
+        "https://7f000001.sslip.io",
+        "https://app-7f000001.nip.io",
+        "https://7f000001-app.nip.io",
+        "https://prefix-127-0-0-1.nip.io",
+        "https://c0a80101.sslip.io",
+        "https://c0a80001.nip.io",
+        "https://a9fe0001.sslip.io",
+        "https://ac100001.sslip.io",
+        "https://fd00--1.sslip.io",
+        "https://--1.nip.io",
+        "https://0--1.sslip.io",
+        "https://--ffff-7f00-1.sslip.io",
+        "https://10-0-0-1.traefik.me",
+        "https://127.0.0.1.traefik.me",
+      ]) expect(await address(baseUrl)).toBe(400);
+      expect(ask).not.toHaveBeenCalled();
+      // A public address embedded in a wildcard-DNS name, and ordinary HTTPS
+      // providers (including deployment names that look like hex or IPv6), are
+      // still checked from the Worker.
+      for (const baseUrl of [
+        "https://8.8.8.8.sslip.io",
+        "https://8.8.8.8.traefik.me",
+        "https://2001-4860--1.sslip.io",
+        "https://2a01-4f8-fd12--1.sslip.io",
+        "https://app-2a01-4f8-fd12--1.sslip.io",
+        "https://feature-login--mysite.netlify.app",
+        "https://7f3a9c21.my-proxy.pages.dev",
+        "https://api.example.com/v1",
+        "https://api.example.com",
+      ]) {
+        expect(await address(baseUrl)).toBe(200);
+      }
+      expect(ask).toHaveBeenCalledTimes(9);
+    } finally { vi.unstubAllGlobals(); }
+  });
 });

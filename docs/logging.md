@@ -612,11 +612,11 @@ team, project or issue crosses; a per-control one-hour dedupe key bounds it.
 **Home.** The machine Home page records three renderer facts as
 `ade_feature_used` with `feature: "home"`
 (`renderer/components/home/homeAnalytics.ts`): `tab_opened` (`tab_browser`,
-`tab_music`), `widget_added` (`widget_<type>`, closed to the Home widget types)
+`tab_music`, `tab_verify`), `widget_added` (`widget_<type>`, closed to the Home widget types)
 and `prompt_sent` when a prompt leaves the Home prompt box for a chat, by where
 it went (`dest_local`, `dest_remote`, `dest_cloud`, `dest_personal`). Never a
 prompt, file, project, computer, model, URL, layout or widget setting. A
-per-value 24-hour dedupe holds it to at most 19 events a day per installation,
+per-value 24-hour dedupe holds it to at most 20 events a day per installation,
 under the existing `ade_feature_used` budget.
 
 The desktop main process adds two facts about the Music tab
@@ -706,6 +706,14 @@ SDK. One event per outcome per installation per UTC day, under the existing
 `outcome: "started"` when the person takes over a simulator, an emulator or the
 Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
 which.
+
+**DAEX Verify.** When a review on this computer ends, the brain records
+`ade_feature_used` with `feature: "automations"`, `action: "verify_run_ended"`,
+`mode: "automatic"` and outcome `completed`, `cancelled` or `failed`
+(`captureVerifyRunEndedAnalytics`). One per outcome per hour: at most 72 a day
+per installation, under the existing `ade_feature_used` budget. Its reviewers'
+turns count as `automations`, never as a person's chat. Never the repository,
+the pull request, a finding, the model or the reason of a failure.
 
 **Direct MCP settings.** After a successful desktop settings write,
 `ade_feature_used` records `mcp_servers` with `account_created` for a new

@@ -569,6 +569,10 @@ const REQUESTS_PER_MINUTE = {
   upstream_reads: 90,
   /** Issues one account starts in DAEX Upstream. */
   upstream_starts: 20,
+  /** DAEX Verify's page and its reviews (`verify.ts`). */
+  verify_reads: 120,
+  /** Its settings and starts, and its computers: an ask for work per project every few minutes, a step or a sign of life per running review. */
+  verify_writes: 240,
   /** Billing portal, checkout, free unlock, cleanup, and extra-hours routes (`routes.ts`). */
   billing: 20,
   /** Cloud iPhone reads (`GET /cloud/phone/*`), lifecycle writes (`POST`/`DELETE`), and high-frequency Revyl driver calls (`POST /cloud/phone/call`). */

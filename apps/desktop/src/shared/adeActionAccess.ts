@@ -523,6 +523,10 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "connect", "disconnect", "addComment", "updateIssue", "transitionIssue", "createIssue",
     ],
   },
+  verify: {
+    read: ["getStatus", "detectEnvironment", "home", "getRun"],
+    write: ["testBoot", "wake", "saveRepo", "run", "cancelRun", "sendFeedback", "deleteMemoryRule"],
+  },
   issues: {
     read: ["list", "get", "resolve"],
     write: ["comment", "setState", "create"],

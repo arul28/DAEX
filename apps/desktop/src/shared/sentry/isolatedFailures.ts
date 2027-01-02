@@ -135,7 +135,8 @@ export const ISOLATED_FAILURES = {
 
 export const ACCOUNT_CALL_OPERATIONS: readonly string[] = [
   "account", "upstreamHome", "upstreamIssue", "upstreamJoin", "upstreamGithub", "upstreamGithubConnect",
-  "upstreamGithubSignIn", "upstreamGithubDisconnect", "upstreamStart", "signIns", "automations", "automationRuns",
+  "upstreamGithubSignIn", "upstreamGithubDisconnect", "upstreamStart", "verifyHome", "verifySaveRepo", "verifyStart", "verifyRun",
+  "verifyCancel", "verifyFeedback", "verifyDeleteRule", "signIns", "automations", "automationRuns",
   "cto", "botCopy", "botShelf", "limits", "saveLimits", "accountSecrets", "accountLanes", "modelFavorites",
   "spendTotals", "changeModelFavorites", "savedSession", "gitSummary", "mentionSnapshot", "linearQuery",
   "jiraSearch", "jiraIssue", "macView", "botLaunchStart", "botLaunchStatus", "activeLaunches", "cancelLaunch",

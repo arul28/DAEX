@@ -12,6 +12,7 @@ import { PrUserAvatar } from "./PrUserAvatar";
 import { PrCommentEditForm } from "./PrCommentEditForm";
 import { usePrCommentEdit } from "./usePrCommentEdit";
 import { Banner } from "../../ui/notice";
+import { PrVerifyCard } from "./PrVerifyCardLazy";
 
 function Card({
   author,
@@ -242,6 +243,15 @@ export function IssueCommentContent({
       <PrMarkdown repoOwner={repoOwner} repoName={repoName} dense>
         {body}
       </PrMarkdown>
+    );
+  }
+  if (event.verify) {
+    return (
+      <div className="flex flex-col gap-2 py-2" data-testid="pr-verify-comment">
+        <PrVerifyCard marker={event.verify} body={event.body ?? ""} repo={`${repoOwner}/${repoName}`} timestamp={event.timestamp} />
+        <PrReactionBar prId={prId} subjectId={event.commentNodeId} reactions={event.reactions} viewerLogin={viewerLogin} onError={(err) => setReactionError(extractError(err))} />
+        {reactionError ? <Banner layout="inline" model={{ id: "pr-comment-error", tone: "error", title: reactionError, report: { surface: "pr_comment" } }} /> : null}
+      </div>
     );
   }
   return (

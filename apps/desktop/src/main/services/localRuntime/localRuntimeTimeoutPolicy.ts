@@ -349,12 +349,16 @@ export const CLOUD_APPROVAL_ACTION_TIMEOUT_MS = 7 * 60_000;
  */
 export const CLOUD_RUNNER_ENSURE_TIMEOUT_MS = 30 * 60_000;
 
+/** DAEX Verify's test of how the project starts: a copy, its install, then the app. */
+export const VERIFY_TEST_BOOT_TIMEOUT_MS = 8 * 60_000;
+
 export const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
   ...[...CLOUD_SELF_APPROVED_ACTIONS, "tier_request", "grow_disk", "lane_launch_cancel"].map(
     (action): [string, number] => [`cloud.${action}`, CLOUD_APPROVAL_ACTION_TIMEOUT_MS],
   ),
   ["cloud.runner_ensure", CLOUD_RUNNER_ENSURE_TIMEOUT_MS],
   ["ai.piLoginStart", PI_LOGIN_IPC_TIMEOUT_MS],
+  ["verify.testBoot", VERIFY_TEST_BOOT_TIMEOUT_MS],
   ["file.deletePath", FILE_DELETE_TIMEOUT_MS],
   ["ai.getStatus", AI_STATUS_TIMEOUT_MS],
   ["session.generateLeadAvatar", LEAD_AVATAR_DRAWING_TIMEOUT_MS],

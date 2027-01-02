@@ -138,12 +138,12 @@ export type DeviceMarker = {
 /**
  * Who made a lane: the person (the app, the phone, the web client), an agent
  * (a chat or CLI that ran `daex lanes create` or `daex new chat`, or an
- * agent tool), an automation, or the `daex` CLI run by hand. Recorded once,
+ * agent tool), an automation, a DAEX Verify run, or the `daex` CLI run by hand. Recorded once,
  * at creation, in the lane's row (`lanes.created_by_json`); a lane adopted
  * from a worktree made outside DAEX, and every lane made before this was
  * recorded, has none.
  */
-export type LaneCreatorKind = "person" | "agent" | "automation" | "cli";
+export type LaneCreatorKind = "person" | "agent" | "automation" | "cli" | "verify";
 
 export type LaneCreator = {
   kind: LaneCreatorKind;
@@ -153,6 +153,8 @@ export type LaneCreator = {
   chatSessionId?: string | null;
   /** An agent's provider (`claude`, `codex`, …), when known. */
   provider?: string | null;
+  /** The DAEX Verify run a `verify` lane belongs to. */
+  verifyRunId?: string | null;
 };
 
 export type LaneSummary = {
@@ -167,7 +169,7 @@ export type LaneSummary = {
   attachedRootPath?: string | null;
   /** Set only on the summary `create` returns: how the lane started. */
   createdFrom?: LaneCreatedFrom | null;
-  /** Who made the lane; null or absent when unknown (and from older hosts). */
+  /** Who made the lane; null or absent when unknown (and from older hosts). A `verify` lane is in no list. */
   createdBy?: LaneCreator | null;
   isEditProtected: boolean;
   status: LaneStatus;
@@ -900,7 +902,7 @@ export type LaneDeleteEvent = {
 export const LANES_INVALIDATED_LANE_ID = "__ade_web_invalidation__";
 
 /** Why a lane was made without a person asking for a new one (`LaneLifecycleEvent.origin`). */
-export type LaneCreatedOrigin = "automation" | "move";
+export type LaneCreatedOrigin = "automation" | "move" | "verify";
 
 /**
  * Fired once when a lane reaches a lifecycle transition, or when its persisted
@@ -944,7 +946,7 @@ export type LaneLifecycleEvent = {
    * `lane-created`: who made the lane when it was not a person asking for a
    * new one. An automation run's own lane, or an existing lane arriving on
    * this machine (a moved chat's copy, a kept DAEX Cloud lane restored).
-   * `lane.created` rules skip both.
+   * `lane.created` rules skip both. Also on `lane-deleted` for a DAEX Verify review's lane.
    */
   origin?: LaneCreatedOrigin;
   /** True when ADE adopted the branch on its own because an agent in the lane switched to it. */

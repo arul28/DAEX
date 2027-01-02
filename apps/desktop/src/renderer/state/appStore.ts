@@ -1966,6 +1966,8 @@ export type AppState = {
   musicTabOpen: boolean;
   /** DAEX Upstream's machine-level tab (`/upstream`). */
   upstreamTabOpen: boolean;
+  /** DAEX Verify's machine-level tab (`/verify`). Closed when the account changes (`verifyLanes.ts`). */
+  verifyTabOpen: boolean;
   /**
    * The Browser tab's docked chat. `chat` is the personal chat the dock shows,
    * kept until the user starts a new one; `targetKey` is the machine it lives
@@ -2296,6 +2298,7 @@ export type AppState = {
   setBrowserTabOpen: (open: boolean) => void;
   setMusicTabOpen: (open: boolean) => void;
   setUpstreamTabOpen: (open: boolean) => void;
+  setVerifyTabOpen: (open: boolean) => void;
   setBrowserDock: (patch: Partial<BrowserDockState>) => void;
   refreshProject: () => Promise<void>;
   refreshLanes: (options?: {
@@ -2883,6 +2886,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
   browserTabOpen: false,
   musicTabOpen: false,
   upstreamTabOpen: false,
+  verifyTabOpen: false,
   browserDock: { open: false, chat: null },
   laneSnapshots: [],
   lanes: [],
@@ -3794,6 +3798,10 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     set({ browserTabOpen });
   },
   setUpstreamTabOpen: (upstreamTabOpen) => set({ upstreamTabOpen }),
+  setVerifyTabOpen: (verifyTabOpen) => {
+    if (verifyTabOpen && !get().verifyTabOpen) captureHomeTabOpened("verify");
+    set({ verifyTabOpen });
+  },
   setMusicTabOpen: (musicTabOpen) => {
     if (musicTabOpen && !get().musicTabOpen) captureHomeTabOpened("music");
     set({ musicTabOpen });
@@ -5196,6 +5204,7 @@ export function createProjectAppStore(
     browserTabOpen: false,
     musicTabOpen: false,
     upstreamTabOpen: false,
+    verifyTabOpen: false,
     ...projectSurfacePreferences(rootState),
     harnessPresets: rootState.harnessPresets,
     setTheme: rootState.setTheme,

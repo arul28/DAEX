@@ -82,6 +82,8 @@ Agent-focused command-line interface for DAEX.
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
                                                     Connect to Jira Cloud and manage issues
+    $ daex verify status | enable | run | runs | show | test-boot
+                                                    Reviews of pull requests that run scripts to prove bugs
     $ daex issue list | view | comment | state | create | open-url
                                                     Read and update issues across trackers
     $ daex github issue list | view | create | edit | comment | close
@@ -1136,6 +1138,8 @@ Agent-focused command-line interface for DAEX.
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
                                                     Connect to Jira Cloud and manage issues
+    $ daex verify status | enable | run | runs | show | test-boot
+                                                    Reviews of pull requests that run scripts to prove bugs
     $ daex issue list | view | comment | state | create | open-url
                                                     Read and update issues across trackers
     $ daex github issue list | view | create | edit | comment | close
@@ -1480,6 +1484,8 @@ Agent-focused command-line interface for DAEX.
                                                     Create, read, and edit Linear issues
     $ daex jira status | connect | projects | list | issue | create | edit
                                                     Connect to Jira Cloud and manage issues
+    $ daex verify status | enable | run | runs | show | test-boot
+                                                    Reviews of pull requests that run scripts to prove bugs
     $ daex issue list | view | comment | state | create | open-url
                                                     Read and update issues across trackers
     $ daex github issue list | view | create | edit | comment | close

@@ -583,8 +583,10 @@ export function captureAgentTurnSettledAnalytics(args: {
   event: AgentChatTurnSettledEvent;
 }): void {
   const { analytics, projectId, event } = args;
-  const feature = event.sessionSurface === "automation" ? "automations" : "chat";
-  const trigger: TurnTrigger | null = event.sessionSurface === "automation" ? "automation" : event.trigger ?? null;
+  // A DAEX Verify reviewer runs by itself too: nobody's message started it.
+  const unattended = event.sessionSurface === "automation" || event.sessionSurface === "verify";
+  const feature = unattended ? "automations" : "chat";
+  const trigger: TurnTrigger | null = unattended ? "automation" : event.trigger ?? null;
   const outcome = event.status === "completed"
     ? "completed"
     : event.status === "interrupted"
@@ -622,7 +624,8 @@ export function captureAgentTurnSettledAnalytics(args: {
   // at most one fact per chat each day, on its first settled turn on one
   // that day (the dedupe store clears at the UTC day roll, and the daily
   // event cap still applies). The model itself stays in `$ai_generation` above.
-  if (isFreeModelId(event.model)) {
+  const forVerify = event.sessionSurface === "verify";
+  if (!forVerify && isFreeModelId(event.model)) {
     analytics.captureInternal({
       event: "ade_feature_used",
       surface: "api",
@@ -671,7 +674,8 @@ export function captureAgentTurnSettledAnalytics(args: {
         }),
       },
     });
-    analytics.captureInternal({
+    // A review is no use by a person: it can run before they ever sent a message.
+    if (!forVerify) analytics.captureInternal({
       event: "ade_activated",
       surface: "api",
       projectId,
@@ -682,7 +686,8 @@ export function captureAgentTurnSettledAnalytics(args: {
     });
   }
 
-  if (event.status !== "failed") return;
+  // `ade_error` counts as a person's activity; a reviewer's failure is in `$ai_generation` and the run's own event.
+  if (event.status !== "failed" || forVerify) return;
   const errorKind = failedTurnKind(event);
   analytics.captureInternal({
     event: "ade_error",

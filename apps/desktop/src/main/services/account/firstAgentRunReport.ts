@@ -127,7 +127,7 @@ export function createFirstAgentRunReporter(deps: {
   };
 
   return (event) => {
-    if (event.status !== "completed" || event.sessionSurface === "automation" || event.trigger !== "user") return;
+    if (event.status !== "completed" || event.sessionSurface === "automation" || event.sessionSurface === "verify" || event.trigger !== "user") return;
     if (state.unsupported) return;
     try {
       if (!deps.analyticsEnabled()) return;

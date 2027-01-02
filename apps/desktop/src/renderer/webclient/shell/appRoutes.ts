@@ -34,6 +34,7 @@ const APP_ROUTE_ROOTS = [
   // DAEX Scouts: account data, listed with no computer of my own.
   "/bots",
   "/upstream",
+  "/verify",
 ];
 
 /** Whether the mounted App owns this path, so a reload may stay on it. */

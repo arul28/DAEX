@@ -56,6 +56,13 @@ enum ADEDeeplinkOwnershipParse: Equatable {
   case malformed
 }
 
+/// What a link to Verify names. All empty: its page.
+struct ADEVerifyLink {
+  var runId: String?
+  var repo: (owner: String, name: String)?
+  var prNumber: Int?
+}
+
 enum ADEDeeplinkForm {
   case ade
   case https
@@ -269,6 +276,53 @@ enum ADEDeepLinkURLParsing {
     if value.hasPrefix("/") || value.hasSuffix("/") || value.hasSuffix(".lock") { return false }
     if containsControlCharacter(value) { return false }
     return !value.split(separator: "/", omittingEmptySubsequences: false).contains("..")
+  }
+
+  // MARK: Verify links
+
+  /// Desktop `VERIFY_ID`: a review, a finding or a chat of one.
+  static func isVerifyId(_ value: String?) -> Bool {
+    value?.wholeMatch(of: #/[A-Za-z0-9_\-]{1,80}/#) != nil
+  }
+
+  /// What a Verify link names (`verifyRoutes.ts`), or nil when it is broken:
+  /// `ade://verify[/repo/<owner>/<repo> | /run/<id>[/chat/<session>]]` and
+  /// `/open?type=verify[&run=<id>][&session=<id>][&repo=<owner>/<repo>][&pr=<n>]`.
+  /// `pr` is for this app, which shows a review on its pull request.
+  static func verifyLink(path: [String] = [], query: [String: String]) -> ADEVerifyLink? {
+    var link = ADEVerifyLink()
+    var repo = query["repo"]
+    var session = query["session"]
+    switch path.first {
+    case nil:
+      link.runId = query["run"]
+    case "repo" where path.count == 3:
+      repo = "\(path[1])/\(path[2])"
+    case "run" where path.count == 2 || (path.count == 4 && path[2] == "chat"):
+      link.runId = path[1]
+      if path.count == 4 { session = path[3] }
+    default:
+      return nil
+    }
+    if link.runId != nil {
+      guard isVerifyId(link.runId), session == nil || isVerifyId(session) else { return nil }
+    }
+    if let match = repo?.wholeMatch(of: #/([A-Za-z0-9][A-Za-z0-9_\-]{0,38})/([A-Za-z0-9._\-]{1,100})/#),
+       match.2 != ".", match.2 != ".." {
+      link.repo = (String(match.1), String(match.2))
+    } else if repo != nil, link.runId == nil {
+      return nil
+    }
+    link.prNumber = positiveInteger(query["pr"])
+    return link
+  }
+
+  /// The review a web link names, when it is one of our Verify links.
+  static func verifyRunId(fromLink raw: String?) -> String? {
+    guard let raw, let components = URLComponents(string: raw),
+          components.scheme?.lowercased() == "https", isADEWebHost(components.host), components.path == "/open" else { return nil }
+    let query = adeQueryValues(from: components)
+    return query["type"] == "verify" ? verifyLink(query: query)?.runId : nil
   }
 
   static func encodedPathSegment(_ value: String) -> String {

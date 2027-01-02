@@ -19,7 +19,8 @@ computer by its pin. Server routes, caps and errors are in
 [`apps/account-directory/README.md`](../../../apps/account-directory/README.md).
 To act as any plan or flip server switches, use the
 [account test tool](account-test-tool.md). Open source tasks that people run
-on their own AI plan are in [Upstream](upstream.md).
+on their own AI plan are in [Upstream](upstream.md). Reviews of pull requests
+are in [Verify](verify.md).
 
 ## Private project storage
 

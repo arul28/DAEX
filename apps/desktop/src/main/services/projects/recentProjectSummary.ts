@@ -6,7 +6,8 @@ import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import type { RecentProjectSummary } from "../../../shared/types";
 import type { RecentProjectRemote } from "../state/globalState";
-import { hasTable, openReadOnlyDatabase } from "./readOnlySqlite";
+import { NOT_A_VERIFY_LANE_SQL } from "../../../shared/laneCreator";
+import { hasColumn, hasTable, openReadOnlyDatabase } from "./readOnlySqlite";
 import { readOriginRemoteUrlFromGitConfig } from "./repoProjectResolver";
 import { resolveGitMetadataDirectory, resolveGitMetadataDirectoryAsync, resolveWorktreeParentRef } from "./worktreeParent";
 import { canonicalGitOriginUrl, resolveCanonicalGitOrigin } from "../github/githubSshAlias";
@@ -223,6 +224,7 @@ function inspectAdeProject(projectRoot: string): AdeProjectInspection {
           from lanes
           where coalesce(status, 'active') != 'archived'
             and archived_at is null
+            ${hasColumn(db, "lanes", "created_by_json") ? `and ${NOT_A_VERIFY_LANE_SQL}` : ""}
         `,
       ).all<LaneCountRow>().map(countedLane)
       : null;

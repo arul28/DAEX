@@ -61,6 +61,10 @@ export const BRAND = Object.freeze({
   UPSTREAM_NAME: `${NAME} Upstream`,
   /** The top-bar tab and the sidebar item. */
   UPSTREAM_TAB_LABEL: "Upstream",
+  /** Reviews pull requests and proves each bug by running it. */
+  VERIFY_NAME: `${NAME} Verify`,
+  /** The top-bar tab. */
+  VERIFY_TAB_LABEL: "Verify",
   /** One of them, in running text: "a scout". Capitalise at a sentence start. */
   BOT_NOUN: "scout",
   BOTS_NOUN: "scouts",

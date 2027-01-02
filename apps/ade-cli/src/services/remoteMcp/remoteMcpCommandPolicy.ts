@@ -63,7 +63,7 @@ const FULL_ACCESS_COMMANDS: ReadonlySet<string> = new Set([
   "quotas", "reminders", "report-issue", "scout", "scouts", "bot", "bots", "router", "scene", "scenes", "screen", "search", "secret", "secrets", "session",
   "sessions", "setting", "settings", "shell", "simulator", "skill", "skills", "status", "storage", "sync",
   "term", "terminal", "test", "tests", "texts", "tools", "tools-pane", "triage", "ui", "update", "updates", "usage",
-  "version", "windows-desk", "windows-desktop", "work", "work-tools", "worktools",
+  "verify", "version", "windows-desk", "windows-desktop", "work", "work-tools", "worktools",
 ]);
 
 /**
@@ -144,6 +144,7 @@ const READ_ONLY_COMMANDS: ReadonlyMap<string, ReadonlySet<string> | true> = new 
   ["linear", new Set(["issue", "issues"])],
   ["jira", new Set(["status", "list", "issue", "projects"])],
   ["issue", new Set(["list", "view"])],
+  ["verify", new Set(["status", "runs", "show"])],
   ["github", new Set(["actions"])],
   ["github issue", new Set(["list", "view"])],
   ["github app-auth", new Set(["status"])],

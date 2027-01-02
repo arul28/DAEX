@@ -40,6 +40,8 @@ export type UnifiedCheckItem = {
    * rows. Actions job ids and check-run ids are different namespaces.
    */
   checkRunId: number | null;
+  /** The GitHub App that made a check run. Absent for an Actions job. */
+  appSlug?: string | null;
 };
 
 /**
@@ -235,6 +237,7 @@ export function buildUnifiedChecks(checks: PrCheck[], actionRuns: PrActionRun[])
       // The service now carries the real check-run id; the URL is the fallback
       // for combined-status rows and older runtimes.
       checkRunId: check.id ?? extractCheckRunId(check.detailsUrl),
+      appSlug: check.appSlug ?? null,
     });
   }
 

@@ -41,6 +41,7 @@ const DEFERRED_READS: readonly string[] = [
   "github.",
   "prs.",
   "jira.",
+  "verify.",
   "cto.",
   "archive.",
   "cloud.",

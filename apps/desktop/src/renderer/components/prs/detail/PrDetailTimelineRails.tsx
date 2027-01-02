@@ -48,6 +48,7 @@ import { buildUnifiedChecks, summarizePipelineStates } from "../shared/prUnified
 import { buildPrChatPrompt, prFailingCheckNames, prOpenFindings, runPrResolveConflicts } from "../shared/prChatActions";
 import { resolvePrNextStepFromStatus, type PrNextStepAction } from "../../../../shared/prNextStep";
 import { isPrBotAuthor } from "../../../../shared/prBotIdentity";
+import { trustedVerifyMarker } from "../../../../shared/verify/verifyTrust";
 import { PR_DESCRIPTION_BOT_EVENT_PREFIX, splitPrBodyBotSections } from "../../../../shared/prBodyBotSections";
 import type { PrNeedsAttentionItem } from "../../../../shared/prConversationDigest";
 import { PrMarkdownEnvContext, type PrChatQuote, type PrMarkdownEnv } from "../shared/prMarkdownContext";
@@ -490,6 +491,7 @@ export function buildTimelineEvents(args: {
       state: review.state,
       body: review.body,
       isBot: isPrBotAuthor(review.reviewer, review.reviewerIsBot),
+      verify: trustedVerifyMarker({ author: review.reviewer, authorIsBot: review.reviewerIsBot, body: review.body }),
     });
   }
 
@@ -519,15 +521,18 @@ export function buildTimelineEvents(args: {
   // Issue comments (not tied to a review thread).
   for (const comment of args.comments) {
     if (comment.source !== "issue") continue;
+    const verify = trustedVerifyMarker(comment);
     events.push({
       id: `comment:${comment.id}`,
       type: "issue_comment",
-      timestamp: comment.createdAt ?? new Date(0).toISOString(),
+      // Verify writes each new review over its own summary, so that one is as old as its last change.
+      timestamp: (verify?.kind === "summary" && comment.updatedAt) || comment.createdAt || new Date(0).toISOString(),
         author: comment.author,
         avatarUrl: comment.authorAvatarUrl,
         commentId: comment.id,
         body: comment.body,
         isBot: isPrBotAuthor(comment.author, comment.authorIsBot),
+        verify,
         commentGithubId: comment.githubId ?? null,
         commentNodeId: comment.nodeId ?? null,
         reactions: comment.reactions ?? [],
@@ -544,13 +549,13 @@ export function buildTimelineEvents(args: {
       .map((event) => commentKey(event.commentId)),
   );
   // Fallback for feeds whose ids share no node id: the same author, body and
-  // time is the same comment.
+  // time of writing is the same comment.
   const commentFingerprint = (author: string | null | undefined, body: string | null | undefined, at: string | null | undefined) =>
     `${author ?? ""}\u0000${(body ?? "").trim()}\u0000${Number.isFinite(Date.parse(at ?? "")) ? Math.floor(Date.parse(at ?? "") / 1000) : at ?? ""}`;
   const seenCommentFingerprints = new Set(
-    events
-      .filter((event): event is Extract<PrTimelineEvent, { type: "issue_comment" }> => event.type === "issue_comment")
-      .map((event) => commentFingerprint(event.author, event.body, event.timestamp)),
+    args.comments
+      .filter((comment) => comment.source === "issue")
+      .map((comment) => commentFingerprint(comment.author, comment.body, comment.createdAt || new Date(0).toISOString())),
   );
   const seenReviewIds = new Set(
     events
@@ -574,6 +579,7 @@ export function buildTimelineEvents(args: {
         commentId: act.id,
         body: act.body,
         isBot: isPrBotAuthor(act.author),
+        verify: trustedVerifyMarker(act),
       });
       continue;
     }

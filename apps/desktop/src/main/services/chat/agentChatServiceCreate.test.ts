@@ -1478,6 +1478,20 @@ describe("createAgentChatService", () => {
       expect(opts?.strictMcpConfig).toBeUndefined();
       expect(opts?.settingSources).toEqual(expect.arrayContaining(["project"]));
     });
+    it("loads no settings of the pull request's checkout in a Verify reviewer", async () => {
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue(claudeSdkSession("sdk-session-verify") as any);
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", surface: "verify", verifyRunId: "run-1" });
+      await service.sendMessage({ sessionId, text: "Read it." });
+      await vi.waitFor(() => expect(claudeSdkCreateSessionCompat).toHaveBeenCalled());
+      expect(vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0]).toMatchObject({ settingSources: ["user"], settings: { disableAllHooks: true } });
+    });
+    it("keeps a Verify reviewer's Codex commands offline", async () => {
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", permissionMode: "plan", surface: "verify", verifyRunId: "run-1" });
+      await service.sendMessage({ sessionId, text: "Read it." });
+      await vi.waitFor(() => expect(mockState.codexRequestPayloads.find((payload) => payload.method === "turn/start")?.params).toMatchObject({ sandboxPolicy: { type: "readOnly", networkAccess: false } }));
+    });
 
 
     // The ADE SDK's whole per-thread MCP feature lands here: a caller's servers

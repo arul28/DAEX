@@ -171,7 +171,7 @@ export type AcquirePiSdkConnectionArgs = PiSdkPackageLocation & {
   /** Tools that cannot change the workspace only; see `PiSdkWorkerInit.readOnly`. */
   readOnly?: boolean;
   /** For a side chat; see `PiSdkWorkerInit.refuseOwnStatus`. */
-  refuseOwnStatus?: boolean;
+  refuseOwnStatus?: PiSdkWorkerInit["refuseOwnStatus"];
   /** Pi's MCP support for this session; see `PiSdkWorkerInit.mcp`. Carries registry secrets: IPC only. */
   mcp?: PiSdkWorkerInit["mcp"];
   /** Usually process.env; never put auth.json or API keys in this payload. */
@@ -367,7 +367,7 @@ function workerPolicySignature(args: AcquirePiSdkConnectionArgs): string {
   const names = (list: readonly string[] | undefined): string[] | null => (list ? [...list].sort() : null);
   return createHash("sha256").update(JSON.stringify(withSortedKeys({
     readOnly: args.readOnly === true,
-    refuseOwnStatus: args.refuseOwnStatus === true,
+    refuseOwnStatus: args.refuseOwnStatus ?? false,
     // No list is Pi's own default, which is not the same as an empty one.
     tools: names(args.tools),
     noTools: args.noTools ?? null,
@@ -461,7 +461,7 @@ function createPiSdkConnection(args: AcquirePiSdkConnectionArgs): Promise<PiSdkP
     ...(args.askUserTool ? { askUserTool: true } : {}),
     ...(args.approvalTools?.length ? { approvalTools: args.approvalTools } : {}),
     ...(args.readOnly ? { readOnly: true } : {}),
-    ...(args.refuseOwnStatus ? { refuseOwnStatus: true } : {}),
+    ...(args.refuseOwnStatus ? { refuseOwnStatus: args.refuseOwnStatus } : {}),
     ...(args.mcp ? { mcp: args.mcp } : {}),
   };
   const initMessage: PiSdkWorkerRequest = { protocolVersion: PI_SDK_PROTOCOL_VERSION, type: "init", requestId: randomUUID(), payload: initPayload };

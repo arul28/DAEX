@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.163] - 2027-01-02
+
+DAEX 1.2.163 introduces DAEX Verify pull request reviews across desktop, web and iPhone, adds Grok Build, lets you type and build straight from daex.dev, overhauls model mentions and email, and resolves major desktop, Brain and Cloud reliability bugs.
+
+### New
+
+- Review pull requests and prove bugs by running them with DAEX Verify, with the new Verify tab on desktop and web and review cards in the PRs tab (#4410, #4413).
+- Add Grok Build across DAEX with real plan usage tracking and retire Cursor (#4306, #4405).
+- Start building straight from daex.dev with a redesigned first page, smooth sign-in and preserved draft prompts (#4349).
+- Let agents use DAEX Cloud with a single confirmation question and display live Cloud cost inside a Lead (#4087).
+- Share the same sign-in across automations, Scouts, their helpers and regular chats (#4408).
+
+### Improved
+
+- Overhaul @ and @@ model mentions, the active account pane, model picker polish and footer payer indicators, and hide empty API key tabs (#4302, #4406).
+- Harden Resend email delivery and webhooks alongside a redesigned email interface (#4401).
+- Show accurate wait states when a DAEX Cloud Mac starts and keep drive cleanup safe during active builds (#4400).
+- Strengthen DAEX Cloud anti-abuse safeguards across canonical Gmail, datacenter VPS, Free Models, ad farming, cron loops and referral bypasses (#4396, #4399).
+
+### Fixed
+
+- Eliminate long Brain event-loop freezes from project icon scanning, SQLite schema checks, stale-run sweeps, analytics lock retries, lane Git root lookups, Linux listener scans and workspace Git busy checks (#4378, #4383, #4386, #4392, #4393, #4394, #4411).
+- Allow documented registration slots in the projectless desktop MCP vault (#4385).
+- Fix synchronous external-store re-entrancy crashes in Mac Desktop status and Cloud Mac screens on web (#4391).
+- Fix MCP and iPhone maintenance wake attribution and ignore 404 event reads on already-deleted owed Cloud computers (#4395, #4397).
+- Resolve verified bugs across desktop, Mac driver, Scouts, chat search, diffs, PRs, browser, CLI, Sentry and Cloud (#4384, #4404, #4407).
+- Improve diagnostics and reduce noise across auto-save staging, Antigravity quota timeouts, OpenCode stream stalls, GC stall profiles, local session list timeouts, account key refreshes, snapshot stalls, Scout relays and web project switches (#4370, #4372, #4373, #4375, #4377, #4379, #4381, #4388, #4390, #4398, #4402).
+
+### iOS
+
+- Show DAEX Verify pull request reviews as cards on iPhone (#4412).
+- Bring Grok Build, overhauled @ and @@ model mentions, payer fixes and stability fixes to iPhone (#4306, #4384, #4406, #4407).
+
+### Windows
+
+- Read the packaged Windows startup page directly from the archive to prevent startup load errors, and improve Windows editor discovery (#4369, #4384).
+
 ## [1.2.162] - 2027-01-01
 
 DAEX 1.2.162 adds Qwen4 and live GitHub Copilot model catalogs, redesigns new-lane setup and delete cards, eliminates major iPhone hangs, and hardens DAEX Cloud reliability and cleanup.
@@ -3582,7 +3619,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.162...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.163...HEAD
+[1.2.163]: https://github.com/arul28/DAEX/compare/v1.2.162...v1.2.163
 [1.2.162]: https://github.com/arul28/DAEX/compare/v1.2.161...v1.2.162
 [1.2.161]: https://github.com/arul28/DAEX/compare/v1.2.160...v1.2.161
 [1.2.160]: https://github.com/arul28/DAEX/compare/v1.2.159...v1.2.160

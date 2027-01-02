@@ -164,7 +164,7 @@ export function copilotSessionApprovalLabel(approval: SessionApproval): string {
  * write at all, and asks before every command, so there only DAEX's reader decides.
  * A side chat's own status (`daex chat note`) is no read (`refuseOwnStatus`).
  */
-export function copilotShellRequestReadsOnly(request: Record<string, unknown>, planMode: boolean, chatFolder: string, refuseOwnStatus = false): boolean {
+export function copilotShellRequestReadsOnly(request: Record<string, unknown>, planMode: boolean, chatFolder: string, refuseOwnStatus: ReadOnlyShellOptions["refuseOwnStatus"] = false): boolean {
   if (request.kind !== "shell" || request.hasWriteFileRedirection === true) return false;
   if (!planMode && (request.readOnly === true || record(request.promptRequest)?.readOnly === true)) return true;
   const folder = { ...copilotShellFolder(request, chatFolder), refuseOwnStatus };
@@ -266,7 +266,7 @@ export function evaluateCopilotPermissionPolicy(
     /** The chat's folder. Without it, no shell command counts as a read. */
     chatFolder?: string;
     /** A side chat: its own status commands do not count as reads either. */
-    refuseOwnStatus?: boolean;
+    refuseOwnStatus?: ReadOnlyShellOptions["refuseOwnStatus"];
     /** Real-filesystem path resolver (symlink-aware). Returns canonical path inside `sandboxRoot` or null on escape. */
     resolvePath?: (sandboxRoot: string, candidate: string) => string | null;
   } = {},

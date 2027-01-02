@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { resolvePathWithinRoot } from "../shared/utils";
 import { shellCommandIsReadOnly, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import type { ReadOnlyShellDialect } from "./shellWords";
 
@@ -164,6 +165,39 @@ export function claudeToolCallAllowedInSideChat(toolName: string, input: Record<
   // A side chat has no Work row of its own to report on, so not even that.
   if (shell) return folder !== null && shellCommandIsReadOnly(input?.command, shell, { ...folder, refuseOwnStatus: true });
   return claudeToolAllowedInSideChat(toolName);
+}
+
+/** What a Verify reviewer's Claude may call, besides a shell command that only reads the repository. */
+const CLAUDE_VERIFY_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  "read", "glob", "grep", "notebookread", "toolsearch", "todowrite", "tasklist", "taskget", "taskcreate", "taskupdate", "bashoutput",
+]);
+
+/**
+ * Whether one Claude tool CALL may run in a Verify reviewer. It reads a pull request that a stranger
+ * may have written, and what it says is posted on GitHub. So it gets less than a side chat: no web,
+ * no skills, no `gh` or DAEX command, and no file outside the checkout it reviews.
+ */
+export function claudeToolCallAllowedInVerify(toolName: string, input: Record<string, unknown> | undefined, folder: ReadOnlyShellOptions | null): boolean {
+  const shell = claudeShellDialect(toolName);
+  if (shell) return folder !== null && shellCommandIsReadOnly(input?.command, shell, { ...folder, refuseOwnStatus: "checkout-only" });
+  const tool = normalizeToolNameForApproval(toolName);
+  if (!CLAUDE_VERIFY_ALLOWED_TOOLS.has(tool)) return false;
+  const places = claudeToolInputPaths(input ?? {});
+  if (tool === "glob" && typeof input?.pattern === "string") {
+    if (/^[~/\\]|^[a-z]:|(^|[\\/{,])\.\.([\\/},]|$)/i.test(input.pattern.trim())) return false;
+  }
+  if (!places.length) return true;
+  const root = folder?.root ?? folder?.cwd;
+  if (!folder || !root) return false;
+  return places.every((place) => {
+    if (place.startsWith("~")) return false;
+    try {
+      resolvePathWithinRoot(root, path.resolve(folder.cwd, place), { allowMissing: true });
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**

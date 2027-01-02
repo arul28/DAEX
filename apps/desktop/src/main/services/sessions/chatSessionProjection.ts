@@ -6,7 +6,7 @@ import type {
   TerminalSessionDetail,
   TerminalSessionSummary,
 } from "../../../shared/types";
-import { hiddenChatMarker, isTerminalSessionDone, isTrackedAgentCliToolType, type HiddenChatMarker } from "../../../shared/types/sessions";
+import { hiddenChatMarker, isHiddenFromWork, isTerminalSessionDone, isTrackedAgentCliToolType, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { isLeadSession } from "../../../shared/lead";
 import { spawnTakeoverMark } from "../../../shared/sessionSpawnNesting";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
@@ -356,8 +356,8 @@ export function projectChatSummariesOntoSessions(
   const identityBySessionId = new Map<string, Pick<AgentChatSessionSummary, "identityKey" | "botId">>();
   const chatSummaryBySessionId = new Map<string, AgentChatSessionSummary>();
   for (const chat of allChats) {
-    // Side chats are absent from Work but count when checking a lane's open work.
-    if (chat.sideChatParentSessionId && !includeSideChats) {
+    // Side chats and Verify reviewers are absent from Work but count when checking a lane's open work.
+    if ((chat.sideChatParentSessionId || chat.verifyRunId) && !includeSideChats) {
       hiddenSessionIds.add(chat.sessionId);
       continue;
     }
@@ -567,7 +567,7 @@ export async function rescueTruncatedSubagentParents(
         chatById.set(chat.sessionId, chat);
         allChats.push(chat);
       }
-      if (chat?.identityKey || chat?.sideChatParentSessionId) {
+      if (chat && isHiddenFromWork(chat)) {
         if (row.settledAt) rescuedSettledCount = Math.max(0, rescuedSettledCount - 1);
         continue;
       }

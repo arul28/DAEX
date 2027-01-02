@@ -1,6 +1,7 @@
 import React from "react";
 import { Bell, CircleNotch, GitMerge, GithubLogo, HandPalm } from "@phosphor-icons/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { useNavigate } from "react-router-dom";
 import type {
   GitHubPrListFilters,
   GitHubPrListItem,
@@ -47,7 +48,11 @@ import type { GitHubTabSort } from "./prBlockedSort";
 import { prRouteCoordinatesMatch, type PrRouteSelectionTarget } from "../prsRouteState";
 import { PRS_LIST_ROOT_CLASS, PrsListPortal, usePrsListHost } from "../shared/PrsListHost";
 import { BRAND } from "../../../../shared/brand";
+import { VERIFY_ROUTE } from "../../../../shared/verify/verifyRoutes";
+import { VERIFY_PRS_PROMO_KEY, useBannerDismissals } from "../../../lib/bannerDismiss";
 import { useAppStore } from "../../../state/appStore";
+import { useVerifyOnFor } from "../../../state/verifyHomeStore";
+import { VerifyMark } from "../../verify/VerifyMark";
 
 /**
  * Resolves `laneId -> color` once for the PR list host via a primitive
@@ -468,6 +473,8 @@ function GitHubTabListColumn({
         />
       ) : null}
 
+      <VerifyPromo repo={chrome.repoLabel || null} listed={list.hasSnapshot && !list.loading} />
+
       <div ref={list.parentRef} style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
         {list.filteredItems.length === 0 ? (
           <div style={{
@@ -552,6 +559,33 @@ function GitHubTabListColumn({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** Offers DAEX Verify for a repository that does not have it on. Until the account has said so, it offers nothing. */
+function VerifyPromo({ repo, listed }: { repo: string | null; listed: boolean }) {
+  const navigate = useNavigate();
+  const { isDismissed, dismiss } = useBannerDismissals();
+  const closed = isDismissed(VERIFY_PRS_PROMO_KEY, "offer");
+  const on = useVerifyOnFor(closed ? null : repo, listed);
+  if (closed || on !== false) return null;
+  return (
+    <Banner
+      layout="inline"
+      announce={false}
+      style={{ margin: "6px 8px", flexShrink: 0 }}
+      testId="verify-prs-promo"
+      onDurableDismiss={({ key, fingerprint }) => dismiss(key, fingerprint)}
+      model={{
+        id: VERIFY_PRS_PROMO_KEY,
+        tone: "info",
+        icon: <VerifyMark size={18} />,
+        title: `Try ${BRAND.VERIFY_NAME}`,
+        detail: "It reviews each pull request and proves bugs by running them.",
+        actions: [{ label: "Try it", onClick: () => navigate(VERIFY_ROUTE) }],
+        dismiss: { key: VERIFY_PRS_PROMO_KEY, fingerprint: "offer" },
+      }}
+    />
   );
 }
 

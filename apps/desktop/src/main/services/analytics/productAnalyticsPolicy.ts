@@ -754,6 +754,8 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // A person started a safe or live test of an automation. Never the rule or event.
   "safe_test_started",
   "live_test_started",
+  // A DAEX Verify review ended. Never the repository, pull request or finding.
+  "verify_run_ended",
   // A custom notification (`ade notify`, an agent, an automation's "Send
   // notification to mobile app" step): sent, refused by the hourly cap, or
   // failed. Never the title, the body, the link, or which phones got it.
@@ -1337,7 +1339,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // the existing completed/success buckets.
     "enabled", "disabled", "nothing_to_reset", "no_credit", "already_redeemed",
     // Which machine-level top tab was opened, prefixed like the Work tool ids.
-    "tab_browser", "tab_music",
+    "tab_browser", "tab_music", "tab_verify",
     // Which player the Music tab was switched to (action "music_player_chosen").
     "player_apple", "player_spotify",
     // Where a Home prompt went (action "prompt_sent"), prefixed like the others.

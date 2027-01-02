@@ -7888,6 +7888,7 @@ export function getAdeActionDomainServices(
     linear_issue_tracker: () => toService(buildLinearIssueTrackerDomainService(runtime)),
     github: () => buildGithubDomainService(runtime),
     jira: () => toService(runtime.jiraService),
+    verify: () => toService(runtime.verifyService),
     issues: () => toService(runtime.issueTrackerService),
     usage: () => buildUsageDomainService(runtime),
     analytics: () => toService(runtime.productAnalyticsService),

@@ -62,7 +62,7 @@ import { pickKeptLaneRestoreArgs } from "../../../../desktop/src/shared/cloudKep
 import { cloudDomainEnabled } from "../../../../desktop/src/shared/adeCloud";
 import type { AgentChatSetFallbackChainArgs } from "../../../../desktop/src/shared/chatFallbackChain";
 import { isCtoNotesFile } from "../../../../desktop/src/shared/types/cto";
-import { hiddenChatMarker, isTrackedAgentCliToolType } from "../../../../desktop/src/shared/types/sessions";
+import { hiddenChatMarker, isHiddenFromWork, isTrackedAgentCliToolType } from "../../../../desktop/src/shared/types/sessions";
 import { parseGitHubIssueListState } from "../../../../desktop/src/shared/githubIssueList";
 import { normalizeGitHubPrListFilters } from "../../../../desktop/src/shared/githubPrSearch";
 import type { JiraIssueListState, LaneJiraIssue } from "../../../../desktop/src/shared/types/jira";
@@ -479,6 +479,7 @@ import { getTurnFileDiffFromGit } from "../../../../desktop/src/main/services/ch
 import type { createFileService } from "../../../../desktop/src/main/services/files/fileService";
 import type { createGitOperationsService } from "../../../../desktop/src/main/services/git/gitOperationsService";
 import type { createGithubService } from "../../../../desktop/src/main/services/github/githubService";
+import type { VerifyService } from "../../../../desktop/src/main/services/verify/verifyService";
 import type { createJiraService } from "../../../../desktop/src/main/services/jira/jiraService";
 import type { createOperationService } from "../../../../desktop/src/main/services/history/operationService";
 import type { createLaneEnvironmentService } from "../../../../desktop/src/main/services/lanes/laneEnvironmentService";
@@ -796,6 +797,7 @@ type SyncRemoteCommandServiceArgs = {
   gitService?: ReturnType<typeof createGitOperationsService>;
   githubService?: ReturnType<typeof createGithubService> | null;
   getJiraService?: () => ReturnType<typeof createJiraService> | null;
+  getVerifyService?: () => VerifyService | null;
   /** The account's App Store Connect key on this brain; the commands never return it. */
   getAppStoreConnectService?: () => AppStoreConnectService | null;
   diffService?: ReturnType<typeof createDiffService>;
@@ -3210,6 +3212,7 @@ async function listRemoteWorkSessions(
         allChats = await args.agentChatService.listSessions(laneId || undefined, {
           includeIdentity: true,
           includeSideChats: true,
+          includeVerify: true,
           sessionIds: shownChatIds,
         });
       }
@@ -3224,7 +3227,7 @@ async function listRemoteWorkSessions(
     }
   }
   for (const chat of allChats) {
-    if (chat.identityKey || chat.sideChatParentSessionId) hiddenSessionIds.add(chat.sessionId);
+    if (isHiddenFromWork(chat)) hiddenSessionIds.add(chat.sessionId);
   }
   const visibleSessions = hiddenSessionIds.size > 0
     ? sessions.filter((session) => !hiddenSessionIds.has(session.id))
@@ -9549,6 +9552,13 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
     apiToken: requireString(payload.apiToken, "jira.connect requires apiToken."),
   }));
   register("jira.disconnect", personWrite, async () => jira().disconnect());
+  // DAEX Verify's engine for this project. Its settings and reviews come from the account server instead.
+  const verify = () => requireService(args.getVerifyService?.(), "Verify is not available on this computer.");
+  register("verify.getStatus", { viewerAllowed: true, observesAbort: true }, async () => verify().getStatus());
+  register("verify.detectEnvironment", personWrite, async () => verify().detectEnvironment());
+  register("verify.wake", personWrite, async () => verify().wake());
+  // Runs commands on this computer, with the project secrets it names.
+  register("verify.testBoot", personWrite, async (payload) => verify().testBoot(payload));
   // The account's App Store Connect key: account-wide, so no project. The
   // .p8 key arrives once with `connect` and goes to Apple's check, then the vault.
   const appStoreConnect = () => requireService(args.getAppStoreConnectService?.(), "App Store Connect is not available on this machine.");

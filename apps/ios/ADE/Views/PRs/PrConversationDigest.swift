@@ -38,16 +38,19 @@ func prDigestPreview(_ body: String?, max: Int = 140) -> String {
   var text = prStripHtmlComments(body)
   let replacements: [(String, String)] = [
     (#"(?i)<details>[\s\S]*?</details>"#, " "),
+    (#"(?i)</?code>"#, ""),
     (#"<[^>]+>"#, " "),
     (#"```[\s\S]*?```"#, " "),
     (#"!\[[^\]]*\]\([^)]*\)"#, " "),
     (#"\[([^\]]+)\]\([^)]*\)"#, "$1"),
-    (#"[`*_>#~|]"#, ""),
-    (#"\s+"#, " "),
+    // The `#` of an entity stays until its character is read.
+    (#"[`*_>~|]|(?<!&)#"#, ""),
   ]
   for (pattern, template) in replacements {
     text = text.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
   }
+  text = prPlainEntities(text)
+    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
   text = text.trimmingCharacters(in: .whitespacesAndNewlines)
   // Keep the first sentence when it is long enough to stand alone.
   var pick = text
@@ -90,6 +93,8 @@ struct PrDigestEntry: Equatable, Identifiable {
   var avatarUrl: String? = nil
   let at: String
   let body: String?
+  /// The row's one line, when the body's own first sentence does not read well.
+  var preview: String? = nil
   /// Review threads only.
   var path: String? = nil
   var line: Int? = nil
@@ -139,6 +144,9 @@ struct PrDigestAttention: Equatable, Identifiable {
 /// One row of the Overview history.
 enum PrDigestItem: Equatable, Identifiable {
   case push(PrDigestPush)
+  /// The summary of a DAEX Verify review: a card of its own, not one more
+  /// comment in the App's folded row.
+  case verify(PrVerifyPayload, PrDigestEntry)
   case bot(PrDigestBotGroup)
   case entry(PrDigestEntry, PrAuthorIdentity)
   case story(PrTimelineEvent)
@@ -146,6 +154,7 @@ enum PrDigestItem: Equatable, Identifiable {
   var id: String {
     switch self {
     case .push(let push): return "push:\(push.id)"
+    case .verify(_, let entry): return "verify:\(entry.id)"
     case .bot(let group): return group.id
     case .entry(let entry, _): return "entry:\(entry.id)"
     case .story(let event): return "story:\(event.id)"
@@ -157,11 +166,15 @@ struct PrConversationDigest: Equatable {
   /// Open review threads: people first, then bots, newest first inside each.
   var openThreads: [PrDigestAttention]
   var items: [PrDigestItem]
+  /// Verify's summaries, newest first, each bug with what its line comment says.
+  var verifySummaries: [PrVerifyPayload] = []
+  /// Verify's line comments, by the entry (the thread) each one starts.
+  var verifyFindings: [String: PrVerifyPayload] = [:]
 
   static let empty = PrConversationDigest(openThreads: [], items: [])
 }
 
-private func prDigestTime(_ value: String?) -> TimeInterval {
+func prDigestTime(_ value: String?) -> TimeInterval {
   prParsedDate(value)?.timeIntervalSince1970 ?? 0
 }
 
@@ -184,6 +197,24 @@ func buildPrConversationDigest(
   entries: [PrDigestEntry],
   story: [PrTimelineEvent] = []
 ) -> PrConversationDigest {
+  // Read from the raw bodies, before anything cleans or folds them.
+  var verifyFindings: [String: PrVerifyPayload] = [:]
+  var verifySummaries: [String: PrVerifyPayload] = [:]
+  var entries = entries
+  for index in entries.indices {
+    guard let payload = prVerifyPayload(entries[index]) else { continue }
+    if payload.isSummary {
+      verifySummaries[entries[index].id] = payload
+    } else if let bug = payload.bugs.first {
+      verifyFindings[entries[index].id] = payload
+      entries[index].preview = bug.title
+    }
+  }
+  if !verifySummaries.isEmpty, !verifyFindings.isEmpty {
+    let findings = entries.compactMap { entry in verifyFindings[entry.id].map { (payload: $0, isOpen: entry.isOpenThread) } }
+    verifySummaries = verifySummaries.mapValues { prVerifyJoin($0, findings: findings) }
+  }
+
   let sortedEntries = entries.enumerated()
     .sorted { (prDigestTime($0.element.at), $0.offset) < (prDigestTime($1.element.at), $1.offset) }
     .map(\.element)
@@ -226,6 +257,7 @@ func buildPrConversationDigest(
 
   struct Section {
     var push: PrDigestPush?
+    var verify: [PrDigestItem] = []
     var bots: [PrDigestBotGroup] = []
     var rows: [(time: TimeInterval, item: PrDigestItem)] = []
   }
@@ -240,6 +272,10 @@ func buildPrConversationDigest(
   }
 
   for entry in sortedEntries {
+    if let summary = verifySummaries[entry.id] {
+      withSection(entry.at) { $0.verify.append(.verify(summary, entry)) }
+      continue
+    }
     let identity = PrAuthorIdentity.classify(entry.author, accountIsBot: entry.authorIsBot)
     if entry.isOpenThread { openThreads.append(PrDigestAttention(entry: entry, identity: identity)) }
     withSection(entry.at) { section in
@@ -282,6 +318,7 @@ func buildPrConversationDigest(
   var items: [PrDigestItem] = []
   for section in [preamble] + sections {
     if let push = section.push { items.append(.push(push)) }
+    items.append(contentsOf: section.verify)
     items.append(contentsOf: section.bots.map { .bot($0) })
     items.append(contentsOf: section.rows.enumerated()
       .sorted { ($0.element.time, $0.offset) < ($1.element.time, $1.offset) }
@@ -292,7 +329,12 @@ func buildPrConversationDigest(
     if lhs.identity.isBot != rhs.identity.isBot { return !lhs.identity.isBot }
     return prDigestTime(lhs.entry.at) > prDigestTime(rhs.entry.at)
   }
-  return PrConversationDigest(openThreads: openThreads, items: items)
+  return PrConversationDigest(
+    openThreads: openThreads,
+    items: items,
+    verifySummaries: sortedEntries.reversed().compactMap { verifySummaries[$0.id] },
+    verifyFindings: verifyFindings
+  )
 }
 
 /// One tick of the Overview's push rail: a push and the conversation it drew
@@ -317,6 +359,9 @@ func prDigestPushTicks(_ digest: PrConversationDigest) -> [PrDigestPushTick] {
     switch item {
     case .push(let push):
       ticks.append(PrDigestPushTick(push: push))
+    case .verify:
+      guard !ticks.isEmpty else { continue }
+      ticks[ticks.count - 1].commentCount += 1
     case .bot(let group):
       guard !ticks.isEmpty else { continue }
       ticks[ticks.count - 1].commentCount += group.entries.count
@@ -401,12 +446,16 @@ func prDigestInputs(
   // Inline review comments already live in their threads.
   let comments = (snapshot?.comments ?? []).filter { $0.source != "review" }
   for comment in comments {
+    // Verify writes each review over its last summary: that one belongs to the
+    // push it was last written for, not to the one it was first posted under.
+    let isVerifySummary = prIsVerifyAuthor(comment.author, accountIsBot: comment.authorIsBot)
+      && prVerifyMarker(in: comment.body).map { $0.finding == nil } == true
     entries.append(PrDigestEntry(
       id: "comment:\(comment.id)",
       kind: .comment,
       author: comment.author,
       authorIsBot: comment.authorIsBot,
-      at: comment.createdAt ?? comment.updatedAt ?? "",
+      at: (isVerifySummary ? comment.updatedAt ?? comment.createdAt : comment.createdAt ?? comment.updatedAt) ?? "",
       body: comment.body,
       commentGithubId: comment.githubId,
       commentSource: comment.source,

@@ -42,6 +42,9 @@ import { PrCommentEditForm } from "./PrCommentEditForm";
 import { PrReactionBar } from "./PrReactionBar";
 import { Banner } from "../../ui/notice";
 import { usePrCommentEdit } from "./usePrCommentEdit";
+import { PrVerifyCard } from "./PrVerifyCardLazy";
+import { plainEntities } from "../../../../shared/prConversationDigest";
+import { trustedVerifyMarker } from "../../../../shared/verify/verifyTrust";
 import { usePrRuntimePin } from "../state/prMachines";
 
 export type PrReviewThreadCardHandle = {
@@ -67,13 +70,14 @@ type PrReviewThreadCardProps = {
 // image alt text — before flattening the markdown.
 function commentPreview(body: string | null | undefined, max = 90): string {
   if (!body) return "";
-  const flat = body
+  const flat = plainEntities(body
     .replace(/<img[^>]*\balt=["']([^"']*)["'][^>]*>/gi, " $1 ") // keep badge alt text
+    .replace(/<\/?code>/gi, "")            // a word in code stays next to its comma
     .replace(/<[^>]+>/g, " ")              // strip remaining HTML tags
     .replace(/```[\s\S]*?```/g, "code")    // collapse fenced code blocks
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1") // markdown links/images → label
-    .replace(/[#>*_`~|]+/g, " ")           // strip common markdown punctuation
-    .replace(/&[a-z]+;/gi, " ")            // drop HTML entities
+    .replace(/(?:[>*_`~|]|(?<!&)#)+/g, " ") // strip common markdown punctuation
+    .replace(/&(?!(?:amp|lt|gt|quot|nbsp);)[a-z]+;/gi, " ")) // drop the HTML entities it can't name
     .replace(/\s+/g, " ")
     .trim();
   return flat.length > max ? `${flat.slice(0, max).trimEnd()}…` : flat;
@@ -252,6 +256,7 @@ function CommentRow({
     viewerLogin,
   });
 
+  const verify = trustedVerifyMarker(comment);
   let bodyNode: ReactNode = null;
   if (editing) {
     bodyNode = (
@@ -284,6 +289,8 @@ function CommentRow({
         ) : null}
       </>
     );
+  } else if (verify) {
+    bodyNode = <PrVerifyCard marker={verify} body={body ?? ""} repo={`${repoOwner}/${repoName}`} />;
   } else if (body) {
     bodyNode = (
       <PrMarkdown repoOwner={repoOwner} repoName={repoName} dense>

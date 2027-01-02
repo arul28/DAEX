@@ -295,6 +295,16 @@ POST /cloud/internal/event-wake   { topic }   header x-ade-event-wake-secret
 Without `CLOUD_EVENT_WAKE_SECRET` (see "Secrets"), no event wakes a resting
 cloud computer.
 
+### DAEX Verify
+
+`src/verifyGithub.ts` passes pull request events, and a comment `@daex verify`
+by someone who can write to the repository, to the account directory
+(`POST /cloud/internal/verify-event`). A repository without
+[Verify](../../docs/features/ade-cloud/verify.md) is not asked about again for a
+while. `POST /github/verify/publish` posts a finished review with the App's own
+token: the check, the comments and the one summary. Both use
+`CLOUD_EVENT_WAKE_SECRET`. Nothing is posted when the pull request moved on.
+
 ### Deleted accounts
 
 Rows here carry the raw account ID, and the relay hears of no account

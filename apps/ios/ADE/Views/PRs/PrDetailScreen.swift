@@ -1259,6 +1259,7 @@ private struct PrDetailPage: View, Equatable {
       if let nextCapabilities { data.capabilities = nextCapabilities }
       if merged.detail != nil || merged.status != nil || !merged.checks.isEmpty || !merged.files.isEmpty || !merged.reviews.isEmpty || !merged.comments.isEmpty || !populatedParts.isEmpty {
         data.snapshot = merged
+        if statusTask != nil, !unavailable.contains("status") { data.checksAreNewerThanStatus = false }
         data.derive()
         if let snapshotPrId {
           await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
@@ -1419,6 +1420,7 @@ private struct PrDetailPage: View, Equatable {
             data.githubItem = nil
           }
           data.snapshot = merged
+          if !unavailable.contains("status") { data.checksAreNewerThanStatus = false }
           if !unavailable.contains("review_threads") {
             data.reviewThreads = mobileDetail.reviewThreads
           }
@@ -1574,13 +1576,15 @@ private struct PrDetailPage: View, Equatable {
     guard !Task.isCancelled, requestedPrId == effectivePrId, var current = data.snapshot else { return }
     guard current.checks != fresh else { return }
     let wasRunning = checksAreRunning
+    data.checksAreNewerThanStatus = true
     current.checks = fresh
     data.snapshot = current
     data.derive()
     if wasRunning && !checksAreRunning {
       // Settling clears the poll key, which cancels this task: the reload
-      // runs on its own so it is not cancelled with it.
-      Task { await reload(includeLiveSidecars: true) }
+      // runs on its own so it is not cancelled with it. It joins no earlier
+      // read, which could know only the commit before.
+      Task { await reload(includeLiveSidecars: true, minRemoteRevision: .max) }
     }
   }
 
@@ -2008,6 +2012,8 @@ private struct PrDetailPage: View, Equatable {
       author: snapshot?.detail?.author.login ?? githubItem?.author,
       description: cleanedDescription,
       digest: digest,
+      verifySummaries: data.verifySummaries,
+      headSha: data.checksHeadSha,
       threadsById: threadsById,
       isLoadingDescription: isAwaitingPrDetail,
       descriptionState: descriptionState,
@@ -2320,6 +2326,8 @@ struct PrDuoDetailModel {
   var author: String?
   var description: String
   var digest: PrConversationDigest
+  var verifySummaries: [PrVerifyPayload] = []
+  var headSha: String? = nil
   var threadsById: [String: PrReviewThread]
   var isLoadingDescription = false
   var descriptionState: PrDescriptionState? = nil
@@ -3328,6 +3336,8 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
         }
         PrChecksSections(
           checks: model.checks,
+          verifySummaries: model.verifySummaries,
+          headSha: model.headSha,
           overallChecksStatus: model.overallChecksStatus,
           checksReason: model.checksReason,
           missingRequired: model.missingRequired,

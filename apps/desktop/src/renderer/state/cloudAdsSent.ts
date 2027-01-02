@@ -1,4 +1,4 @@
-import type { OpenProjectBinding } from "../../shared/types";
+import type { AgentChatSurface, OpenProjectBinding } from "../../shared/types";
 import { activeCloudRunnerForSession, adeCloudInstanceIdForBinding, recentRunnerMachineKeys } from "./adeCloudLaneIndex";
 import { cloudAccountGeneration, cloudAccountNow, cloudAccountPhonePricedNow } from "./cloudAccountStore";
 import { cloudPhoneHeldBy } from "./cloudPhoneLive";
@@ -53,7 +53,7 @@ export type CloudAdsProofSessionContext = {
   /** The session's real lane id. Never a personal chat's internal workspace lane. */
   laneId?: string | null;
   /** A personal chat passes its surface so a lane runner is never used. */
-  surface?: "work" | "automation" | "personal" | null;
+  surface?: AgentChatSurface | null;
   /** The session's own DAEX Cloud computer, which covers it instead of a runner. */
   ownCloudInstanceId?: string | null;
   recentMachineKeys?: readonly string[] | null;

@@ -2405,6 +2405,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A PR description with a before/after pair, a picture and a video.
   case prMedia = "pr-media"
   case prChecks = "pr-checks"
+  /// A PR that DAEX Verify reviewed, and every state of its card.
+  case prVerify = "pr-verify"
+  case prVerifyChecks = "pr-verify-checks"
+  case prVerifyCards = "pr-verify-cards"
   /// The list and the detail while GitHub is rate limited (`githubRateLimitNoticeText`).
   case prsListRateLimited = "prs-list-rate-limited"
   case prDetailRateLimited = "pr-detail-rate-limited"
@@ -2875,6 +2879,12 @@ struct ADEPreviewScreenHost: View {
       PrDiffPreviewHost()
     case .prChecks:
       PrDetailPreviewHost(tab: .checks, state: "open")
+    case .prVerify:
+      PrDetailPreviewHost(tab: .overview, state: "open", verify: true)
+    case .prVerifyChecks:
+      PrDetailPreviewHost(tab: .checks, state: "open", verify: true)
+    case .prVerifyCards:
+      PrVerifyCardsPreviewHost()
     case .prsListRateLimited:
       PrsListPreviewHost(rateLimitNotice: PrFlatPreviewData.rateLimitNotice)
     case .prDetailRateLimited:

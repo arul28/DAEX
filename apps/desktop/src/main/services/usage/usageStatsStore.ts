@@ -14,6 +14,7 @@ import type {
   AdeUsageProviderSummary,
 } from "../../../shared/types";
 import { assertStorageAnswering } from "../state/unansweringRoots";
+import { NOT_A_VERIFY_LANE_SQL } from "../../../shared/laneCreator";
 import { runUsageStatsReads, type UsageDatabaseRead, type UsageStatsRead } from "./usageStatsDbWorker";
 import type { AdeDb, SqlValue } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
@@ -489,6 +490,9 @@ export async function collectAdeDatabaseUsageStatsAsync(
   return stats;
 }
 
+/** A session that ran in DAEX and is not a DAEX Verify reviewer's. */
+const PERSONS_SESSION_SQL = `${RAN_IN_DAEX_SQL} and not exists (select 1 from lanes vl where vl.id = terminal_sessions.lane_id and not (${NOT_A_VERIFY_LANE_SQL.replace("created_by_json", "vl.created_by_json")}))`;
+
 function* readRows<T>(sql: string, params: SqlValue[] = []): Generator<UsageStatsRead, T[], unknown> {
   return (yield { mode: "all", sql, params }) as T[];
 }
@@ -596,7 +600,7 @@ function* usageStatsPlan(
     select id, lane_id, tool_type, resume_metadata_json, chat_session_id, started_at, ended_at,
            date(started_at, 'localtime') active_date
       from terminal_sessions
-     where ${sessionRange.sql} and ${RAN_IN_DAEX_SQL}
+     where ${sessionRange.sql} and ${PERSONS_SESSION_SQL}
   `, sessionRange.params);
 
   const deltaRows = yield* readRows<{
@@ -794,7 +798,7 @@ function* usageStatsPlan(
           union
           select date(started_at, 'localtime') active_date
             from terminal_sessions
-           where ${sessionRange.sql} and ${RAN_IN_DAEX_SQL}
+           where ${sessionRange.sql} and ${PERSONS_SESSION_SQL}
           union
           select date(d.started_at, 'localtime') active_date
             from session_deltas d
@@ -845,7 +849,7 @@ function* usageStatsPlan(
           union
           select date(started_at, 'localtime') active_date
             from terminal_sessions
-           where ${RAN_IN_DAEX_SQL}
+           where ${PERSONS_SESSION_SQL}
           union
           select date(d.started_at, 'localtime') active_date
             from session_deltas d
@@ -920,9 +924,11 @@ function* usageStatsPlan(
     activityCounts.set(kind, Math.max(activityCounts.get(kind) ?? 0, count));
   }
 
-  const activeLaneRow = yield* readCount("select count(*) count from lanes where archived_at is null");
-  const laneCreatedRow = yield* readCount(`select count(*) count from lanes where ${rangeClause("created_at", range).sql}`, rangeClause("created_at", range).params);
-  const laneArchivedRow = yield* readCount(`select count(*) count from lanes where archived_at is not null and ${rangeClause("archived_at", range).sql}`, rangeClause("archived_at", range).params);
+  // A lane of a DAEX Verify review is none that a person or an agent of theirs made.
+  const notVerify = ` and ${NOT_A_VERIFY_LANE_SQL}`;
+  const activeLaneRow = yield* readCount(`select count(*) count from lanes where archived_at is null${notVerify}`);
+  const laneCreatedRow = yield* readCount(`select count(*) count from lanes where ${rangeClause("created_at", range).sql}${notVerify}`, rangeClause("created_at", range).params);
+  const laneArchivedRow = yield* readCount(`select count(*) count from lanes where archived_at is not null and ${rangeClause("archived_at", range).sql}${notVerify}`, rangeClause("archived_at", range).params);
   const artifactRow = yield* readCount(`select count(*) count from computer_use_artifacts where ${artifactRange.sql}`, artifactRange.params);
   const automationRow = yield* readCount(`select count(*) count from automation_runs where ${rangeClause("started_at", range).sql}`, rangeClause("started_at", range).params);
   const workerRow = yield* readCount(`select count(*) count from worker_agent_runs where ${rangeClause("created_at", range).sql}`, rangeClause("created_at", range).params);
@@ -1266,7 +1272,7 @@ export function collectDatabaseActivityDays(
   const sessions = safeAll<{ started_at: string; tool_type: string | null; chat_session_id: string | null }>(
     db,
     `select started_at, tool_type, chat_session_id from terminal_sessions
-      where ${RAN_IN_DAEX_SQL}${oldestIso ? " and started_at >= ?" : ""}`,
+      where ${PERSONS_SESSION_SQL}${oldestIso ? " and started_at >= ?" : ""}`,
     sinceParams,
   );
   for (const row of sessions) add(isoDate(row.started_at), isChatSession(row) ? 0 : 1, 1);

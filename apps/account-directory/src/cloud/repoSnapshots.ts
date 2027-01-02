@@ -44,6 +44,8 @@ import {
   type CloudEnv,
 } from "./store";
 import { channelTemplate, isSnapshotBaseCurrent, parseAdeTemplateBuild, readUpdateTargets } from "./updates";
+import { verifyMayRefreshSnapshot } from "../../../desktop/src/shared/verify/verifyPolicy";
+import type { VerifySnapshotPiggyback, VerifySnapshotRefreshPolicy } from "../../../desktop/src/shared/verify/verifyTypes";
 
 export { REPO_SNAPSHOT_JOB_KIND } from "./repoSnapshotJob";
 
@@ -585,6 +587,30 @@ export async function enqueueRepoSnapshotForComputer(
       forceRefreshMinIntervalMs: args.forceRefreshMinIntervalMs,
       verifiedDeps: namesFeature(computer.ade_features, CLOUD_SNAPSHOT_DEPS_FEATURE),
     },
+    deps,
+  );
+}
+
+/**
+ * DAEX Verify's way to refresh the shared snapshot: it starts computers of the repository anyway, so
+ * the one that finds clean main changed pays for the next ones. Every later computer of the account
+ * starts from that disk, so a pull request's code must never be on it (`verifyMayRefreshSnapshot`).
+ * A computer that took a review is refused by the server's own record, whatever it says about itself.
+ */
+export async function refreshSnapshotFromVerify(
+  env: CloudEnv,
+  { userId, repo, at, policy, lastRefreshAt, now }: { userId: string; repo: string; at: VerifySnapshotPiggyback; policy: VerifySnapshotRefreshPolicy; lastRefreshAt: number | null; now: number },
+  deps?: EnqueueSnapshotDeps,
+): Promise<CloudRepoSnapshotRefreshResult> {
+  const computer = await ownedComputer(env, userId, at.instanceId);
+  if (!computer) return { queued: false, reason: "computer_not_found" };
+  const reviewed = computer.machine_key && await env.DB.prepare("select 1 as found from cloud_verify_runs where user_id = ? and lower(machine_key) = lower(?) limit 1").bind(userId, computer.machine_key).first<{ found: number }>();
+  const decision = verifyMayRefreshSnapshot(policy, { ...at, untrustedCodeSeen: at.untrustedCodeSeen || Boolean(reviewed) }, { commitDrift: SNAPSHOT_REFRESH_COMMIT_DRIFT, lastRefreshAt, now });
+  if (!decision.run) return { queued: false, reason: decision.reason };
+  if (!await takeRequest(env, userId, "repo_snapshot_refresh", now)) return { queued: false, reason: "rate_limited" };
+  return await enqueueRepoSnapshotForComputer(
+    env,
+    { userId, instanceId: at.instanceId, repoOrigin: `github.com/${repo.toLowerCase()}`, setupKey: at.setupKey ?? "", now, forceRefresh: true, forceRefreshMinIntervalMs: SNAPSHOT_FORCE_REFRESH_MIN_INTERVAL_MS },
     deps,
   );
 }

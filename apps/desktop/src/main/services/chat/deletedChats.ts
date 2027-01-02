@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import zlib from "node:zlib";
 import type {
   DeletedChat,
   DeletedChatDetailArgs,
@@ -22,6 +21,7 @@ import {
   type ExternalSessionProvider,
 } from "../../../shared/types/externalSessions";
 import { decodeConnectionRoute, isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../shared/connectionRoute";
+import { readHistoryFileSync } from "../storage/historyCompression";
 import type { AdeDb } from "../state/kvDb";
 import { providerPointersFromChatRecord } from "../externalSessions/liveChatProviderRefs";
 import { isWellFormedExternalSessionId } from "../externalSessions/sessionIds";
@@ -488,7 +488,8 @@ export function recordChatsDeletedWithLane(db: DeletedChatsDb, args: {
     const record = before ? overBefore(before, current) : current;
     if (!record) continue;
     // Ephemeral side chats go with their parent; full DAEX chats (including subagent chats) are listed.
-    if (asText(record.sideChatParentSessionId)) continue;
+    // So do a review's own chats.
+    if (asText(record.sideChatParentSessionId) || asText(record.verifyRunId)) continue;
     if (recordDeletedChat(db, {
       id: row.id,
       laneId: args.laneId,
@@ -766,11 +767,11 @@ export type DeletedChatReopenSource = {
  * A deleted chat's preview from DAEX's kept transcript, for a chat whose agent
  * copy is gone: the person's messages and the agent's replies, in order.
  */
-function keptTranscriptDetail(row: DeletedChatRow, transcriptPath: string): ExternalSessionDetail {
+function keptTranscriptDetail(row: DeletedChatRow, transcriptPath: string, logger: LoggerLike): ExternalSessionDetail {
   const messages: ExternalSessionDetail["messages"] = [];
   try {
-    const raw = fs.readFileSync(transcriptPath);
-    const text = transcriptPath.endsWith(".gz") ? zlib.gunzipSync(raw).toString("utf8") : raw.toString("utf8");
+    const raw = readHistoryFileSync(transcriptPath);
+    const text = raw.toString("utf8");
     const envelopes: Array<{ sessionId?: unknown; timestamp?: unknown; event?: { type?: unknown; text?: unknown; messageId?: unknown } }> = [];
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue;
@@ -797,8 +798,10 @@ function keptTranscriptDetail(row: DeletedChatRow, transcriptPath: string): Exte
       }
       messages.push({ role, text: envelope.event.text, at: Number.isFinite(at) ? at : null });
     }
-  } catch {
+  } catch (error) {
     // An unreadable copy previews as empty; reopening still says what failed.
+    // Usually an over-cap gzip transcript; log the reason without its content.
+    logger.warn("deleted_chats.kept_transcript_unreadable", { sessionId: row.id, error: getErrorMessage(error) });
   }
   const lastAt = Date.parse(row.lastActiveAt ?? row.deletedAt);
   return {
@@ -1103,7 +1106,7 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
     if (!before || replayKept) {
       const kept = keptTranscriptOf(row.id);
       if (kept) {
-        const keptDetail = keptTranscriptDetail(row, kept);
+        const keptDetail = keptTranscriptDetail(row, kept, deps.logger);
         if (keptDetail.messages.length > 0 || replayKept) return keptDetail;
       }
     }

@@ -1,5 +1,6 @@
 import type { PrLaneNextStep } from "../prNextStep";
 import type { PrChatWatchSummary } from "../prWatch";
+import type { VerifyMarker } from "../verify/verifyGithubFormat";
 
 // ---------------------------------------------------------------------------
 // PR types
@@ -1638,6 +1639,8 @@ export type PrTimelineEvent =
       state: "pending" | "approved" | "changes_requested" | "commented" | "dismissed";
       body: string | null;
       isBot: boolean;
+      /** Set only when DAEX's GitHub App wrote it (`verifyTrust.ts`). */
+      verify?: VerifyMarker | null;
     })
   | (PrTimelineEventBase & {
       type: "review_thread";
@@ -1660,6 +1663,8 @@ export type PrTimelineEvent =
       commentId: string;
       body: string | null;
       isBot: boolean;
+      /** Set only when DAEX's GitHub App wrote it (`verifyTrust.ts`). */
+      verify?: VerifyMarker | null;
       commentGithubId?: number | null;
       commentNodeId?: string | null;
       reactions?: PrReviewThreadReaction[];
