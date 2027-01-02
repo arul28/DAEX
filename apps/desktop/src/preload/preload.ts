@@ -3798,7 +3798,8 @@ async function callChatLaunchById<T>(
     }
     if (launchId) rememberRuntimeLaunch(launchId);
   }
-  return await callChatLaunchAction<T>(pin, action, { args });
+  // The person typed a queued message in this window.
+  return await callChatLaunchAction<T>(pin, action, { args: method === "queueMessage" ? { ...args, inputOrigin: await sessionInputOriginFor(pin) } : args });
 }
 
 async function readLegacySyncStatuses(

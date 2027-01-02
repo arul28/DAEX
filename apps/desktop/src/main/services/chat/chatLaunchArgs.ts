@@ -316,6 +316,18 @@ export function notePersonLaunchPrompt(
   }
 }
 
+/** A message a person typed while the launch's lane is set up, as the host verified it. */
+export function notePersonLaunchMessage(
+  chats: { expectPersonCloudTags?(args: { sessionId: string; text: string; clientSendId?: string }): void } | null | undefined,
+  message: ChatLaunchQueueMessageArgs,
+): void {
+  chats?.expectPersonCloudTags?.({
+    sessionId: message.launchId,
+    text: message.displayText ?? message.text,
+    ...(message.clientSendId ? { clientSendId: message.clientSendId } : {}),
+  });
+}
+
 /**
  * A launch's chat: the `chat.create` fields plus the harness selection the
  * desktop composer names by id (the brain resolves it against its own preset

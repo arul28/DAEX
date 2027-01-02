@@ -277,6 +277,7 @@ import {
   type LaneDependencyStatusDeps,
 } from "../lanes/laneDependencyStatus";
 import {
+  notePersonLaunchMessage,
   notePersonLaunchPrompt,
   parseAgentChatFileRefs,
   parseChatLaunchArgs,
@@ -1462,7 +1463,12 @@ function buildChatDomainService(
     resumeCloudCliSignIn: (args?: unknown) => launches().resumeCloudCliSignIn(parseResumeCloudCliSignInArgs(args)),
     retryLaunch: (args?: unknown) => launches().retry(parseChatLaunchIdArgs(args, "chat.retryLaunch")),
     startLaunchNow: (args?: unknown) => launches().startNow(parseChatLaunchIdArgs(args, "chat.startLaunchNow")),
-    queueLaunchMessage: (args?: unknown) => launches().queueMessage(parseChatLaunchQueueMessageArgs(args)),
+    queueLaunchMessage: (args?: unknown) => {
+      const { inputOrigin, ...record } = readObjectActionArg(args, "chat.queueLaunchMessage");
+      const message = parseChatLaunchQueueMessageArgs(record);
+      if (parseSessionInputOrigin(inputOrigin)) notePersonLaunchMessage(agentChatService, message);
+      return launches().queueMessage(message);
+    },
     completeLaunchClient: (args?: unknown) => launches().completeClient(parseChatLaunchCompleteClientArgs(args)),
     getParallelLaunchState: (args?: { parentLaneId?: string }) => {
       const parentLaneId = requireNonEmptyString(args?.parentLaneId, "parentLaneId");
@@ -7904,8 +7910,12 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
-      create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
-        return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
+      async create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
+        const typed = parseSessionInputOrigin(inputOrigin) != null;
+        const created = await runtime.ptyService.create(args, typed ? { openingSubmit: { origin: "desktop" } } : undefined);
+        const prompt = args.runtimeCliLaunch?.initialPrompt;
+        if (typed && prompt) runtime.agentChatService?.noteCliPersonText?.({ sessionId: created.sessionId, text: prompt });
+        return created;
       },
       async sendToSession({ inputOrigin, ...args }: PtySendToSessionArgs & { inputOrigin?: unknown }) {
         if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");

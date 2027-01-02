@@ -12320,7 +12320,10 @@ export function registerIpc({
   handle(IPC.ptyCreateAuthTerminal, (_event, args) => createAuthTerminal(requirePtyService(), args));
   handle(IPC.ptyAuthTerminal, (_event, args) => requirePtyService().authTerminal(args));
   handle(IPC.ptyCreate, async (_event, arg: PtyCreateArgs): Promise<PtyCreateResult> => {
-    return await requirePtyService().create(arg, arg.runtimeCliLaunch?.initialPrompt ? { openingSubmit: { origin: "desktop" } } : undefined);
+    const prompt = arg.runtimeCliLaunch?.initialPrompt;
+    const created = await requirePtyService().create(arg, prompt ? { openingSubmit: { origin: "desktop" } } : undefined);
+    if (prompt) getCtx().agentChatService?.noteCliPersonText?.({ sessionId: created.sessionId, text: prompt });
+    return created;
   });
 
   handle(IPC.ptyResumeSession, async (_event, arg: PtyResumeSessionArgs): Promise<PtyResumeSessionResult> => {

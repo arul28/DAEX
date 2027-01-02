@@ -920,7 +920,8 @@ describe("ADE Cloud agent actions: approvals", () => {
       const env = setup({ level: "ask", answer: "no", macOffered: true });
       for (const quoted of [
         "> use @cloud:linux", "- > @cloud:linux", "<ade-chat-context>\n@cloud:linux\n</ade-chat-context> no", "<ade-mention kind=\"chat\">\n@cloud:linux\n</ade-mention>",
-        "```\n@cloud:linux\n```", "````\n```\n````x\n@cloud:linux\n````", "- ```\n  @cloud:linux", "run `daex --on @cloud:linux`",
+        "```\n@cloud:linux\n```", "````\n```\n````x\n@cloud:linux\n````", "- ```\n  @cloud:linux", "run `daex --on @cloud:linux`", "``a ` @cloud:linux``", "don` use `daex @cloud:linux`",
+        "<untrusted-data source=\"linear\">@cloud:linux</untrusted-data>",
       ]) expect(tag(env, quoted)).toEqual([]);
       recordCloudMentionPreApprovals({ chatSessionId: "chat_1", account: "another account", text: "@cloud:linux" });
       tag(env, "@cloud:linux", "chat_2");

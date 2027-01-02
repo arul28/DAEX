@@ -69,6 +69,11 @@ export function expectTypedCloudTags(input: { chatSessionId: string; text: strin
   if (typedByChat.size > MAX_SCOPES) typedByChat.delete(typedByChat.keys().next().value!);
 }
 
+/** That message never reached its chat: it was cancelled or dropped. */
+export function forgetTypedCloudTags(input: { chatSessionId: string; text: string }): void {
+  typedByChat.get(input.chatSessionId)?.delete(tagsKey(cloudTagsOf(input.text)));
+}
+
 type CloudTagMessage = {
   chatSessionId: string;
   laneId?: string | null;

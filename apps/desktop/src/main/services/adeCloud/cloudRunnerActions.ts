@@ -615,6 +615,8 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       }
     };
     let recordNow: CloudLaunchRecord = await api.startLaunch(payload, beforeSend).catch(async (error: unknown) => {
+      // Never sent, or the server said no: there is no Mac. After a lost reply there may be one.
+      if (!attempt.sent || (error instanceof CloudApiError && error.status >= 400 && error.status < 500)) releaseCloudTagGrant(launchId);
       if (!attempt.sent || (!attempt.stopped && !attempt.stoppedInstances.size)) throw error;
       const found = await readStoppedLaunch();
       if (!attempt.stopped && (!found.instanceId || !attempt.stoppedInstances.has(found.instanceId))) throw error;

@@ -424,7 +424,7 @@ import { chatIdleStateUnknownHere } from "../../../shared/chatWait";
 import { isUserOnlyConsentCard, USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
 import { isCloudUseQuestionCard } from "../../../shared/cloudLaneApprovalCard";
 import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
-import { expectTypedCloudTags, recordCloudMentionPreApprovals, recordTypedCloudTags } from "../adeCloud/cloudRunnerMentionApproval";
+import { expectTypedCloudTags, forgetTypedCloudTags, recordCloudMentionPreApprovals, recordTypedCloudTags } from "../adeCloud/cloudRunnerMentionApproval";
 import { CONNECT_METHOD_QUESTION_ID, connectMethod, connectProviderSpec, isSelfRunConnectMethod, readIntegrationConnectRequestCard } from "../../../shared/integrationConnect";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
 import { personalHostPathContext, validatePersonalAttachmentRoots } from "./personalHostPaths";
@@ -34945,6 +34945,8 @@ export function createAgentChatService(args: {
         noteCloudTags(recordTypedCloudTags, managed.session.id, managed.session.laneId ?? null, decoratedEvent.displayText ?? decoratedEvent.text, {
           metadata: decoratedEvent.metadata,
         });
+      } else {
+        forgetTypedCloudTags({ chatSessionId: managed.session.id, text: decoratedEvent.displayText ?? decoratedEvent.text });
       }
     }
     if (!options.historicalReceipt && decoratedEvent.type === "user_message" && isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
@@ -50449,7 +50451,7 @@ export function createAgentChatService(args: {
         const feedback = plan && !approvesPlan && response.decision !== "cancel" ? response.responseText?.trim() : "";
         if (feedback) {
           queueMicrotask(() => {
-            void messageSession({ sessionId: managed.session.id, text: feedback, kind: "queue" }, { sentByUser: true })
+            void messageSession({ sessionId: managed.session.id, text: feedback, kind: "queue" }, response.byPerson === true ? { sentByUser: true } : undefined)
               .catch((error) => {
                 logger.warn("agent_chat.acp_plan_feedback_failed", { sessionId: managed.session.id, error: getErrorMessage(error) });
               });
@@ -91697,7 +91699,10 @@ export function createAgentChatService(args: {
   ): void => {
     if (options.tombstonePersistedSteer) forgetPersistedSteer(managed, steerId);
     claimSteerSettlement(managed, steerId);
-    if (options.removedSteer) settleCancelledSteerRow(managed, options.removedSteer);
+    if (options.removedSteer) {
+      forgetTypedCloudTags({ chatSessionId: managed.session.id, text: options.removedSteer.displayText ?? options.removedSteer.text });
+      settleCancelledSteerRow(managed, options.removedSteer);
+    }
     else takeAcceptedSteerRow(managed, steerId);
     emitChatEvent(managed, {
       type: "system_notice",
@@ -115584,8 +115589,11 @@ ${schedule.prompt}`
     if (tags.some((tag) => tag.os === "linux")) cloudUseHost?.onCloudTag(chatSessionId);
   };
   /** A message the host says a person typed (`sentByUser`): its tags count once it reaches the chat. */
-  const expectCloudTags = (args: { sessionId: string; text: string; displayText?: string | null; clientSendId?: string | null }, typed: boolean | undefined): void => {
-    if (typed === true) expectTypedCloudTags({ chatSessionId: args.sessionId, text: args.displayText ?? args.text, sendId: args.clientSendId });
+  const expectCloudTags = (
+    args: { sessionId: string; text: string; displayText?: string | null; clientSendId?: string | null; metadata?: AgentChatEventMetadata | null },
+    typed: boolean | undefined,
+  ): void => {
+    if (typed === true && !isPlainPromptMessage(args.metadata)) expectTypedCloudTags({ chatSessionId: args.sessionId, text: args.displayText ?? args.text, sendId: args.clientSendId });
   };
   /** A person's text for a CLI session, as the host verified it. */
   const noteCliPersonText = ({ sessionId, text, messageId }: { sessionId: string; text: string; messageId?: string | null }): void => {
@@ -116413,7 +116421,7 @@ ${schedule.prompt}`
     // A lane share move's chat makes its first send a plain prompt
     // (`withLaneShareMoveFirstSend`), after the caller's author is removed.
     sendMessage: ((sendArgs: AgentChatSendArgs, options?: SendMessageOptions) => {
-      expectCloudTags(sendArgs, sendArgs.sentByUser);
+      expectCloudTags(sendArgs, sendArgs.sentByUser === true && options?.author?.kind !== "guest");
       return sendWhenDriveAnswers(withHostMessageAuthor(sendArgs, options?.author), options);
     }) as typeof sendMessage,
     waitForStorage,

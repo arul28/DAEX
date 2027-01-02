@@ -497,6 +497,7 @@ import {
   requireCloudKeyVersion,
   excludedThreadCommentsField,
   guestCommentsField,
+  notePersonLaunchMessage,
   notePersonLaunchPrompt,
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
@@ -6787,8 +6788,12 @@ function registerChatRemoteCommands({ args, register }: RemoteCommandRegistratio
     requireChatLaunchService().retry(parseChatLaunchIdArgs(payload, "chat.retryLaunch")));
   register("chat.startLaunchNow", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().startNow(parseChatLaunchIdArgs(payload, "chat.startLaunchNow")));
-  register("chat.queueLaunchMessage", { viewerAllowed: true }, async (payload) =>
-    requireChatLaunchService().queueMessage(parseChatLaunchQueueMessageArgs(payload)));
+  register("chat.queueLaunchMessage", { viewerAllowed: true }, async (payload, context) => {
+    const launches = requireChatLaunchService();
+    const message = parseChatLaunchQueueMessageArgs(payload);
+    if (context.controller && !context.readOnly && !context.author) notePersonLaunchMessage(args.agentChatService, message);
+    return launches.queueMessage(message);
+  });
   register("chat.completeLaunchClient", { viewerAllowed: true }, async (payload) =>
     requireChatLaunchService().completeClient(parseChatLaunchCompleteClientArgs(payload)));
   register("chat.send", { viewerAllowed: true, queueable: true }, async (payload, context) => {

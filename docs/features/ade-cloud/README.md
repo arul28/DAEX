@@ -3206,7 +3206,8 @@ containing edits is never a source for a new repository snapshot.
   Mac. It counts only when the host itself saw a person send the
   text (the desktop, or a paired phone or browser), once for each message and
   from when they typed it, because an agent's shell can send a message with no
-  mark. Quotes, code, and text from an agent, an automation, a guest or an
+  mark. In memory only: after a restart, for an edited queued message, and for
+  the first prompt of a new cloud lane, the question asks. Quotes, code, and text from an agent, an automation, a guest or an
   outside app never count. It beats an older "no" for
   that chat and leaves the "no" saved; a newer "no" beats it, and so does an
   answer the account can't confirm. It closes an open question whose
