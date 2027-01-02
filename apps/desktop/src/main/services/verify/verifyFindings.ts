@@ -174,23 +174,30 @@ export function scientistAnswerIn(text: string): ScientistAnswer | null {
 /** The only reasons that drop a bug which a script proved. "Unlikely" is not one: it happened four runs in a row. */
 const DROPS_A_PROVEN_BUG: ReadonlySet<string> = new Set(["INTENDED_BEHAVIOR", "UNREALISTIC_CALLER", "BROKEN_HARNESS"]);
 
-export type JudgeVerdict = { id: string; keep: boolean; reason: string; severity: VerifySeverity | null };
+/** `of`: for DUPLICATE, the report that says the same bug. */
+export type JudgeVerdict = { id: string; keep: boolean; reason: string; severity: VerifySeverity | null; of: string | null };
 
 export const judgeVerdictsIn = (text: string): Map<string, JudgeVerdict> =>
   new Map(jsonObjectsIn(text).flatMap((raw) => (typeof raw.id === "string" && typeof raw.keep === "boolean"
-    ? [[raw.id, { id: raw.id, keep: raw.keep, reason: textOf(raw.reason, 60).toUpperCase().replace(/[\s-]+/g, "_"), severity: severityOf(raw.severity) }] as const] : [])));
+    ? [[raw.id, { id: raw.id, keep: raw.keep, reason: textOf(raw.reason, 60).toUpperCase().replace(/[\s-]+/g, "_"), severity: severityOf(raw.severity), of: textOf(raw.of, 80) || null }] as const] : [])));
 
 /**
  * The findings the judge lets through. A proven one stays unless the judge names one of the three
  * reasons above, and stays when there is no judge. One that was only read needs the judge's yes.
+ * A duplicate goes only when the report it names stays (or is one of `earlier`, which are open still)
+ * and is at least as sure, so the bug itself is always shown.
  */
-export function judgedFindings(findings: readonly VerifyFinding[], verdicts: ReadonlyMap<string, JudgeVerdict>): VerifyFinding[] {
-  return findings
+export function judgedFindings(findings: readonly VerifyFinding[], verdicts: ReadonlyMap<string, JudgeVerdict>, earlier: readonly VerifyFinding[] = []): VerifyFinding[] {
+  const isCopy = (finding: VerifyFinding) => { const verdict = verdicts.get(finding.id); return verdict?.keep === false && verdict.reason === "DUPLICATE"; };
+  const kept = findings
     .filter((finding) => {
       const verdict = verdicts.get(finding.id);
       if (finding.tier === "PROVEN") return !verdict || verdict.keep || !DROPS_A_PROVEN_BUG.has(verdict.reason);
       return verdict?.keep === true;
-    })
+    });
+  const shown = new Map([...earlier, ...kept.filter((finding) => !isCopy(finding))].map((finding) => [finding.id, finding]));
+  return kept
+    .filter((finding) => !isCopy(finding) || shown.get(verdicts.get(finding.id)?.of ?? "")?.tier !== "PROVEN")
     .map((finding) => ({ ...finding, severity: verdicts.get(finding.id)?.severity ?? finding.severity }))
     .sort((a, b) => (a.tier === b.tier ? rank(a.severity) - rank(b.severity) : a.tier === "PROVEN" ? -1 : 1));
 }

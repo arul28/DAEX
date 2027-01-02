@@ -327,14 +327,18 @@ private func prVerifyFence(_ text: Substring) -> (code: String, rest: Substring)
 /// `safeProse` undone for a place that shows no Markdown: its entities, its
 /// `<code>` and the zero-width spaces that keep a mention from linking.
 private func prVerifyPlainText<Text: StringProtocol>(_ text: Text) -> String {
-  String(text)
-    .replacing(#/</?code>/#, with: "")
+  prPlainEntities(String(text).replacing(#/</?code>/#, with: ""))
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// A comment's entities as the characters they stand for, for plain text (desktop `plainEntities`).
+func prPlainEntities(_ text: String) -> String {
+  text
     .replacing("\u{200B}", with: "")
     .replacing(#/&(?:#(\d{1,6})|(amp|lt|gt));/#) { match -> String in
       if let code = match.1 { return UInt32(code).flatMap(UnicodeScalar.init).map { String(Character($0)) } ?? "" }
       return match.2 == "amp" ? "&" : match.2 == "lt" ? "<" : ">"
     }
-    .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 /// An explanation as styled text. It is parsed once, as GitHub does, so an

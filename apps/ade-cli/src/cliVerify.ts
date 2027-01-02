@@ -157,7 +157,7 @@ export function buildVerifyPlan(args: string[]): CliPlan {
       return [
         ...commands(found.evidence).map((line) => `- ${line}`),
         ...commands(recipe.install).map((line) => `install: ${line}`),
-        asString(recipe.start) ? `start: ${asString(recipe.start)} (port ${String(recipe.port ?? "?")})` : "Nothing says how the app starts.",
+        asString(recipe.start) ? `start: ${asString(recipe.start)}${typeof recipe.port === "number" ? ` (port ${recipe.port})` : " (no port found)"}` : "Nothing says how the app starts.",
       ].join("\n");
     });
   }

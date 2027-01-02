@@ -521,16 +521,18 @@ export function buildTimelineEvents(args: {
   // Issue comments (not tied to a review thread).
   for (const comment of args.comments) {
     if (comment.source !== "issue") continue;
+    const verify = trustedVerifyMarker(comment);
     events.push({
       id: `comment:${comment.id}`,
       type: "issue_comment",
-      timestamp: comment.createdAt ?? new Date(0).toISOString(),
+      // Verify writes each new review over its own summary, so that one is as old as its last change.
+      timestamp: (verify?.kind === "summary" ? comment.updatedAt : null) ?? comment.createdAt ?? new Date(0).toISOString(),
         author: comment.author,
         avatarUrl: comment.authorAvatarUrl,
         commentId: comment.id,
         body: comment.body,
         isBot: isPrBotAuthor(comment.author, comment.authorIsBot),
-        verify: trustedVerifyMarker(comment),
+        verify,
         commentGithubId: comment.githubId ?? null,
         commentNodeId: comment.nodeId ?? null,
         reactions: comment.reactions ?? [],

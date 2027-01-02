@@ -38,16 +38,19 @@ func prDigestPreview(_ body: String?, max: Int = 140) -> String {
   var text = prStripHtmlComments(body)
   let replacements: [(String, String)] = [
     (#"(?i)<details>[\s\S]*?</details>"#, " "),
+    (#"(?i)</?code>"#, ""),
     (#"<[^>]+>"#, " "),
     (#"```[\s\S]*?```"#, " "),
     (#"!\[[^\]]*\]\([^)]*\)"#, " "),
     (#"\[([^\]]+)\]\([^)]*\)"#, "$1"),
-    (#"[`*_>#~|]"#, ""),
-    (#"\s+"#, " "),
   ]
   for (pattern, template) in replacements {
     text = text.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
   }
+  // Before `#` is taken out: "&#64;" would be left as "&64;".
+  text = prPlainEntities(text)
+    .replacingOccurrences(of: #"[`*_>#~|]"#, with: "", options: .regularExpression)
+    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
   text = text.trimmingCharacters(in: .whitespacesAndNewlines)
   // Keep the first sentence when it is long enough to stand alone.
   var pick = text

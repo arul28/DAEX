@@ -42,6 +42,9 @@ const ground = ({ run, config, sandbox }: VerifyRunAssignment): string => {
   ].join("\n\n");
 };
 
+/** People read these on GitHub, where code that is not marked as code loses its characters. */
+const WRITING = "In a title or explanation, put every piece of code, name, path and pattern in `backticks`. The explanation is shown under the title, so do not say the title again.";
+
 const CANDIDATE_LINE = `{"file":"src/a.ts","line":42,"endLine":45,"severity":"critical|high|medium","title":"What goes wrong, in one short sentence","explanation":"The input or order of events that causes it, what happens, and what should have happened."}`;
 
 export function detectivePrompt(assignment: VerifyRunAssignment, lens: VerifyLens, shard: VerifyShard, known: readonly VerifyFinding[]): string {
@@ -51,6 +54,7 @@ export function detectivePrompt(assignment: VerifyRunAssignment, lens: VerifyLen
     `Your question: ${lens.look}`,
     "Report bugs this pull request causes, in the code it changes or in code that uses it. Leave out style, naming, missing tests, speculation and bugs that were there before.",
     `Write each bug the moment you find it, as one line of JSON and nothing else on that line (use the line number in the NEW file):\n${CANDIDATE_LINE}`,
+    WRITING,
     "One bug is never a reason to stop: read EVERY file listed below to its end. After each file write a line `CHECKED path/to/file`. Finding nothing is a good answer.",
     ...(known.length ? [`These are known already. Do not report them again:\n${known.map((finding) => `- ${finding.file}:${finding.line} ${finding.title}`).join("\n")}`] : []),
     `Files:\n${shard.files.map((file) => `- ${file.path}`).join("\n")}`,
@@ -73,6 +77,7 @@ export function scientistPrompt(assignment: VerifyRunAssignment, candidate: Veri
     return [
       "Another reviewer suspects this bug in a pull request. Read the code and try to show that it is WRONG. Only a bug that survives that is real.",
       ground(assignment), quoted("bug", bug),
+      WRITING,
       answer(`{"verdict":"static|refuted","explanation":"What you traced, step by step, and what happens."}`),
     ].join("\n\n");
   }
@@ -98,6 +103,7 @@ export function scientistPrompt(assignment: VerifyRunAssignment, candidate: Veri
     ].join("\n"),
     ...(verifyMd ? ["How this project runs (VERIFY.md):", quoted("verify_md", verifyMd)] : []),
     "If reading the code shows there is no bug, say `refuted`. If it is real but no script can show it, say `static` and explain what you traced.",
+    WRITING,
     answer(`{"verdict":"repro|static|refuted","explanation":"What goes wrong and why, for the pull request's author.","fileName":"path/of/new/file","content":"the whole file","command":"node path/of/new/file"}`),
   ].join("\n\n");
 }
@@ -130,10 +136,12 @@ export function judgePrompt(assignment: VerifyRunAssignment, findings: readonly 
       "- UNREALISTIC_CALLER: no caller in the repository can pass what the script passes, and it is not a public interface.",
       "- BROKEN_HARNESS: the script tests something other than the project's code, or its own mistake makes the result.",
       "That a PROVEN bug is rare, small or unlikely is never a reason.",
+      "When several reports say the same bug (one fix corrects them all), keep the one whose place and words are clearest, a PROVEN one if there is one. For each of the others say keep:false, the reason DUPLICATE, and the id you keep as \"of\". Two bugs on one line that need two fixes are not duplicates.",
       "Keep a bug that was only read when you traced it yourself and are sure it happens. Otherwise say keep:false with a short reason.",
       "For an EARLIER bug, say keep:false with the reason FIXED only when you read the code that fixes it, or the code with the bug is gone. In every other case say keep:true.",
     ].join("\n"),
     quoted("reports", [...findings.map((finding) => shown(finding, false)), ...earlier.map((finding) => shown(finding, true))].join("\n\n---\n\n")),
-    `Write one line of JSON for EVERY id:\n{"id":"…","keep":true,"reason":"REAL|INTENDED_BEHAVIOR|UNREALISTIC_CALLER|BROKEN_HARNESS|NOT_A_BUG|FIXED","severity":"critical|high|medium"}`,
+    `Write one line of JSON for EVERY id:\n{"id":"…","keep":true,"reason":"REAL|INTENDED_BEHAVIOR|UNREALISTIC_CALLER|BROKEN_HARNESS|DUPLICATE|NOT_A_BUG|FIXED","severity":"critical|high|medium"}
+A DUPLICATE has one more field: "of":"the id you keep".`,
   ].join("\n\n");
 }

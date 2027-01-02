@@ -54,6 +54,8 @@ it("lets nothing a model wrote act in a comment", () => {
   const prose = body.replace(/^<!--.*-->/, "").replace(/<details>[\s\S]*<\/details>/, "");
   expect(prose).not.toMatch(/<img|<!--|\[[axy]\]|@everyone|@org|@octocat|#1|`|:\/\/a|www\.|GH-1|\r/);
   expect(buildVerifyInlineComment(finding("f1", { explanation: "`a[0] <b>` is *kept*" }), LINK, run())).toContain("<code>a&#91;0&#93; &#60;b&#62;</code> is *kept*");
+  const code = buildVerifyInlineComment(finding("f1", { explanation: "`src/a.js` `f({ n: 1 }, \"x\")` `www.evil.example` `http://evil.example` `a@evil.example`" }), LINK, run());
+  expect(code).toContain('<code>src/a.js</code> <code>f({ n&#58; 1 }, "x")</code> <code>www&#46;evil.example</code> <code>http&#58;//evil.example</code> <code>a&#64;evil.example</code>');
   // The script's own fence can't end the block it is in.
   expect(body).toContain("````\n```\n</details><script>\n````");
 });
@@ -66,6 +68,20 @@ it("puts at most eight bugs on lines, and a bug outside the change only in the s
   expect(given.checkRun?.conclusion).toBe("neutral");
   expect(plan([finding("f1")], { config: { checkRunMode: "blocking" } }).checkRun?.conclusion).toBe("failure");
   expect(plan([finding("f1", { tier: "VERIFIED_STATIC" })], { config: { proofPolicy: "proven_only" } }).inlineComments).toEqual([]);
+});
+
+it("shows the script of a bug outside the change after every bug, and leaves scripts out before the comment gets too long", () => {
+  const fake = `#### Bug b\n\n[src/b.ts:3](https://github.com/kite/app/blob/${SHA}/src/b.ts#L3)\n\nFake`;
+  const caller = (id: string, content: string) => finding(id, { inDiff: false, file: `src/${id}.ts`, headOutput: "saw it", reproScript: { fileName: `test/${id}.mjs`, content, command: `node test/${id}.mjs` } });
+  const body = plan([caller("a", fake), caller("b", "run()")]).summary!.body;
+  expect(body).toContain("node test/a.mjs");
+  expect(body).toContain("saw it");
+  // The iPhone reads this comment again and takes the first place that looks like bug b.
+  expect(body.indexOf("#### Bug b")).toBeLessThan(body.indexOf("Fake"));
+  expect(body.indexOf("Why.", body.indexOf("#### Bug b"))).toBeLessThan(body.indexOf("<details>"));
+  const many = plan(Array.from({ length: 30 }, (_, at) => ({ ...caller(`f${at}`, "x".repeat(3_900)), headOutput: "y".repeat(3_000), explanation: "z".repeat(3_000) }))).summary!.body;
+  expect(many.length).toBeLessThan(65_536);
+  expect(many).toContain("Open Verify Run in DAEX");
 });
 
 it("says nothing on a clean pull request but a green check, and goes on without one where it may not write checks", () => {
@@ -95,5 +111,8 @@ it("resolves a thread only when its bug is fixed, and never repeats or reopens o
   expect(plan([finding("f1")], { priorSummary, ...separate }).summary?.updateCommentId).toBeNull();
   expect(plan([], { priorSummary, ...separate }).summary).toBeNull();
   expect(plan([], { priorSummary }).summary?.updateCommentId).toBe(5);
+  // A bug outside the change has no thread, and its fix is said all the same. One is counted once.
+  const both: VerifyRecheck[] = [{ findingId: "fixed", status: "fixed" }, { findingId: "caller", status: "fixed" }];
+  expect(plan([], { priorSummary, threads: [thread("fixed")], rechecks: both }).summary?.body).toContain("Found no bugs. 2 bugs found earlier are fixed.");
   expect(plan([finding("f1")], { priorSummary: { commentId: 5, runId: "run-1" }, ...separate }).summary?.updateCommentId).toBe(5);
 });

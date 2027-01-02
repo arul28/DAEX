@@ -57,6 +57,17 @@ export const bugCounts = (findings: readonly VerifyFinding[]): { proven: number;
   return { proven, read: open.length - proven };
 };
 
+/** What a finished review left on GitHub. */
+export function postedWords({ publish }: Pick<VerifyRun, "publish">): string | null {
+  if (!publish) return null;
+  const posted = [publish.inlineCount ? plural(publish.inlineCount, "line comment") : null, publish.summaryCommentId ? "the summary" : null, publish.checkRunId ? "a check" : null].filter((entry) => entry !== null);
+  return [
+    posted.length ? `Posted ${posted.length > 1 ? `${posted.slice(0, -1).join(", ")} and ${posted.at(-1)}` : posted[0]}.` : "No comment needed.",
+    publish.resolvedThreadCount ? `Resolved ${plural(publish.resolvedThreadCount, "fixed comment")}.` : null,
+    publish.checksPermissionMissing ? "No check: GitHub doesn't allow it yet." : null,
+  ].filter(Boolean).join(" ");
+}
+
 /** One line on what a live review does now, or why one that ended did not finish. */
 export function runNow(run: VerifyRun, computer: string): string {
   if (run.status === "queued") return `Waiting for ${computer.replace(/^This/, "this")}`;
@@ -92,6 +103,9 @@ export function snapshotWords(snapshot: VerifySnapshotState, now: number): { lab
   if (snapshot.health === "boot_failed") return { label: "Boot failed on main", tone: "crit" };
   return { label: "Not tested yet", tone: "muted" };
 }
+
+/** Why a button that needs the repository's computer is off. It may be asleep, or have no such project. */
+export const NOT_REACHED = "Can't reach this project on its computer";
 
 export const modelName = (modelId: string | null | undefined): string | null => (modelId ? getModelById(modelId)?.displayName ?? modelId.split("/").pop() ?? modelId : null);
 

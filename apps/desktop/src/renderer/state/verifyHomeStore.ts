@@ -172,11 +172,13 @@ const LIST_FRESH_MS = 5 * 60_000;
 const FRESH_MS = 20_000;
 const LIVE_POLL_MS = 4_000;
 const WAITING_POLL_MS = 15_000;
+/** With nothing running: GitHub starts reviews too, and nobody tells the page. */
+const IDLE_POLL_MS = 30_000;
 
 /** Whether the last try to list the repositories that can be added failed. */
 export const useVerifyListFailed = (): boolean => useSyncExternalStore(subscribe, () => state.listFailed);
 
-/** The Verify tab's read: when it opens, when the window comes back, and while a review runs. Nothing while the window is hidden. */
+/** The Verify tab's read: when it opens, when the window comes back, and at a pace while it is open. Nothing while the window is hidden. */
 export function useVerifyHome(): VerifyHomeState {
   const current = useSyncExternalStore(subscribe, snapshot, snapshot);
   const visible = useDocumentVisible();
@@ -188,7 +190,9 @@ export function useVerifyHome(): VerifyHomeState {
     else if (now - state.readAt > FRESH_MS) void readVerifyHome({ available: false });
   }, [visible]);
   const runs = current.home?.recentRuns;
-  const pace = runs?.some((run) => run.status === "running") ? LIVE_POLL_MS : runs?.some((run) => isVerifyRunLive(run.status)) ? WAITING_POLL_MS : null;
+  const pace = runs?.some((run) => run.status === "running") ? LIVE_POLL_MS : runs?.some((run) => isVerifyRunLive(run.status)) ? WAITING_POLL_MS
+    // Without a repository no review starts by itself.
+    : current.status === "ready" && current.home?.repos.length ? IDLE_POLL_MS : null;
   useEffect(() => {
     if (!visible || pace === null) return undefined;
     const timer = window.setInterval(() => void readVerifyHome({ available: false }), pace);

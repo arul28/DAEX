@@ -421,7 +421,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         io.signal.throwIfAborted();
         io.log("verify.judge_failed", { runId: run.id, error: String(error) });
       }
-      kept = judgedFindings(fresh, verdicts);
+      kept = judgedFindings(fresh, verdicts, earlier.filter((finding) => verdicts.get(finding.id)?.keep));
       for (const finding of earlier) {
         const verdict = verdicts.get(finding.id);
         rechecks.push({ findingId: finding.id, status: verdict?.keep ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });

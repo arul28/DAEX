@@ -43,6 +43,7 @@ import { PrReactionBar } from "./PrReactionBar";
 import { Banner } from "../../ui/notice";
 import { usePrCommentEdit } from "./usePrCommentEdit";
 import { PrVerifyCard } from "./PrVerifyCardLazy";
+import { plainEntities } from "../../../../shared/prConversationDigest";
 import { trustedVerifyMarker } from "../../../../shared/verify/verifyTrust";
 import { usePrRuntimePin } from "../state/prMachines";
 
@@ -69,9 +70,10 @@ type PrReviewThreadCardProps = {
 // image alt text — before flattening the markdown.
 function commentPreview(body: string | null | undefined, max = 90): string {
   if (!body) return "";
-  const flat = body
+  const flat = plainEntities(body
     .replace(/<img[^>]*\balt=["']([^"']*)["'][^>]*>/gi, " $1 ") // keep badge alt text
-    .replace(/<[^>]+>/g, " ")              // strip remaining HTML tags
+    .replace(/<\/?code>/gi, "")            // a word in code stays next to its comma
+    .replace(/<[^>]+>/g, " "))             // strip remaining HTML tags
     .replace(/```[\s\S]*?```/g, "code")    // collapse fenced code blocks
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1") // markdown links/images → label
     .replace(/[#>*_`~|]+/g, " ")           // strip common markdown punctuation

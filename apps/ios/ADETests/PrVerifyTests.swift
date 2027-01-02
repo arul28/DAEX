@@ -45,6 +45,8 @@ final class PrVerifyTests: XCTestCase {
   }
 
   func testReadsAFindingWithItsProof() throws {
+    // The one-line preview shows an entity's character too, not what is left of it.
+    XCTAssertTrue(prDigestPreview(PrVerifyFixtures.proven, max: 200).contains("links[laneId] is replaced"))
     let card = try XCTUnwrap(parsePrVerifyMarker(PrVerifyFixtures.proven))
     XCTAssertEqual(card.marker.finding, .init(id: "f-lane", tier: .proven, severity: .critical))
     let bug = try XCTUnwrap(card.bugs.first)

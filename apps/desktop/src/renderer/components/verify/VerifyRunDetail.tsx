@@ -19,7 +19,7 @@ import { cancelVerify, startVerify } from "./verifyActions";
 import { VerifyFindingCard } from "./VerifyFindingCard";
 import { VerifyBack, VerifyMessage, VerifyPill, useMounted, useNow } from "./verifyParts";
 import type { VerifyPlaces } from "./verifyPlaces";
-import { STEP_WORDS, TIER_WORDS, bugCounts, chatName, modelName, plural, reportedFindings, runDurationMs, runNow, spanWords, triggerWords, verdictOf } from "./verifyWords";
+import { STEP_WORDS, TIER_WORDS, bugCounts, chatName, modelName, plural, postedWords, reportedFindings, runDurationMs, runNow, spanWords, triggerWords, verdictOf } from "./verifyWords";
 
 const LIVE_POLL_MS = 3_000;
 const WAITING_POLL_MS = 10_000;
@@ -170,8 +170,9 @@ function Steps({ run, now, computer }: { run: VerifyRun; now: number; computer: 
   const [picked, setPicked] = useState<VerifyStepId | null>(null);
   const live = run.steps.find((step) => step.status === "running") ?? null;
   const broke = run.steps.find((step) => step.status === "failed") ?? null;
-  // A review that is over shows its judge's answer until another step is picked.
-  const last = run.status === "completed" ? run.steps.find((step) => step.id === "judge") : undefined;
+  // A review that is over shows its judge's answer until another step is picked, or what it posted when there was nothing to judge.
+  const judged = run.steps.find((step) => step.id === "judge");
+  const last = run.status !== "completed" ? undefined : judged?.status === "skipped" ? run.steps.find((step) => step.id === "publish") : judged;
   const shown = run.steps.find((step) => step.id === picked) ?? live ?? broke ?? last ?? null;
   return (
     <section className="vf-steps" aria-label="Steps">
@@ -191,7 +192,7 @@ function Steps({ run, now, computer }: { run: VerifyRun; now: number; computer: 
         })}
       </ol>
       <p className="vf-step-line" role="status">
-        {shown ? <><b>{STEP_WORDS[shown.id].hint}.</b> {shown.detail ?? (shown.status === "pending" ? "Not started." : "")}</>
+        {shown ? <><b>{STEP_WORDS[shown.id].hint}.</b> {shown.detail ?? (shown.status === "pending" ? "Not started." : shown.id === "publish" ? postedWords(run) ?? "" : "")}</>
           : runNow(run, computer)}
       </p>
     </section>

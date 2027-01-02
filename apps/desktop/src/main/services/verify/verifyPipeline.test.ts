@@ -194,6 +194,14 @@ it("lets the judge drop a proven bug only for a named reason, and needs its yes 
   const said = judgeVerdictsIn('{"id":"rare","keep":false,"reason":"too rare"}\n{"id":"meant","keep":false,"reason":"intended behavior"}\n{"id":"read","keep":true,"reason":"REAL"}');
   expect(judgedFindings(all, said).map((entry) => entry.id)).toEqual(["rare", "read"]);
   expect(judgedFindings(all, new Map()).map((entry) => entry.id)).toEqual(["rare", "meant"]);
+  // The same bug twice is shown once, but never not at all: not for a pair that names each other, one that is dropped, or one that was only read.
+  const copies = (...lines: string[]) => judgedFindings(all, judgeVerdictsIn(lines.join("\n"))).map((entry) => entry.id);
+  const copy = (id: string, of: string) => JSON.stringify({ id, keep: false, reason: "DUPLICATE", of });
+  const yes = (id: string) => JSON.stringify({ id, keep: true, reason: "REAL" });
+  expect(copies(copy("rare", "meant"), yes("meant"))).toEqual(["meant"]);
+  expect(copies(copy("rare", "meant"), copy("meant", "rare"))).toEqual(["rare", "meant"]);
+  expect(copies(copy("rare", "meant"), '{"id":"meant","keep":false,"reason":"INTENDED_BEHAVIOR"}')).toEqual(["rare"]);
+  expect(copies(copy("rare", "read"), yes("read"), copy("meant", "nobody"))).toEqual(["rare", "meant", "read"]);
 });
 
 it("hides this computer's keys and sign-ins from code under review", () => {

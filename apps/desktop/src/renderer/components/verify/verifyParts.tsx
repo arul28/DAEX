@@ -151,7 +151,7 @@ export function VerifyRunRow({ run, proofPolicy, places, now }: { run: VerifyRun
       <VerifyRepoAvatar repo={run.repo} size={26} />
       <span className="ade-welcome-item-text">
         <span className="ade-welcome-item-title"><span className="kit-num vf-dim">#{run.prNumber}</span> {run.prTitle}</span>
-        <span className="ade-welcome-item-sub" data-live={run.status === "running" || undefined}>{live || run.status === "failed" ? `${run.repo.split("/")[1]} · ${runNow(run, computer)}` : `${run.repo} · ${formatAgo(run.endedAt ?? run.updatedAt, now)}`}</span>
+        <span className="ade-welcome-item-sub" data-live={run.status === "running" || undefined}>{live ? `${run.repo} · ${runNow(run, computer)}` : `${run.repo} · ${formatAgo(run.endedAt ?? run.updatedAt, now)}${run.status === "failed" ? ` · ${runNow(run, computer)}` : ""}`}</span>
       </span>
       <span className="vf-run-facts">
         {modelName(run.modelId) ? <span className="vf-chip">{modelName(run.modelId)}</span> : null}

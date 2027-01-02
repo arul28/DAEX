@@ -24,7 +24,7 @@ import { verifyConfigNow } from "../../state/verifyHomeStore";
 import { Group, ListField, type VerifySettingsProps } from "./VerifyRepoConfig";
 import { onRadioKeys } from "./verifyParts";
 import type { VerifyPlace, VerifyPlaces } from "./verifyPlaces";
-import { modelName } from "./verifyWords";
+import { NOT_REACHED, modelName } from "./verifyWords";
 
 /** The strongest models at finding bugs, best first. Shown when the computer can use them. */
 const RECOMMENDED = ["anthropic/claude-opus-5-6", "openai/gpt-6.3-astra", "openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-6"];
@@ -116,7 +116,7 @@ function ModelGroup({ modelConfig, pin, onChange }: { modelConfig: ModelConfig |
       <ModernRows>
         <ModernRow
           title="Agents use"
-          hint={!pin ? "Its computer is offline, so its models can't be listed." : state === "failed" ? "Its computer didn't list its models." : undefined}
+          hint={!pin ? `${NOT_REACHED}, so its models can't be listed.` : state === "failed" ? "Its computer didn't list its models." : undefined}
           control={(
             <>
               <ModelPicker
