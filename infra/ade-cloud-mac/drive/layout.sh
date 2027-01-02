@@ -40,7 +40,7 @@ daex_drive_cache_of() {
 daex_drop_dead_links() {
   local list="$HOME/drive/.daex/scratch-links" at ok=1
   [ -f "$list" ] || return 0
-  : > "$list.new" || return 0
+  : > "$list.new" || ok=0
   while IFS= read -r at || [ -n "$at" ]; do
     [ -L "$at" ] || continue
     case "$(readlink "$at" 2>/dev/null)" in "$HOME/.daex-scratch/"*) ;; *) continue ;; esac
