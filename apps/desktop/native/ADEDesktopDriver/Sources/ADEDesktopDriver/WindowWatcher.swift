@@ -243,10 +243,15 @@ extension WindowControl {
             guard let placement = placement(forLane: record.laneId) else { continue }
             guard let window = live[windowId] else {
                 // The window ended, or left the screen; so did its ownership.
-                forgetEnded(windowId: windowId, laneId: record.laneId)
+                let forgotten = forgetEnded(windowId: windowId, laneId: record.laneId)
                 if let hidden = hiddenWindow(windowId) {
                     lock.lock()
-                    hiddenWindows[windowId] = (record.laneId, hidden.pid)
+                    hiddenWindows[windowId] = HiddenWindowHold(
+                        laneId: record.laneId,
+                        pid: hidden.pid,
+                        originalFrame: forgotten.originalFrame,
+                        origin: forgotten.origin
+                    )
                     lock.unlock()
                 }
                 touchedLanes.insert(record.laneId)
@@ -319,7 +324,12 @@ extension WindowControl {
             // A park of a sheet takes the window that it hangs from, which can be the user's.
             guard isExpected, let window, window.laneId == nil, window.sheetOf == nil else { continue }
             do {
-                _ = try park(laneId: hold.laneId, windowId: windowId, origin: newWindows.originForNewWindow(pid: hold.pid))
+                _ = try park(
+                    laneId: hold.laneId,
+                    windowId: windowId,
+                    origin: hold.origin ?? newWindows.originForNewWindow(pid: hold.pid),
+                    originalFrame: hold.originalFrame
+                )
             } catch {
                 log("window \(windowId) of pid \(hold.pid) did not come back to lane \(hold.laneId): \(error)")
             }

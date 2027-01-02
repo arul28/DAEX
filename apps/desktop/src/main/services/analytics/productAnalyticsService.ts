@@ -1583,8 +1583,8 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
      * they are about to paste into a public issue is the opposite of the
      * choice they made. Only expose an identity after a locked refresh.
      */
-    getDistinctId: (): string | null => {
-      const status = readStatus("locked");
+    getDistinctId: (onBusy?: () => void): string | null => {
+      const status = readStatus("locked", onBusy ? () => onBusy() : undefined, onBusy);
       if (!status.effective) return null;
       return state.identifiedUserHash ?? state.anonymousId;
     },

@@ -12578,8 +12578,9 @@ function AgentChatPaneContent({
     setTurnActiveBySession((prev) => ({ ...prev, [sessionId]: false }));
     setPendingInputsBySession((prev) => ({ ...prev, [sessionId]: [] }));
     setPendingSteersBySession((prev) => ({ ...prev, [sessionId]: [] }));
+    clearPromptSuggestionForSession(sessionId);
     clearHistoryCompleted(sessionId);
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, clearHistoryCompleted]);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, clearHistoryCompleted, clearPromptSuggestionForSession]);
 
   const commitSessionViewState = useCallback((
     sessionId: string,
