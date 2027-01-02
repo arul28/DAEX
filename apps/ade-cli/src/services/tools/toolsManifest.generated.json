@@ -335,52 +335,52 @@
         "darwin-arm64": {
           "format": "archive",
           "package": "qwen-code-darwin-arm64",
-          "version": "0.32.0",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-darwin-arm64.tar.gz",
+          "version": "0.36.1",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.36.1/qwen-code-darwin-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "7b3f21b20ee97f049ef675fbad8efa29b42a4867f979189705dd76a1b4c71508",
-          "size": 103221889
+          "sha256": "3c717eb59c3728d7d1db246a82bbbd90898a73b8b682981765bf4a0214aa4329",
+          "size": 105488080
         },
         "darwin-x64": {
           "format": "archive",
           "package": "qwen-code-darwin-x64",
-          "version": "0.32.0",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-darwin-x64.tar.gz",
+          "version": "0.36.1",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.36.1/qwen-code-darwin-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "b2ff82e0a8a0c113d3b9f6ad33de1a3ff8b938b7e4c8a02852b70fcafd809465",
-          "size": 104820730
+          "sha256": "84f33c874b2ee203eab8448b46c2fa69f908a471cbbc7cd6dad8eca12275b81d",
+          "size": 107075506
         },
         "linux-arm64": {
           "format": "archive",
           "package": "qwen-code-linux-arm64",
-          "version": "0.32.0",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-linux-arm64.tar.gz",
+          "version": "0.36.1",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.36.1/qwen-code-linux-arm64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "76300cf838f98e03bd571a1d8c0242b93bcf2dec730ab279ac0abd3389fd52e1",
-          "size": 110321051
+          "sha256": "76cdc9178572d498ae58c42edd4f556f0c2b978ced8c7e648f3ca20e752625ad",
+          "size": 112575776
         },
         "linux-x64": {
           "format": "archive",
           "package": "qwen-code-linux-x64",
-          "version": "0.32.0",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-linux-x64.tar.gz",
+          "version": "0.36.1",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.36.1/qwen-code-linux-x64.tar.gz",
           "archive": "tar.gz",
           "stripComponents": 1,
-          "sha256": "63816fd306f81058df8b97a91362ee8457829c5ee3ea2e01f1fc853196611e1b",
-          "size": 110986211
+          "sha256": "db05eaa51b3f5fd613c422d4f841b62e055439040d0cf71d35f02495d5ce0e53",
+          "size": 113248510
         },
         "win32-x64": {
           "format": "archive",
           "package": "qwen-code-win32-x64",
-          "version": "0.32.0",
-          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.32.0/qwen-code-win-x64.zip",
+          "version": "0.36.1",
+          "url": "https://github.com/QwenLM/qwen-code/releases/download/v0.36.1/qwen-code-win-x64.zip",
           "archive": "zip",
           "stripComponents": 1,
-          "sha256": "9a4a3e797eb23f89f5904880d33d5c46c8a67187678a79638dfa533e1091ba40",
-          "size": 92191442
+          "sha256": "58ff9b7b68d769cf8318a890567aa80166dfd2699192c84bcce84b10dd835dbf",
+          "size": 94482143
         }
       }
     },
