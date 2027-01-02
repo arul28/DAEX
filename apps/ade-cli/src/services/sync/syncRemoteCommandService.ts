@@ -5825,7 +5825,10 @@ function registerWorkRemoteCommands({ args, register }: RemoteCommandRegistratio
     const result = await args.ptyService.sendToSession({
       sessionId: parsed.sessionId,
       text: parsed.attachments?.length || (payload.expandMentions === true && args.agentChatService)
-        ? await requireService(args.agentChatService, "Agent chat service not available.").expandCliContinuation(parsed)
+        ? await requireService(args.agentChatService, "Agent chat service not available.").expandCliContinuation({
+          ...parsed,
+          trustedPersonInput: Boolean(trustedCliOpening(context)),
+        })
         : parsed.text,
       ...(parsed.cols != null ? { cols: parsed.cols } : {}),
       ...(parsed.rows != null ? { rows: parsed.rows } : {}),

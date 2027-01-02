@@ -731,6 +731,10 @@ describe("gitOperationsService repository operations", () => {
 
   function createBatchSyncService(
     laneMap: Map<string, { baseRef: string; branchRef: string; worktreePath: string; laneType: "primary" | "worktree" }>,
+    callbacks: {
+      onWorktreeChanged?: Parameters<typeof createGitOperationsService>[0]["onWorktreeChanged"];
+      onHeadChanged?: Parameters<typeof createGitOperationsService>[0]["onHeadChanged"];
+    } = {},
   ) {
     return createGitOperationsService({
       laneService: {
@@ -743,7 +747,7 @@ describe("gitOperationsService repository operations", () => {
         listBranchOwners: () => [],
       } as unknown as Parameters<typeof createGitOperationsService>[0]["laneService"],
       operationService: {
-        start: vi.fn(),
+        start: vi.fn().mockReturnValue({ operationId: "op-1" }),
         finish: vi.fn(),
         list: vi.fn(),
         listHeadChanges: vi.fn(),
@@ -754,6 +758,7 @@ describe("gitOperationsService repository operations", () => {
         debug: vi.fn(),
         error: vi.fn(),
       } as unknown as Parameters<typeof createGitOperationsService>[0]["logger"],
+      ...callbacks,
     });
   }
 
@@ -929,4 +934,76 @@ describe("gitOperationsService repository operations", () => {
       );
     },
   );
+
+  it("surfaces unresolved conflicts as a failure in git sync and still notifies worktree and head listeners", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-sync-conflict-"));
+    const gitDir = path.join(tmp, ".git");
+    fs.mkdirSync(path.join(gitDir, "rebase-merge"), { recursive: true });
+    try {
+      const laneMap = new Map([
+        ["lane-1", { baseRef: "main", branchRef: "feat/conflict", worktreePath: tmp, laneType: "worktree" as const }],
+      ]);
+      const onWorktreeChanged = vi.fn();
+      const onHeadChanged = vi.fn();
+      const service = createBatchSyncService(laneMap, { onWorktreeChanged, onHeadChanged });
+      mockGit.getHeadSha.mockResolvedValueOnce("sha-before").mockResolvedValueOnce("sha-conflict");
+      mockGit.runGit.mockImplementation(async (args: string[]) => {
+        if (args[0] === "status") return { exitCode: 0, stdout: "", stderr: "" };
+        if (args[0] === "fetch") return { exitCode: 0, stdout: "", stderr: "" };
+        if (args[0] === "rev-list") return { exitCode: 0, stdout: "0 0\n", stderr: "" };
+        if (args[0] === "rev-parse" && args.includes("--absolute-git-dir")) return { exitCode: 0, stdout: `${gitDir}\n`, stderr: "" };
+        if (args[0] === "rev-parse" && args.includes("--verify")) return { exitCode: 0, stdout: "abc123\n", stderr: "" };
+        if (args[0] === "rebase") return { exitCode: 1, stdout: "", stderr: "CONFLICT (content): Merge conflict in a.ts" };
+        if (args[0] === "diff" && args.includes("--diff-filter=U")) return { exitCode: 0, stdout: "a.ts\0b.ts\0", stderr: "" };
+        return { exitCode: 0, stdout: "", stderr: "" };
+      });
+
+      await expect(service.sync({ laneId: "lane-1", mode: "rebase" })).rejects.toMatchObject({
+        code: "git_rebase_conflict",
+        conflictKind: "rebase",
+        conflictedFiles: ["a.ts", "b.ts"],
+      });
+      expect(onWorktreeChanged).toHaveBeenCalledWith(expect.objectContaining({
+        laneId: "lane-1",
+        preHeadSha: "sha-before",
+        postHeadSha: "sha-conflict",
+      }));
+      expect(onHeadChanged).toHaveBeenCalledWith(expect.objectContaining({
+        laneId: "lane-1",
+        preHeadSha: "sha-before",
+        postHeadSha: "sha-conflict",
+      }));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("pushes with -u origin <branch> when upstream tracks a base branch like origin/main", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-push-upstream-"));
+    try {
+      const laneMap = new Map([
+        ["lane-1", { baseRef: "main", branchRef: "feat/my-branch", worktreePath: tmp, laneType: "worktree" as const }],
+      ]);
+      const service = createBatchSyncService(laneMap);
+      const pushCommands: string[][] = [];
+      mockGit.runGit.mockImplementation(async (args: string[]) => {
+        if (args[0] === "rev-parse" && args.includes("@{upstream}")) {
+          return { exitCode: 0, stdout: "refs/remotes/origin/main\n", stderr: "" };
+        }
+        if (args[0] === "symbolic-ref" && args.includes("HEAD")) {
+          return { exitCode: 0, stdout: "refs/heads/feat/my-branch\n", stderr: "" };
+        }
+        if (args[0] === "push") {
+          pushCommands.push(args);
+          return { exitCode: 0, stdout: "To https://github.com/acme/repo.git\n*\trefs/heads/feat/my-branch:refs/heads/feat/my-branch\t[new branch]\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      });
+
+      await service.push({ laneId: "lane-1" });
+      expect(pushCommands).toEqual([["push", "--porcelain", "-u", "origin", "feat/my-branch"]]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

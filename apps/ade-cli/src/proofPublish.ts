@@ -41,7 +41,12 @@ import {
 import { createGithubOriginReader } from "../../desktop/src/main/services/github/gitConfigOrigin";
 import { GH_SHIM_OWNER_ENV, GH_SHIM_PROJECT_ENV, GH_TOKEN_ENDPOINT_ENV, GH_TOKEN_USE_UPLOAD } from "../../desktop/src/main/services/github/githubShellShim";
 import { BRAND } from "../../desktop/src/shared/brand";
-import { rewritePrBodyProofForGithub, type PrBodyProofFile } from "../../desktop/src/shared/prBodyProof";
+import {
+  prBodyHasUploadedProof,
+  prBodyProofIds,
+  rewritePrBodyProofForGithub,
+  type PrBodyProofFile,
+} from "../../desktop/src/shared/prBodyProof";
 
 export { HOSTED_PR_PROOF_MAX_BYTES, type HostedPrProofUploader };
 
@@ -231,7 +236,7 @@ export async function resolveProofUploadPlan(
     if (options.uploadHostedFile && options.run === undefined) {
       // Only probe `gh --version` when hosted fallback is available; if `gh` is
       // missing altogether, let `assertGhSupportsAttach` report that cleanly.
-      const probe = spawnSync("gh", ["--version"], { encoding: "utf8", timeout: GH_TIMEOUTS_MS.quick });
+      const probe = spawnSync("gh", ["--version"], { encoding: "utf8", timeout: GH_TIMEOUTS_MS.quick, windowsHide: true });
       if (!probe.error && probe.status === 0 && !ghVersionCanAttach(parseGhVersion(String(probe.stdout ?? "")))) {
         return { mode: "hosted", env: uploadEnv, uploadHostedFile: options.uploadHostedFile };
       }
@@ -315,6 +320,8 @@ export function publishProofToPullRequest(args: {
   /** Delete this account's earlier ADE proof comments on the PR, after the new one posts. */
   replace?: boolean;
   cwd?: string;
+  /** Explicit `owner/repo` passed to `gh pr view --repo` when running outside a git cwd. */
+  repo?: string | null;
   /** From {@link ghUploadEnv}. Every call uses it, so `replace` finds the comments it posted. */
   env: NodeJS.ProcessEnv;
   /** Pre-uploaded hosted URLs (`artifactId -> https://...`), bypassing `gh --attach`. */
@@ -326,7 +333,8 @@ export function publishProofToPullRequest(args: {
   const useHosted = args.hostedUrls != null;
   if (!useHosted) assertGhSupportsAttach(run);
 
-  const view = run("gh", ["pr", "view", args.pr, "--json", "url", "--jq", ".url"], {
+  const repo = resolveGithubRepoSlug(args.pr, { repo: args.repo, cwd: args.cwd, projectRoot: args.projectRoot, env });
+  const view = run("gh", ["pr", "view", args.pr, ...(repo ? ["--repo", repo] : []), "--json", "url", "--jq", ".url"], {
     encoding: "utf8",
     cwd: args.cwd,
     env,
@@ -457,17 +465,29 @@ export function publishProofIntoPullRequestBody(args: {
   projectRoot: string;
   artifacts: PublishableArtifact[];
   cwd?: string;
+  /** Explicit `owner/repo` passed to `gh pr view --repo` when running outside a git cwd. */
+  repo?: string | null;
   /** From {@link ghUploadEnv}. */
   env: NodeJS.ProcessEnv;
   /** Pre-uploaded hosted URLs (`artifactId -> https://...`), bypassing `gh --attach`. */
   hostedUrls?: ReadonlyMap<string, string>;
   run?: typeof spawnSync;
+  retryDelaysMs?: readonly number[];
+  sleep?: (ms: number) => void;
 }): ProofPublishResult {
   const run = args.run ?? spawnSync;
   const env = args.env;
   const useHosted = args.hostedUrls != null;
   if (!useHosted) assertGhSupportsAttach(run);
-  const { url: prUrl, body } = readPullRequestBody(args.pr, { cwd: args.cwd, env, run });
+  const { url: prUrl, body } = readPullRequestBody(args.pr, {
+    cwd: args.cwd,
+    projectRoot: args.projectRoot,
+    repo: args.repo,
+    env,
+    run,
+    retryDelaysMs: args.retryDelaysMs,
+    sleep: args.sleep,
+  });
   const staging = fs.mkdtempSync(path.join(os.tmpdir(), "ade-proof-publish-"));
   try {
     const { rewritten, posted, skipped, warnings } = stagePrBodyProof({ body, artifacts: args.artifacts, projectRoot: args.projectRoot, staging });
@@ -521,27 +541,101 @@ export function publishProofIntoPullRequestBody(args: {
   }
 }
 
+const GITHUB_REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const READ_AFTER_WRITE_RETRY_DELAYS_MS = [350, 750, 1250] as const;
+
+function parseGithubRepoSlugFromRemoteUrl(remoteUrl: string): string | null {
+  const trimmed = remoteUrl.trim();
+  const match = /(?:github\.com[:/])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(trimmed);
+  return match?.[1] && GITHUB_REPO_SLUG_RE.test(match[1]) ? match[1] : null;
+}
+
+function readGitOriginRepoSlugSync(dir: string | undefined): string | null {
+  if (!dir) return null;
+  try {
+    if (!fs.existsSync(path.join(dir, ".git"))) return null;
+    const res = spawnSync("git", ["remote", "get-url", "origin"], {
+      encoding: "utf8",
+      cwd: dir,
+      timeout: 3_000,
+      windowsHide: true,
+    });
+    if (res.status !== 0) return null;
+    return parseGithubRepoSlugFromRemoteUrl(String(res.stdout ?? ""));
+  } catch {
+    return null;
+  }
+}
+
+/** Resolves `owner/repo` when known so `gh pr view` works outside a git cwd. */
+function resolveGithubRepoSlug(
+  pr: string,
+  options: { repo?: string | null; cwd?: string; projectRoot?: string; env?: NodeJS.ProcessEnv },
+): string | null {
+  const explicit = options.repo?.trim();
+  if (explicit && GITHUB_REPO_SLUG_RE.test(explicit)) return explicit;
+  const fromUrl = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/\d+/i.exec(pr)?.[1] ?? null;
+  if (fromUrl && GITHUB_REPO_SLUG_RE.test(fromUrl)) return fromUrl;
+  const fromEnv = options.env?.GH_REPO?.trim();
+  if (fromEnv && GITHUB_REPO_SLUG_RE.test(fromEnv)) return fromEnv;
+  return readGitOriginRepoSlugSync(options.projectRoot) ?? readGitOriginRepoSlugSync(options.cwd);
+}
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 /** The PR's URL and its text as GitHub holds them now. */
 export function readPullRequestBody(
   pr: string,
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; run?: typeof spawnSync } = {},
+  options: {
+    cwd?: string;
+    projectRoot?: string;
+    repo?: string | null;
+    env?: NodeJS.ProcessEnv;
+    run?: typeof spawnSync;
+    retryDelaysMs?: readonly number[];
+    sleep?: (ms: number) => void;
+  } = {},
 ): { url: string; body: string } {
   const run = options.run ?? spawnSync;
-  const view = run("gh", ["pr", "view", pr, "--json", "url,body"], {
-    encoding: "utf8",
-    cwd: options.cwd,
-    env: options.env,
-    timeout: GH_TIMEOUTS_MS.quick,
-  });
-  let parsed: { url?: unknown; body?: unknown } = {};
-  try {
-    parsed = JSON.parse(String(view.stdout ?? "")) as typeof parsed;
-  } catch {
-    // Reported below with gh's own words.
+  const repo = resolveGithubRepoSlug(pr, options);
+  const viewArgs = ["pr", "view", pr, ...(repo ? ["--repo", repo] : []), "--json", "url,body"];
+  const readOnce = (): { url: string; body: string } => {
+    const view = run("gh", viewArgs, {
+      encoding: "utf8",
+      cwd: options.cwd,
+      env: options.env,
+      timeout: GH_TIMEOUTS_MS.quick,
+    });
+    let parsed: { url?: unknown; body?: unknown } = {};
+    try {
+      parsed = JSON.parse(String(view.stdout ?? "")) as typeof parsed;
+    } catch {
+      // Reported below with gh's own words.
+    }
+    const url = typeof parsed.url === "string" ? parsed.url.trim() : "";
+    if (view.status !== 0 || !/\/pull\/\d+$/.test(url)) {
+      throw new ProofPublishError(`gh could not find pull request ${pr}: ${ghFailure(view, "no URL returned")}`);
+    }
+    return { url, body: typeof parsed.body === "string" ? parsed.body : "" };
+  };
+
+  let current = readOnce();
+  if (prBodyProofIds(current.body).length > 0 || prBodyHasUploadedProof(current.body)) {
+    return current;
   }
-  const url = typeof parsed.url === "string" ? parsed.url.trim() : "";
-  if (view.status !== 0 || !/\/pull\/\d+$/.test(url)) {
-    throw new ProofPublishError(`gh could not find pull request ${pr}: ${ghFailure(view, "no URL returned")}`);
+  // Right after `prs body` updates the PR description, GitHub's read replicas
+  // can briefly return the pre-edit body. Retry briefly before declaring empty.
+  const delays = options.retryDelaysMs ?? READ_AFTER_WRITE_RETRY_DELAYS_MS;
+  const sleep = options.sleep ?? sleepSync;
+  for (const delayMs of delays) {
+    sleep(delayMs);
+    current = readOnce();
+    if (prBodyProofIds(current.body).length > 0 || prBodyHasUploadedProof(current.body)) {
+      return current;
+    }
   }
-  return { url, body: typeof parsed.body === "string" ? parsed.body : "" };
+  return current;
 }

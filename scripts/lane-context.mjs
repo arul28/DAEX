@@ -232,7 +232,7 @@ function gitRun(root, args) {
 }
 
 export function resolveBaseRef(root) {
-  for (const candidate of ["main", "origin/main"]) {
+  for (const candidate of ["origin/main", "main"]) {
     if (gitRun(root, ["rev-parse", "--verify", "--quiet", candidate]).ok) {
       return candidate;
     }
@@ -244,7 +244,7 @@ export function detectLaneState(root) {
   const branchRes = gitRun(root, ["branch", "--show-current"]);
   const branch = branchRes.ok ? branchRes.lines[0] ?? "(detached)" : "(unknown)";
   const baseRef = resolveBaseRef(root);
-  const diffRes = baseRef ? gitRun(root, ["diff", baseRef, "--name-only"]) : { ok: false, lines: [], error: "no main/origin/main ref found" };
+  const diffRes = baseRef ? gitRun(root, ["diff", `${baseRef}...HEAD`, "--name-only"]) : { ok: false, lines: [], error: "no origin/main or main ref found" };
   const statusRes = gitRun(root, ["status", "--porcelain"]);
   const statusFiles = statusRes.lines
     .map((line) => line.slice(3).replace(/^.* -> /, "").trim())

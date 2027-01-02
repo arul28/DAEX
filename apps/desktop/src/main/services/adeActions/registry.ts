@@ -7877,10 +7877,14 @@ export function getAdeActionDomainServices(
       },
       async sendToSession({ inputOrigin, ...args }: PtySendToSessionArgs & { inputOrigin?: unknown }) {
         if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");
+        const trustedInputOrigin = parseSessionInputOrigin(inputOrigin);
         const text = (args.expandMentions || args.attachments?.length) && runtime.agentChatService
-          ? await runtime.agentChatService.expandCliContinuation(args)
+          ? await runtime.agentChatService.expandCliContinuation({
+            ...args,
+            trustedPersonInput: Boolean(trustedInputOrigin),
+          })
           : args.text;
-        return runtime.ptyService.sendToSession({ ...args, text }, undefined, parseSessionInputOrigin(inputOrigin) ? "desktop" : undefined);
+        return runtime.ptyService.sendToSession({ ...args, text }, undefined, trustedInputOrigin ? "desktop" : undefined);
       },
       createAuthTerminal: (args: unknown) => createAuthTerminal(runtime.ptyService, args),
       dispose(args: PtyDisposeArgs) {

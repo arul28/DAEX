@@ -288,6 +288,12 @@ export type IosDeviceHubDeps = {
    * simulator down would take another chat's app session with it.
    */
   getAppSessionDeviceUdid: () => string | null;
+  /** Optional hook to end an active `apple launch` app session when `closeDevice --shutdown` targets it. */
+  releaseAppSession?: (args: {
+    chatSessionId?: string | null;
+    force?: boolean | null;
+    ignoreOwnership?: boolean | null;
+  }) => Promise<void>;
   emit: (payload: IosSimulatorEventPayload) => void;
   /**
    * Boot a device and wait for `bootstatus`. True only when this call booted
@@ -1192,10 +1198,34 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
      */
     closeDevice(args: IosSimulatorCloseDeviceArgs = {}): Promise<IosSimulatorCloseDeviceResult> {
       return serializeDeviceSession(async () => {
+        const requested = args.deviceUdid?.trim() || null;
         if (!deviceSession) {
+          const appDeviceUdid = deps.getAppSessionDeviceUdid();
+          if (appDeviceUdid && (!requested || requested === appDeviceUdid)) {
+            const appOwner = deps.getAppSessionOwner();
+            const ownedByOther = Boolean(appOwner && appOwner !== args.chatSessionId);
+            if (args.shutdownDevice === true) {
+              if (args.ignoreOwnership !== true && !args.force && ownedByOther) {
+                throw new IosDeviceOwnedByOtherSessionError(appOwner);
+              }
+              await deps.releaseAppSession?.({
+                chatSessionId: args.chatSessionId,
+                force: args.force,
+                ignoreOwnership: args.ignoreOwnership,
+              });
+              const shutdown = await deps.powerOffDevice(appDeviceUdid);
+              return { released: true, shutdown, previousDeviceSession: null };
+            }
+            const result: IosSimulatorCloseDeviceResult & { hint?: string } = {
+              released: false,
+              shutdown: false,
+              previousDeviceSession: null,
+              hint: `No open-device session is active; simulator ${appDeviceUdid} is running a \`${BRAND.CLI} apple launch\` session. Run \`${BRAND.CLI} apple stop\` to power off the simulator (or \`${BRAND.CLI} apple shutdown\` to end the launch session while leaving it running).`,
+            };
+            return result;
+          }
           return { released: false, shutdown: false, previousDeviceSession: null };
         }
-        const requested = args.deviceUdid?.trim() || null;
         if (requested && requested !== deviceSession.deviceUdid) {
           return { released: false, shutdown: false, previousDeviceSession: null };
         }

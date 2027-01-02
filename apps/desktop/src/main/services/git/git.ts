@@ -23,6 +23,8 @@ export { branchNameFromHeadRef } from "./gitRefs";
 import { terminateProcessTree } from "../shared/processExecution";
 import { offThreadSpawnEnabled, OffThreadChild, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
 import { isPathInside, pathKey } from "../shared/pathCompare";
+import { resolveTrustedWindowsTool } from "../shared/trustedWindowsTools";
+import { getMachineMainLogger } from "../logging/machineLogger";
 import {
   resolveExecutableCandidatesFromKnownLocationsAsync,
   type ResolvedExecutable,
@@ -367,35 +369,56 @@ function resolveRealOrAbsolute(targetPath: string): string {
   }
 }
 
-function isLockPathContainedInCwdGit(lockPath: string, cwd: string): boolean {
-  const resolvedLock = resolveRealOrAbsolute(lockPath);
-  const candidateRoots: string[] = [];
-  const commonDir = knownGitCommonDir(cwd);
-  if (commonDir) candidateRoots.push(resolveRealOrAbsolute(commonDir));
+function resolveDirectGitDir(cwd: string): string | null {
   const dotGitPath = path.join(path.resolve(cwd), ".git");
   try {
     const stat = fs.statSync(dotGitPath);
-    if (stat.isDirectory()) {
-      candidateRoots.push(resolveRealOrAbsolute(dotGitPath));
-    } else if (stat.isFile()) {
+    if (stat.isDirectory()) return resolveRealOrAbsolute(dotGitPath);
+    if (stat.isFile()) {
       const content = fs.readFileSync(dotGitPath, "utf8");
       const match = content.match(/^gitdir:\s*(.+)$/im);
       if (match?.[1]) {
-        const worktreeGitDir = path.resolve(path.resolve(cwd), match[1].trim());
-        candidateRoots.push(resolveRealOrAbsolute(worktreeGitDir));
+        return resolveRealOrAbsolute(path.resolve(path.resolve(cwd), match[1].trim()));
       }
     }
   } catch {
     // No readable `.git` directly at cwd.
   }
+  return null;
+}
+
+function isLockPathContainedInCwdGit(lockPath: string, cwd: string): boolean {
+  const resolvedLock = resolveRealOrAbsolute(lockPath);
+  const candidateRoots: string[] = [];
+  const commonDir = knownGitCommonDir(cwd);
+  if (commonDir) candidateRoots.push(resolveRealOrAbsolute(commonDir));
+  const directGitDir = resolveDirectGitDir(cwd);
+  if (directGitDir) candidateRoots.push(directGitDir);
   return candidateRoots.some((root) => isPathInside(resolvedLock, root));
 }
 
 async function isIndexLockHeldByProcess(lockPath: string, scopeKey: string): Promise<boolean> {
   if ((activeGitPidsByRepo.get(scopeKey)?.size ?? 0) > 0) return true;
-  // On Windows we cannot reliably query open file handles without external tools;
-  // fail closed rather than renaming a live index.lock out from under git.
-  if (process.platform === "win32") return true;
+  if (process.platform === "win32") {
+    // On Windows, fail closed whenever any `git.exe` process is running or
+    // `tasklist` cannot be queried. If no `git.exe` is running, renaming a
+    // stale lock is safe (and Windows still rejects renaming a file held open
+    // by another process with EBUSY/EPERM, which `recoverStaleIndexLock` catches).
+    try {
+      const tasklistExe = resolveTrustedWindowsTool("tasklist");
+      const { stdout } = await execFileAsync(
+        tasklistExe,
+        ["/FI", "IMAGENAME eq git.exe", "/NH", "/FO", "CSV"],
+        { encoding: "utf8", timeout: 2_000, windowsHide: true },
+      );
+      return /^"git\.exe",/im.test(stdout);
+    } catch (error) {
+      getMachineMainLogger().warn("git.windows_tasklist_probe_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return true;
+    }
+  }
   try {
     const { stdout } = await execFileAsync("lsof", ["--", lockPath], {
       encoding: "utf8",
@@ -420,9 +443,11 @@ async function recoverStaleIndexLock(lockPath: string, cwd: string): Promise<boo
     if (!fs.existsSync(normalizedPath)) return false;
     const stat = fs.lstatSync(normalizedPath);
     if (!stat.isFile()) return false;
-    if (Date.now() - stat.mtimeMs < STALE_GIT_INDEX_LOCK_MIN_AGE_MS) return false;
-    if (await isIndexLockHeldByProcess(normalizedPath, activeGitScopeKey(cwd))) return false;
-    fs.renameSync(normalizedPath, `${normalizedPath}.stale-${Date.now()}`);
+    const scopeKey = activeGitScopeKey(cwd);
+    const nowMs = Date.now();
+    if (nowMs - stat.mtimeMs < STALE_GIT_INDEX_LOCK_MIN_AGE_MS) return false;
+    if (await isIndexLockHeldByProcess(normalizedPath, scopeKey)) return false;
+    fs.renameSync(normalizedPath, `${normalizedPath}.stale-${nowMs}`);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -949,7 +974,7 @@ export async function runGit(args: string[], opts: GitRunOptions): Promise<GitRu
   let result: GitRunResult;
   try {
     result = await runGitOnce(args, opts);
-    if (await shouldRetryAfterIndexLock(result, opts.cwd)) {
+    if (!result.timedOut && await shouldRetryAfterIndexLock(result, opts.cwd)) {
       result = await runGitOnce(args, opts);
     }
   } finally {

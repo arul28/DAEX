@@ -22,9 +22,28 @@ import path from "node:path";
 import { processWide } from "../../shared/processWide";
 
 const SCRATCH_ROOT_NAME = "ade-agent-tmp";
+const LEGACY_DARWIN_SCRATCH_ROOT = "/tmp/ade-t";
 const OWNER_PATTERN = /^(\d+)-[a-z0-9]+-[0-9a-f]+$/;
 
-export function acpScratchRoot(): string {
+function darwinScratchRoot(uid: number | null | undefined = process.getuid?.()): string {
+  const suffix = typeof uid === "number" && Number.isInteger(uid) && uid >= 0 ? String(uid) : "u";
+  return `/tmp/ade-${suffix}`;
+}
+
+/**
+ * Root directory for per-launch ACP scratch dirs.
+ *
+ * On macOS (`darwin`), `os.tmpdir()` lives under `/var/folders/xx/.../T`
+ * (~49 bytes), which leaves too little headroom under macOS's 104-byte
+ * `AF_UNIX sun_path` limit once a launch dir and child socket filename are
+ * appended. Using a per-UID root `/tmp/ade-<uid>` keeps allocated paths short
+ * (~30 bytes) without colliding on `0o700` permissions across macOS users.
+ */
+export function acpScratchRoot(
+  platform: NodeJS.Platform = process.platform,
+  uid: number | null | undefined = process.getuid?.(),
+): string {
+  if (platform === "darwin") return darwinScratchRoot(uid);
   return path.join(os.tmpdir(), SCRATCH_ROOT_NAME);
 }
 
@@ -32,11 +51,21 @@ export function acpScratchRoot(): string {
 const ownDirNames = processWide("acpScratchDirs.own", () => new Set<string>());
 
 /** A fresh path for one launch. Nothing is created until the spawn. */
-export function allocateAcpScratchDir(provider: string): string {
+export function allocateAcpScratchDir(
+  provider: string,
+  platform: NodeJS.Platform = process.platform,
+  uid: number | null | undefined = process.getuid?.(),
+): string {
   const safeProvider = provider.toLowerCase().replace(/[^a-z0-9]/g, "") || "agent";
+  if (platform === "darwin") {
+    const shortProvider = safeProvider.slice(0, 3);
+    const name = `${process.pid}-${shortProvider}-${randomBytes(3).toString("hex")}`;
+    ownDirNames.add(name);
+    return path.posix.join(darwinScratchRoot(uid), name);
+  }
   const name = `${process.pid}-${safeProvider}-${randomBytes(4).toString("hex")}`;
   ownDirNames.add(name);
-  return path.join(acpScratchRoot(), name);
+  return path.join(acpScratchRoot(platform, uid), name);
 }
 
 function processIsAlive(pid: number): boolean {
@@ -83,7 +112,15 @@ export async function sweepStaleAcpScratchDirs(root: string = acpScratchRoot()):
 export function startAcpScratchSweepOnce(): void {
   if (sweepStarted) return;
   sweepStarted = true;
-  void sweepStaleAcpScratchDirs().catch(() => undefined);
+  const activeRoot = acpScratchRoot();
+  void sweepStaleAcpScratchDirs(activeRoot).catch(() => undefined);
+  if (process.platform === "darwin") {
+    for (const legacyRoot of [path.join(os.tmpdir(), SCRATCH_ROOT_NAME), LEGACY_DARWIN_SCRATCH_ROOT]) {
+      if (legacyRoot !== activeRoot) {
+        void sweepStaleAcpScratchDirs(legacyRoot).catch(() => undefined);
+      }
+    }
+  }
 }
 
 /** Create the launch's directory (0700) right before the spawn. */

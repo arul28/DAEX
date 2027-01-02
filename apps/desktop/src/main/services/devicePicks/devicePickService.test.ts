@@ -72,6 +72,8 @@ function setUp(options: {
   failEverywhereWrite?: boolean;
   lanes?: Record<string, string>;
   now?: () => number;
+  warn?: DevicePickServiceDeps["warn"];
+  isAutomationRun?: DevicePickServiceDeps["chats"]["isAutomationRun"];
 } = {}) {
   const old = options.restartOf;
   const projectId = old?.projectId ?? `picks-${++projects}`;
@@ -166,13 +168,13 @@ function setUp(options: {
       note: (id, note) => { notes.push(`${id}: ${note}`); },
       turnOf: (id) => turns.get(id) ?? null,
       titleOf: async (id) => id,
-      isAutomationRun: async (id) => automations.has(id),
+      isAutomationRun: options.isAutomationRun ?? (async (id) => automations.has(id)),
       postLine: async (id, card) => { lines.set(`${id}:${card.cardId}`, card); },
       lastLine: () => null,
       holdOf: (id, kind) => chatHolds.get(`${id}:${kind}`) ?? null,
       saveHold: (id, kind, hold) => { if (hold) chatHolds.set(`${id}:${kind}`, hold); else chatHolds.delete(`${id}:${kind}`); },
     },
-    warn: () => {},
+    warn: options.warn ?? (() => {}),
   };
   const service = createDevicePickService({
     ...deps,
@@ -321,7 +323,7 @@ describe("the person's device pick", () => {
     await expect(revoked).resolves.toBe("device_pick_closed");
   });
 
-  it("a message ends a dismissal but cannot answer the card or override an explicit No", async () => {
+  it("holds No and dismissal for the current turn, lifts on a new root person message without pre-approving paid Cloud", async () => {
     const at = setUp();
     const closed = at.use("main", "cloud-iphone");
     (await at.card()).close();
@@ -332,31 +334,49 @@ describe("the person's device pick", () => {
     expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toBeNull();
     const declined = at.use("main", "cloud-iphone");
     const card = await at.card();
+    // A chat message while a card is open cannot answer or close the card.
     at.service.host.onPersonMessage("main");
     expect(at.open("main")).toEqual([card]);
     await card.answer(null);
     await expect(declined).resolves.toBe("device_pick_no");
-    at.service.host.onPersonMessage("main");
+    // Same turn (and helper turns) stay held to prevent retry loops.
+    at.service.host.onPersonMessage("helper");
     await expect(at.use("helper", "cloud-iphone")).resolves.toBe("device_pick_no");
     await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
     expect(at.cards).toHaveLength(2);
+    // A new root person message lifts the same-turn hold so the person can steer in chat.
+    at.service.host.onPersonMessage("main");
     expect(at.service.resolve({ kind: "ios", chatSessionId: "main", laneId: "L1" })).toBeNull();
+    await expect(at.use("main", "here")).resolves.toBe("runs");
+    // Paid DAEX Cloud STILL requires explicit spend consent after lifting the hold.
+    const cloudAgain = at.use("helper", "cloud-iphone");
+    await (await at.card()).answer(null);
+    await expect(cloudAgain).resolves.toBe("device_pick_no");
+    expect(at.cards).toHaveLength(3);
     at.service.host.personChose({ sessionId: "main", kind: "ios", source: { kind: "machine", machineKey: STUDIO, machineName: "Mac Studio" } });
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
-    // Declining a change also suspends the previous pick.
+    // Declining a change holds for the current turn (including against automations).
     await expect(at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "Old Mac" })).rejects.toThrow(/Mac Studio/);
     const changeAsk = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "cloud" });
     const change = await at.card();
     expect(readApplePlanCard(change.request)?.options.filter((option) => option.recommended).map((option) => option.place)).toEqual(["cloud-iphone"]);
     await change.answer(null);
-    await expect(changeAsk).resolves.toMatchObject({ state: "no" });
+    const changeResult = await changeAsk;
+    expect(changeResult).toMatchObject({ state: "no" });
+    expect(changeResult.message).toMatch(/Tools pane/i);
+    expect(changeResult.message).toMatch(/next message/i);
+    expect(changeResult.message).not.toMatch(/Leave this work stopped/i);
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("device_pick_no");
-    // A No comes before the saved pick even if an automation takes over.
+    // A same-turn No comes before the saved pick even if an automation takes over.
     const useHere = () => at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source: { kind: "here" } });
     await expect(useHere()).rejects.toMatchObject({ code: "device_pick_no" });
     at.automations.add("main");
     await expect(useHere()).rejects.toMatchObject({ code: "device_pick_no" });
     at.automations.delete("main");
+    // Next root person message lifts the hold and lets the person switch cleanly.
+    at.service.host.onPersonMessage("main");
+    await expect(useHere()).resolves.toBeUndefined();
+    await expect(at.use("main", "here")).resolves.toBe("runs");
   });
 
   it("an answer that comes after the agent moved on, or was stopped, still reaches it", async () => {
@@ -384,8 +404,11 @@ describe("the person's device pick", () => {
       sessionId, kind: "ios", source: { kind: "machine", machineKey: STUDIO, machineName: "Studio" }, retry: true,
     }, () => current);
     const denied = { code: "device_pick_no" };
+    // Helper messages do not lift a root No hold.
     host.onPersonMessage("helper");
     await expect(retry()).rejects.toMatchObject(denied);
+    await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
+    // Root person message lifts the hold; retry still validates root, current machine, automation, and peer health.
     host.onPersonMessage("main");
     await expect(retry("helper")).rejects.toMatchObject(denied);
     await expect(retry("main", OTHER_STUDIO)).rejects.toMatchObject(denied);
@@ -400,15 +423,12 @@ describe("the person's device pick", () => {
       return { allow: true, load };
     });
     await expect(retry()).rejects.toMatchObject(denied);
-    await expect(retry()).rejects.toMatchObject(denied);
-    await expect(at.use("main", "here")).resolves.toBe("device_pick_no");
-    host.onPersonMessage("main");
     await retry();
     await expect(at.use("main", `machine:${STUDIO}`, { alwaysAllowed: probe })).resolves.toBe("runs");
     expect(at.cards).toHaveLength(1);
   });
 
-  it("keeps a declined paid pick suspended across messages and restarts until a new price confirmation", async () => {
+  it("revokes a declined paid Cloud pick so next-turn messages require fresh spend confirmation while unblocking free hosts", async () => {
     const at = setUp();
     const first = at.use("main", "cloud-iphone");
     await (await at.card()).answer(pick("cloud-iphone", "lane", true));
@@ -425,17 +445,88 @@ describe("the person's device pick", () => {
     const change = changeDevice();
     await (await at.card()).answer(null);
     await expect(change).resolves.toMatchObject({ state: "no" });
+    // Same-turn No blocks both Cloud and free hosts before the next person message.
     await expect(at.use("helper", "cloud-iphone", { paid: false })).resolves.toBe("device_pick_no");
     const restarted = setUp({ restartOf: at });
+    await expect(restarted.use("helper", "cloud-iphone", { paid: false })).resolves.toBe("device_pick_no");
+    // A new root person message lifts the hold for free hosts, but paid Cloud MUST still ask for fresh spend consent.
     restarted.service.host.onPersonMessage("main");
     await expect(restarted.service.host.refuseAgainstPick({
       sessionId: "main", kind: "ios", source: { kind: "cloud" }, retry: true,
     })).rejects.toMatchObject({ code: "device_pick_elsewhere" });
-    await expect(restarted.use("helper", "cloud-iphone", { alwaysAllowed: async () => true })).resolves.toBe("device_pick_no");
+    await expect(restarted.use("main", "here")).resolves.toBe("runs");
+    const cloudAfterLift = restarted.use("helper", "cloud-iphone");
+    await (await restarted.card()).answer(null);
+    await expect(cloudAfterLift).resolves.toBe("device_pick_no");
+    // Re-selecting Cloud in Tools still requires explicit spend confirmation on a card.
     at.service.host.personChose({ sessionId: "main", kind: "ios", source: { kind: "cloud" } });
     const fromTools = at.use("main", "cloud-iphone");
     await (await at.card()).answer(null);
     await expect(fromTools).resolves.toBe("device_pick_no");
+  });
+
+  it("allows interactive switches to free hosts without device_pick_elsewhere while guarding paid Cloud, automations, and peer trust", async () => {
+    const at = setUp();
+    at.state.otherMac = "MacBook";
+    // 1. Saved lane pick (Mac Studio): interactive chat can switch to a free personal computer or here.
+    at.store.save({ kind: "ios", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
+    // Paid Cloud places remain blocked against a saved pick.
+    for (const source of [
+      { kind: "cloud" as const },
+      { kind: "cloud" as const, os: "mac" as const },
+      { kind: "cloud" as const, os: "linux" as const },
+    ]) {
+      const kind = source.os === "linux" ? "android" : "ios";
+      if (kind === "android") {
+        at.store.save({ kind: "android", chatSessionId: "main", laneId: "L1" }, { place: `machine:${STUDIO}`, label: "Mac Studio", price: null }, "lane", "device-picker");
+      }
+      await expect(at.service.host.refuseAgainstPick({ sessionId: "main", kind, source }))
+        .rejects.toMatchObject({ code: "device_pick_elsewhere" });
+    }
+    // Unattended automations remain blocked even when switching to a free host.
+    at.automations.add("main");
+    await expect(at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source: { kind: "here" } }))
+      .rejects.toMatchObject({ code: "device_pick_elsewhere" });
+    await expect(at.service.host.refuseAgainstPick({
+      sessionId: "main", kind: "ios", source: { kind: "machine", machineKey: OTHER_STUDIO, machineName: "MacBook" },
+    })).rejects.toMatchObject({ code: "device_pick_elsewhere" });
+    at.automations.delete("main");
+
+    // Interactive switch to MacBook succeeds without device_pick_elsewhere and unpins only this chat.
+    await expect(at.service.host.refuseAgainstPick({
+      sessionId: "main", kind: "ios", source: { kind: "machine", machineKey: OTHER_STUDIO, machineName: "MacBook" },
+    })).resolves.toBeUndefined();
+    expect(at.service.host.pickFor("main", "ios")).toBeNull();
+    expect(at.service.host.pickFor("next", "ios")).toMatchObject({ place: `machine:${STUDIO}`, scope: "lane" });
+    // Allowed personal computer runs immediately; unapproved peer still requires card consent (never bypassed!).
+    await expect(at.use("main", `machine:${OTHER_STUDIO}`, { alwaysAllowed: async () => ({ allow: true }) })).resolves.toBe("runs");
+    const unapproved = at.use("main", `machine:${OTHER_STUDIO}`, { alwaysAllowed: async () => ({ allow: false }) });
+    (await at.card()).close();
+    await expect(unapproved).resolves.toBe("device_pick_closed");
+    at.service.host.onPersonMessage("main");
+
+    // 2. Switching away from a paid Cloud pick to a free host unblocks the free host and revokes paid reuse.
+    const paidRun = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(pick("cloud-iphone", "chat", true));
+    await expect(paidRun).resolves.toBe("runs");
+    await expect(at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source: { kind: "here" } })).resolves.toBeUndefined();
+    await expect(at.use("main", "here")).resolves.toBe("runs");
+    const paidAgain = at.use("main", "cloud-iphone");
+    await (await at.card()).answer(null);
+    await expect(paidAgain).resolves.toBe("device_pick_no");
+
+    // 3. Lane-scoped paid Cloud pick declined on No still requires fresh spend consent on next turn,
+    // while sibling chats keep their lane default.
+    at.store.save({ kind: "ios", chatSessionId: "next", laneId: "L1" }, {
+      place: "cloud-iphone", label: "DAEX Cloud iPhone", price: "credits|5|5 credits/min",
+    }, "lane", "device-picker");
+    const laneDecline = at.service.host.askNow({ sessionId: "next", kind: "ios", change: true, why: "Check options" });
+    await (await at.card("next")).answer(null);
+    await expect(laneDecline).resolves.toMatchObject({ state: "no" });
+    at.service.host.onPersonMessage("next");
+    const laneCloudAgain = at.use("next", "cloud-iphone");
+    await (await at.card("next")).answer(null);
+    await expect(laneCloudAgain).resolves.toBe("device_pick_no");
   });
 
   it("a Tools choice for next time preserves this chat's No", async () => {
@@ -1268,5 +1359,69 @@ describe("the person's device pick", () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("revokes a wider paid Cloud pick behind a free chatPeers entry on No, and keeps No hold across restarts for non-chat-scoped sessions", async () => {
+    // 1. Wider paid Cloud pick (lane scope) shadowed by a free chatPeers chat entry:
+    // declining No must revoke the wider paid pick so a subsequent turn asks again instead of silently spending credits.
+    const shadowed = setUp();
+    shadowed.store.save(
+      { kind: "ios", chatSessionId: "main", laneId: "L1" },
+      { place: "cloud-iphone", label: "DAEX Cloud iPhone", price: "credits|5|5 credits/min" },
+      "lane",
+      "plan-ask-card",
+    );
+    shadowed.chatPicks.set("main:ios", {
+      place: `machine:${STUDIO}`,
+      label: "Mac Studio",
+      price: null,
+      chatPeers: [{ place: `machine:${STUDIO}`, label: "Mac Studio", at: new Date().toISOString() }],
+      at: new Date().toISOString(),
+    });
+    const declined = shadowed.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Pick destination" });
+    await (await shadowed.card("main")).answer(null);
+    await expect(declined).resolves.toMatchObject({ state: "no" });
+    // Chat-scoped revocation shadow must replace the free chatPeers entry with price: null.
+    expect(shadowed.chatPicks.get("main:ios")).toMatchObject({ place: "cloud-iphone", price: null });
+
+    // Lifting the No hold with a person message must NOT silently authorize paid Cloud spend; it must ask a fresh card.
+    shadowed.service.host.onPersonMessage("main");
+    const nextRun = shadowed.use("main", "cloud-iphone");
+    const freshCard = await shadowed.card("main");
+    await freshCard.answer(null);
+    await expect(nextRun).resolves.toBe("device_pick_no");
+
+    // 2. Non-chat-scoped session (e.g. tracked CLI where canSavePick is false) with a wider paid Cloud pick:
+    // after declining No and restarting, onPersonMessage must NOT lift the No hold over the unrevoked wider paid pick.
+    const cli = setUp({ canSavePick: () => false });
+    cli.store.save(
+      { kind: "ios", chatSessionId: "main", laneId: "L1" },
+      { place: "cloud-iphone", label: "DAEX Cloud iPhone", price: "credits|5|5 credits/min" },
+      "lane",
+      "plan-ask-card",
+    );
+    const cliDeclined = cli.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Pick destination" });
+    await (await cli.card("main")).answer(null);
+    await expect(cliDeclined).resolves.toMatchObject({ state: "no" });
+
+    const restartedCli = setUp({
+      restartOf: { projectId: cli.projectId, chatPicks: cli.chatPicks, chatHolds: cli.chatHolds, account: cli.account },
+      canSavePick: () => false,
+    });
+    restartedCli.service.host.onPersonMessage("main");
+    await expect(restartedCli.use("main", "cloud-iphone")).resolves.toBe("device_pick_no");
+
+    // 3. isAutomationRun failure logs a warning instead of swallowing silently.
+    const warnings: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const failing = setUp({
+      warn: (event, data) => { warnings.push({ event, data }); },
+      isAutomationRun: async () => { throw new Error("db unavailable"); },
+    });
+    await expect(failing.service.host.refuseAgainstPick({
+      sessionId: "main",
+      kind: "ios",
+      source: { kind: "machine", machineKey: STUDIO, machineName: "Mac Studio" },
+    })).resolves.toBeUndefined();
+    expect(warnings.some((w) => w.event === "device_pick.is_automation_check_failed")).toBe(true);
   });
 });

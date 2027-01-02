@@ -12343,7 +12343,7 @@ export function registerIpc({
     const ctx = getCtx();
     if (arg.attachments?.length && !ctx.agentChatService) throw new Error("Agent chat service not available.");
     const text = (arg.expandMentions || arg.attachments?.length) && ctx.agentChatService
-      ? await ctx.agentChatService.expandCliContinuation(arg)
+      ? await ctx.agentChatService.expandCliContinuation({ ...arg, trustedPersonInput: true })
       : arg.text;
     const result = await requirePtyService().sendToSession({ ...arg, text }, undefined, "desktop");
     if (result.resumed) {

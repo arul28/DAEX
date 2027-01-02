@@ -27,6 +27,8 @@ export type TerminalWatchStopReason =
   | "chat_gone"
   /** A newer watch on the same terminal from the same chat replaced it. */
   | "replaced"
+  /** The local brain restarted or shut down its DAEX runtime. */
+  | "brain_restarted"
   /** The target machine restarted or shut down its DAEX runtime. */
   | "machine_restarted"
   /** The caller's deadline grace passed without receiving a final wake from the target. */
@@ -336,13 +338,20 @@ export function compileTerminalWatchMatch(value: unknown): TerminalWatchMatcher 
   if (raw.length > TERMINAL_WATCH_MATCH_MAX_CHARS) {
     throw new Error(`The match filter is too long (max ${TERMINAL_WATCH_MATCH_MAX_CHARS} characters).`);
   }
-  if (/^\/.+\/[a-z]*$/s.test(raw.trim())) {
+  const trimmed = raw.trim();
+  if (/^\/.+\/[a-z]*$/s.test(trimmed)) {
     throw new Error("Match takes plain text, not a regular expression. Separate alternatives with |, as in error|failed.");
   }
-  const needles = raw.split("|").map((part) => part.trim().toLowerCase()).filter(Boolean);
+  const parts = trimmed.split("|").map((part) => part.trim()).filter(Boolean);
+  if (parts.some((part) => part.startsWith("^") || (part.length > 1 && part.endsWith("$")))) {
+    throw new Error(
+      "Match uses literal substring matching, not regex anchors (^ or $). Drop ^ and $ and pass plain text (separate alternatives with |, as in error|failed).",
+    );
+  }
+  const needles = parts.map((part) => part.toLowerCase());
   if (needles.length === 0) return null;
   return {
-    label: raw.trim(),
+    label: trimmed,
     test: (line) => {
       const lower = line.toLowerCase();
       return needles.some((needle) => lower.includes(needle));
@@ -364,6 +373,8 @@ export function describeTerminalWatchStop(reason: TerminalWatchStopReason, exitC
       return "the chat was archived or deleted";
     case "replaced":
       return "a newer watch on this terminal replaced it";
+    case "brain_restarted":
+      return `${BRAND.NAME}'s runtime restarted`;
     case "machine_restarted":
       return "the target machine's DAEX runtime restarted";
     case "watch_lost":
@@ -383,6 +394,7 @@ const VALID_STOP_REASONS: ReadonlySet<TerminalWatchStopReason> = new Set([
   "delivery_failed",
   "chat_gone",
   "replaced",
+  "brain_restarted",
   "machine_restarted",
   "watch_lost",
   "chat_moved",
@@ -569,6 +581,7 @@ export function buildTerminalWatchWakeMessage(input: {
   if (
     input.finalReason === "wake_limit"
     || input.finalReason === "expired"
+    || input.finalReason === "brain_restarted"
     || input.finalReason === "machine_restarted"
     || input.finalReason === "watch_lost"
     || input.finalReason === "chat_moved"

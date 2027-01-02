@@ -114,6 +114,7 @@ export type PrWatchRestSnapshot = {
  */
 function prWatchChecksPending(state: PrWatchState, pr: Pick<PrSummary, "checksStatus" | "headSha">): boolean {
   if (pr.checksStatus === "pending") return true;
+  if ((state.pendingReviewBotChecks?.length ?? 0) > 0) return true;
   // A head the watch has not recorded yet: nothing about its CI has been told.
   if (pr.headSha && state.headSha && pr.headSha !== state.headSha) return true;
   return !state.passed && state.failedChecks.length === 0 && !state.noChecksTold;
@@ -230,8 +231,11 @@ function toRemarks(comments: PrComment[] | null, reviews: PrReview[] | null, ign
   }
   for (const review of reviews ?? []) {
     if (!review.submittedAt || review.state === "pending") continue;
+    // Empty-body `COMMENTED` reviews are GitHub wrappers around inline review
+    // comments (which are already delivered via `comments`); emitting them
+    // produces empty `<bot>: reviewed` wakes.
+    if (review.state === "commented" && !review.body?.trim()) continue;
     const id = `review:${review.submittedAt}:${review.reviewer}`;
-    if (review.state === "commented" && !review.body?.trim() && ignored.has(`reply-${id}`)) continue;
     if (ignored.has(adeReviewRemarkKey(review.submittedAt))) ignoredWithReviews.add(id);
     out.push({
       id,

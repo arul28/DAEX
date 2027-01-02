@@ -639,6 +639,7 @@ export function formatBrowserObservation(value: unknown, action = false): string
         ? `${elements.length}/${dom.elementCount ?? elements.length}`
         : null,
     ],
+    ["focus", asString(dom?.focusKey)],
   ]);
   const sections = [header];
   // A full sentence with two commands in it: its own line, where a key/value

@@ -184,6 +184,8 @@ const MACHINE_TARGETABLE_PRIMARIES: ReadonlySet<string> = new Set([
   // (`daex link … --machine <name>`): single-machine targets only.
   "asc",
   "link",
+  // Proof artifacts live on the machine whose project captured them.
+  "proof",
   // Workstream Groups there (`daex groups … --machine`): a name that machine
   // lacks takes this machine's group id (see `withSharedWorkGroupId`).
   "groups",
@@ -2532,42 +2534,54 @@ type CloudComputerKeysCheck =
   | { state: "no_cloud" }
   | { state: "unknown" };
 
+const CLOUD_COMPUTER_LIST_MAX_ATTEMPTS = 3;
+const CLOUD_COMPUTER_LIST_RETRY_DELAYS_MS = [150, 300] as const;
+
 /**
  * Reads cloud computer keys from this machine's brain, distinguishing an
  * account without DAEX Cloud (`no_cloud`) from a transient read/timeout failure
- * (`unknown`) so safety checks fail closed.
+ * (`unknown`) so safety checks fail closed. Retries briefly on transient
+ * timeout/error before failing closed.
  */
 async function readCloudComputerKeysChecked(client: SocketJsonRpcClient): Promise<CloudComputerKeysCheck> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const raced = await Promise.race([
-      client.request("cloud.call", CLOUD_COMPUTER_LIST_REQUEST)
-        .then((answer) => ({ kind: "answer" as const, answer }))
-        .catch((error: unknown) => ({ kind: "error" as const, error })),
-      new Promise<{ kind: "timeout" }>((resolve) => {
-        timer = setTimeout(() => resolve({ kind: "timeout" }), CLOUD_COMPUTER_LIST_BUDGET_MS);
-        timer.unref?.();
-      }),
-    ]);
-    if (raced.kind === "timeout") return { state: "unknown" };
-    if (raced.kind === "error") {
-      const msg = raced.error instanceof Error ? raced.error.message : String(raced.error ?? "");
-      if (/isn't available on this account|not signed in|not_connected|unknown domain/i.test(msg)) {
-        return { state: "no_cloud" };
+  for (let attempt = 0; attempt < CLOUD_COMPUTER_LIST_MAX_ATTEMPTS; attempt += 1) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const raced = await Promise.race([
+        client.request("cloud.call", CLOUD_COMPUTER_LIST_REQUEST)
+          .then((answer) => ({ kind: "answer" as const, answer }))
+          .catch((error: unknown) => ({ kind: "error" as const, error })),
+        new Promise<{ kind: "timeout" }>((resolve) => {
+          timer = setTimeout(() => resolve({ kind: "timeout" }), CLOUD_COMPUTER_LIST_BUDGET_MS);
+          timer.unref?.();
+        }),
+      ]);
+      if (raced.kind === "answer") {
+        const body = isRecord(raced.answer) && isRecord(raced.answer.result) ? raced.answer.result : raced.answer;
+        if (isRecord(body) && Array.isArray(body.machines)) {
+          return { state: "ok", keys: cloudComputerKeysOf(raced.answer) };
+        }
+        if (isRecord(body) && body.state === "not_connected") {
+          return { state: "no_cloud" };
+        }
+      } else if (raced.kind === "error") {
+        const msg = raced.error instanceof Error ? raced.error.message : String(raced.error ?? "");
+        if (/isn't available on this account|not signed in|not_connected|unknown domain/i.test(msg)) {
+          return { state: "no_cloud" };
+        }
       }
-      return { state: "unknown" };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    const body = isRecord(raced.answer) && isRecord(raced.answer.result) ? raced.answer.result : raced.answer;
-    if (isRecord(body) && Array.isArray(body.machines)) {
-      return { state: "ok", keys: cloudComputerKeysOf(raced.answer) };
+    const retryDelay = CLOUD_COMPUTER_LIST_RETRY_DELAYS_MS[attempt];
+    if (retryDelay !== undefined) {
+      await new Promise<void>((resolve) => {
+        const waitTimer = setTimeout(resolve, retryDelay);
+        waitTimer.unref?.();
+      });
     }
-    if (isRecord(body) && body.state === "not_connected") {
-      return { state: "no_cloud" };
-    }
-    return { state: "unknown" };
-  } finally {
-    if (timer) clearTimeout(timer);
   }
+  return { state: "unknown" };
 }
 
 /** `cloudComputerKeysOf` read from this machine's brain, inside a budget. Empty on any failure. */

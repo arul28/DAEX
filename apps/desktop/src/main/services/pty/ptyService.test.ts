@@ -13,6 +13,7 @@ import { isPtySendPreDeliveryError, isTrackedAgentCliToolType } from "../../../s
 import { expectNoJargon } from "../../../test/jargonGuard";
 import { resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { buildCliStatusRequest, cliStatusScreenTextFromOutputTail } from "./cliStatusInspector";
+import { createTerminalWatchService } from "./terminalWatchService";
 
 const PINNED_CLAUDE = "/ade-test/tools/claude/claude";
 const PINNED_CODEX = "/ade-test/tools/codex/codex -c check_for_update_on_startup=false";
@@ -10536,5 +10537,59 @@ describe("a command another machine runs here once (remoteRunOnceShellLaunch)", 
     const own = [["Write-Output", "-InputObject", "x=\"c d\""], ["ECHO", "-v", "-Level:3", "x=\"c d\""], ["Write-Output", "-v"], ["Join-Path", "a", "b", "-Resolve:$false"], ["select-object", "-InputObject", "x=\"c d\""]];
     const printed = (argv: string[]) => run(argv, null).stdout.trim().split(/\r?\n/u);
     if (process.platform === "win32") expect(own.map(printed)).toEqual([["x=\"c d\""], ["-v", "-Level:3", "x=\"c d\""], ["-v"], ["a\\b"], ["x=\"c d\""]]);
+  });
+});
+
+describe("terminalWatchService shutdown lifecycle", () => {
+  it("emits a brain_restarted wake for active local watches on dispose() and warns on shutdown delivery failure", async () => {
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const messageSession = vi.fn().mockRejectedValueOnce(new Error("bridge closed"));
+    const dataListeners = new Set<(event: { sessionId: string; data: string; replace?: boolean }) => void>();
+    const service = createTerminalWatchService({
+      logger: logger as never,
+      ptyService: {
+        onData: (listener) => {
+          dataListeners.add(listener);
+          return () => dataListeners.delete(listener);
+        },
+        onExit: () => () => {},
+        readTerminal: vi.fn().mockResolvedValue({ terminalId: "term-1", data: "", nextSince: 0 }),
+        hasLivePty: vi.fn().mockReturnValue(true),
+      },
+      sessionService: {
+        get: (id) => (id === "chat-1"
+          ? { toolType: "codex-chat", title: "Lead chat" }
+          : { toolType: "shell", title: "Build shell" }),
+        notifyChanged: vi.fn(),
+      },
+      messageSession,
+    });
+
+    const armed = await service.watch({ chatSessionId: "chat-1", terminalId: "term-1" });
+    service.dispose();
+
+    expect(messageSession).toHaveBeenCalledTimes(1);
+    const call = messageSession.mock.calls[0]?.[0];
+    expect(call).toMatchObject({
+      sessionId: "chat-1",
+      kind: "wake",
+      metadata: {
+        terminalWatchWake: {
+          watchId: armed.watch.watchId,
+          terminalId: "term-1",
+        },
+      },
+    });
+    await vi.waitFor(() => {
+      expect(logger.warn).toHaveBeenCalledWith(
+        "terminal_watch.shutdown_notice_failed",
+        expect.objectContaining({
+          watchId: armed.watch.watchId,
+          chatSessionId: "chat-1",
+          terminalId: "term-1",
+          error: "bridge closed",
+        }),
+      );
+    });
   });
 });

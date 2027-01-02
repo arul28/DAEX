@@ -144,11 +144,41 @@ type SimctlRuntimesJson = {
     identifier?: string;
     name?: string;
     version?: string;
+    buildversion?: string;
+    bundlePath?: string;
     platform?: string;
     isAvailable?: boolean;
     supportedDeviceTypes?: Array<{ identifier?: string; name?: string; productFamily?: string }>;
   }>;
 };
+
+const BETA_RUNTIME_TEXT_RE = /(?:^|[-_\s./])(?:beta|seed)(?:\d*$|[-_\s./])/i;
+/** Apple seed/beta iOS builds use a 5xxx+ build number ending in a lowercase letter (e.g. `23E5207q`). */
+const BETA_BUILD_VERSION_RE = /^\d+[A-Z]5\d{3,}[a-z]$/;
+
+/** Tracks runtimes parsed from `simctl` whose `buildversion`/`bundlePath` marked them beta/seed. */
+const parsedBetaRuntimes = new WeakSet<AppleInstalledRuntime>();
+
+/** Whether an installed simulator runtime is a beta/seed release rather than a stable release. */
+export function isBetaAppleRuntime(runtime: {
+  identifier?: string | null;
+  name?: string | null;
+  version?: string | null;
+  buildversion?: string | null;
+  bundlePath?: string | null;
+}): boolean {
+  if (parsedBetaRuntimes.has(runtime as AppleInstalledRuntime)) return true;
+  if (
+    BETA_RUNTIME_TEXT_RE.test(runtime.name ?? "")
+    || BETA_RUNTIME_TEXT_RE.test(runtime.version ?? "")
+    || BETA_RUNTIME_TEXT_RE.test(runtime.identifier ?? "")
+    || BETA_RUNTIME_TEXT_RE.test(runtime.bundlePath ?? "")
+  ) {
+    return true;
+  }
+  const build = runtime.buildversion?.trim() ?? "";
+  return Boolean(build && BETA_BUILD_VERSION_RE.test(build));
+}
 
 /**
  * `simctl list runtimes available --json` into the installed runtimes, iOS
@@ -170,13 +200,17 @@ export function parseAppleInstalledRuntimes(stdout: string): AppleInstalledRunti
         family: appleDeviceFamily({ deviceTypeIdentifier: type.identifier, name: `${type.productFamily ?? ""} ${type.name}` }),
       });
     }
-    runtimes.push({
+    const entry: AppleInstalledRuntime = {
       identifier: runtime.identifier,
       name: runtime.name,
       version: runtime.version ?? "",
       platform: runtime.platform ?? runtime.name.split(" ")[0] ?? "",
       deviceTypes,
-    });
+    };
+    if (isBetaAppleRuntime(runtime)) {
+      parsedBetaRuntimes.add(entry);
+    }
+    runtimes.push(entry);
   }
   return runtimes.sort(compareAppleRuntimesNewestFirst);
 }
@@ -291,7 +325,20 @@ export function pickAppleDeviceSpec(input: {
       ? byIdentifier
       : runtimes.filter((candidate) => matchesName(candidate.name, wanted) || candidate.version === wanted);
   };
-  const pool = wantedRuntime ? named(wantedRuntime) : runtimes.filter((candidate) => candidate.platform === "iOS");
+  let pool: AppleInstalledRuntime[];
+  if (wantedRuntime) {
+    pool = named(wantedRuntime);
+  } else {
+    const iosRuntimes = runtimes.filter((candidate) => candidate.platform === "iOS");
+    const stableIosRuntimes = iosRuntimes.filter((candidate) => !isBetaAppleRuntime(candidate));
+    const betaIosRuntimes = iosRuntimes.filter((candidate) => isBetaAppleRuntime(candidate));
+    // Prefer stable iOS runtimes when auto-creating new lane simulators; fall
+    // back to beta/seed runtimes only when no stable runtime exists (or when an
+    // explicit deviceType is supported only by a beta runtime).
+    pool = wantedType
+      ? [...stableIosRuntimes, ...betaIosRuntimes]
+      : (stableIosRuntimes.length > 0 ? stableIosRuntimes : betaIosRuntimes);
+  }
   // Point releases can be narrow (iOS 27.1 runs only the iPhone Duo), and two
   // runtimes can answer to one name (`--runtime "iOS 27.2"`: the standard one
   // and a Duo-only one), so a runtime that runs the model wins.

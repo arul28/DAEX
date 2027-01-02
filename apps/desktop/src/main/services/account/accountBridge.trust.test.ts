@@ -311,6 +311,18 @@ describe("shared account directory trust boundary", () => {
     expect(selectAccountMachine(sameHost, "arul's mac studio (dev tabs)").machineKey).toBe("mk-dev-tabs");
     const sameShownName = [...sameHost, machine({ machineKey: "mk-twin", deviceId: "dev-w", name: "Arul's Mac Studio" })];
     expect(() => selectAccountMachine(sameShownName, "Arul’s Mac Studio")).toThrow(/ambiguous.*mk-studio.*mk-twin/i);
+
+    // Selectors copied from `chat list --all-machines` carry a leading "DAEX Cloud · "
+    // prefix; stripping it matches the underlying machine seamlessly.
+    const cloudListed = [
+      machine({ machineKey: "mk-cloud-1", deviceId: "dev-c1", name: "scouts check" }),
+      machine({ machineKey: "mk-cloud-2", deviceId: "dev-c2", name: "DAEX Cloud · explicit" }),
+    ];
+    expect(selectAccountMachine(cloudListed, "DAEX Cloud · scouts check").machineKey).toBe("mk-cloud-1");
+    expect(selectAccountMachine(cloudListed, "DAEX Cloud · scouts check", { exactOnly: true }).machineKey).toBe("mk-cloud-1");
+    expect(selectAccountMachine(cloudListed, "daex cloud · scouts check").machineKey).toBe("mk-cloud-1");
+    expect(selectAccountMachine(cloudListed, "DAEX Cloud · explicit").machineKey).toBe("mk-cloud-2");
+    expect(() => selectAccountMachine(cloudListed, "DAEX Cloud · ")).toThrow(/not found/i);
   });
 
   it("never mixes a partial account pairing response with stored credentials", () => {
