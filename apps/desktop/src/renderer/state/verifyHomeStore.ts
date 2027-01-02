@@ -191,8 +191,8 @@ export function useVerifyHome(): VerifyHomeState {
   }, [visible]);
   const runs = current.home?.recentRuns;
   const pace = runs?.some((run) => run.status === "running") ? LIVE_POLL_MS : runs?.some((run) => isVerifyRunLive(run.status)) ? WAITING_POLL_MS
-    // Without a repository no review starts by itself.
-    : current.status === "ready" && current.home?.repos.length ? IDLE_POLL_MS : null;
+    // With no repository turned on, no review starts by itself. One failed read does not end this.
+    : current.home?.repos.some((repo) => repo.config.enabled) ? IDLE_POLL_MS : null;
   useEffect(() => {
     if (!visible || pace === null) return undefined;
     const timer = window.setInterval(() => void readVerifyHome({ available: false }), pace);

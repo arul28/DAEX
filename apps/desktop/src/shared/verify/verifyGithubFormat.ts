@@ -139,8 +139,15 @@ export function verifyIsIncomplete({ steps }: Pick<VerifyRun, "steps">, proofPol
 const SUMMARY_HEAD = "| Severity | Bug | Where | Proof |";
 const SUMMARY_ROWS = 25;
 const SUMMARY_DETAILS = 10;
-/** GitHub takes 65,536 characters. Scripts are left out before a bug is. */
+/** GitHub takes 65,536 characters, and an entity makes six out of one. Scripts are left out before a bug is. */
 const SUMMARY_MAX = 60_000;
+const SUMMARY_ROWS_MAX = 25_000;
+/** The first of `texts` that fit in `room`, each with the line breaks between them. */
+function thatFit(texts: readonly string[], room: number): string[] {
+  let left = room;
+  const end = texts.findIndex((text) => (left -= text.length + 2) < 0);
+  return texts.slice(0, end < 0 ? texts.length : end);
+}
 const bugs = (count: number): string => `${count} ${count === 1 ? "bug" : "bugs"}`;
 
 export type VerifySummaryOptions = {
@@ -159,25 +166,26 @@ export function buildVerifySummaryComment(
   const verdict = run.status === "failed" ? "The review did not finish, so this is not a clean result."
     : !findings.length && incomplete ? "Found no bugs, but not everything was checked, so this is not a clean result."
     : findings.length ? `Found ${bugs(findings.length)}${proven ? `, ${proven} proven by running the code` : ""}.` : "Found no bugs.";
-  const rows = findings.slice(0, SUMMARY_ROWS).map((finding) =>
-    `| ${SEVERITY_NAMES[finding.severity]} | ${cell(finding.title)} | ${where(run, finding)} | ${finding.tier === "PROVEN" ? "Proven" : "Confirmed by reading"} |`);
-  const written = outOfDiffFindings.slice(0, SUMMARY_DETAILS).map((finding) => [
+  const rows = thatFit(findings.slice(0, SUMMARY_ROWS).map((finding) =>
+    `| ${SEVERITY_NAMES[finding.severity]} | ${cell(finding.title)} | ${where(run, finding)} | ${finding.tier === "PROVEN" ? "Proven" : "Confirmed by reading"} |`), SUMMARY_ROWS_MAX);
+  // Half a thousand characters are for the lines around these.
+  const written = thatFit(outOfDiffFindings.slice(0, SUMMARY_DETAILS).map((finding) => [
     `#### ${oneLine(finding.title)}`, where(run, finding), safeProse(clip(finding.explanation, 1_200)), tierLine(finding),
     ...proofBlocks(mediaOnly(finding)),
-  ].filter(Boolean).join("\n\n"));
+  ].filter(Boolean).join("\n\n")), SUMMARY_MAX - rows.join("\n").length - runLink.length - 500);
   const parts = [
     formatVerifyMarker({ kind: "summary", runId: run.id, sha: run.headSha }),
     "### DAEX Verify",
     `${verdict}${fixed} Reviewed \`${run.headSha.slice(0, 7)}\`.`,
     ...(rows.length ? [[SUMMARY_HEAD, "| --- | --- | --- | --- |", ...rows].join("\n")] : []),
-    ...(findings.length > SUMMARY_ROWS ? [`${findings.length - SUMMARY_ROWS} more are in DAEX.`] : []),
+    ...(findings.length > rows.length ? [`${findings.length - rows.length} more are in DAEX.`] : []),
     ...(written.length ? ["### Not on a changed line", ...written] : []),
-    ...(outOfDiffFindings.length > SUMMARY_DETAILS ? [`${outOfDiffFindings.length - SUMMARY_DETAILS} more of these are in DAEX.`] : []),
+    ...(outOfDiffFindings.length > written.length ? [`${outOfDiffFindings.length - written.length} more of these are in DAEX.`] : []),
   ];
   // No line comment shows these scripts. They come after every bug: a script can hold text that looks like
   // the next bug, and whoever reads this comment again takes the first one that does.
-  let room = SUMMARY_MAX - parts.join("\n\n").length - runLink.length;
-  for (const finding of outOfDiffFindings.slice(0, SUMMARY_DETAILS)) {
+  let room = SUMMARY_MAX - [...parts, runLinkLine(runLink)].join("\n\n").length;
+  for (const finding of outOfDiffFindings.slice(0, written.length)) {
     const proof = proofBlocks({ ...finding, proofMedia: undefined });
     const block = proof.length ? [`**How to see ${oneLine(`\`${finding.file}:${finding.line}\``)}**`, ...proof].join("\n\n") : "";
     if (!block || block.length + 2 > room) continue;

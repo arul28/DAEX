@@ -43,13 +43,13 @@ func prDigestPreview(_ body: String?, max: Int = 140) -> String {
     (#"```[\s\S]*?```"#, " "),
     (#"!\[[^\]]*\]\([^)]*\)"#, " "),
     (#"\[([^\]]+)\]\([^)]*\)"#, "$1"),
+    // The `#` of an entity stays until its character is read.
+    (#"[`*_>~|]|(?<!&)#"#, ""),
   ]
   for (pattern, template) in replacements {
     text = text.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
   }
-  // Before `#` is taken out: "&#64;" would be left as "&64;".
   text = prPlainEntities(text)
-    .replacingOccurrences(of: #"[`*_>#~|]"#, with: "", options: .regularExpression)
     .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
   text = text.trimmingCharacters(in: .whitespacesAndNewlines)
   // Keep the first sentence when it is long enough to stand alone.

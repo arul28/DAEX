@@ -82,6 +82,12 @@ it("shows the script of a bug outside the change after every bug, and leaves scr
   const many = plan(Array.from({ length: 30 }, (_, at) => ({ ...caller(`f${at}`, "x".repeat(3_900)), headOutput: "y".repeat(3_000), explanation: "z".repeat(3_000) }))).summary!.body;
   expect(many.length).toBeLessThan(65_536);
   expect(many).toContain("Open Verify Run in DAEX");
+  // One character can take six, so words alone can be too long as well. What is left out is counted.
+  const wordy = plan(Array.from({ length: 30 }, (_, at) => caller(`f${at}`, "run()")).map((entry) => ({ ...entry, title: "[".repeat(200), explanation: "[".repeat(3_000), proofMedia: [{ kind: "image" as const, url: `https://x.example/${"p".repeat(900)}` }] }))).summary!.body;
+  expect(wordy.length).toBeLessThan(65_536);
+  const counted = (pattern: RegExp) => Number(pattern.exec(wordy)?.[1]);
+  expect(wordy.split("\n| Medium |").length + wordy.split("\n| High |").length + wordy.split("\n| Critical |").length - 3 + counted(/(\d+) more are in DAEX/)).toBe(30);
+  expect(wordy.split("\n#### ").length - 1 + counted(/(\d+) more of these are in DAEX/)).toBe(30);
 });
 
 it("says nothing on a clean pull request but a green check, and goes on without one where it may not write checks", () => {

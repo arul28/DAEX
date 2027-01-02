@@ -526,7 +526,7 @@ export function buildTimelineEvents(args: {
       id: `comment:${comment.id}`,
       type: "issue_comment",
       // Verify writes each new review over its own summary, so that one is as old as its last change.
-      timestamp: (verify?.kind === "summary" ? comment.updatedAt : null) ?? comment.createdAt ?? new Date(0).toISOString(),
+      timestamp: (verify?.kind === "summary" && comment.updatedAt) || comment.createdAt || new Date(0).toISOString(),
         author: comment.author,
         avatarUrl: comment.authorAvatarUrl,
         commentId: comment.id,
@@ -549,13 +549,13 @@ export function buildTimelineEvents(args: {
       .map((event) => commentKey(event.commentId)),
   );
   // Fallback for feeds whose ids share no node id: the same author, body and
-  // time is the same comment.
+  // time of writing is the same comment.
   const commentFingerprint = (author: string | null | undefined, body: string | null | undefined, at: string | null | undefined) =>
     `${author ?? ""}\u0000${(body ?? "").trim()}\u0000${Number.isFinite(Date.parse(at ?? "")) ? Math.floor(Date.parse(at ?? "") / 1000) : at ?? ""}`;
   const seenCommentFingerprints = new Set(
-    events
-      .filter((event): event is Extract<PrTimelineEvent, { type: "issue_comment" }> => event.type === "issue_comment")
-      .map((event) => commentFingerprint(event.author, event.body, event.timestamp)),
+    args.comments
+      .filter((comment) => comment.source === "issue")
+      .map((comment) => commentFingerprint(comment.author, comment.body, comment.createdAt || new Date(0).toISOString())),
   );
   const seenReviewIds = new Set(
     events

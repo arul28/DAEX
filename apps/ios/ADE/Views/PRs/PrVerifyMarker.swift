@@ -332,13 +332,22 @@ private func prVerifyPlainText<Text: StringProtocol>(_ text: Text) -> String {
 }
 
 /// A comment's entities as the characters they stand for, for plain text (desktop `plainEntities`).
+/// Markdown is taken out before this, never after: an entity is there so that its character is text.
 func prPlainEntities(_ text: String) -> String {
   text
-    .replacing("\u{200B}", with: "")
-    .replacing(#/&(?:#(\d{1,6})|(amp|lt|gt));/#) { match -> String in
-      if let code = match.1 { return UInt32(code).flatMap(UnicodeScalar.init).map { String(Character($0)) } ?? "" }
-      return match.2 == "amp" ? "&" : match.2 == "lt" ? "<" : ">"
+    .replacing(#/(?i)&(?:#(\d{1,6})|(amp|lt|gt|quot|nbsp));/#) { match -> String in
+      if let code = match.1 {
+        return UInt32(code).flatMap { $0 == 0 ? nil : UnicodeScalar($0) }.map { String(Character($0)) } ?? ""
+      }
+      switch match.2?.lowercased() {
+      case "amp": return "&"
+      case "lt": return "<"
+      case "gt": return ">"
+      case "quot": return "\""
+      default: return " "
+      }
     }
+    .replacing("\u{200B}", with: "")
 }
 
 /// An explanation as styled text. It is parsed once, as GitHub does, so an

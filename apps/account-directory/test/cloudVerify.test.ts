@@ -259,8 +259,8 @@ it("counts only finished reviews and real bugs, and says a hidden bug is fixed t
   expect((await call("POST", `/cloud/verify/runs/${second}/publish`, undefined, { at: NOW + 1 })).status).toBe(200);
   // What was only read was never posted here. Its thread, from before the setting changed, is still to be closed.
   expect(published.at(-1)).toMatchObject({ run: { rechecks: [{ findingId: "f1" }, { findingId: "f2" }] }, fixedEarlier: ["read"] });
-  await call("POST", `/cloud/verify/runs/${second}/update`, { status: "failed", error: "Stopped." }, { at: NOW + 1 });
-  expect((await stats()).runsThisMonth).toBe(1);
+  await call("POST", `/cloud/verify/runs/${second}/update`, { status: "failed", error: "Stopped.", findings: [finding({ id: "unfinished" })] }, { at: NOW + 1 });
+  expect(await stats()).toMatchObject({ runsThisMonth: 1, bugsFound: 3, bugsProven: 2 });
 });
 
 it("posts a review once at a time", async () => {
