@@ -73,6 +73,21 @@ it("posts for a directory with the shared secret only", async () => {
   expect(sent).toEqual([]);
 });
 
+it("writes nothing more once the directory may have let the next review be posted", async () => {
+  const answer = globalThis.fetch;
+  const startedAt = Date.now();
+  vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+    if (input.endsWith("/graphql")) vi.spyOn(Date, "now").mockReturnValue(startedAt + 101_000);
+    return await answer(input, init);
+  });
+  try {
+    expect((await publish([finding("new", 2)])).status).toBe(502);
+  } finally {
+    vi.restoreAllMocks();
+  }
+  expect(posts(/reviews|comments|check-runs/)).toEqual([]);
+});
+
 it("puts a bug on its line, the rest in the one summary, and resolves what is fixed", async () => {
   comments = [
     { id: 30, body: summaryMark, user: { login: "daex-for-github[bot]", type: "Bot" } },

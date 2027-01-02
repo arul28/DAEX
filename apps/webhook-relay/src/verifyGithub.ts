@@ -21,6 +21,11 @@ import type { VerifyIngressEvent, VerifyIngressResult, VerifyPublishRequest, Ver
 
 const SECRET_HEADER = "x-ade-event-wake-secret";
 const GITHUB_TIMEOUT_MS = 10_000;
+/**
+ * After this nothing more is asked of GitHub. The directory waits 120 seconds and then lets the next review
+ * of the pull request be posted (`PUBLISH_TIMEOUT_MS`), which a late write from here would undo.
+ */
+const PUBLISH_MS = 100_000;
 const MAX_BODY_BYTES = 1_000_000;
 const COMMENT_PAGES = 30;
 /** 3,000 files: all that GitHub lists. */
@@ -43,15 +48,19 @@ async function installationFor(env: RelayEnv, repo: string): Promise<Installatio
   const row = await env.DB.prepare("select installation_id from github_app_repositories where repository_key = ? and installed = 1 limit 1").bind(repo.toLowerCase()).first<{ installation_id: number | null }>();
   if (!row?.installation_id) return null;
   const base = (env.GITHUB_API_BASE_URL?.trim() || "https://api.github.com").replace(/\/+$/, "");
-  const call = async (token: string, method: string, path: string, body?: unknown) => await fetch(`${base}${path}`, {
-    method,
-    headers: {
-      accept: "application/vnd.github+json", authorization: `Bearer ${token}`, "user-agent": "DAEX", "x-github-api-version": GITHUB_REST_API_VERSION,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
-  });
+  const until = Date.now() + PUBLISH_MS;
+  const call = async (token: string, method: string, path: string, body?: unknown) => {
+    if (Date.now() >= until) throw new PublishRefused("GitHub took too long. Try again.");
+    return await fetch(`${base}${path}`, {
+      method,
+      headers: {
+        accept: "application/vnd.github+json", authorization: `Bearer ${token}`, "user-agent": "DAEX", "x-github-api-version": GITHUB_REST_API_VERSION,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    });
+  };
   const response = await call(await createGitHubAppJwt(appId, privateKey), "POST", `/app/installations/${row.installation_id}/access_tokens`, { repositories: [repo.split("/")[1]] });
   const made = await response.json().catch(() => null) as { token?: unknown; permissions?: { checks?: unknown } } | null;
   if (response.status === 404 || response.status === 422) return null;
