@@ -106,9 +106,15 @@ export function verifyFileLink(repo: string, sha: string, finding: Pick<VerifyFi
 const where = (run: VerifyRun, finding: VerifyFinding): string =>
   `[${cell(`${finding.file}:${finding.line}`).replace(/[[\]]/g, "\\$&")}](${verifyFileLink(run.repo, run.headSha, finding)})`;
 
-/** Whether a reviewer or the judge did not do all of its work. Without a bug, that is no clean bill. */
-export const verifyIsIncomplete = ({ steps }: Pick<VerifyRun, "steps">): boolean =>
-  steps.some((step) => step.status === "failed" && (step.id === "detectives" || step.id === "judge"));
+/**
+ * Whether a reviewer or the judge did not do all of its work, or nothing could run although only what
+ * ran is shown. Without a bug, that is no clean bill.
+ */
+export function verifyIsIncomplete({ steps }: Pick<VerifyRun, "steps">, proofPolicy: VerifyRepoConfig["proofPolicy"]): boolean {
+  const statusOf = (id: VerifyRun["steps"][number]["id"]) => steps.find((step) => step.id === id)?.status;
+  return statusOf("detectives") === "failed" || statusOf("judge") === "failed"
+    || (proofPolicy === "proven_only" && statusOf("detectives") === "done" && statusOf("snapshot_boot") !== "done");
+}
 
 const SUMMARY_ROWS = 25;
 const SUMMARY_DETAILS = 10;
@@ -117,16 +123,18 @@ const bugs = (count: number): string => `${count} ${count === 1 ? "bug" : "bugs"
 export type VerifySummaryOptions = {
   /** Bugs of earlier reviews that this one found fixed. */
   fixedCount?: number;
+  /** See `verifyIsIncomplete`. */
+  incomplete?: boolean;
 };
 
 /** `findings`: every open bug. `outOfDiffFindings`: those of them that no line comment shows, written out here. */
 export function buildVerifySummaryComment(
-  run: VerifyRun, findings: readonly VerifyFinding[], outOfDiffFindings: readonly VerifyFinding[], runLink: string, { fixedCount = 0 }: VerifySummaryOptions = {},
+  run: VerifyRun, findings: readonly VerifyFinding[], outOfDiffFindings: readonly VerifyFinding[], runLink: string, { fixedCount = 0, incomplete = false }: VerifySummaryOptions = {},
 ): string {
   const proven = findings.filter((finding) => finding.tier === "PROVEN").length;
   const fixed = fixedCount ? ` ${bugs(fixedCount)} found earlier ${fixedCount === 1 ? "is" : "are"} fixed.` : "";
   const verdict = run.status === "failed" ? "The review did not finish, so this is not a clean result."
-    : !findings.length && verifyIsIncomplete(run) ? "Found no bugs, but not everything was checked, so this is not a clean result."
+    : !findings.length && incomplete ? "Found no bugs, but not everything was checked, so this is not a clean result."
     : findings.length ? `Found ${bugs(findings.length)}${proven ? `, ${proven} proven by running the code` : ""}.` : "Found no bugs.";
   const rows = findings.slice(0, SUMMARY_ROWS).map((finding) =>
     `| ${SEVERITY_NAMES[finding.severity]} | ${cell(finding.title)} | ${where(run, finding)} | ${finding.tier === "PROVEN" ? "Proven" : "Confirmed by reading"} |`);
@@ -160,6 +168,9 @@ export type VerifyPriorThread = {
   resolvedByVerify: boolean;
 };
 
+/** The newest summary comment that DAEX's GitHub App left on the pull request. */
+export type VerifyPriorSummary = { commentId: number; runId: string };
+
 export type VerifyPublishPlan = {
   /** Null without "Checks: write". */
   checkRun: { conclusion: "success" | "neutral" | "failure" | "action_required"; title: string; summary: string } | null;
@@ -186,11 +197,12 @@ export function planVerifyGithubPublish(
   priorThreads: readonly VerifyPriorThread[],
   config: Pick<VerifyRepoConfig, "proofPolicy" | "checkRunMode" | "commentOnCleanPr" | "singleUpdatingSummary" | "autoResolveFixedThreads">,
   hasChecksWrite: boolean,
-  { runLink, priorSummaryCommentId = null, maxInline = VERIFY_MAX_INLINE_COMMENTS }: { runLink: string; priorSummaryCommentId?: number | null; maxInline?: number },
+  { runLink, priorSummary = null, maxInline = VERIFY_MAX_INLINE_COMMENTS }: { runLink: string; priorSummary?: VerifyPriorSummary | null; maxInline?: number },
 ): VerifyPublishPlan {
   const open = visibleVerifyFindings(findings, config);
   const failed = run.status === "failed";
-  const unsure = failed || (!open.length && verifyIsIncomplete(run));
+  const incomplete = verifyIsIncomplete(run, config.proofPolicy);
+  const unsure = failed || (!open.length && incomplete);
   const openIds = new Set(open.map((finding) => finding.id));
   const fixed = new Set(run.rechecks.filter((entry) => entry.status === "fixed" && !openIds.has(entry.findingId)).map((entry) => entry.findingId));
   // A thread that is open, or that a person resolved, already says it.
@@ -199,9 +211,12 @@ export function planVerifyGithubPublish(
   const inlineIds = new Set(inline.map((finding) => finding.id));
   const unshown = open.filter((finding) => !inlineIds.has(finding.id) && !threaded.has(finding.id));
   const fixedCount = priorThreads.filter((thread) => !thread.isResolved && fixed.has(thread.findingId)).length;
-  const body = buildVerifySummaryComment(run, open, unshown, runLink, { fixedCount });
+  const body = buildVerifySummaryComment(run, open, unshown, runLink, { fixedCount, incomplete });
   // An older summary that lists bugs is brought up to date even when a clean pull request gets no comment.
-  const wantsSummary = open.length > 0 || (!unsure && config.commentOnCleanPr) || priorSummaryCommentId !== null;
+  // A review that did not finish knows nothing new, so it leaves that list as it is: its check says so.
+  const wantsSummary = priorSummary ? !failed : open.length > 0 || (!unsure && config.commentOnCleanPr);
+  // Posting the same review again always writes over its own comment.
+  const overwrites = priorSummary && (config.singleUpdatingSummary || priorSummary.runId === run.id);
   const blocking = config.checkRunMode === "blocking";
   return {
     checkRun: hasChecksWrite ? {
@@ -215,7 +230,7 @@ export function planVerifyGithubPublish(
       ...(finding.endLine ? { startLine: finding.line } : {}),
       body: buildVerifyInlineComment(finding, runLink, run),
     })),
-    summary: wantsSummary ? { body, updateCommentId: config.singleUpdatingSummary ? priorSummaryCommentId : null } : null,
+    summary: wantsSummary ? { body, updateCommentId: overwrites ? priorSummary.commentId : null } : null,
     resolveThreadIds: config.autoResolveFixedThreads ? priorThreads.filter((thread) => !thread.isResolved && fixed.has(thread.findingId)).map((thread) => thread.threadId) : [],
   };
 }

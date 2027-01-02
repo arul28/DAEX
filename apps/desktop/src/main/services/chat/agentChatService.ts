@@ -1605,7 +1605,7 @@ import type {
   ChatMentionSuggestResult,
   ChatMentionSuggestion,
 } from "../../../shared/types/chatMentions";
-import { hiddenChatMarker, type HiddenChatMarker, type RuntimeProcessSummary } from "../../../shared/types/sessions";
+import { hiddenChatMarker, isHiddenFromWork, type HiddenChatMarker, type RuntimeProcessSummary } from "../../../shared/types/sessions";
 import { formatWorkingDuration } from "../../../shared/sessionStatusPresentation";
 import { isStatusLineNonAnswer, normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
@@ -2587,6 +2587,7 @@ import {
   claudePlanModeFence,
   claudeToolCallAllowedInPlanMode,
   claudeToolCallAllowedInSideChat,
+  claudeToolCallAllowedInVerify,
   claudeToolInputPaths,
   claudeShellDialect,
   claudeToolNeedsApproval,
@@ -10637,13 +10638,35 @@ function normalizeCodexTurnId(turnId: unknown, fallback?: string | null): string
   return normalizedFallback.length > 0 ? normalizedFallback : null;
 }
 
+/** A side chat or one of Verify's reviewers: it only reads, whatever its provider or mode would allow. */
+function isReadOnlyChat(session: Pick<AgentChatSession, "sideChatParentSessionId" | "surface">): boolean {
+  return Boolean(session.sideChatParentSessionId) || session.surface === "verify";
+}
+
+/** What such a chat is told about a call that is not a read. */
+function readOnlyChatMessage(session: Pick<AgentChatSession, "surface">): string {
+  return session.surface === "verify"
+    ? "This review only reads files in this checkout. Put a script in your answer and DAEX runs it."
+    : SIDE_CHAT_READ_ONLY_MESSAGE;
+}
+
+/** The commands it is refused although they only read (`ReadOnlyShellOptions.refuseOwnStatus`). */
+function readOnlyChatRefuses(session: Pick<AgentChatSession, "sideChatParentSessionId" | "surface">): boolean | "checkout-only" {
+  return session.surface === "verify" ? "checkout-only" : Boolean(session.sideChatParentSessionId);
+}
+
+/** Whether a read-only chat's Claude may make this call. */
+function claudeReadOnlyChatAllows(session: Pick<AgentChatSession, "surface">, ...call: Parameters<typeof claudeToolCallAllowedInSideChat>): boolean {
+  return session.surface === "verify" ? claudeToolCallAllowedInVerify(...call) : claudeToolCallAllowedInSideChat(...call);
+}
+
 function isPlanningApprovalGuarded(
   managed: ManagedChatSession,
   runtime: CodexRuntime,
   turnId?: string | null,
 ): boolean {
   // The chat can enter plan mode during a turn. A turn that started in plan mode stays guarded after the chat left it.
-  if (managed.session.permissionMode === "plan" || managed.session.sideChatParentSessionId) return true;
+  if (managed.session.permissionMode === "plan" || isReadOnlyChat(managed.session)) return true;
   const normalizedTurnId = turnId?.trim()
     || runtime.activeTurnId
     || runtime.startedTurnId
@@ -13230,12 +13253,12 @@ function chatGrantLevel(session: AgentChatSession): PermissionLevel {
 function codexGetsCloudFullAccess(
   session: Pick<
     AgentChatSession,
-    | "provider" | "codexSandbox" | "codexConfigSource" | "permissionMode" | "sideChatParentSessionId"
+    | "provider" | "codexSandbox" | "codexConfigSource" | "permissionMode" | "sideChatParentSessionId" | "surface"
     | "permissionPolicy" | "launchedBySessionId" | "agentLaunched" | "orchestrationParentSessionId" | "recoveredFromSessionId"
   >,
 ): boolean {
   if (session.provider !== "codex" || !isAdeCloudComputer()) return false;
-  if (session.sideChatParentSessionId || session.permissionPolicy) return false;
+  if (isReadOnlyChat(session) || session.permissionPolicy) return false;
   if (!chatStartedByPerson(session)) return false;
   if (resolveSessionCodexConfigSource(session) === "config-toml") return true;
   return resolveSessionCodexSandbox(session, "workspace-write") !== "read-only";
@@ -13605,17 +13628,17 @@ function buildOpenCodeSystemPrompt(args: {
  * the chat. On Windows it adds `powershell`, gated like `bash`.
  */
 function piToolPolicyForSession(
-  session: Pick<AgentChatSession, "permissionMode" | "interactionMode" | "sideChatParentSessionId">,
+  session: Pick<AgentChatSession, "permissionMode" | "interactionMode" | "sideChatParentSessionId" | "surface">,
 ): ReturnType<typeof piSdkToolPolicyForPermissionMode> {
-  const readOnly = Boolean(session.sideChatParentSessionId) || session.interactionMode === "plan";
+  const readOnly = isReadOnlyChat(session) || session.interactionMode === "plan";
   return piSdkToolPolicyForPermissionMode(readOnly ? "plan" : session.permissionMode, process.platform);
 }
 
 function resolveCodexInstructionCollaborationMode(
-  session: Pick<AgentChatSession, "permissionMode" | "interactionMode" | "sideChatParentSessionId">,
+  session: Pick<AgentChatSession, "permissionMode" | "interactionMode" | "sideChatParentSessionId" | "surface">,
 ): "default" | "plan" {
-  // A side chat's settings read as "plan", but it answers questions; it has no plan to present.
-  if (session.sideChatParentSessionId) return "default";
+  // Its settings read as "plan", but it answers questions; it has no plan to present.
+  if (isReadOnlyChat(session)) return "default";
   return (session.interactionMode === "plan" || session.permissionMode === "plan") ? "plan" : "default";
 }
 
@@ -13672,7 +13695,7 @@ function buildCodexCollaborationMode(
 function resolveRequestedCodexCollaborationMode(
   session: Pick<
     AgentChatSession,
-    "provider" | "permissionMode" | "interactionMode" | "codexConfigSource" | "sideChatParentSessionId"
+    "provider" | "permissionMode" | "interactionMode" | "codexConfigSource" | "sideChatParentSessionId" | "surface"
   >,
 ): "default" | "plan" | null {
   if (session.provider !== "codex") return null;
@@ -15601,9 +15624,9 @@ export function createAgentChatService(args: {
   };
 
   const callerMcpServersForLaunch = (managed: ManagedChatSession): CallerMcpServers | null => {
-    // A side chat is read-only, and an MCP tool can change anything: it gets
-    // no caller, registry or re-pointed user servers on any provider.
-    if (managed.session.sideChatParentSessionId) return null;
+    // A side chat or a Verify reviewer is read-only, and an MCP tool can change
+    // anything: it gets no caller, registry or re-pointed user servers on any provider.
+    if (isReadOnlyChat(managed.session)) return null;
     const servers = managed.session.mcpServers ?? null;
     const notice = callerMcpMissingHeadersNotice(servers);
     if (!notice) {
@@ -15684,7 +15707,7 @@ export function createAgentChatService(args: {
   const withAppsBridge = (managed: ManagedChatSession): CallerMcpServers | null | Promise<CallerMcpServers | null> => {
     const adeHome = args.machineAdeHome?.trim() || "";
     const skipRegistry = !adeHome
-      || managed.session.sideChatParentSessionId != null
+      || isReadOnlyChat(managed.session)
       || managed.session.strictMcpConfig === true
       || managed.session.sessionProfile === "light";
     const isPersonalChat = isPersonalSession(managed.session);
@@ -15755,7 +15778,7 @@ export function createAgentChatService(args: {
     if (server === CTO_MCP_SERVER_NAME) {
       return Boolean(managed.httpMcpServers.cto);
     }
-    if (managed.session.sideChatParentSessionId) return false;
+    if (isReadOnlyChat(managed.session)) return false;
     if (
       options?.readOnly === true
       || managed.session.permissionMode === "plan"
@@ -15792,7 +15815,7 @@ export function createAgentChatService(args: {
     verdict: PermissionPolicyDecision,
     call: { planMode: boolean; reads: () => boolean },
   ): PermissionPolicyDecision => {
-    const readOnly = call.planMode || Boolean(managed.session.sideChatParentSessionId);
+    const readOnly = call.planMode || isReadOnlyChat(managed.session);
     if (verdict !== "allow" || !readOnly || call.reads()) return verdict;
     return policy.fallback === "deny" ? "deny" : "ask";
   };
@@ -15821,9 +15844,9 @@ export function createAgentChatService(args: {
     reasoningEffort: string | null | undefined,
   ): Promise<{ config: Record<string, unknown> }> => {
     const callerServers = await providerMcpServers(managed);
-    // A side chat is strict: it shows no approval cards, so nothing could stop
-    // an MCP call, and an MCP tool can change anything.
-    const sideChat = Boolean(managed.session.sideChatParentSessionId);
+    // A read-only chat is strict: it shows no approval cards, so nothing could
+    // stop an MCP call, and an MCP tool can change anything.
+    const sideChat = isReadOnlyChat(managed.session);
     const callerStrict = sideChat || managed.session.strictMcpConfig === true;
     // A host policy that refuses the whole Computer Use server gets no such
     // server: starting it would only add tools the gate then denies.
@@ -17572,7 +17595,8 @@ export function createAgentChatService(args: {
     // The account's GitHub App token for `gh`, after the preset (whose own
     // GitHub key wins). A project chat only: its repository decides.
     const directCopilot = managed.session.provider === "copilot" && isConnectionRoute(managed.session.presetId);
-    if (!directCopilot && !personalSession) {
+    // One of Verify's reviewers gets none: it reads a stranger's text.
+    if (!directCopilot && !personalSession && managed.session.surface !== "verify") {
       const githubEnv = getSessionGithubEnv?.(env);
       if (githubEnv) Object.assign(env, githubEnv);
     }
@@ -19834,8 +19858,8 @@ export function createAgentChatService(args: {
     // A side chat is read-only. A call reaches this callback only when Claude
     // would ask, which a read-only command never does, so anything here that
     // is not on the side-chat list would change something.
-    if (managed.session.sideChatParentSessionId && !claudeToolCallAllowedInSideChat(toolName, input, shellFolder)) {
-      return { behavior: "deny", message: SIDE_CHAT_READ_ONLY_MESSAGE };
+    if (isReadOnlyChat(managed.session) && !claudeReadOnlyChatAllows(managed.session, toolName, input, shellFolder)) {
+      return { behavior: "deny", message: readOnlyChatMessage(managed.session) };
     }
 
     // ── Plan-mode fence ──
@@ -26686,7 +26710,7 @@ export function createAgentChatService(args: {
         ...(piExtensionsEnabled ? { extensions: true } : {}),
         // Plan mode grants the shells, and only a read-only worker checks what they run.
         ...(piToolPolicy.readOnly ? { readOnly: true } : {}),
-        ...(piSideChat ? { refuseOwnStatus: true } : {}),
+        ...(piSideChat ? { refuseOwnStatus: readOnlyChatRefuses(managed.session) } : {}),
         ...(piMcp ? { mcp: piMcp } : {}),
         ...(piProviderId && piModelId ? { modelRef: { provider: piProviderId, id: piModelId } } : {}),
         // Pi accepts only its own levels; an effort carried over from another
@@ -27330,8 +27354,8 @@ export function createAgentChatService(args: {
     // still reach a strict/light chat: Pi's MCP support runs with the user's
     // config loader emptied (`piMcpConfigLoader`).
     const hasCallerServers = Object.keys(managed.session.mcpServers ?? {}).length > 0
-      && !managed.session.sideChatParentSessionId;
-    const hasAdeLeases = !managed.session.sideChatParentSessionId
+      && !isReadOnlyChat(managed.session);
+    const hasAdeLeases = !isReadOnlyChat(managed.session)
       && (managed.session.identityKey === "cto" || Boolean(managed.httpMcpServers.cto));
     return hasCallerServers || hasAdeLeases ? { approval: mcpPolicy === "ask", userConfig: false } : undefined;
   };
@@ -27341,7 +27365,7 @@ export function createAgentChatService(args: {
    * worker starts, so a worker whose `key` differs has to be replaced.
    */
   const piAccessFor = (managed: ManagedChatSession) => {
-    const sideChat = Boolean(managed.session.sideChatParentSessionId);
+    const sideChat = isReadOnlyChat(managed.session);
     const policy = piToolPolicyForSession(managed.session);
     const extensions = !sideChat && piChatExtensionsEnabled(managed);
     const mcpMode = piMcpModeFor(managed, policy.mcp);
@@ -28781,7 +28805,7 @@ export function createAgentChatService(args: {
       const spawnKind: AgentChatSpawnKind | null = source.spawnKind === "subagent" || source.spawnKind === "peer"
         ? source.spawnKind
         : null;
-      const isHidden = Boolean(source.identityKey || source.sideChatParentSessionId);
+      const isHidden = isHiddenFromWork(source);
       entries.push({ sessionId: id, orchestrationParentSessionId: parentId, spawnKind, isHidden });
     }
     return entries;
@@ -29265,7 +29289,7 @@ export function createAgentChatService(args: {
       managed.session.id,
       payload.orchestrationParentSessionId,
       payload.spawnKind,
-      Boolean(payload.identityKey || payload.sideChatParentSessionId),
+      isHiddenFromWork(payload),
     );
 
     const currentPointerState = persistedPointerState(payload);
@@ -44219,7 +44243,7 @@ export function createAgentChatService(args: {
     }
     let consumedTurnContext: ConsumedTurnContextPrefix | null = null;
     const planningApprovalGuarded = managed.session.permissionMode === "plan"
-      || Boolean(managed.session.sideChatParentSessionId);
+      || isReadOnlyChat(managed.session);
     let result: { turn?: { id?: string } };
     closeEventGate(managed);
     runtime.turnStartReserved = true;
@@ -49930,7 +49954,7 @@ export function createAgentChatService(args: {
       managed.acpAgentPlans = true;
     } else if (managed.acpAgentPlans) {
       managed.acpAgentPlans = false;
-    } else if (pickedByPerson && runtime.permissionMode === "plan" && !managed.session.sideChatParentSessionId) {
+    } else if (pickedByPerson && runtime.permissionMode === "plan" && !isReadOnlyChat(managed.session)) {
       applyLegacyPermissionModeToNativeControls(managed.session, "edit");
       reassertIdentityPermissionMode(managed.session);
       managed.session.acpPermissionMode = acpPermissionModeFromLegacyPermissionMode(
@@ -50240,7 +50264,7 @@ export function createAgentChatService(args: {
     // A side chat is read-only: an edit, a delete, a move or leaving plan mode
     // is refused here, whatever the agent's own mode lets through. Commands
     // still reach the user, as they do in a Claude side chat.
-    if (managed.session.sideChatParentSessionId && ACP_SIDE_CHAT_REFUSED_KINDS.has(String(pending.toolCall.kind ?? ""))) {
+    if (isReadOnlyChat(managed.session) && ACP_SIDE_CHAT_REFUSED_KINDS.has(String(pending.toolCall.kind ?? ""))) {
       const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
       if (reject) pending.select(reject.id);
       else pending.cancel();
@@ -50263,12 +50287,12 @@ export function createAgentChatService(args: {
     // The chat's mode now, or the one its runtime opened with.
     const readOnlyPosture = runtime.permissionMode === "plan"
       || resolveAcpPermissionMode(managed.session) === "plan"
-      || Boolean(managed.session.sideChatParentSessionId);
+      || isReadOnlyChat(managed.session);
     const shellCallOnlyReads = (): boolean => acpToolCallOnlyReads(
       runtime.provider,
       pending.toolCall,
       runtime.sessionCwd,
-      Boolean(managed.session.sideChatParentSessionId),
+      readOnlyChatRefuses(managed.session),
     );
     const refuse = (): void => {
       const reject = chooseProviderOption(acpProviderOptions(pending), "decline");
@@ -50524,7 +50548,7 @@ export function createAgentChatService(args: {
         || managed.session.spawnKind
         || managed.session.botId?.trim(),
       );
-    if (managed.session.sideChatParentSessionId
+    if (isReadOnlyChat(managed.session)
       || isDevinCloudAcpSession(managed.session)
       || !registryMcpSupport(managed.session.provider)) {
       return { mcpServers: [], daexHttpMcpLeases: [], privateProcess: hasPerSessionAcpEnv };
@@ -54766,7 +54790,7 @@ export function createAgentChatService(args: {
     const shellCall = planShellCall();
     if (shellCall?.folder && shellCommandIsReadOnlyOnPlatform(shellCall.command, process.platform, {
       ...shellCall.folder,
-      refuseOwnStatus: Boolean(managed.session.sideChatParentSessionId),
+      refuseOwnStatus: readOnlyChatRefuses(managed.session),
     })) {
       void replyToOpenCodePendingApproval(
         runtime.handle,
@@ -56280,9 +56304,9 @@ export function createAgentChatService(args: {
     // An approval or a question for the turn means the model already ran.
     const requestTurnId = subagent ? null : extractCodexTurnId(payload.params);
     if (requestTurnId) noteCodexOpeningPromptRead(managed, runtime, requestTurnId);
-    const sideChat = Boolean(managed.session.sideChatParentSessionId);
+    const sideChat = isReadOnlyChat(managed.session);
     const readOnlyRefusal = (toolName: string): string =>
-      sideChat ? SIDE_CHAT_READ_ONLY_MESSAGE : buildPlanningApprovalViolation(toolName);
+      sideChat ? readOnlyChatMessage(managed.session) : buildPlanningApprovalViolation(toolName);
 
     // Codex 0.171 removed this request (openai/codex#61382: the server reads
     // its own clock); kept for the previous pin, which may still ask.
@@ -56420,7 +56444,7 @@ export function createAgentChatService(args: {
           cwd: planReadCwd,
           root: managed.laneWorktreePath,
           joinedArguments: true,
-          refuseOwnStatus: sideChat,
+          refuseOwnStatus: readOnlyChatRefuses(managed.session),
         })
           && !permissionPolicyDeniesByFallback(managed.session)
           && codexCommandApprovalStaysWithinRoot(
@@ -64782,19 +64806,19 @@ export function createAgentChatService(args: {
     // (`claudeToolCallAllowedInSideChat`); any other is refused, including one
     // the user's own allow rules would run without asking. It comes before plan
     // mode, which lets more through.
-    managed.session.sideChatParentSessionId
+    isReadOnlyChat(managed.session)
       ? {
           // `block`: a guard that crashes must refuse the call, not wave it through.
           PreToolUse: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             if (input.hook_event_name === "PreToolUse") noteClaudeShellFolder(runtime, input);
             const refused = input.hook_event_name === "PreToolUse"
-              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined, { cwd: input.cwd, root: managed.laneWorktreePath });
+              && !claudeReadOnlyChatAllows(managed.session, input.tool_name, input.tool_input as Record<string, unknown> | undefined, { cwd: input.cwd, root: managed.laneWorktreePath });
             if (refused) {
               return {
                 hookSpecificOutput: {
                   hookEventName: "PreToolUse" as const,
                   permissionDecision: "deny" as const,
-                  permissionDecisionReason: SIDE_CHAT_READ_ONLY_MESSAGE,
+                  permissionDecisionReason: readOnlyChatMessage(managed.session),
                 },
               };
             }
@@ -64805,13 +64829,13 @@ export function createAgentChatService(args: {
           // hook (2.1.332+) holds it to the same read-only rule.
           PreSkillShellCommand: [{ onFailure: "block" as const, hooks: [async (input: HookInput) => {
             const refused = input.hook_event_name === "PreSkillShellCommand"
-              && !claudeToolCallAllowedInSideChat(input.tool_name, input.tool_input as Record<string, unknown> | undefined, { cwd: input.cwd, root: managed.laneWorktreePath });
+              && !claudeReadOnlyChatAllows(managed.session, input.tool_name, input.tool_input as Record<string, unknown> | undefined, { cwd: input.cwd, root: managed.laneWorktreePath });
             if (refused) {
               return {
                 hookSpecificOutput: {
                   hookEventName: "PreSkillShellCommand" as const,
                   permissionDecision: "deny" as const,
-                  permissionDecisionReason: SIDE_CHAT_READ_ONLY_MESSAGE,
+                  permissionDecisionReason: readOnlyChatMessage(managed.session),
                 },
               };
             }
@@ -85371,7 +85395,7 @@ export function createAgentChatService(args: {
         const target = managedSessions.get(chatId);
         if (!target) return { approved: false, feedback: "This Copilot chat is no longer active." };
         // Plan mode is what keeps a side chat read-only, so it never leaves it.
-        if (target.session.sideChatParentSessionId) return { approved: false, feedback: SIDE_CHAT_READ_ONLY_MESSAGE };
+        if (isReadOnlyChat(target.session)) return { approved: false, feedback: readOnlyChatMessage(target.session) };
         const request = rawRequest && typeof rawRequest === "object" ? rawRequest as Record<string, unknown> : {};
         // Never Autopilot: that would approve every later tool call too.
         const actions = Array.isArray(request.actions)
@@ -85416,7 +85440,7 @@ export function createAgentChatService(args: {
         const request = rawRequest && typeof rawRequest === "object" ? rawRequest as Record<string, unknown> : {};
         const kind = typeof request.kind === "string" ? request.kind : "tool";
         const mode = target.session.copilotPermissionMode ?? "ask";
-        const sideChat = Boolean(target.session.sideChatParentSessionId);
+        const sideChat = isReadOnlyChat(target.session);
         const planMode = mode === "plan" || sideChat;
         // The worker attaches the event's prompt: the judge's recommendation,
         // managed policy and the session-approval data live there.
@@ -85429,7 +85453,7 @@ export function createAgentChatService(args: {
           ? evaluateCopilotPermissionPolicy(hostPermissionPolicy, request, prompt, {
               planMode,
               chatFolder: target.laneWorktreePath,
-              refuseOwnStatus: sideChat,
+              refuseOwnStatus: readOnlyChatRefuses(target.session),
               resolvePath: (root, candidate) => {
                 // Relative targets run from Copilot's lane worktree cwd, never from
                 // an arbitrary subfolder sandboxRoot.
@@ -85473,10 +85497,10 @@ export function createAgentChatService(args: {
         if (
           sideChat
           && kind !== "read"
-          && !copilotShellRequestReadsOnly(request, true, target.laneWorktreePath, true)
+          && !copilotShellRequestReadsOnly(request, true, target.laneWorktreePath, readOnlyChatRefuses(target.session))
           && !(kind === "mcp" && daexOwnToolRuns && ctoToolAnnotationsFor(copilotDaexTool?.tool ?? copilotReqTool ?? "")?.readOnlyHint)
         ) {
-          return { kind: "reject", feedback: SIDE_CHAT_READ_ONLY_MESSAGE };
+          return { kind: "reject", feedback: readOnlyChatMessage(target.session) };
         }
         if (!managedApprovalRequired && policyDecision === "allow") {
           return { kind: "approve-once", approvedInteractively: false };
@@ -85502,7 +85526,7 @@ export function createAgentChatService(args: {
         if (
           !managedApprovalRequired
           && !policyRequiresAsk
-          && copilotShellRequestReadsOnly(request, planMode, target.laneWorktreePath, sideChat)
+          && copilotShellRequestReadsOnly(request, planMode, target.laneWorktreePath, readOnlyChatRefuses(target.session))
         ) {
           return { kind: "approve-once", approvedInteractively: false };
         }
@@ -103448,7 +103472,7 @@ export function createAgentChatService(args: {
     // Verification is asynchronous. A new hold may have replaced this one.
     const after = heldAccount();
     if (after.provider !== provider || after.accountId !== accountId) throw new ChildCardNotWaitingError();
-    const result = await ptyService?.releaseSignInHold?.({ sessionId: childId, action: "signed-in" });
+    const result = await ptyService?.releaseSignInHold?.({ sessionId: childId, action: "checkout-only" });
     if (!result?.released) throw new ChildCardNotWaitingError();
   };
 
@@ -116783,6 +116807,8 @@ ${schedule.prompt}`
       return { laneId: session.laneId, awaitingInput, lastActivityAt: session.lastActivityAt };
     },
     getRunMetaLight,
+    /** Its events alert nobody and its words are not searched (`isHiddenFromWork`). Only a loaded chat has events. */
+    isVerifyChat: (sessionId: string): boolean => managedSessions.get(sessionId)?.session.surface === "verify",
     getLiveWork,
     getKnownLiveTranscriptFlushState: readKnownLiveTranscriptFlushState,
     listProviderAccountChatLoad,

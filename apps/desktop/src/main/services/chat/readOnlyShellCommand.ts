@@ -42,8 +42,13 @@ export type ReadOnlyShellOptions = {
   cwd: string;
   root?: string;
   programs?: ReadonlySet<string>;
-  /** Refuse `ADE_OWN_STATUS` too, for a caller that allows nothing but reads. */
-  refuseOwnStatus?: boolean;
+  /**
+   * Refuse `ADE_OWN_STATUS` too, for a caller that allows nothing but reads. `"checkout-only"` is for
+   * a Verify reviewer, which reads text that a stranger may have written. It refuses every `gh` and
+   * DAEX command as well, which answer with what the person's own sign-in can see, and every path
+   * that may lead out of `root`.
+   */
+  refuseOwnStatus?: boolean | "checkout-only";
 };
 
 /**
@@ -927,6 +932,7 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   if (mayBeBatchFile && args.some((word) => /[&|<>^%"()\r\n]/.test(word))) return false;
   if (dialect === "powershell" && !POWERSHELL_NATIVE_PROGRAMS.has(program) && args.some(mayNamePowerShellProviderPath)) return false;
   if (dialect === "powershell" && words.piped && !POWERSHELL_NATIVE_PROGRAMS.has(program) && !POWERSHELL_PIPE_TARGETS.has(program)) return false;
+  if (options.refuseOwnStatus === "checkout-only" && (program === "ade" || program === "gh")) return false;
   if (program === "ade") return !args.some((word) => WRITING_OPTIONS.test(word)) && adeCommandIsReadOnly(args, options.refuseOwnStatus === true);
   // `-o` is "or" here.
   if (program === "find") return operandsWithReadingOptions("find", args) !== null;
@@ -952,6 +958,20 @@ function segmentIsReadOnly(words: Segment, dialect: ReadOnlyShellDialect, option
   return dialect === "powershell" && POWERSHELL_READ_ONLY_PROGRAMS.has(program);
 }
 
+/**
+ * Whether a command may name a place outside `root`: a rooted path, a home folder, a `..` or a variable.
+ * It judges the text, so it also refuses a search for such a word. `HEAD~1` and `main..next` are fine.
+ */
+function mayLeaveCheckout(command: string, dialect: ReadOnlyShellDialect, root: string): boolean {
+  let text = command;
+  for (const spelling of new Set([root, root.replace(/\\/g, "/"), root.replace(/^([a-z]):/i, (_, drive: string) => `/${drive.toLowerCase()}`).replace(/\\/g, "/")])) {
+    // The name that follows stays a relative path. `/repo-two` is not inside `/repo`.
+    if (spelling.length > 3) text = text.split(spelling).map((part, at) => (at && !/^(?:[\\/\s"']|$)/.test(part) ? `/${part}` : at ? part.replace(/^[\\/]/, "./") : part)).join("");
+  }
+  return /(?:^|[^\w.)\]}*@+-])[~/]|(?:^|\s)-\w+[~/]|(?:^|[^a-z])[a-z]:[\\/]|\.\.(?:[\\/\s"']|$)|\$[a-z_{(]|%\w+%/i.test(text.replace(/\/dev\/null\b/g, ""))
+    || (dialect === "powershell" && /(?:^|[\s"'=(,])\\/.test(text));
+}
+
 export function shellCommandIsReadOnly(
   command: unknown,
   dialect: ReadOnlyShellDialect,
@@ -959,6 +979,7 @@ export function shellCommandIsReadOnly(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (typeof command !== "string" || !command.trim()) return false;
+  if (options.refuseOwnStatus === "checkout-only" && mayLeaveCheckout(command, dialect, options.root ?? options.cwd)) return false;
   const lines = [command];
   // More than one `bash.exe` can read the line.
   for (let next = command; dialect === "bash" && platform === "win32" && (next = lineForGitBash(next)) !== lines.at(-1);) lines.push(next);

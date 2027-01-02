@@ -14,6 +14,7 @@ import type {
   AdeUsageProviderSummary,
 } from "../../../shared/types";
 import { assertStorageAnswering } from "../state/unansweringRoots";
+import { NOT_A_VERIFY_LANE_SQL } from "../../../shared/laneCreator";
 import { runUsageStatsReads, type UsageDatabaseRead, type UsageStatsRead } from "./usageStatsDbWorker";
 import type { AdeDb, SqlValue } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
@@ -920,9 +921,11 @@ function* usageStatsPlan(
     activityCounts.set(kind, Math.max(activityCounts.get(kind) ?? 0, count));
   }
 
-  const activeLaneRow = yield* readCount("select count(*) count from lanes where archived_at is null");
-  const laneCreatedRow = yield* readCount(`select count(*) count from lanes where ${rangeClause("created_at", range).sql}`, rangeClause("created_at", range).params);
-  const laneArchivedRow = yield* readCount(`select count(*) count from lanes where archived_at is not null and ${rangeClause("archived_at", range).sql}`, rangeClause("archived_at", range).params);
+  // A lane of a DAEX Verify review is none that a person or an agent of theirs made.
+  const notVerify = ` and ${NOT_A_VERIFY_LANE_SQL}`;
+  const activeLaneRow = yield* readCount(`select count(*) count from lanes where archived_at is null${notVerify}`);
+  const laneCreatedRow = yield* readCount(`select count(*) count from lanes where ${rangeClause("created_at", range).sql}${notVerify}`, rangeClause("created_at", range).params);
+  const laneArchivedRow = yield* readCount(`select count(*) count from lanes where archived_at is not null and ${rangeClause("archived_at", range).sql}${notVerify}`, rangeClause("archived_at", range).params);
   const artifactRow = yield* readCount(`select count(*) count from computer_use_artifacts where ${artifactRange.sql}`, artifactRange.params);
   const automationRow = yield* readCount(`select count(*) count from automation_runs where ${rangeClause("started_at", range).sql}`, rangeClause("started_at", range).params);
   const workerRow = yield* readCount(`select count(*) count from worker_agent_runs where ${rangeClause("created_at", range).sql}`, rangeClause("created_at", range).params);

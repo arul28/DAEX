@@ -24,11 +24,19 @@ export function verifyRateMilli(target: VerifyMachineTarget): number {
 export const verifyCreditsMilli = (target: VerifyMachineTarget, ms: number): number =>
   Math.ceil((Math.ceil(Math.max(0, ms) / 1_000) * verifyRateMilli(target)) / 3_600);
 
-/** Whether a review's whole time cap no longer fits in what the repository may use this month. One that uses no credits always does. */
-export function verifyOverCap(compute: Pick<VerifyComputeConfig, "monthlyCreditCap" | "timeCapMinutes">, target: VerifyMachineTarget, spentMilli: number): boolean {
-  const needs = verifyCreditsMilli(target, compute.timeCapMinutes * 60_000);
-  return needs > 0 && compute.monthlyCreditCap !== null && spentMilli + needs > compute.monthlyCreditCap * SHOWN_CREDIT_MILLI;
-}
+/** What a review holds of the month's cap until it ends: its whole time cap. `capMilli` is null without a cap. */
+export const verifyReservation = (compute: Pick<VerifyComputeConfig, "monthlyCreditCap" | "timeCapMinutes">, target: VerifyMachineTarget): { rateMilli: number; reservedMilli: number; capMilli: number | null } => ({
+  rateMilli: verifyRateMilli(target),
+  reservedMilli: verifyCreditsMilli(target, compute.timeCapMinutes * 60_000),
+  capMilli: compute.monthlyCreditCap === null ? null : compute.monthlyCreditCap * SHOWN_CREDIT_MILLI,
+});
+
+/**
+ * Sets a run's credits as the server ends it, for a run whose computer no longer says so itself: the
+ * same sum as `verifyCreditsMilli`, up to its time cap. Binds the time. One that never started costs nothing.
+ */
+export const CHARGE_ENDED_RUN_SQL = `credits_milli = case status when 'running'
+  then max(credits_milli, min(reserved_milli, ((max(0, cast(? as integer) - started_at) + 999) / 1000 * rate_milli + 3599) / 3600)) else credits_milli end`
 
 /** Shown credits an hour, for the pickers. */
 export function verifyCloudRates(): VerifyCloudRates {

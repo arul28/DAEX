@@ -137,7 +137,7 @@ export const VERIFY_LIMITS = {
   reproScript: 12_000,
   output: 3_000,
   proofMedia: 6,
-  /** All findings of a run as JSON, below what the server reads in one request (`verifyFindingsThatFit`). */
+  /** All findings of a run as JSON, in bytes, below what the server reads in one request (`verifyFindingsThatFit`). */
   findingsJson: 180_000,
 } as const;
 
@@ -690,7 +690,7 @@ export function parseVerifyFinding(raw: unknown): VerifyFinding | null {
 /** As many findings as one request holds, in the order given. A script is left out before a finding is. */
 export function verifyFindingsThatFit(findings: readonly VerifyFinding[]): VerifyFinding[] {
   const kept = findings.slice(0, VERIFY_LIMITS.findingsPerRun).map((finding) => ({ ...finding }));
-  const size = () => JSON.stringify(kept).length;
+  const size = () => new TextEncoder().encode(JSON.stringify(kept)).byteLength;
   for (let at = kept.length - 1; at >= 0 && size() > VERIFY_LIMITS.findingsJson; at -= 1) {
     const { reproScript: _script, headOutput: _head, baseOutput: _base, ...rest } = kept[at]!;
     kept[at] = rest;

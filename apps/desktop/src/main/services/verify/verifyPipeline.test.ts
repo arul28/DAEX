@@ -38,9 +38,9 @@ afterEach(() => { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 
 
 const suspect = JSON.stringify({ file: "sum.cjs", line: 1, severity: "high", title: "Summing an empty list throws", explanation: "reduce has no first value." });
 /** A script that says `bug` when `wrong` holds, and leaves a file behind so that a test can count its runs. */
-const script = (wrong: string) => JSON.stringify({
+const script = (wrong: string, after = "") => JSON.stringify({
   verdict: "repro", explanation: "It throws.", fileName: "check.cjs", command: "node check.cjs",
-  content: `const { sum, old } = require("./sum.cjs");\nrequire("fs").appendFileSync(${JSON.stringify(path.join(root, "ran"))}, "x");\nlet threw = false;\ntry { sum([]); } catch { threw = true; }\nconsole.log("DAEX_VERIFY_RESULT:", ${wrong} ? "bug" : "ok");\n`,
+  content: `const { sum, old } = require("./sum.cjs");\nrequire("fs").appendFileSync(${JSON.stringify(path.join(root, "ran"))}, "x");\nlet threw = false;\ntry { sum([]); } catch { threw = true; }\nconsole.log("DAEX_VERIFY_RESULT:", ${wrong} ? "bug" : "ok");\n${after}`,
 });
 const runsOfScript = () => (fs.existsSync(path.join(root, "ran")) ? fs.readFileSync(path.join(root, "ran"), "utf8").length : 0);
 
@@ -84,6 +84,10 @@ it("drops a bug that was there before, and one its script does not show", async 
   const answers = { detective: () => suspect, judge: judge({ keep: true, reason: "REAL" }) };
   expect((await review(assignment(), { ...answers, scientist: () => script("old() === 1") })).findings).toEqual([]);
   expect((await review(assignment(), { ...answers, scientist: () => script("false") })).findings).toEqual([]);
+  // A script that crashed after it spoke, or said both, proves nothing: the bug is only what the judge read.
+  for (const after of ["process.exit(3);", 'console.log("DAEX_VERIFY_RESULT: ok");']) {
+    expect((await review(assignment(), { ...answers, scientist: () => script("threw", after) })).findings).toMatchObject([{ tier: "VERIFIED_STATIC" }]);
+  }
 }, 60_000);
 
 it("runs nothing of a fork, whatever the agent hands over, and marks an earlier bug fixed only when its script says so", async () => {
@@ -99,6 +103,10 @@ it("runs nothing of a fork, whatever the agent hands over, and marks an earlier 
   expect(again.roles).toEqual([]);
   expect(again.rechecks).toEqual([{ findingId: "open", status: "still_failing" }, { findingId: "gone", status: "fixed" }]);
   expect(again.findings.map((finding) => finding.id)).toEqual(["open"]);
+  // With dependencies that don't install, "ok" may only mean that there was nothing to look at.
+  const broken = assignment({ priorFindings: [earlier("gone", "false")], lastReviewedSha: head });
+  broken.config.environmentConfig.bootRecipe = { install: ["exit 1"], start: null, smoke: [], port: null };
+  expect((await review(broken, {})).rechecks).toEqual([{ findingId: "gone", status: "unknown" }]);
 }, 60_000);
 
 it("puts the same bug together across reviewers and keeps two bugs on one line apart", () => {

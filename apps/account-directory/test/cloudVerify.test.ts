@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { deleteVerifyStatements, handleVerifyEvent, routeVerify, type VerifyEnv } from "../src/cloud/verify";
 import { refreshSnapshotFromVerify } from "../src/cloud/repoSnapshots";
-import { verifyCloudRates, verifyCreditsMilli, verifyOverCap } from "../src/cloud/verifyCredits";
+import { verifyCloudRates, verifyCreditsMilli } from "../src/cloud/verifyCredits";
 import type { VerifyClaim, VerifyFinding, VerifyHome, VerifyIngressEvent, VerifyPublishRequest, VerifyRun, VerifyRunDetail, VerifySnapshotPiggyback } from "../../desktop/src/shared/verify/verifyTypes";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -78,8 +78,12 @@ it("turns on only for someone who can push, on their own computer, and for one a
   expect((await turnOn({}, "user_b")).status).toBe(409);
   // A value where a secret's name belongs is refused, so none is ever stored.
   expect((await turnOn({ environmentConfig: { verifySecretNames: ["KEY=sk-123"] } })).status).toBe(400);
-  // Access that was lost since turns it off at the next event.
+  // Access that was lost since ends it at the next step, whichever that is.
+  const { runId } = await read<{ runId: string }>(deliver());
+  await claim();
   canPush.delete("user_a");
+  expect((await call("POST", `/cloud/verify/runs/${runId}/publish`, {}, { at: NOW + 25 * 60 * MINUTE })).status).toBe(403);
+  expect(published).toEqual([]);
   expect(await read(deliver({}, "s", NOW + 25 * 60 * MINUTE))).toEqual({ enabled: false });
 });
 
@@ -127,8 +131,6 @@ it("bills DAEX Cloud at the full rate for every size, and the person's own compu
   expect(verifyCloudRates()).toEqual({ small: 5, medium: 10, large: 25, xlarge: 40, full_vm: 25, mac: 300 });
   const small = { kind: "cloud", shape: { kind: "linux", size: "small" } } as const;
   expect(verifyCreditsMilli(small, 60 * MINUTE)).toBe(500);
-  expect(verifyOverCap({ monthlyCreditCap: 5, timeCapMinutes: 60 }, small, 0)).toBe(false);
-  expect(verifyOverCap({ monthlyCreditCap: 5, timeCapMinutes: 60 }, small, 1)).toBe(true);
   // What the computer claims about credits is not read.
   await turnOn({ computeConfig: { target: MACHINE, monthlyCreditCap: 1 } });
   await deliver();
@@ -136,6 +138,13 @@ it("bills DAEX Cloud at the full rate for every size, and the person's own compu
   const told = await read<{ run: VerifyRun }>(call("POST", `/cloud/verify/runs/${assignment!.run.id}/update`, { status: "completed", creditsMilli: 9_000 }, { at: NOW + 5 * MINUTE }));
   expect(told.run.creditsMilli).toBe(0);
   expect((await call("POST", "/cloud/verify/repos/kite/app/runs", { prNumber: 7 })).status).toBe(201);
+  // A review that is stopped, or whose computer went away, costs what it used, and no more than its time cap.
+  const stopped = (await claim()).assignment!.run.id;
+  await deliver({ prNumber: 8 });
+  const lost = (await claim()).assignment!.run.id;
+  sql.exec("update cloud_verify_runs set rate_milli = 500, reserved_milli = 59 where status = 'running'");
+  await call("POST", `/cloud/verify/runs/${stopped}/cancel`, {}, { at: NOW + 3 * MINUTE });
+  expect(Object.fromEntries((await runs(NOW + 60 * MINUTE)).map((run) => [run.id, run.creditsMilli]))).toMatchObject({ [stopped]: verifyCreditsMilli(small, 3 * MINUTE), [lost]: 59 });
 });
 
 it("never gives a fork's review a secret or lets its code run, whatever the client says", async () => {

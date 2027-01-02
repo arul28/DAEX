@@ -3,7 +3,7 @@ import { createGitHubAppJwt, GITHUB_REST_API_VERSION } from "./githubAppAuth";
 import { isRecord, json, readNested, readString, type RelayEnv } from "./shared";
 import { constantTimeEqual } from "../../worker-common/src/crypto";
 import { GITHUB_APP_SLUGS } from "../../desktop/src/shared/github/githubAppIdentity";
-import { VERIFY_CHECK_NAME, parseVerifyMarkerFromComment, planVerifyGithubPublish, verifyCommentableLines, type VerifyPriorThread } from "../../desktop/src/shared/verify/verifyGithubFormat";
+import { VERIFY_CHECK_NAME, parseVerifyMarkerFromComment, planVerifyGithubPublish, verifyCommentableLines, type VerifyPriorSummary, type VerifyPriorThread } from "../../desktop/src/shared/verify/verifyGithubFormat";
 import type { VerifyIngressEvent, VerifyIngressResult, VerifyPublishRequest, VerifyPublishResult } from "../../desktop/src/shared/verify/verifyTypes";
 
 /**
@@ -109,9 +109,12 @@ async function verifyThreads(api: Api, repo: string, prNumber: number): Promise<
 }
 
 type IssueComment = { id: number; body?: string | null; user?: { login?: string; type?: string } | null };
-async function summaryCommentId(api: Api, repo: string, prNumber: number): Promise<number | null> {
+async function summaryComment(api: Api, repo: string, prNumber: number): Promise<VerifyPriorSummary | null> {
   const comments = await readAll<IssueComment>(api, `${repoPath(repo)}/issues/${prNumber}/comments`, COMMENT_PAGES);
-  return comments.filter((entry) => entry.user?.type === "Bot" && isApp(entry.user.login) && parseVerifyMarkerFromComment(entry.body)?.kind === "summary").at(-1)?.id ?? null;
+  return comments.flatMap(({ id, body, user }): VerifyPriorSummary[] => {
+    const marker = user?.type === "Bot" && isApp(user.login) ? parseVerifyMarkerFromComment(body) : null;
+    return marker?.kind === "summary" ? [{ commentId: id, runId: marker.runId }] : [];
+  }).at(-1) ?? null;
 }
 
 /** Writes the check over an earlier one of this commit. Null when GitHub says the App may not. */
@@ -137,10 +140,10 @@ async function publish(env: RelayEnv, { run, findings, config, runLink }: Verify
   const nothing = { publishedAt: Date.now(), checkRunId: null, checksPermissionMissing: !checksWrite, summaryCommentId: null, inlineCount: 0, resolvedThreadCount: 0 };
   // The review is of an older commit, or of a pull request that is done: posting it would say something untrue about it now.
   if (pull.body?.state !== "open" || pull.body.head?.sha !== run.headSha) return { outcome: { ...nothing, stale: true }, threads: [] };
-  const [files, threads, priorSummaryCommentId] = await Promise.all([
+  const [files, threads, priorSummary] = await Promise.all([
     findings.some((finding) => finding.inDiff) ? readAll<{ filename: string; patch?: string }>(api, `${path}/pulls/${run.prNumber}/files`, FILE_PAGES) : [],
     verifyThreads(api, run.repo, run.prNumber),
-    summaryCommentId(api, run.repo, run.prNumber),
+    summaryComment(api, run.repo, run.prNumber),
   ]);
   // GitHub refuses a whole review when one line is not in the diff, so its own diff decides what is.
   const lines = new Map(files.map((file) => [file.filename, verifyCommentableLines(file.patch)]));
@@ -151,7 +154,7 @@ async function publish(env: RelayEnv, { run, findings, config, runLink }: Verify
     const whole = endLine !== undefined && Array.from({ length: Math.min(endLine - finding.line, 1_000) + 1 }, (_, at) => finding.line + at).every((line) => shown.has(line));
     return whole ? finding : oneLine;
   });
-  const plan = (maxInline?: number) => planVerifyGithubPublish(run, placed, threads, config, checksWrite, { runLink, priorSummaryCommentId, maxInline });
+  const plan = (maxInline?: number) => planVerifyGithubPublish(run, placed, threads, config, checksWrite, { runLink, priorSummary, maxInline });
   let planned = plan();
   if (planned.inlineComments.length) {
     const count = planned.inlineComments.length;
@@ -164,7 +167,7 @@ async function publish(env: RelayEnv, { run, findings, config, runLink }: Verify
     if (review.status === 422) planned = plan(0);
     else if (review.status >= 300) throw new PublishRefused(`GitHub did not take the review (${review.status}).`);
   }
-  let commentId = priorSummaryCommentId;
+  let commentId = priorSummary?.commentId ?? null;
   if (planned.summary) {
     const { body, updateCommentId } = planned.summary;
     const post = () => api<{ id?: number }>("POST", `${path}/issues/${run.prNumber}/comments`, { body });

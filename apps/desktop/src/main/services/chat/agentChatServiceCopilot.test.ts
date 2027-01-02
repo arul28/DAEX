@@ -702,6 +702,26 @@ describe("copilot chat runtime", () => {
     expect(cards()).toEqual([]);
   });
 
+  // It reads a pull request a stranger may have written, so nothing in it may reach the person's tools or sign-ins.
+  it("holds a Verify reviewer to reads of its checkout, whatever mode it was given", async () => {
+    const { harness: { service }, session: { id: sessionId }, cards, events } = await openCopilotChat("full-auto");
+    await service.dispose({ sessionId });
+    writePersistedChatState(sessionId, { ...readPersistedChatState(sessionId), surface: "verify", verifyRunId: "run-1" });
+    const turns = events.filter(({ event }) => event.type === "done").length;
+    await service.sendMessage({ sessionId, text: "Review" });
+    await waitFor(() => events.filter(({ event }) => event.type === "done").length > turns);
+    const ask = (request: Record<string, unknown>) => mockState.copilotPooled.bridge.onPermissionRequest(sessionId, "waiter-1", request);
+    for (const refused of [
+      { kind: "write", fileName: "src/a.ts" },
+      { kind: "shell", fullCommandText: "npm test" },
+      { kind: "shell", fullCommandText: "gh pr view 7" },
+      { kind: "shell", fullCommandText: "cat /etc/passwd" },
+      { kind: "mcp", serverName: "linear", toolName: "list_issues", readOnly: true },
+    ]) await expect(ask(refused), JSON.stringify(refused)).resolves.toMatchObject({ kind: "reject" });
+    await expect(ask({ kind: "shell", fullCommandText: "cat notes.md" })).resolves.toMatchObject({ kind: "approve-once" });
+    expect(cards()).toEqual([]);
+  });
+
   it("lets a side chat with DAEX's own operator tools call the ones that read, and no look-alike", async () => {
     const { harness: { service }, session: { id: sessionId }, cards, events } = await openCopilotChat("plan");
     const main = await service.createSession({ laneId: "lane-1", provider: "copilot", model: "auto", modelId: "github-copilot/auto" });

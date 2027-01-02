@@ -51,7 +51,7 @@ export async function runVerifyCommand(command: string, options: { cwd: string; 
   });
   const output = [result.stdout, result.stderr && `[stderr]\n${result.stderr}`, result.error?.message].filter(Boolean).join("\n").trim();
   // The end of the output is where a script says what it saw.
-  return { output: output.slice(-OUTPUT_KEPT), exitCode: result.exitCode, timedOut: result.timedOut };
+  return { output: output.slice(-OUTPUT_KEPT), stdout: result.stdout, exitCode: result.exitCode, timedOut: result.timedOut };
 }
 
 /** The commit `ref` names, or null. */
@@ -107,8 +107,9 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
 
   const clean = async (): Promise<void> => {
     await runGitOrThrow([...quiet, "reset", "--quiet", "--hard", sha], at);
-    // Ignored files stay: installed dependencies are among them.
-    await runGitOrThrow([...quiet, "clean", "-fdq"], at);
+    // Ignored files stay: installed dependencies are among them. On Windows a file that the running
+    // app holds can't go, and that is no reason to prove nothing.
+    await runGit([...quiet, "clean", "-fdq"], at);
   };
 
   return {
@@ -122,26 +123,29 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
       return null;
     },
     async runTwice(script, options) {
-      await clean();
-      let file: string;
-      try {
-        file = resolvePathWithinRoot(dir, path.join(dir, script.fileName), { allowMissing: true });
-      } catch {
-        return null;
-      }
-      if (path.relative(dir, path.join(dir, script.fileName)).split(path.sep)[0]?.toLowerCase() === ".git" || fs.existsSync(file)) return null;
-      await fs.promises.mkdir(path.dirname(file), { recursive: true });
-      try {
-        await fs.promises.writeFile(file, script.content, { flag: "wx" });
-        const runs: ScriptRun[] = [];
-        for (let turn = 0; turn < 2; turn += 1) {
-          options.signal?.throwIfAborted();
-          runs.push(await runVerifyCommand(script.command, { cwd: dir, ...options }));
+      const runs: ScriptRun[] = [];
+      for (let turn = 0; turn < 2; turn += 1) {
+        options.signal?.throwIfAborted();
+        // Before each run: what the first one left behind must not decide the second.
+        await clean();
+        let file: string;
+        try {
+          file = resolvePathWithinRoot(dir, path.join(dir, script.fileName), { allowMissing: true });
+        } catch {
+          return null;
         }
-        return runs;
-      } finally {
-        await fs.promises.rm(file, { force: true }).catch(() => undefined);
+        // Where it really lands: a folder of the pull request can be a link to `.git`.
+        const inside = path.relative(await fs.promises.realpath(dir), file).split(path.sep);
+        if (inside.some((part) => /^(\.git|git~\d+)[. ]*$/i.test(part)) || fs.existsSync(file)) return null;
+        await fs.promises.mkdir(path.dirname(file), { recursive: true });
+        try {
+          await fs.promises.writeFile(file, script.content, { flag: "wx" });
+          runs.push(await runVerifyCommand(script.command, { cwd: dir, ...options }));
+        } finally {
+          await fs.promises.rm(file, { force: true }).catch(() => undefined);
+        }
       }
+      return runs;
     },
     remove: () => removeTreeOffProcess(dir),
   };

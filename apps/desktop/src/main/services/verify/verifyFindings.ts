@@ -122,14 +122,19 @@ export function dedupeCandidates(candidates: readonly VerifyCandidate[]): Verify
 
 export const VERIFY_RESULT_MARK = "DAEX_VERIFY_RESULT:";
 
-export type ScriptRun = { output: string; exitCode: number | null; timedOut: boolean };
-export type ScriptVerdict = "bug" | "ok" | "unclear";
+/** `stdout` is where a verdict is read; `output` is both streams, for a person. */
+export type ScriptRun = { output: string; stdout: string; exitCode: number | null; timedOut: boolean };
+/** `missing`: the code under test is not there, which says nothing about a bug in code that was moved. */
+export type ScriptVerdict = "bug" | "ok" | "missing" | "unclear";
 
-/** What one run said: its last result line. Text that only mentions the mark, or a stopped run, says nothing. */
+/**
+ * What one run said, on a line of its own. A test runner prints more lines after it. A script that
+ * crashed, was stopped, or says two different things proves nothing.
+ */
 export function verdictOfRun(run: ScriptRun): ScriptVerdict {
-  if (run.timedOut) return "unclear";
-  const said = [...run.output.matchAll(/^.*DAEX_VERIFY_RESULT:\s*(bug|ok)\s*$/gim)].at(-1)?.[1]?.toLowerCase();
-  return said === "bug" || said === "ok" ? said : "unclear";
+  if (run.timedOut || run.exitCode !== 0) return "unclear";
+  const said = new Set([...run.stdout.matchAll(/^[ \t]*DAEX_VERIFY_RESULT:[ \t]*(bug|ok|missing)[ \t]*\r?$/gm)].map((match) => match[1] as ScriptVerdict));
+  return said.size === 1 ? [...said][0]! : "unclear";
 }
 
 /** Two runs that agree, else unclear: a script that changes its mind proves nothing. */
@@ -144,8 +149,8 @@ export function verdictOfPair(runs: readonly ScriptRun[]): ScriptVerdict {
  */
 export function classifyProof(head: ScriptVerdict, base: ScriptVerdict): "proven" | "old" | "static" | "refuted" {
   if (head === "ok") return "refuted";
-  if (head === "unclear") return "static";
-  return base === "ok" ? "proven" : base === "bug" ? "old" : "static";
+  if (head !== "bug") return "static";
+  return base === "ok" || base === "missing" ? "proven" : base === "bug" ? "old" : "static";
 }
 
 /** What a scientist answered about one candidate. */

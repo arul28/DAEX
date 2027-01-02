@@ -16,8 +16,8 @@ const run = (rechecks: VerifyRecheck[] = []): VerifyRun => ({
 const finding = (id: string, change: Partial<VerifyFinding> = {}): VerifyFinding =>
   ({ id, tier: "PROVEN", severity: "high", file: "src/a.ts", line: 3, inDiff: true, title: `Bug ${id}`, explanation: "Why.", ...change });
 const thread = (findingId: string, change: Partial<VerifyPriorThread> = {}): VerifyPriorThread => ({ threadId: `T-${findingId}`, findingId, isResolved: false, resolvedByVerify: false, ...change });
-const plan = (findings: VerifyFinding[], { threads = [] as VerifyPriorThread[], rechecks = [] as VerifyRecheck[], checks = true, config = {}, failedStep = "" } = {}) =>
-  planVerifyGithubPublish({ ...run(rechecks), steps: pendingVerifySteps().map((step) => (step.id === failedStep ? { ...step, status: "failed" } : step)) }, findings, threads, { ...defaultVerifyRepoConfig(), ...config }, checks, { runLink: LINK });
+const plan = (findings: VerifyFinding[], { threads = [] as VerifyPriorThread[], rechecks = [] as VerifyRecheck[], checks = true, config = {}, failedStep = "", change = {} as Partial<VerifyRun>, priorSummary = null as { commentId: number; runId: string } | null } = {}) =>
+  planVerifyGithubPublish({ ...run(rechecks), steps: pendingVerifySteps().map((step) => ({ ...step, status: step.id === failedStep ? "failed" : "done" })), ...change }, findings, threads, { ...defaultVerifyRepoConfig(), ...config }, checks, { runLink: LINK, priorSummary });
 
 it("finds its own marker again, and takes none that is malformed, quoted or not at the start", () => {
   const marker = { kind: "finding", runId: "run-1", sha: SHA, findingId: "f1", tier: "PROVEN", severity: "high" } as const;
@@ -57,6 +57,9 @@ it("says nothing on a clean pull request but a green check, and goes on without 
   expect(plan([], { config: { commentOnCleanPr: true } }).summary).not.toBeNull();
   // A reviewer or the judge that did not finish found nothing either: that is not "clean".
   for (const failedStep of ["detectives", "judge"]) expect(plan([], { failedStep }).checkRun?.conclusion).toBe("neutral");
+  // Nor is one where no script could run, when only what a script proved is shown.
+  expect(plan([], { failedStep: "snapshot_boot" }).checkRun?.conclusion).toBe("success");
+  expect(plan([], { failedStep: "snapshot_boot", config: { proofPolicy: "proven_only" } }).checkRun?.conclusion).toBe("neutral");
   expect(plan([finding("f1")], { checks: false })).toMatchObject({ checkRun: null, checksPermissionMissing: true, inlineComments: [{ findingId: "f1" }] });
 });
 
@@ -67,4 +70,10 @@ it("resolves a thread only when its bug is fixed, and never repeats or reopens o
   expect(given.resolveThreadIds).toEqual(["T-fixed"]);
   expect(given.inlineComments.map((comment) => comment.findingId)).toEqual(["back"]);
   expect(plan([], { threads, rechecks, config: { autoResolveFixedThreads: false } }).resolveThreadIds).toEqual([]);
+  // A review that failed knows nothing new, so the bugs listed before stay listed. One posted again writes over its own comment.
+  const priorSummary = { commentId: 5, runId: "older" };
+  expect(plan([], { priorSummary, change: { status: "failed" } })).toMatchObject({ checkRun: { conclusion: "neutral" }, summary: null });
+  const separate = { config: { singleUpdatingSummary: false } };
+  expect(plan([finding("f1")], { priorSummary, ...separate }).summary?.updateCommentId).toBeNull();
+  expect(plan([finding("f1")], { priorSummary: { commentId: 5, runId: "run-1" }, ...separate }).summary?.updateCommentId).toBe(5);
 });

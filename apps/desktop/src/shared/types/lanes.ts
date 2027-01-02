@@ -946,7 +946,7 @@ export type LaneLifecycleEvent = {
    * `lane-created`: who made the lane when it was not a person asking for a
    * new one. An automation run's own lane, or an existing lane arriving on
    * this machine (a moved chat's copy, a kept DAEX Cloud lane restored).
-   * `lane.created` rules skip both.
+   * `lane.created` rules skip both. Also on `lane-deleted` for a DAEX Verify review's lane.
    */
   origin?: LaneCreatedOrigin;
   /** True when ADE adopted the branch on its own because an agent in the lane switched to it. */

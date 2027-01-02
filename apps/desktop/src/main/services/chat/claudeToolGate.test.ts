@@ -12,6 +12,7 @@ import {
   claudeToolAllowedInPlanMode,
   claudeToolCallAllowedInPlanMode,
   claudeToolCallAllowedInSideChat,
+  claudeToolCallAllowedInVerify,
   claudeToolInputPaths,
   claudeAllowRulesCoverTool,
   claudeToolNeedsApproval,
@@ -306,6 +307,24 @@ describe("claude tool CALL fences", () => {
     const folder = { cwd: path.resolve("/repo") };
     expect(claudeToolCallAllowedInPlanMode("Bash", { command: "daex chat note planning" }, folder)).toBe(true);
     expect(claudeToolCallAllowedInSideChat("Bash", { command: "daex chat note planning" }, folder)).toBe(false);
+  });
+
+  // It reads a stranger's pull request, and its words are posted on GitHub.
+  it("lets a Verify reviewer read its checkout and nothing that the person's own sign-ins or other folders hold", () => {
+    const folder = { cwd: process.cwd(), root: process.cwd() };
+    const may = (tool: string, input: Record<string, unknown>) => claudeToolCallAllowedInVerify(tool, input, folder);
+    for (const [tool, input] of [
+      ["Read", { file_path: path.resolve("src/a.ts") }], ["Grep", { pattern: "x", path: "src" }], ["Glob", { pattern: "src/**/*.ts" }], ["Bash", { command: "git log -3 HEAD~1" }], ["Bash", { command: "git diff main..next -- src/a.ts | head -5" }],
+      ["Bash", { command: `cat "${path.join(process.cwd(), "package.json").replace(/\\/g, "/")}"` }], ["Bash", { command: "grep -n 'foo' src/a.ts" }],
+    ] as const) expect(may(tool, input), JSON.stringify(input)).toBe(true);
+    for (const [tool, input] of [
+      ["Read", { file_path: path.resolve("/home/me/.ssh/id_rsa") }], ["Read", { file_path: "../other/a.ts" }], ["Read", { file_path: "~/.aws/credentials" }], ["Grep", { pattern: "x", path: path.resolve("/") }],
+      ["Glob", { pattern: "../**" }], ["Glob", { pattern: "/etc/*" }], ["Glob", { pattern: "C:\\Users\\*" }], ["Glob", { pattern: "{a,../b}/*" }],
+      ["Bash", { command: "gh pr view 7" }], ["Bash", { command: "daex chat list" }], ["Bash", { command: "cat /etc/passwd" }], ["Bash", { command: "cat ~/.ssh/id_rsa" }], ["Bash", { command: "cat src/../../x" }], ["Bash", { command: "cat $HOME/x" }],
+      ["Bash", { command: "grep -f/etc/passwd a" }], ["Bash", { command: `cat ${process.cwd().replace(/\\/g, "/")}-two/a` }], ["PowerShell", { command: "Get-Content \\Users\\me\\x" }], ["PowerShell", { command: "Get-Content C:\\x" }],
+      ["Bash", { command: "node a.js" }],
+      ["WebFetch", { url: "https://x.test" }], ["WebSearch", {}], ["Skill", {}], ["Agent", {}], ["Write", { file_path: "a" }], ["mcp__mail__read", {}],
+    ] as const) expect(may(tool, input), JSON.stringify(input)).toBe(false);
   });
 });
 

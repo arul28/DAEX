@@ -84,22 +84,20 @@ export function createStepBoard(report: (update: VerifyRunUpdate) => void) {
   };
 }
 
+/** A folder as any tool writes it: either slash, escaped or not, and on Windows in any case or as Git Bash's `/c/...`. */
+function anySpellingOf(folder: string): RegExp {
+  const drive = /^([a-z]):(?=[\\/])/i.exec(folder);
+  const rest = folder.slice(drive?.[0].length ?? 0).split(/[\\/]+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]{1,4}");
+  return new RegExp(`${drive ? `(?:${drive[1]}(?::|%3A)|/${drive[1]}(?=/))` : ""}${rest}`, process.platform === "win32" ? "gi" : "g");
+}
+
 /**
  * Text from an agent or a script, fit for a pull request anyone may read: no key shapes, and no
  * folder or account name of this computer.
  */
 export function publicText(text: string, folders: readonly string[]): string {
-  let shown = text;
-  for (const folder of [...folders].sort((a, b) => b.length - a.length)) {
-    for (const spelling of new Set([folder, folder.replace(/\\/g, "/"), folder.replace(/\\/g, "\\\\")])) {
-      if (spelling.length > 3) shown = shown.split(spelling).join("<repo>");
-    }
-  }
-  const home = os.homedir();
-  for (const spelling of new Set([home, home.replace(/\\/g, "/"), home.replace(/\\/g, "\\\\")])) {
-    if (spelling.length > 3) shown = shown.split(spelling).join("~");
-  }
-  return redactSecrets(shown);
+  const places = [...[...folders].sort((a, b) => b.length - a.length).map((folder) => [folder, "<repo>"] as const), [os.homedir(), "~"] as const];
+  return redactSecrets(places.reduce((shown, [folder, name]) => (folder.length > 3 ? shown.replace(anySpellingOf(folder), () => name) : shown), text));
 }
 
 const outputOf = (runs: readonly ScriptRun[] | null, folders: readonly string[]): string =>
@@ -247,11 +245,13 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         const side = await openSide(assignment, io, "head", endOf("scientist"));
         opened = side;
         await side.openApp();
-        for (const finding of scripted) {
-          const verdict = verdictOfPair(await side.runTwice(finding.reproScript!) ?? []);
-          rechecks.push({ findingId: finding.id, status: verdict === "ok" ? "fixed" : verdict === "bug" ? "still_failing" : "unknown" });
-        }
         const problem = side.problem();
+        // Without the dependencies or the app, a script's `ok` may only mean that it found nothing to look at.
+        for (const finding of problem ? [] : scripted) {
+          const verdict = verdictOfPair(await side.runTwice(finding.reproScript!) ?? []);
+          // Anything else, such as code that moved away, is left to the judge.
+          if (verdict === "ok" || verdict === "bug") rechecks.push({ findingId: finding.id, status: verdict === "ok" ? "fixed" : "still_failing" });
+        }
         board.set("snapshot_boot", problem ? "failed" : "done", problem ? publicText(problem, folders).slice(0, 280) : side.hasApp() ? "The app runs" : "Ready");
         return side;
       } catch (error) {

@@ -1,7 +1,7 @@
 /** What DAEX Verify asks its agents. The answers are read by `verifyFindings.ts`. */
 import type { VerifyFinding, VerifyRunAssignment } from "../../../shared/verify/verifyTypes";
 import type { VerifyShard } from "./verifyDiff";
-import { VERIFY_RESULT_MARK, type ScriptRun, type VerifyCandidate } from "./verifyFindings";
+import { VERIFY_RESULT_MARK, type ScriptRun, type ScriptVerdict, type VerifyCandidate } from "./verifyFindings";
 
 export type VerifyLens = { id: "forward" | "reversed" | "callers"; label: string; look: string };
 
@@ -83,7 +83,8 @@ export function scientistPrompt(assignment: VerifyRunAssignment, candidate: Veri
       "The script:",
       `- is ONE new file that does not exist yet, with a path inside the repository where its imports resolve (next to the code, or where the project's test runner looks).`,
       `- calls the project's real code. It never copies the logic under test, and it does not replace the part that is wrong with a mock.`,
-      `- prints exactly \`${VERIFY_RESULT_MARK} bug\` when it sees the wrong behavior and \`${VERIFY_RESULT_MARK} ok\` when it sees the right one, on a line of its own, as its last output. It prints \`ok\` when the code under test does not exist yet: that is how the version without the pull request answers.`,
+      `- prints exactly \`${VERIFY_RESULT_MARK} bug\` when it sees the wrong behavior and \`${VERIFY_RESULT_MARK} ok\` when it sees the right one, on a line of its own of its standard output, as the last thing it prints itself. It prints \`${VERIFY_RESULT_MARK} missing\` when the code under test does not exist: that is how the version without the pull request may answer.`,
+      "- ends with exit code 0 whichever of these it printed. A crash or a failed assertion proves nothing, so catch what the code under test throws.",
       "- prints what it saw before that, ends by itself within 60 seconds, and uses no network other than this computer.",
       `- runs with one command from the repository's root on ${place.platform === "win32" ? "Windows (cmd.exe)" : place.platform === "darwin" ? "macOS (sh)" : "Linux (sh)"}.`,
       place.installed
@@ -101,10 +102,11 @@ export function scientistPrompt(assignment: VerifyRunAssignment, candidate: Veri
   ].join("\n\n");
 }
 
-export const scriptFeedbackPrompt = (runs: readonly ScriptRun[], verdict: "ok" | "unclear"): string => [
+export const scriptFeedbackPrompt = (runs: readonly ScriptRun[], verdict: Exclude<ScriptVerdict, "bug">): string => [
   verdict === "ok"
     ? "With the pull request your script printed `ok` twice: it did not see the bug. Either the script misses it or there is none."
-    : `Your script did not give the same \`${VERIFY_RESULT_MARK}\` line twice with the pull request.`,
+    : verdict === "missing" ? "With the pull request your script said that the code under test is missing. It looks in the wrong place."
+    : `Your script did not end with exit code 0 and the same \`${VERIFY_RESULT_MARK}\` line twice with the pull request.`,
   quoted("output", runs.map((run, at) => `Run ${at + 1}${run.timedOut ? " (stopped at its time limit)" : `, exit code ${run.exitCode ?? "none"}`}:\n${run.output.slice(-3_000)}`).join("\n\n")),
   "Answer once more with the same JSON line: a corrected script, or `static` or `refuted`. This is the last try.",
 ].join("\n\n");

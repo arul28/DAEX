@@ -362,6 +362,8 @@ type PendingAlert = {
 };
 
 type PushAgentChatService = {
+  /** One of DAEX Verify's reviewers, whose work is shown in its review and alerts nobody. */
+  isVerifyChat?: (sessionId: string) => boolean;
   subscribeToEvents: (cb: (event: AgentChatEventEnvelope) => void) => () => void;
   getSessionSummary: (sessionId: string) => Promise<AgentChatSessionSummary | null>;
   /** Optional lightweight in-memory metadata lookup for periodic run-meta refreshes. */
@@ -2400,7 +2402,7 @@ export function createPushPublisherService(deps: PushPublisherDeps) {
 
   const onChatEvent = (scopeKey: string, envelope: AgentChatEventEnvelope): void => {
     const sessionId = envelope.sessionId;
-    if (!sessionId) return;
+    if (!sessionId || scopes.get(scopeKey)?.agentChatService?.isVerifyChat?.(sessionId)) return;
     const event = envelope.event;
     let immediate = false;
 

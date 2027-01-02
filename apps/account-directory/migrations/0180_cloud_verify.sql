@@ -50,6 +50,9 @@ create table if not exists cloud_verify_runs (
   machine_key text,
   lane_id text,
   credits_milli integer not null default 0,
+  -- What an hour costs, and what the whole time cap would: a live review holds that much of the month's cap.
+  rate_milli integer not null default 0,
+  reserved_milli integer not null default 0,
   error text,
   superseded_by text,
   -- When GitHub had last changed the pull request: an event older than this came late.

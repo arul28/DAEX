@@ -87,6 +87,9 @@ export type VerifyServiceDeps = {
 type Live = { runId: string; prNumber: number; startedAt: number; step: VerifyStepId | null; abort: AbortController };
 
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
+/** How long closing waits for what a review started to end. */
+const DISPOSE_MS = 4_000;
+
 const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 /** The chat settings of the repository's model. A plan is as good as a key here: the person picked it for this. */
@@ -164,6 +167,13 @@ export function createVerifyService(deps: VerifyServiceDeps) {
   let lastCheckedAt: number | null = null;
   let problem: string | null = null;
   let booting: { abort: AbortController } | null = null;
+  /** Reviews and start tests that may have a process of their own running. */
+  const working = new Set<Promise<unknown>>();
+  const track = <T>(work: Promise<T>): Promise<T> => {
+    const done = work.then(() => undefined, () => undefined).finally(() => working.delete(done));
+    working.add(done);
+    return work;
+  };
   let disposed = false;
 
   const warn = (event: string, error: unknown, meta: Record<string, unknown> = {}) => logger.warn(event, { ...meta, error: messageOf(error) });
@@ -220,7 +230,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       watching = claim.watch;
       if (!claim.assignment) return claim.watch ? WATCH_MS : IDLE_MS;
       if (disposed) return IDLE_MS;
-      void runOne(claim.assignment).finally(() => void check());
+      void track(runOne(claim.assignment)).finally(() => void check());
     }
   }
 
@@ -258,10 +268,10 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       async open(role, label) {
         const session = await chat.createSession({
           laneId, ...model, sessionProfile: "workflow", surface: "verify", verifyRunId: run.id, title: `${label} · #${run.prNumber}`, rememberLaunchDefaults: false,
-          ...sideChatReadOnlySettings(model.provider), permissionMode: "plan",
-          // Nobody is there to answer an approval.
-          ...(model.provider === "codex" ? { codexApprovalPolicy: "never", codexSandbox: "read-only", codexConfigSource: "flags" } : {}),
-          ...(model.provider === "claude" ? { claudePermissionMode: "plan", interactionMode: "plan" } : {}),
+          // The surface holds the chat to reads (`isReadOnlyChat`); these match it. No MCP server of the person's or the repository's.
+          strictMcpConfig: true, permissionMode: model.provider === "claude" ? "default" : "plan", ...sideChatReadOnlySettings(model.provider),
+          // Nobody is there to answer an approval, and the sandbox has no network.
+          ...(model.provider === "codex" ? { codexApprovalPolicy: "never" } : {}),
         });
         chats.push({ sessionId: session.id, role, label });
         report({ chats: [...chats] });
@@ -451,7 +461,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     },
     wake,
     detectEnvironment,
-    testBoot,
+    testBoot: (request?: VerifyBootTestRequest) => track(testBoot(request)),
     home: () => api().verifyHome(),
     async saveRepo({ repo, config }: { repo?: string; config: VerifyRepoConfigChange }) {
       const saved = await api().verifySaveRepo(repoOr(repo), config);
@@ -478,6 +488,8 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       for (const timer of timers) clearTimeout(timer);
       booting?.abort.abort(new Error("DAEX closed."));
       for (const entry of live.values()) entry.abort.abort(new Error("DAEX closed."));
+      // An app under test is a process of its own on macOS and Linux and would outlive DAEX.
+      if (working.size) await Promise.race([Promise.all(working), wait(DISPOSE_MS)]);
     },
   };
 }

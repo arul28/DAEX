@@ -211,7 +211,7 @@ import type {
   UpdateLaneAppearanceArgs,
   LaneCreatedOrigin,
 } from "../../../shared/types";
-import { isVerifyLaneRow, normalizeLaneCreator, parseLaneCreatorJson } from "../../../shared/laneCreator";
+import { NOT_A_VERIFY_LANE_SQL, isVerifyLaneRow, normalizeLaneCreator, parseLaneCreatorJson } from "../../../shared/laneCreator";
 import { legacyLaneEmojiIcon, legacyLaneIconEmoji, normalizeLaneEmoji } from "../../../shared/laneEmoji";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 import { pruneKeptDeletedChatFiles, readLaneChatRecords, recordChatsDeletedWithLane } from "../chat/deletedChats";
@@ -7545,6 +7545,7 @@ export function createLaneService({
         laneId,
         laneName: row.name,
         color: row.color,
+        ...(isVerifyLaneRow(row.created_by_json) ? { origin: "verify" } : {}),
       });
       try {
         runtimeOpts?.onDeleted?.();
@@ -11278,6 +11279,11 @@ export function createLaneService({
      */
     assertRoomForNewLane(): void {
       assertCloudComputerHasRoomForLane();
+    },
+
+    /** The lanes that DAEX Verify made for its reviews. No list shows them. */
+    verifyLaneIds(): ReadonlySet<string> {
+      return new Set(db.all<{ id: string }>(`select id from lanes where project_id = ? and not (${NOT_A_VERIFY_LANE_SQL})`, [projectId]).map((row) => row.id));
     },
 
     getLaneBaseAndBranch(laneId: string): { baseRef: string; branchRef: string; worktreePath: string; laneType: LaneType; linearIssue: LaneLinearIssue | null } {

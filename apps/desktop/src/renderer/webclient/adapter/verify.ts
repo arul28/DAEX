@@ -11,7 +11,7 @@ export function createVerifyNamespace(infra: AdapterInfra, accountClient: WebClo
   const accountCall = ((call) => runAdeCloudAccountCall(webAccountCloudApi(accountClient), call)) as AdeCloudAccountCallFn;
   return createVerifyBridge(accountCall, async (action, args, pin) => {
     assertWebRuntimePinRoutable(`verify.${action}`, pin, infra);
-    assertComputerTakesChange(commands, `verify.${action}`, pin, "Verify");
+    if (action !== "getStatus") assertComputerTakesChange(commands, `verify.${action}`, pin, "Verify");
     // A test of the app installs it first, which takes minutes.
     return await commands.call(`verify.${action}`, { ...args }, { idempotent: false, ...(action === "testBoot" ? { timeoutMs: 8 * 60_000 } : {}) });
   });

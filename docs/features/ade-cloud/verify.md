@@ -41,13 +41,24 @@ in the apps and the iPhone screens are not built yet.
 ## Rules to keep
 
 - **PROVEN means four runs that agree**: the bug twice with the pull request,
-  and not once in two runs without it. Anything less is `VERIFIED_STATIC`, and
+  and not once in two runs without it. Only a result line of its own on standard
+  output counts, from a script that ended with exit code 0. Anything less is `VERIFIED_STATIC`, and
   that needs the judge's yes. The judge drops a proven bug only as
   `INTENDED_BEHAVIOR`, `UNREALISTIC_CALLER` or `BROKEN_HARNESS`.
+- **An earlier bug is fixed only when its script says so** with its dependencies
+  installed. Otherwise, or when the code it tests is gone, the judge reads it.
 - **An unfinished review is never a clean one.** When a reviewer or the judge
   did not get through its work and no bug was found, the check is neutral (or
   stops the merge in blocking mode) and says so, and the next push is reviewed
-  whole (`verifyIsIncomplete`).
+  whole (`verifyIsIncomplete`). A review that failed leaves the earlier summary
+  and its list of bugs alone.
+- **A reviewer only reads its checkout** (`isReadOnlyChat` in
+  `agentChatService.ts`). It gets no MCP server, web access, skill, `gh` or DAEX
+  command, whatever the provider's mode allows, because the pull request it reads
+  may tell it to use them. Claude, and every shell command DAEX is asked about,
+  is also refused a path outside the checkout. Another provider's own file tools
+  may still read elsewhere on the computer, which is one more reason why forks
+  are skipped unless the person changes that.
 - **Nothing of a fork is run.** Its review reads the diff in a lane of the base
   commit, with no secret. GitHub says whether it is a fork, never a client.
 - **No sign-in reaches the code under review.** Commands run without the names
@@ -67,7 +78,8 @@ in the apps and the iPhone screens are not built yet.
 - **Any model may be used**, a Claude or ChatGPT plan too: the person picks it
   for this. DAEX Free Models can't.
 - **One account reviews a repository at a time**, and only one that can push
-  there. An agent may ask for a review and read it. Turning Verify on, its
+  there, which is asked at GitHub again each day before a review starts, is handed
+  out or is posted. An agent may ask for a review and read it. Turning Verify on, its
   settings and "this is intended" are the person's (`ADE_ACTION_CTO_ONLY`).
 
 ## DAEX Cloud
@@ -79,7 +91,8 @@ can run there once those computers get a limited sign-in.
 
 The price is set already (`verifyCredits.ts`). A review shows no ads, so every
 size bills at its full rate, Small too (5 credits an hour, on every plan). The
-server counts by its own clock. A review on the person's own computer uses no
+server counts by its own clock. A live review holds its whole time cap of the
+month's cap, and one that is stopped or lost is charged up to that. A review on the person's own computer uses no
 credits.
 
 `refreshSnapshotFromVerify` (`repoSnapshots.ts`) makes the shared snapshot again
