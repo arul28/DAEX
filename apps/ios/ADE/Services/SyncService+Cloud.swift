@@ -1462,6 +1462,8 @@ extension SyncService {
     AccountLinearCache.shared.reset()
     // And its scouts (the registry is the account's).
     BotsStore.shared.reset()
+    // And what it answered to Verify.
+    VerifyFeedbackStore.shared.reset()
     // An account project scope is the last account's project.
     clearAccountProjectScope()
     // The last account's ADE Cloud computers and wake messages go too.

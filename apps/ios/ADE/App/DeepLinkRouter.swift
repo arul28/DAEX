@@ -155,9 +155,10 @@ final class DeepLinkRouter {
   ///   * `ade://repo/<owner>/<repo>/branch/<branch>`
   ///   * `ade://pr/<owner>/<repo>/<number>`
   ///   * `ade://linear-issue/<ADE-123>[?branch=<branch>]`
+  ///   * `ade://verify[/run/<id>][?repo=<owner>/<repo>&pr=<n>]`
   ///
   /// Also accepts the web mirror used by CLI / agent handoff output:
-  /// `https://ade-app.dev/open?type=<lane|session|file|commit|artifact|branch|pr|linear-issue>&...`.
+  /// `https://ade-app.dev/open?type=<lane|session|file|commit|artifact|branch|pr|linear-issue|verify>&...`.
   ///
   /// Malformed input never crashes. An ADE link that reaches no route opens the
   /// Hub with a short notice, so the tap is never a silent no-op.
@@ -244,6 +245,8 @@ final class DeepLinkRouter {
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
       else { return landOnBrokenLink() }
       routeAutomationRun(query: ADEDeepLinkURLParsing.adeQueryValues(from: components), url: url, attentionItemId: attentionItemId)
+    case "verify":
+      routeVerify(path: pathComponents, url: url, attentionItemId: attentionItemId)
     case "file":
       let path = pathComponents.joined(separator: "/")
       guard isValidFileTarget(path: path, url: url) else { return }
@@ -618,6 +621,8 @@ final class DeepLinkRouter {
         return true
       }
       routeAutomationRun(query: query, url: url, attentionItemId: attentionItemId)
+    case "verify":
+      routeVerify(path: [], url: url, attentionItemId: attentionItemId)
     case "file":
       guard isValidFileTarget(path: query["path"] ?? "", query: query) else { return true }
       postSendToMac(url: url)
@@ -1633,6 +1638,29 @@ final class DeepLinkRouter {
       return
     }
     postSendToMac(url: url)
+  }
+
+  /// A Verify review opens its pull request on Checks, where it shows. A link
+  /// that names no pull request is offered to the computer, whose Verify page
+  /// has the review.
+  private func routeVerify(path: [String], url: URL, attentionItemId: String?) {
+    guard hasValidOptionalPrScope(url),
+          let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return landOnBrokenLink() }
+    let query = ADEDeepLinkURLParsing.adeQueryValues(from: components)
+    guard let link = ADEDeepLinkURLParsing.verifyLink(path: path, query: query) else { return landOnBrokenLink() }
+    guard let repo = link.repo, let number = link.prNumber else { return postSendToMac(url: url) }
+    routePr(
+      identifier: "\(number)",
+      prNumber: number,
+      repoOwner: repo.owner,
+      repoName: repo.name,
+      detailTab: .checks,
+      accountMachineKey: accountMachineKey(from: url),
+      ownership: ADEDeepLinkURLParsing.ownership(from: query),
+      accountProject: ADEDeepLinkURLParsing.accountProjectId(from: query),
+      attentionItemId: attentionItemId,
+      eventId: eventId(from: url)
+    )
   }
 
   private func postSendToMac(

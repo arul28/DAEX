@@ -16,6 +16,7 @@ struct SendToMacTarget: Equatable, Identifiable {
     case pr(owner: String, repo: String, number: Int)
     case linearIssue(identifier: String, branch: String?)
     case automationRun(ruleId: String, runId: String)
+    case verify(repo: String?)
     case other
   }
 
@@ -109,6 +110,9 @@ struct SendToMacTarget: Equatable, Identifiable {
       } else {
         self.kind = .other
       }
+    case "verify":
+      let query = URLComponents(url: url, resolvingAgainstBaseURL: false).map(ADEDeepLinkURLParsing.adeQueryValues(from:)) ?? [:]
+      self.kind = Self.verifyKind(ADEDeepLinkURLParsing.verifyLink(path: parts, query: query))
     case "linear-issue":
       // `ade://linear-issue/<ADE-123>[?branch=<branch>]` — Linear hand-off.
       // The branch hint is optional; the desktop resolves the actual lane
@@ -127,6 +131,11 @@ struct SendToMacTarget: Equatable, Identifiable {
     default:
       self.kind = .other
     }
+  }
+
+  private static func verifyKind(_ link: ADEVerifyLink?) -> Kind {
+    guard let link else { return .other }
+    return .verify(repo: link.runId == nil ? link.repo.map { "\($0.owner)/\($0.name)" } : nil)
   }
 
   private static func parseHttpsOpenURL(_ url: URL) -> Kind? {
@@ -170,6 +179,8 @@ struct SendToMacTarget: Equatable, Identifiable {
       guard let rule = query["rule"], ADEDeepLinkURLParsing.isValidOpaqueId(rule),
             let run = query["id"], ADEDeepLinkURLParsing.isValidOpaqueId(run) else { return .other }
       return .automationRun(ruleId: rule, runId: run)
+    case "verify":
+      return verifyKind(ADEDeepLinkURLParsing.verifyLink(query: query))
     case "linear-issue":
       guard let identifier = query["issue"], !identifier.isEmpty else { return .other }
       let branch = query["branch"]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -195,6 +206,7 @@ struct SendToMacTarget: Equatable, Identifiable {
     case .pr: return "Pull request shared with you"
     case .linearIssue: return "Linear issue shared with you"
     case .automationRun: return "Automation run"
+    case .verify: return "\(Brand.name) Verify"
     case .other: return "Shared from your computer"
     }
   }
@@ -234,6 +246,8 @@ struct SendToMacTarget: Equatable, Identifiable {
       return identifier
     case .automationRun:
       return "Open in Automations on your computer."
+    case .verify(let repo):
+      return repo.map { "Reviews of \($0)" } ?? "Open this review on your computer."
     case .other:
       return url.absoluteString
     }
@@ -257,7 +271,7 @@ struct SendToMacTarget: Equatable, Identifiable {
       return envelope?.repoSlug == nil
     case .file, .repoBranch, .pr, .linearIssue, .other:
       return true
-    case .automationRun:
+    case .automationRun, .verify:
       return false
     }
   }
@@ -376,6 +390,7 @@ struct SendToMacCard: View {
     case .pr: return "arrow.triangle.merge"
     case .linearIssue: return "smallcircle.filled.circle"
     case .automationRun: return "bolt.circle"
+    case .verify: return "checkmark.shield"
     case .other: return "link"
     }
   }
@@ -564,6 +579,10 @@ struct SendToMacCard: View {
     case .queued:
       return "Queued until \(computer) reconnects."
     case .dropped(let message):
+      // A computer with an older app does not know these links.
+      if case .verify = target.kind, message.contains("Invalid deeplink") {
+        return "\(Brand.name) on \(computer) can't open Verify reviews yet. Update it and try again."
+      }
       return message.isEmpty ? "Couldn’t send link." : message
     }
   }

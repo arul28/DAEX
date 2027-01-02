@@ -361,11 +361,12 @@ struct PrDetailPreviewHost: View {
   @State var tab: PrDetailTab
   var state = "merged"
   var conversation = false
+  var verify = false
   var rateLimitNotice: String? = nil
   @State private var method: PrMergeMethodOption = .squash
 
   private var model: PrDuoDetailModel {
-    var model = PrFlatPreviewData.duoModel(state: state, conversation: conversation)
+    var model = verify ? PrFlatPreviewData.verifyModel() : PrFlatPreviewData.duoModel(state: state, conversation: conversation)
     if let rateLimitNotice {
       model.notices.append(PrDuoNotice(id: "github-rate-limited", message: rateLimitNotice, isError: false))
     }
