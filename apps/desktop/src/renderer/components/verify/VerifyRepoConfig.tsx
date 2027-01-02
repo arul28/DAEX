@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Brain, Cpu, FlowArrow, Play } from "@phosphor-icons/react";
+import { Brain, Cpu, Cube, FlowArrow } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { VerifyHome, VerifyRepoConfig as Config, VerifyRepoConfigChange, VerifyRepoSummary } from "../../../shared/verify/verifyTypes";
@@ -10,7 +10,8 @@ import { VerifyAppSettings } from "./VerifyAppSettings";
 import { VerifyComputeSettings } from "./VerifyComputeSettings";
 import { VerifyMemorySettings } from "./VerifyMemorySettings";
 import { VerifyRulesSettings } from "./VerifyRulesSettings";
-import { RunOnPrButton, VerifyBack, VerifyRepoAvatar } from "./verifyParts";
+import { CheckPrButton } from "./VerifyPrPicker";
+import { VerifyBack, VerifyRepoAvatar } from "./verifyParts";
 import type { VerifyPlaces } from "./verifyPlaces";
 
 /** What each tab of a repository's settings gets. */
@@ -27,7 +28,7 @@ export type VerifySettingsProps = {
 const TABS = [
   { id: "rules", label: "Triggers & rules", icon: FlowArrow, View: VerifyRulesSettings },
   { id: "compute", label: "Model & computer", icon: Cpu, View: VerifyComputeSettings },
-  { id: "app", label: "App & secrets", icon: Play, View: VerifyAppSettings },
+  { id: "app", label: "Snapshot & secrets", icon: Cube, View: VerifyAppSettings },
   { id: "memory", label: "Memory", icon: Brain, View: VerifyMemorySettings },
 ] as const;
 
@@ -58,8 +59,8 @@ export function VerifyRepoConfig({ summary, home, places }: { summary: VerifyRep
         <div><h1>{summary.repo}</h1><span>{config.enabled ? `${BRAND.VERIFY_TAB_LABEL} is on` : `${BRAND.VERIFY_TAB_LABEL} is off`}</span></div>
         <div className="vf-top-end">
           <span className="vf-saved">{state.kind === "saving" ? <span role="status">Saving…</span> : <SavedFlash state={{ kind: state.kind, message: state.message }} />}</span>
-          <RunOnPrButton summary={summary} places={places} />
-          <SettingsToggle checked={config.enabled} onChange={(enabled) => void save({ enabled })} label={`${BRAND.VERIFY_TAB_LABEL} for ${summary.repo}`} />
+          <CheckPrButton summary={summary} recentRuns={home.recentRuns} places={places} />
+          <span className="vf-toggle"><SettingsToggle checked={config.enabled} onChange={(enabled) => void save({ enabled })} label={`${BRAND.VERIFY_TAB_LABEL} for ${summary.repo}`} /></span>
         </div>
       </header>
       <div ref={list} className="vf-tabs" role="tablist" aria-label="Settings" onKeyDown={move}>
