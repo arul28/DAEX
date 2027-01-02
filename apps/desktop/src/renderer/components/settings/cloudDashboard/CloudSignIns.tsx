@@ -136,14 +136,14 @@ export function CloudSignIns() {
     () => availableProviderDescriptors().filter((descriptor): descriptor is ProviderDescriptor & { id: ProviderLoginProvider } => isProviderLoginProvider(descriptor.id)),
     [],
   );
+  const plans = useProviderPlans();
   const rows = useMemo(() => {
     const now = Date.now();
     return descriptors.map((descriptor) => ({
       descriptor,
       tile: adeCloudTile({ provider: descriptor.id, account, cloud, saved, plan: isPlanProvider(descriptor.id) ? plans[descriptor.id] : undefined, now }),
     }));
-  }, [account, cloud, descriptors, saved]);
-  const plans = useProviderPlans();
+  }, [account, cloud, descriptors, plans, saved]);
   const ready = rows.filter((row) => row.tile.state === "connected");
   // A plan that can be saved for every Cloud computer has its own line above the list.
   const perComputer = rows.filter((row) => isPerComputerTile(row.tile) && !(isPlanProvider(row.descriptor.id) && plans[row.descriptor.id].enabled));

@@ -30,7 +30,7 @@
  * while MacBook is off (the takeover).
  */
 import { BRAND } from "../shared/brand";
-import { planAccountProvider, type PlanAccount, type PlanProvider, type ProviderPlanRow } from "../shared/providerPlans";
+import { PLAN_PROVIDERS, planAccountProvider, type PlanAccount, type PlanProvider, type ProviderPlanRow } from "../shared/providerPlans";
 import type { CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type {
   ProviderLoginApplied,
@@ -448,6 +448,12 @@ export function applyBrowserMockProviderLogins(ade: any): void {
   // Plans saved for every Cloud computer: `?mockCloudClaude=` and `?mockCloudCodex=` take `off`
   // (the server switch), `saved`, `two` accounts or, for Codex, `ended`. `?mockCodexSignIn=wait`
   // keeps the code on screen, `fail` refuses it, `same` signs in to an account already saved.
+  // `?mockCloudKeys=manual`, `default` (new Cloud chats use it) or `rejected`: saved Anthropic and OpenAI keys.
+  const keyMode = new URLSearchParams(window.location.search).get("mockCloudKeys");
+  const keyRows = keyMode ? PLAN_PROVIDERS.map((id) => ({
+    id, saved: true, keyVersion: "a".repeat(32), rejectedAt: keyMode === "rejected" ? new Date().toISOString() : null,
+    useForCloudChats: keyMode === "default", eligibleForExplicitUse: true, eligibleForAutomaticUse: keyMode === "default",
+  })) : [];
   const plan = (provider: PlanProvider): PlanRow => {
     const mode = new URLSearchParams(window.location.search).get(provider === "claude" ? "mockCloudClaude" : "mockCloudCodex");
     const has = mode === "saved" || mode === "two" || mode === "off" || mode === "ended";
@@ -513,7 +519,7 @@ export function applyBrowserMockProviderLogins(ade: any): void {
     }),
     onStatusChanged: () => () => undefined,
     cloudSignInStatus: async () => signInStatus(),
-    providerKeys: async () => Object.values(plans),
+    providerKeys: async () => [...Object.values(plans), ...keyRows],
     onCloudSignInChanged: (cb: () => void) => {
       signInListeners.add(cb);
       return () => signInListeners.delete(cb);
