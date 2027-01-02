@@ -268,10 +268,13 @@ async function saveRepo(env: VerifyEnv, userId: string, asked: string, body: Rec
   return json({ repo: saved.row.repo, config: saved.config });
 }
 
-/** Stops the live reviews of a repository, or of one of its pull requests. */
-const endAll = (env: Db, userId: string, key: string, why: string, now: number, prNumber: number | null = null): D1PreparedStatement =>
+/** SQL: the pull request was not opened again after the time bound here. Part of the write, so a reopening that overtakes a close between two reads still wins; 0 is a close with no time. */
+const NOT_REOPENED = `not exists (select 1 from cloud_verify_pulls p where p.user_id = cloud_verify_runs.user_id and p.repo_key = cloud_verify_runs.repo_key
+        and p.pr_number = cloud_verify_runs.pr_number and p.closed = 0 and p.changed_at > nullif(?, 0))`;
+/** Stops the live reviews of a repository, or those of the pull request a close event names. */
+const endAll = (env: Db, userId: string, key: string, why: string, now: number, closed: PullPoint | null = null): D1PreparedStatement =>
   env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = ?, ${CHARGE_ENDED_RUN_SQL}, ended_at = ?, updated_at = ?
-      where user_id = ? and repo_key = ? and pr_number = coalesce(?, pr_number) and status in ('queued', 'running')`).bind(why, now, now, now, userId, key, prNumber);
+      where user_id = ? and repo_key = ? and pr_number = coalesce(?, pr_number) and status in ('queued', 'running') and ${NOT_REOPENED}`).bind(why, now, now, now, userId, key, closed?.prNumber ?? null, closed?.pullUpdatedAt ?? 0);
 
 /**
  * Whether the account can still push to the repository, asked at GitHub again after a day. A review reads
@@ -624,13 +627,10 @@ async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number)
   if (!owner) return { enabled: false };
   const userId = owner.user_id;
   if (event.kind === "closed") {
-    // It was opened again since.
-    const since = event.pullUpdatedAt && await env.DB.prepare("select 1 as found from cloud_verify_pulls where user_id = ? and repo_key = ? and pr_number = ? and changed_at > ? and closed = 0").bind(userId, key, event.prNumber, event.pullUpdatedAt).first();
-    if (since) return { enabled: true };
     await env.DB.batch([
       notePull(env, userId, key, event, true),
-      endAll(env, userId, key, "The pull request was closed.", now, event.prNumber),
-      env.DB.prepare("update cloud_verify_runs set pr_closed = 1 where user_id = ? and repo_key = ? and pr_number = ?").bind(userId, key, event.prNumber),
+      endAll(env, userId, key, "The pull request was closed.", now, event),
+      env.DB.prepare(`update cloud_verify_runs set pr_closed = 1 where user_id = ? and repo_key = ? and pr_number = ? and ${NOT_REOPENED}`).bind(userId, key, event.prNumber, event.pullUpdatedAt),
     ]);
     return { enabled: true };
   }
