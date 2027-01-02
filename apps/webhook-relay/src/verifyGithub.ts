@@ -22,10 +22,10 @@ import type { VerifyIngressEvent, VerifyIngressResult, VerifyPublishRequest, Ver
 const SECRET_HEADER = "x-ade-event-wake-secret";
 const GITHUB_TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 1_000_000;
-const COMMENT_PAGES = 10;
+const COMMENT_PAGES = 30;
 /** 3,000 files: all that GitHub lists. */
 const FILE_PAGES = 30;
-const THREAD_PAGES = 10;
+const THREAD_PAGES = 30;
 
 type Api = <T = Record<string, unknown>>(method: string, path: string, body?: unknown) => Promise<{ status: number; body: T | null }>;
 type Installation = { api: Api; checksWrite: boolean };
@@ -100,7 +100,7 @@ async function verifyThreads(api: Api, repo: string, prNumber: number): Promise<
     for (const node of found.nodes) {
       const first = node.comments.nodes[0];
       const marker = first?.author?.__typename === "Bot" && isApp(first.author.login) ? parseVerifyMarkerFromComment(first.body) : null;
-      if (marker?.kind === "finding") threads.push({ threadId: node.id, findingId: marker.findingId, isResolved: node.isResolved, resolvedByVerify: node.isResolved && isApp(node.resolvedBy?.login) });
+      if (marker?.kind === "finding") threads.push({ threadId: node.id, findingId: marker.findingId, runId: marker.runId, isResolved: node.isResolved, resolvedByVerify: node.isResolved && isApp(node.resolvedBy?.login) });
     }
     if (!found.pageInfo.hasNextPage) break;
     after = found.pageInfo.endCursor;
@@ -188,7 +188,11 @@ async function publish(env: RelayEnv, { run, findings, config, runLink }: Verify
   // GitHub lets an App resolve a thread only with "Contents: write". The review is posted all the same.
   if (resolved < planned.resolveThreadIds.length) console.warn(JSON.stringify({ kind: "verify_threads_not_resolved", count: planned.resolveThreadIds.length - resolved }));
   const checkRunId = planned.checkRun ? await writeCheck(api, run.repo, run.headSha, run.id, runLink, planned.checkRun) : null;
-  const open = planned.inlineComments.length ? await verifyThreads(api, run.repo, run.prNumber).catch(() => threads) : threads;
+  const open = planned.inlineComments.length ? await verifyThreads(api, run.repo, run.prNumber).catch((error: unknown) => {
+    // The comments are up. The next review finds their threads by the markers.
+    console.warn(JSON.stringify({ kind: "verify_threads_not_read", error: error instanceof Error ? error.message : "unknown" }));
+    return threads;
+  }) : threads;
   return {
     outcome: {
       publishedAt: Date.now(), checkRunId, checksPermissionMissing: checkRunId === null, summaryCommentId: commentId,

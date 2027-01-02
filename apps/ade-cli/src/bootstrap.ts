@@ -5535,13 +5535,15 @@ export async function createAdeRuntime(args: {
       readProjectSecret: (name) => {
         try {
           return projectSecretService.get({ name }).value || null;
-        } catch {
+        } catch (error) {
+          // No secret by that name is an expected answer. A store that can't be read is not.
+          if (!(error instanceof AdeExpectedError)) logger.warn("verify.secret_read_failed", { error: error instanceof Error ? error.message : String(error) });
           return null;
         }
       },
       laneTemplate: () => {
-        const { laneTemplates, defaultLaneTemplate } = projectConfigService.get().effective;
-        return laneTemplates?.find((template) => template.id === defaultLaneTemplate) ?? null;
+        const id = laneTemplateService.getDefaultTemplateId();
+        return id ? laneTemplateService.getTemplate(id) : null;
       },
       defaultBranch: () => baseRef,
       takesReviews: resolvedArgs.chatRuntime === "agent" && !isAdeCloudComputer(),

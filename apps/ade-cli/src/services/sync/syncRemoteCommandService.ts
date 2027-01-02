@@ -3210,6 +3210,7 @@ async function listRemoteWorkSessions(
         allChats = await args.agentChatService.listSessions(laneId || undefined, {
           includeIdentity: true,
           includeSideChats: true,
+          includeVerify: true,
           sessionIds: shownChatIds,
         });
       }

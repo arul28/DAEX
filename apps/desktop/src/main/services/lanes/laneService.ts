@@ -3544,7 +3544,7 @@ export function createLaneService({
       [projectId],
     );
 
-    const removed: Array<{ id: string; name: string; color: string | null }> = [];
+    const removed: Array<{ id: string; name: string; color: string | null; forVerify: boolean }> = [];
     try {
       for (const row of rows) {
         // `normAbs("")` is the process cwd, so the emptiness check has to happen
@@ -3585,7 +3585,7 @@ export function createLaneService({
           throw error;
         }
         releaseCloudRunners();
-        removed.push({ id: row.id, name: row.name, color: row.color });
+        removed.push({ id: row.id, name: row.name, color: row.color, forVerify: isVerifyLaneRow(row.created_by_json) });
         removeLaneArtifactFiles(row.id, laneArtifactFiles);
         void removeLaneSessionFiles(row.id, laneSessionFiles);
       }
@@ -3605,6 +3605,7 @@ export function createLaneService({
             laneId: lane.id,
             laneName: lane.name,
             color: lane.color,
+            ...(lane.forVerify ? { origin: "verify" } : {}),
           });
         }
       }
@@ -4569,6 +4570,7 @@ export function createLaneService({
     // the pending marker across that window so a concurrent lanes.list cannot
     // adopt the half-created worktree as a duplicate lane.
     const releasePendingWorktreeCreation = trackPendingWorktreeCreation(worktreePath, branchRef);
+    const forVerify = args.createdBy?.kind === "verify";
     let linearIssue: LaneLinearIssue | null = null;
     let absorbedRacedAdoptionRows = 0;
     try {
@@ -4591,7 +4593,8 @@ export function createLaneService({
           // Also checked here: a call nested in another mutation skips the queue.
           if (createSignal?.aborted) throw new AdeExpectedError(LANE_CREATE_CANCEL_MESSAGE, "user");
           gitStarted = true;
-          if (hotSparePool && !branchPreexisted) {
+          // A review's checkout runs no hook: the pull request can change one. A spare was made with them.
+          if (hotSparePool && !branchPreexisted && !forVerify) {
             const claim = await hotSparePool.claimSpare({
               laneId,
               branchRef,
@@ -4613,7 +4616,8 @@ export function createLaneService({
                 : "fallback";
           }
           runtimeOptions.onHotSpareOutcome?.(hotSpareOutcome);
-          await runGitOrThrow(["worktree", "add", "-b", branchRef, worktreePath, args.startPoint], {
+          const noHooks = forVerify ? ["-c", `core.hooksPath=${path.join(worktreePath, ".git", "no-hooks")}`] : [];
+          await runGitOrThrow([...noHooks, "worktree", "add", "-b", branchRef, worktreePath, args.startPoint], {
             cwd: projectRoot,
             ...TREE_WRITE_GIT_LIMITS,
             // English output: the progress parser reads it, and the failure
@@ -4759,7 +4763,8 @@ export function createLaneService({
     // each config home on this machine, the lane's own. Off the creation
     // path: file reads and add-only writes, no processes, never throws. A
     // CLI's spawn ensures it again for its own home.
-    setImmediate(() => ensureCliFolderTrustForNewLane({ laneRoot: worktreePath, projectRoot, logger }));
+    // Not a review's: trust would let a CLI run what the pull request's own settings name.
+    if (!forVerify) setImmediate(() => ensureCliFolderTrustForNewLane({ laneRoot: worktreePath, projectRoot, logger }));
 
     // Automatic lanes must remain local and renameable until their background
     // identity generation completes.
@@ -4773,7 +4778,6 @@ export function createLaneService({
     // Registered before anything else awaits, so a delete accepted from here
     // on finds the push and stops it.
     // A review's lane is never published: the branch it reads is someone's already.
-    const forVerify = args.createdBy?.kind === "verify";
     if (!temporaryBranch && !forVerify) startUpstreamPush({ laneId, worktreePath, branchRef });
     // The checkout just wrote this branch's start commit and nothing else, so
     // its status is known without reading the files (see FreshCheckoutStatusHint),
@@ -5391,7 +5395,9 @@ export function createLaneService({
     },
   ): void => {
     const tombstoneMode = options?.tombstoneMode ?? "deleted";
-    if (tombstoneMode !== "none") {
+    // A review's lane was never counted as one of the person's.
+    const forVerify = isVerifyLaneRow(db.get<{ created_by_json: string | null }>("select created_by_json from lanes where id = ? and project_id = ?", [laneId, projectId])?.created_by_json);
+    if (tombstoneMode !== "none" && !forVerify) {
       // Counted with the same predicate the delete below uses, so captures
       // shared with a surviving lane are not counted as lost here.
       const ownedArtifacts = (() => {
@@ -6355,7 +6361,7 @@ export function createLaneService({
       if (await isExpectedGitWorktreeRoot(row.worktree_path)) await checkCheckout("pre_delete");
       refuseIfKept();
     }
-    const deleteOperation = (() => {
+    const deleteOperation = isVerifyLaneRow(row.created_by_json) ? null : (() => {
       try {
         return operationService?.start({
           laneId: null,
@@ -11427,7 +11433,7 @@ export function createLaneService({
       rootPath: string;
       isReadOnlyByDefault: boolean;
     }> {
-      const rows = getAllLaneRows(false);
+      const rows = getAllLaneRows(false).filter((row) => !isVerifyLaneRow(row.created_by_json));
       return rows.map((row) => ({
         id: row.id,
         kind: row.lane_type,

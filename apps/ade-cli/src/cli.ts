@@ -2112,7 +2112,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex jira status | connect | projects | list | issue | create | edit
                                                     Connect to Jira Cloud and manage issues
     $ daex verify status | enable | run | runs | show | test-boot
-                                                    Reviews of pull requests that prove the bugs they report
+                                                    Reviews of pull requests that run scripts to prove bugs
     $ daex issue list | view | comment | state | create | open-url
                                                     Read and update issues across trackers
     $ daex github issue list | view | create | edit | comment | close
@@ -2786,9 +2786,10 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
   verify: `${ADE_BANNER}
   ${BRAND.NAME} Verify
 
-  Reviews pull requests on your own computer. Three reviewers read the change, a
-  script proves each bug with and without the pull request, and daex[bot] posts
-  what is left on GitHub.
+  Reviews pull requests on your own computer. Three reviewers read the change, and
+  scripts run with and without the pull request to prove what they found. A bug no
+  script can prove is checked by reading, and marked so. daex[bot] posts the result
+  on GitHub.
 
   Read:
     $ daex verify status --text
@@ -2811,7 +2812,8 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
 
   Notes:
     - enable, disable and test-boot require --role cto.
-    - A pull request from a fork is read. Its code is never run, and it gets no secret.
+    - A pull request from a fork is skipped unless you change that. Its code is never
+      run, and it gets no secret.
     - Reviews do not run on ${BRAND.CLOUD_NAME} yet.
 `,
   issue: `${ADE_BANNER}

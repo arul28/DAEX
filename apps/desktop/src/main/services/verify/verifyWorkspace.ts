@@ -76,8 +76,14 @@ export async function fetchVerifyCommits(projectRoot: string, run: Pick<VerifyRu
   return { head, base, refs };
 }
 
-export async function dropVerifyRefs(projectRoot: string, refs: readonly string[]): Promise<void> {
-  for (const ref of refs) await runGit(["update-ref", "-d", ref], { cwd: projectRoot, timeoutMs: 15_000 }).catch(() => undefined);
+/** Takes a review's refs away. Names those git would not delete. */
+export async function dropVerifyRefs(projectRoot: string, refs: readonly string[]): Promise<string[]> {
+  const kept: string[] = [];
+  for (const ref of refs) {
+    const gone = await runGit(["update-ref", "-d", ref], { cwd: projectRoot, timeoutMs: 15_000 }).catch(() => null);
+    if (gone?.exitCode !== 0) kept.push(ref);
+  }
+  return kept;
 }
 
 export async function verifyDiffText(projectRoot: string, from: string, to: string): Promise<string> {
@@ -90,8 +96,11 @@ export type VerifyCheckout = {
   sha: string;
   /** Runs the recipe's install commands. Null when all passed, else what the failed one said. */
   install(commands: readonly string[], options: { timeoutMs: number; signal?: AbortSignal }): Promise<string | null>;
-  /** Writes the script, runs it twice, and takes it away again. Null: its path is taken or leaves the checkout. */
-  runTwice(script: VerifyReproScript, options: { timeoutMs: number; signal?: AbortSignal; env?: Record<string, string> }): Promise<ScriptRun[] | null>;
+  /**
+   * Writes the script, runs it twice, and takes it away again. Null: its path is taken or leaves the checkout.
+   * `appRuns`: a running app writes ignored files of its own, so those are left alone.
+   */
+  runTwice(script: VerifyReproScript, options: { timeoutMs: number; signal?: AbortSignal; env?: Record<string, string>; appRuns?: boolean }): Promise<ScriptRun[] | null>;
   remove(): Promise<void>;
 };
 
@@ -105,11 +114,18 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
   await runGitOrThrow(["remote", "remove", "origin"], at);
   await runGitOrThrow([...quiet, "checkout", "--quiet", "--detach", "--force", sha], at);
 
-  const clean = async (): Promise<void> => {
+  /** Ignored files and folders that are there before any script ran, the installed dependencies among them. */
+  let installed: ReadonlySet<string> | null = null;
+  const clean = async (appRuns: boolean): Promise<void> => {
     await runGitOrThrow([...quiet, "reset", "--quiet", "--hard", sha], at);
-    // Ignored files stay: installed dependencies are among them. On Windows a file that the running
-    // app holds can't go, and that is no reason to prove nothing.
+    // On Windows a file that the running app holds can't go, and that is no reason to prove nothing.
     await runGit([...quiet, "clean", "-fdq"], at);
+    if (appRuns) return;
+    const listed = await runGitOrThrow([...quiet, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], { ...at, maxOutputBytes: 40 * 1024 * 1024 });
+    const ignored = listed.split("\0").filter(Boolean);
+    installed ??= new Set(ignored);
+    // A cache that the first run left is not there on a fresh checkout.
+    for (const entry of ignored) if (!installed.has(entry)) await removeTreeOffProcess(path.join(dir, entry));
   };
 
   return {
@@ -127,7 +143,7 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
       for (let turn = 0; turn < 2; turn += 1) {
         options.signal?.throwIfAborted();
         // Before each run: what the first one left behind must not decide the second.
-        await clean();
+        await clean(options.appRuns === true);
         let file: string;
         try {
           file = resolvePathWithinRoot(dir, path.join(dir, script.fileName), { allowMissing: true });

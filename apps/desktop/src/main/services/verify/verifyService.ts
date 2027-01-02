@@ -122,10 +122,13 @@ function createReporter(send: (update: VerifyRunUpdate) => Promise<{ run: Verify
   };
   const flush = (): void => {
     timer = null;
-    const update = waiting;
-    waiting = {};
-    // A lost progress report is made good by the next one: each says all of what it covers.
-    sending = sending.then(() => push(update)).catch((error: unknown) => { waiting = { ...update, ...waiting }; log(error); });
+    // Taken only when it is its turn, so a report that failed can't come back after a newer one went through.
+    sending = sending.then(async () => {
+      const update = waiting;
+      waiting = {};
+      // A lost progress report is made good by the next one: each says all of what it covers.
+      await push(update).catch((error: unknown) => { waiting = { ...update, ...waiting }; log(error); });
+    });
   };
   const heartbeat = setInterval(() => { if (!timer) flush(); }, HEARTBEAT_MS);
   return {
@@ -191,6 +194,10 @@ export function createVerifyService(deps: VerifyServiceDeps) {
   let disposed = false;
 
   const warn = (event: string, error: unknown, meta: Record<string, unknown> = {}) => logger.warn(event, { ...meta, error: messageOf(error) });
+  const dropRefs = async (refs: readonly string[]): Promise<void> => {
+    const kept = await dropVerifyRefs(projectRoot, refs);
+    if (kept.length) logger.warn("verify.refs_kept", { refs: kept });
+  };
   const repoName = (): string | null => {
     const ref = githubRepoRefFromRemoteUrl(deps.readOriginUrl());
     return ref && verifyRepoRefOf(`${ref.owner}/${ref.name}`) ? `${ref.owner}/${ref.name}` : null;
@@ -314,7 +321,11 @@ export function createVerifyService(deps: VerifyServiceDeps) {
           signal.removeEventListener("abort", stop);
         }
         signal.throwIfAborted();
-        const text = await chat.getChatTranscript({ sessionId, limit: 100, maxChars: 120_000 }).then((read) => lastReplyIn(read.entries)).catch(() => "");
+        const text = await chat.getChatTranscript({ sessionId, limit: 100, maxChars: 120_000 }).then((read) => lastReplyIn(read.entries)).catch((error: unknown) => {
+          // The turn's own result may still hold all of it.
+          warn("verify.transcript_read_failed", error, { runId: run.id, sessionId });
+          return "";
+        });
         return { text: text.length >= output.length ? text : output, finished };
       },
     };
@@ -391,7 +402,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     } finally {
       reporter.stop();
       live.delete(run.id);
-      await dropVerifyRefs(projectRoot, refs);
+      await dropRefs(refs);
       if (workDir) await removeWorkDir(workDir).catch((error: unknown) => warn("verify.cleanup_failed", error, { runId: run.id }));
       await trimLanes().catch((error: unknown) => warn("verify.lane_cleanup_failed", error));
     }
@@ -421,7 +432,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     try {
       const dir = made = await newWorkDir(name);
       const client = deps.api();
-      const saved = client ? (await client.verifyHome().catch(() => null))?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase()) ?? null : null;
+      const saved = client ? (await client.verifyHome().catch((error: unknown) => { warn("verify.settings_read_failed", error); return null; }))?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase()) ?? null : null;
       const parsed = parseVerifyRepoConfig({ environmentConfig: { bootRecipe, readyCheckUrl, verifySecretNames } }, saved?.config);
       if (!parsed.ok) throw new AdeExpectedError(parsed.message, "user");
       const given = parsed.value.environmentConfig;
@@ -451,7 +462,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       return shown;
     } finally {
       booting = null;
-      await dropVerifyRefs(projectRoot, [ref]);
+      await dropRefs([ref]);
       if (made) await removeWorkDir(made).catch((error: unknown) => warn("verify.cleanup_failed", error));
     }
   }
@@ -473,7 +484,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       void (async () => {
         for (const name of await fs.promises.readdir(root).catch(() => [] as string[])) if (!mine.has(name)) await removeWorkDir(path.join(root, name));
         const stale = await runGit(["for-each-ref", "--format=%(refname)", "refs/daex/verify"], { cwd: projectRoot, timeoutMs: 15_000 });
-        await dropVerifyRefs(projectRoot, stale.stdout.split("\n").map((line) => line.trim()).filter((ref) => ref && !mine.has(ref.split("/")[3] ?? "")));
+        await dropRefs(stale.stdout.split("\n").map((line) => line.trim()).filter((ref) => ref && !mine.has(ref.split("/")[3] ?? "")));
       })().catch((error: unknown) => warn("verify.startup_cleanup_failed", error)).finally(() => void check());
     });
   }

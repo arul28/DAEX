@@ -67,7 +67,7 @@ export function checkedFilesIn(text: string, files: readonly string[]): Set<stri
   const lines = [...text.matchAll(/^\W*CHECKED\b(.*)$/gim)].map((match) => match[1]!.replace(/\\/g, "/").replace(/(^|[\s`"'(])\.\//g, "$1"));
   return new Set(files.filter((file) => lines.some((line) => {
     for (let at = line.indexOf(file); at >= 0; at = line.indexOf(file, at + 1)) {
-      if (!/[\w/.@-]/.test(line[at - 1] ?? " ") && !/[\w/-]/.test(line[at + file.length] ?? " ")) return true;
+      if (!/[\w/.@-]/.test(line[at - 1] ?? " ") && !/^(?:[\w/-]|\.\w)/.test(line.slice(at + file.length))) return true;
     }
     return false;
   })));

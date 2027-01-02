@@ -1,3 +1,4 @@
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   PI_LOGIN_CANCELLED_MESSAGE,
@@ -10,6 +11,7 @@ import {
   piApprovalSummary,
   piUiOptionsFromLabels,
   withPiApproval,
+  withPiCheckoutOnly,
   withPiReadOnlyShell,
   type PiToolDefinitionLike,
 } from "./piSdkUiBridge";
@@ -263,6 +265,15 @@ describe("approval gating", () => {
     await expect(run(status, false)).resolves.toBe("ran");
     await expect(run(status, true)).rejects.toThrow("read-only");
     await expect(run("git status", true)).resolves.toBe("ran");
+  });
+
+  it("holds a Verify reviewer's file readers to the checkout", async () => {
+    const execute = vi.fn(async () => ({ content: [] }));
+    const read = (path?: string) => withPiCheckoutOnly(definition(execute), process.cwd()).execute("call", { path }, undefined, undefined, undefined);
+    for (const inside of [undefined, "package.json", "@package.json", "src/gone.ts"]) await read(inside);
+    expect(execute).toHaveBeenCalledTimes(4);
+    for (const outside of ["..", "src/../../x", "@../x", "~/.ssh/id_rsa", "@~/x", "file:///etc/passwd", path.parse(process.cwd()).root]) await expect(read(outside)).rejects.toThrow("only reads files in this checkout");
+    expect(execute).toHaveBeenCalledTimes(4);
   });
 
   it("stops asking about a non-shell tool after the user allows it for the session", async () => {

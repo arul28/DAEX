@@ -13,7 +13,7 @@ import {
   type VerifyEnvironmentConfig,
   type VerifyEnvironmentProposal,
 } from "../../../shared/verify/verifyTypes";
-import { readVerifyPage, runVerifyCommand, startVerifyApp, type VerifyApp } from "./verifyWorkspace";
+import { readVerifyPage, runVerifyCommand, startVerifyApp, withoutSecrets, type VerifyApp } from "./verifyWorkspace";
 
 const READ_LIMIT = 256 * 1024;
 
@@ -198,7 +198,8 @@ export async function testVerifyBoot(options: {
     for (const command of recipe.smoke) {
       const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: { DAEX_VERIFY_URL: app.url }, ...during });
       if (run.exitCode !== 0) {
-        tiers.push({ tier: "smoke", status: "failed", detail: `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${run.output.slice(-800)}` });
+        // The app holds the project's secrets and may have answered the command with one.
+        tiers.push({ tier: "smoke", status: "failed", detail: `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${withoutSecrets(run.output, options.secrets).slice(-800)}` });
         return result();
       }
     }

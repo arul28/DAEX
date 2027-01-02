@@ -24,17 +24,20 @@ const leftSomething = (run: JsonObject): boolean =>
 const VERIFY_DOMAIN = "verify";
 
 const record = (value: unknown): JsonObject => (isRecord(value) ? value : {});
+/** Why an optional step failed, as the CLI keeps it, or null when it answered. */
+const stepError = (value: unknown): string | null => (record(value).ok === false ? asString(record(value).error) ?? "unknown" : null);
 const rows = (value: unknown): JsonObject[] => (Array.isArray(value) ? value.filter(isRecord) : []);
 const at = (value: unknown): string => (typeof value === "number" ? new Date(value).toISOString().slice(0, 16).replace("T", " ") : "-");
 
 function statusText(result: unknown): string {
-  const { engine, home } = record(result);
+  const { engine, home, homeError } = record(result);
   const here = record(engine);
   const name = asString(here.repo);
   const saved = rows(record(home).repos).find((entry) => asString(entry.repo)?.toLowerCase() === name?.toLowerCase());
   const running = rows(here.running);
   return [
-    name ? `${name}: ${saved ? (record(saved.config).enabled === true ? "Verify is on" : "Verify is off") : "not set up"}.` : "This project has no GitHub repository.",
+    name ? `${name}: ${saved ? (record(saved.config).enabled === true ? "Verify is on" : "Verify is off") : homeError ? "its settings could not be read" : "not set up"}.` : "This project has no GitHub repository.",
+    homeError ? `DAEX's server did not answer: ${asString(homeError) ?? "unknown"}` : null,
     here.signedIn === true ? null : "Nobody is signed in to DAEX on this computer.",
     saved ? (here.watching === true ? "This computer runs its reviews." : "Another computer runs its reviews.") : null,
     saved ? `Open bugs: ${String(saved.openFindings ?? 0)}. Test start: ${asString(record(saved.snapshot).health) ?? "none"}.` : null,
@@ -94,7 +97,10 @@ export function buildVerifyPlan(args: string[]): CliPlan {
     return {
       kind: "execute", label: "verify status",
       steps: [actionStep("engine", VERIFY_DOMAIN, "getStatus"), { ...actionStep("home", VERIFY_DOMAIN, "home"), optional: true }],
-      shapeResult: (values) => ({ engine: unwrapActionEnvelope(values.engine), home: unwrapActionEnvelope(values.home) ?? null }),
+      shapeResult: (values) => {
+        const error = stepError(values.home);
+        return { engine: unwrapActionEnvelope(values.engine), home: error ? null : unwrapActionEnvelope(values.home) ?? null, ...(error ? { homeError: error } : {}) };
+      },
       formatText: statusText,
     };
   }
@@ -127,10 +133,13 @@ export function buildVerifyPlan(args: string[]): CliPlan {
   }
   if (subcommand === "runs") {
     const limit = readIntOption(args, ["--limit"], 20) ?? 20;
-    const repo = readValue(args, ["--repo"])?.toLowerCase();
+    const named = readValue(args, ["--repo"]);
     return {
-      kind: "execute", label: "verify runs", steps: [actionStep("result", VERIFY_DOMAIN, "home")],
-      shapeResult: (values) => rows(record(unwrapActionEnvelope(values.result)).recentRuns).filter((run) => !repo || asString(run.repo)?.toLowerCase() === repo).slice(0, limit),
+      kind: "execute", label: "verify runs", steps: [...(named ? [] : [actionStep("engine", VERIFY_DOMAIN, "getStatus")]), actionStep("result", VERIFY_DOMAIN, "home")],
+      shapeResult: (values) => {
+        const repo = (named ?? asString(record(unwrapActionEnvelope(values.engine)).repo))?.toLowerCase();
+        return rows(record(unwrapActionEnvelope(values.result)).recentRuns).filter((run) => !repo || asString(run.repo)?.toLowerCase() === repo).slice(0, limit);
+      },
       formatText: (result) => renderTable(["run", "repository", "pr", "status", "started", "title"],
         rows(result).map((run) => [run.id, run.repo, `#${String(run.prNumber)}`, run.status, at(run.startedAt ?? run.createdAt), run.prTitle]), "No reviews yet.", { fullColumns: ["run"] }),
     };

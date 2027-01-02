@@ -971,7 +971,8 @@ function mayLeaveCheckout(command: string, windows: boolean, root: string): bool
   let text = command;
   for (const spelling of new Set([root, root.replace(/\\/g, "/"), root.replace(/^([a-z]):/i, (_, drive: string) => `/${drive.toLowerCase()}`).replace(/\\/g, "/")])) {
     // The name that follows stays a relative path. `/repo-two` is not inside `/repo`.
-    if (spelling.length > 3) text = text.split(spelling).map((part, at) => (at && !/^(?:[\\/\s"']|$)/.test(part) ? `/${part}` : at ? part.replace(/^[\\/]/, "./") : part)).join("");
+    // Windows takes the folder's name in any case.
+    if (spelling.length > 3) text = text.split(windows ? new RegExp(spelling.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") : spelling).map((part, at) => (at && !/^(?:[\\/\s"']|$)/.test(part) ? `/${part}` : at ? part.replace(/^[\\/]/, "./") : part)).join("");
   }
   return /(?:^|[^\w.)\]}*@+-])[~/]|(?:^|\s)-\w+[~/]|(?:^|[^a-z])[a-z]:[\\/]|(?:^|[^\w%]|(?:^|\s)-\w+)[a-z]:(?![\s:]\S|:)|\.\.(?:[\\/\s"']|$)|\$[a-z_{(]|%\w+%/i.test(text.replace(/\/dev\/null\b/g, ""))
     || (windows && /(?:^|[\s"'=(,:])\\/.test(text));

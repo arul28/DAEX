@@ -13,7 +13,10 @@ export type VerifyDiffFile = {
 export const VERIFY_SHARD_CHARS = 30_000;
 const MAX_SHARDS = 4;
 
-const unquoted = (raw: string): string => (raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1).replace(/\\(["\\])/g, "$1") : raw);
+const ESCAPES: Readonly<Record<string, string>> = { a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r" };
+/** A name as git writes it when it has a quote, a backslash or a control character: in quotes, with C's escapes. */
+const unquoted = (raw: string): string => (raw.startsWith('"') && raw.endsWith('"')
+  ? raw.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_, code: string) => (code.length === 3 ? String.fromCharCode(parseInt(code, 8)) : ESCAPES[code] ?? code)) : raw);
 
 /** The file of a patch without lines: moved, given another mode, or empty. Null for a binary file, which has nothing to read. */
 function fileWithoutLines(patch: string): VerifyDiffFile | null {

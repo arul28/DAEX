@@ -129,6 +129,12 @@ it("ends the older review when a newer commit comes, and ignores what its comput
   const between = await read<{ runId: string }>(deliver({ headSha: sha("c"), pullUpdatedAt: NOW + 6 }));
   expect(await read(deliver({ headSha: sha("b"), pullUpdatedAt: NOW + 7 }))).toMatchObject({ runId: live.id });
   expect((await runs()).find((run) => run.id === between.runId)).toMatchObject({ status: "cancelled", supersededBy: live.id });
+  // A push that starts no review still makes an older event late.
+  await deliver({ headSha: sha("d"), draft: true, pullUpdatedAt: NOW + 9 });
+  expect(await read(deliver({ headSha: sha("c"), pullUpdatedAt: NOW + 8 }))).toMatchObject({ runId: null, reason: "A newer commit was pushed." });
+  // And so does a close.
+  await deliver({ kind: "closed", headSha: sha("d"), pullUpdatedAt: NOW + 11 });
+  expect(await read(deliver({ headSha: sha("d"), pullUpdatedAt: NOW + 10 }))).toMatchObject({ runId: null });
 });
 
 it("gives a run once, to the computer named for it, and no more at once than allowed", async () => {
@@ -211,18 +217,38 @@ it("keeps findings, their threads and what the person said about them over the n
   expect((await read<VerifyRunDetail>(call("GET", `/cloud/verify/runs/${first}`))).findings.find((entry) => entry.id === "f1")?.resolvedAt).toBe(NOW + 1);
   expect((await read<VerifyRunDetail>(call("GET", `/cloud/verify/runs/${assignment!.run.id}`))).findings[0]?.feedback).toBe("intended_behavior");
   expect((await call("DELETE", `/cloud/verify/repos/kite/app/memory/${said.memoryRules[0]!.id}`)).status).toBe(200);
+  // A review that failed after it posted keeps its bugs' ids for the next one, which still reads from the last whole review.
+  await deliver({ headSha: sha("c") }, "s", NOW + 2);
+  const failed = (await claim("mac-1", NOW + 2)).assignment!.run.id;
+  await call("POST", `/cloud/verify/runs/${failed}/update`, { findings: [finding({ id: "f3" })], status: "failed" }, { at: NOW + 2 });
+  await deliver({ headSha: sha("d") }, "s", NOW + 3);
+  expect((await claim("mac-1", NOW + 3)).assignment!.priorFindings.map((entry) => entry.id)).toEqual(["f3"]);
+});
+
+it("posts a review once at a time", async () => {
+  await turnOn();
+  const { runId } = await read<{ runId: string }>(deliver());
+  await claim();
+  const both = await Promise.all([1, 2].map(() => call("POST", `/cloud/verify/runs/${runId}/publish`)));
+  expect(both.map((answer) => answer.status).sort()).toEqual([200, 429]);
+  expect(published).toHaveLength(1);
+  expect((await call("POST", `/cloud/verify/runs/${runId}/publish`)).status).toBe(200);
 });
 
 it("shows nothing of one account to another, and keeps nothing of a deleted one", async () => {
   await turnOn();
-  const { runId } = await read<{ runId: string }>(deliver());
+  const { runId } = await read<{ runId: string }>(deliver({ pullUpdatedAt: NOW }));
+  await claim();
+  await call("POST", `/cloud/verify/runs/${runId}/update`, { findings: [finding()] });
+  await call("POST", `/cloud/verify/runs/${runId}/findings/f1/feedback`, { feedback: "intended_behavior" });
   for (const [method, path] of [["GET", ""], ["POST", "/update"], ["POST", "/publish"], ["POST", "/cancel"]] as const) {
     expect((await call(method, `/cloud/verify/runs/${runId}${path}`, method === "POST" ? {} : undefined, { user: "user_b" })).status).toBe(404);
   }
+  const rowsIn = async () => await Promise.all(["repos", "runs", "pulls", "findings", "memory_rules"].map(async (table) =>
+    (await env.DB.prepare(`select count(*) as total from cloud_verify_${table}`).first<{ total: number }>())!.total));
+  expect(await rowsIn()).toEqual([1, 1, 1, 1, 1]);
   await env.DB.batch(deleteVerifyStatements(env, "user_a"));
-  for (const table of ["repos", "runs", "findings", "memory_rules"]) {
-    expect(await env.DB.prepare(`select count(*) as left_over from cloud_verify_${table}`).first()).toEqual({ left_over: 0 });
-  }
+  expect(await rowsIn()).toEqual([0, 0, 0, 0, 0]);
 });
 
 it("refreshes the shared snapshot only from a clean default branch on a computer that took no review", async () => {

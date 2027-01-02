@@ -120,8 +120,9 @@ const where = (run: VerifyRun, finding: VerifyFinding): string =>
  */
 export function verifyIsIncomplete({ steps }: Pick<VerifyRun, "steps">, proofPolicy: VerifyRepoConfig["proofPolicy"]): boolean {
   const statusOf = (id: VerifyRun["steps"][number]["id"]) => steps.find((step) => step.id === id)?.status;
-  return statusOf("detectives") === "failed" || statusOf("judge") === "failed"
-    || (proofPolicy === "proven_only" && (statusOf("scientist") === "failed" || (statusOf("detectives") === "done" && statusOf("snapshot_boot") !== "done")));
+  const over = (id: VerifyRun["steps"][number]["id"]) => statusOf(id) === "done" || statusOf(id) === "skipped";
+  return !over("detectives") || !over("judge")
+    || (proofPolicy === "proven_only" && (!over("scientist") || (statusOf("detectives") === "done" && statusOf("snapshot_boot") !== "done")));
 }
 
 const SUMMARY_ROWS = 25;
@@ -171,6 +172,8 @@ export const VERIFY_CHECK_NAME = "DAEX Verify";
 export type VerifyPriorThread = {
   threadId: string;
   findingId: string;
+  /** The review that posted it. */
+  runId: string;
   isResolved: boolean;
   /** DAEX resolved it, not a person. Such a bug is posted again when it comes back. */
   resolvedByVerify: boolean;
@@ -215,7 +218,9 @@ export function planVerifyGithubPublish(
   const fixed = new Set(run.rechecks.filter((entry) => entry.status === "fixed" && !openIds.has(entry.findingId)).map((entry) => entry.findingId));
   // A thread that is open, or that a person resolved, already says it.
   const threaded = new Set(priorThreads.filter((thread) => !thread.isResolved || !thread.resolvedByVerify).map((thread) => thread.findingId));
-  const inline = open.filter((finding) => finding.inDiff && !threaded.has(finding.id)).slice(0, maxInline);
+  // Posted again after it got stuck halfway, a review has used some of its room already.
+  const room = Math.max(0, maxInline - priorThreads.filter((thread) => thread.runId === run.id).length);
+  const inline = open.filter((finding) => finding.inDiff && !threaded.has(finding.id)).slice(0, room);
   const inlineIds = new Set(inline.map((finding) => finding.id));
   const unshown = open.filter((finding) => !inlineIds.has(finding.id) && !threaded.has(finding.id));
   const fixedCount = priorThreads.filter((thread) => !thread.isResolved && fixed.has(thread.findingId)).length;

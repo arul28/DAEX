@@ -55,8 +55,8 @@ create table if not exists cloud_verify_runs (
   reserved_milli integer not null default 0,
   error text,
   superseded_by text,
-  -- When GitHub had last changed the pull request: an event older than this came late.
-  pull_updated_at integer not null default 0,
+  -- Set while the review is being posted: two posts at once would each miss what the other writes.
+  publishing_at integer,
   created_at integer not null,
   started_at integer,
   ended_at integer,
@@ -66,6 +66,18 @@ create table if not exists cloud_verify_runs (
 create unique index if not exists idx_cloud_verify_runs_live on cloud_verify_runs (user_id, repo_key, pr_number, head_sha) where status in ('queued', 'running');
 create index if not exists idx_cloud_verify_runs_user on cloud_verify_runs (user_id, created_at desc);
 create index if not exists idx_cloud_verify_runs_pull on cloud_verify_runs (user_id, repo_key, pr_number, created_at desc);
+
+-- The newest that GitHub said about a pull request, reviewed or not: an event older than this came late.
+create table if not exists cloud_verify_pulls (
+  user_id text not null,
+  repo_key text not null,
+  pr_number integer not null,
+  head_sha text not null,
+  closed integer not null default 0,
+  -- GitHub's own time of that change.
+  changed_at integer not null,
+  primary key (user_id, repo_key, pr_number)
+);
 
 create table if not exists cloud_verify_findings (
   run_id text not null,

@@ -208,7 +208,8 @@ export function applyBrowserMockVerify(ade: any): void {
         { tier: "health", status: "passed", detail: "http://localhost:5173/ answered 200." }, { tier: "smoke", status: "skipped", detail: null },
       ],
     };
-  ade.verify = createVerifyBridge(answer as AdeCloudAccountCallFn, async (action) => (
-    await mockDelay(action === "getStatus" ? status() : action === "detectEnvironment" ? PROPOSAL : action === "testBoot" ? boot : { ok: true }, action === "testBoot" ? 2_500 : 200) as never
-  ));
+  ade.verify = createVerifyBridge(answer as AdeCloudAccountCallFn, async (action) => {
+    if (state === "failed") throw new Error("The computer did not answer.");
+    return await mockDelay(action === "getStatus" ? status() : action === "detectEnvironment" ? PROPOSAL : action === "testBoot" ? boot : { ok: true }, action === "testBoot" ? 2_500 : 200) as never;
+  });
 }

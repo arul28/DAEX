@@ -15,7 +15,7 @@ const run = (rechecks: VerifyRecheck[] = []): VerifyRun => ({
 });
 const finding = (id: string, change: Partial<VerifyFinding> = {}): VerifyFinding =>
   ({ id, tier: "PROVEN", severity: "high", file: "src/a.ts", line: 3, inDiff: true, title: `Bug ${id}`, explanation: "Why.", ...change });
-const thread = (findingId: string, change: Partial<VerifyPriorThread> = {}): VerifyPriorThread => ({ threadId: `T-${findingId}`, findingId, isResolved: false, resolvedByVerify: false, ...change });
+const thread = (findingId: string, change: Partial<VerifyPriorThread> = {}): VerifyPriorThread => ({ threadId: `T-${findingId}`, findingId, runId: "run-0", isResolved: false, resolvedByVerify: false, ...change });
 const plan = (findings: VerifyFinding[], { threads = [] as VerifyPriorThread[], rechecks = [] as VerifyRecheck[], checks = true, config = {}, failedStep = "", change = {} as Partial<VerifyRun>, priorSummary = null as { commentId: number; runId: string } | null } = {}) =>
   planVerifyGithubPublish({ ...run(rechecks), steps: pendingVerifySteps().map((step) => ({ ...step, status: step.id === failedStep ? "failed" : "done" })), ...change }, findings, threads, { ...defaultVerifyRepoConfig(), ...config }, checks, { runLink: LINK, priorSummary });
 

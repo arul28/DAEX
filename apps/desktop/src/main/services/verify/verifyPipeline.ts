@@ -135,7 +135,7 @@ async function openSide(assignment: VerifyRunAssignment, io: VerifyPipelineIo, n
         io.signal.throwIfAborted();
         const timeoutMs = Math.min(SCRIPT_MS, until - Date.now());
         if (timeoutMs < 2_000) return [];
-        const runs = await checkout.runTwice(script, { timeoutMs, signal: io.signal, env: { ...(app ? { DAEX_VERIFY_URL: app.url } : {}), ...(app && chrome ? { DAEX_VERIFY_CHROME: chrome } : {}) } });
+        const runs = await checkout.runTwice(script, { timeoutMs, signal: io.signal, appRuns: app !== null, env: { ...(app ? { DAEX_VERIFY_URL: app.url } : {}), ...(app && chrome ? { DAEX_VERIFY_CHROME: chrome } : {}) } });
         // The app holds the project's secrets and may answer the script with one. What a script prints can end up on GitHub.
         return runs && runs.map((run) => ({ ...run, output: withoutSecrets(run.output, secrets) }));
       });
@@ -224,7 +224,11 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
   if (assignment.lastReviewedSha) {
     // Only what is new since the last review, and only files this pull request changes: a merge of the
     // target branch brings in other people's work.
-    const since = await verifyDiffText(io.projectRoot, assignment.lastReviewedSha, io.commits.head).then(parseVerifyDiff).catch(() => null);
+    const since = await verifyDiffText(io.projectRoot, assignment.lastReviewedSha, io.commits.head).then(parseVerifyDiff).catch((error: unknown) => {
+      // That commit may be gone after a force push: the whole change is read instead.
+      io.log("verify.incremental_diff_failed", { runId: run.id, error: String(error) });
+      return null;
+    });
     if (since) files = since.filter((file) => reviewed.has(file.path));
   }
   const linesOf = new Map(whole.map((file) => [file.path, file.lines]));
@@ -241,10 +245,12 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
   };
 
   try {
-    board.set("snapshot_boot", "running", sandbox.runsCode ? "Making a copy to run scripts in" : "A fork: its code is only read");
     const scripted = priorFindings.filter((finding) => finding.reproScript);
+    const runsScripts = sandbox.runsCode && (files.length > 0 || scripted.length > 0);
+    if (runsScripts) board.set("snapshot_boot", "running", "Making a copy to run scripts in");
+    else board.set("snapshot_boot", "skipped", sandbox.runsCode ? "Nothing to run" : "A fork: its code is only read");
     /** The copy with the pull request, and the earlier bugs checked in it, while the reviewers read. */
-    const headSide: Promise<Side | null> = !sandbox.runsCode || (!files.length && !scripted.length) ? Promise.resolve(null) : (async () => {
+    const headSide: Promise<Side | null> = !runsScripts ? Promise.resolve(null) : (async () => {
       let opened: Side | null = null;
       try {
         const side = await openSide(assignment, io, "head", endOf("scientist"));
@@ -271,7 +277,6 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       }
     })();
     beside.push(headSide);
-    if (!sandbox.runsCode) board.set("snapshot_boot", "skipped");
 
     /* Detectives */
     const found: VerifyCandidate[] = [];
@@ -317,14 +322,20 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     io.signal.throwIfAborted();
 
     /* Scientist */
-    const candidates = dedupeCandidates(found)
+    const stateOf = (finding: VerifyFinding) => rechecks.find((entry) => entry.findingId === finding.id)?.status;
+    // Known to be open still. One that is fixed hides nothing: the fix may have put another bug there. One that
+    // only the judge can settle is compared after it has.
+    const known = priorFindings.filter((finding) => stateOf(finding) === "still_failing" || stateOf(finding) === "unknown");
+    const suspected = dedupeCandidates(found)
       // `reviewed` names changed files; a bug in a caller is somewhere else and passes.
-      .filter((candidate) => (!linesOf.has(candidate.file) || reviewed.has(candidate.file)) && !priorFindings.some((known) => isSameBug(known, candidate)))
-      .slice(0, MAX_CANDIDATES);
+      .filter((candidate) => (!linesOf.has(candidate.file) || reviewed.has(candidate.file)) && !known.some((bug) => isSameBug(bug, candidate)));
+    const candidates = suspected.slice(0, MAX_CANDIDATES);
+    // Too many to test each. The judge still reads the rest.
+    const unscripted = suspected.slice(MAX_CANDIDATES, VERIFY_LIMITS.findingsPerRun);
     const fresh: VerifyFinding[] = [];
     if (candidates.length) {
       board.set("scientist", "running", `Testing ${plural(candidates.length, "suspicion")}`);
-      const tested: Tested[] = [];
+      const tested: Tested[] = unscripted.map((candidate) => ({ candidate, explanation: candidate.explanation, outcome: "static", script: null, head: null, untested: true }));
       const openBase = () => {
         const opening = openSide(assignment, io, "base", endOf("base")).catch((error: unknown) => {
           if (!io.signal.aborted) io.log("verify.base_failed", { runId: run.id, error: String(error) });
@@ -368,7 +379,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       fresh.push(...tested.filter((entry) => entry.outcome === "static").map((entry) => findingOf(entry, "VERIFIED_STATIC", null)));
       const proven = fresh.filter((finding) => finding.tier === "PROVEN").length;
       // Not "done": where only proven bugs are shown, one that no script got to would pass as no bug (`verifyIsIncomplete`).
-      board.set("scientist", untested ? "failed" : "done", `${proven} proven, ${fresh.length - proven} read only, ${candidates.length - fresh.length} ruled out${untested ? `, ${untested} not tested to the end` : ""}`);
+      board.set("scientist", untested ? "failed" : "done", `${proven} proven, ${fresh.length - proven} read only, ${candidates.length + unscripted.length - fresh.length} ruled out${untested ? `, ${untested} not tested to the end` : ""}`);
     } else {
       board.set("scientist", "skipped", "Nothing to test");
     }
@@ -405,8 +416,9 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     } else {
       board.set("judge", "skipped", "Nothing to judge");
     }
-    const open = priorFindings.filter((finding) => rechecks.find((entry) => entry.findingId === finding.id)?.status !== "fixed");
-    return { findings: verifyFindingsThatFit([...kept, ...open]), rechecks, steps: board.steps };
+    const open = priorFindings.filter((finding) => stateOf(finding) !== "fixed");
+    const news = kept.filter((finding) => !open.some((bug) => isSameBug(bug, finding)));
+    return { findings: verifyFindingsThatFit([...news, ...open]), rechecks, steps: board.steps };
   } finally {
     over.abort();
     for (const side of await Promise.all(beside)) await side?.closeApp().catch(() => undefined);

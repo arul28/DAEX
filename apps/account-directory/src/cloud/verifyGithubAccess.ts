@@ -5,12 +5,14 @@
  */
 import { githubAppRuntime, serveToken, type GithubAppEnv } from "../githubApp/grants";
 import type { VerifyAvailableRepo, VerifyIngressEvent } from "../../../desktop/src/shared/verify/verifyTypes";
-import { logCloud } from "./store";
+import { reportCloudFailure } from "./store";
 
 const TIMEOUT_MS = 8_000;
 /** Pages of 100 changed files. GitHub lists at most 3,000. */
 const FILE_PAGES = 30;
 const MAX_INSTALLATIONS = 20;
+/** Pages of 100 repositories for each installation. */
+const REPO_PAGES = 10;
 
 type Answer<T> = { state: "ok"; value: T } | { state: "missing" | "not_connected" | "unavailable" };
 type Get = (path: string) => Promise<Answer<unknown>>;
@@ -32,13 +34,13 @@ async function reader(env: GithubAppEnv, userId: string): Promise<Answer<Get>> {
           await response.body?.cancel().catch(() => {});
           return { state: response.status === 404 ? "missing" : "unavailable" };
         } catch (error) {
-          logCloud("cloud.verify_github_failed", { error: error instanceof Error ? error.name : "unknown" });
+          reportCloudFailure("cloud.verify_github_failed", { error: error instanceof Error ? error.name : "unknown" });
           return { state: "unavailable" };
         }
       },
     };
   } catch (error) {
-    logCloud("cloud.verify_github_failed", { error: error instanceof Error ? error.name : "unknown" });
+    reportCloudFailure("cloud.verify_github_failed", { error: error instanceof Error ? error.name : "unknown" });
     return { state: "unavailable" };
   }
 }
@@ -64,8 +66,16 @@ export async function verifyAvailableRepos(env: GithubAppEnv, userId: string): P
   if (installed.state !== "ok") return { state: "unavailable" };
   const ids = ((installed.value as { installations?: Array<{ id?: unknown }> }).installations ?? [])
     .flatMap(({ id }) => (typeof id === "number" && Number.isSafeInteger(id) ? [id] : [])).slice(0, MAX_INSTALLATIONS);
-  const pages = await Promise.all(ids.map((id) => get.value(`/user/installations/${id}/repositories?per_page=100`)));
-  const repos = pages.flatMap((page) => (page.state === "ok" ? (page.value as { repositories?: RepoBody[] }).repositories ?? [] : []));
+  const repos = (await Promise.all(ids.map(async (id) => {
+    const all: RepoBody[] = [];
+    for (let page = 1; page <= REPO_PAGES; page += 1) {
+      const answer = await get.value(`/user/installations/${id}/repositories?per_page=100&page=${page}`);
+      const found = answer.state === "ok" ? (answer.value as { repositories?: RepoBody[] }).repositories ?? [] : [];
+      all.push(...found);
+      if (found.length < 100) break;
+    }
+    return all;
+  }))).flat();
   return {
     state: "ok",
     value: repos.flatMap((entry) => (typeof entry.full_name === "string" && entry.permissions?.push === true

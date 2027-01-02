@@ -2730,6 +2730,8 @@ function claudeSettingSourcesFor(session: AgentChatSession): NonNullable<ClaudeS
   if (isAssistantPersonalSession(session)) {
     return [..._claudeSettingSourceMapIsAssignable[session.settingSources ?? (resolvePersonalHostCwd(session) ? "all" : "user")]];
   }
+  // A reviewer starts in the pull request's own checkout, whose settings can name a hook that runs as it starts.
+  if (session.surface === "verify") return ["user"];
   return ["user", "project", "local"];
 }
 
@@ -12517,17 +12519,17 @@ function codexPolicyArgs(policy: ReturnType<typeof mapPermissionToCodex>): Recor
  * and Edit (workspace-write) offline, so `gh`, `npm install` and `git push`
  * only worked in Full auto. The sandbox's file limits stay as they were.
  */
-function codexTurnSandboxPolicy(sandbox: AgentChatCodexSandbox): Record<string, unknown> {
+function codexTurnSandboxPolicy(sandbox: AgentChatCodexSandbox, networkAccess: boolean): Record<string, unknown> {
   const type = codexSandboxPolicyType(sandbox);
-  return type === "dangerFullAccess" ? { type } : { type, networkAccess: true };
+  return type === "dangerFullAccess" ? { type } : { type, networkAccess };
 }
 
-/** Spread-ready codex per-turn policy args or empty object if null. */
-function codexTurnPolicyArgs(policy: ReturnType<typeof mapPermissionToCodex>): Record<string, unknown> {
+/** Spread-ready codex per-turn policy args or empty object if null. A Verify reviewer reads somebody's pull request, so its commands stay offline. */
+function codexTurnPolicyArgs(policy: ReturnType<typeof mapPermissionToCodex>, session: Pick<AgentChatSession, "surface">): Record<string, unknown> {
   return policy
     ? {
         approvalPolicy: codexAppServerApprovalPolicy(policy.approvalPolicy),
-        sandboxPolicy: codexTurnSandboxPolicy(policy.sandbox),
+        sandboxPolicy: codexTurnSandboxPolicy(policy.sandbox, session.surface !== "verify"),
       }
     : {};
 }
@@ -44302,7 +44304,7 @@ export function createAgentChatService(args: {
           : {}),
         ...turnServiceTierArgs,
         ...daybreakArgs,
-        ...codexTurnPolicyArgs(codexPolicy),
+        ...codexTurnPolicyArgs(codexPolicy, managed.session),
         ...reviewerArgs,
         ...(collaborationMode ? { collaborationMode } : {}),
       });
@@ -64427,7 +64429,7 @@ export function createAgentChatService(args: {
       "thread/settings/update",
       {
         threadId: managed.session.threadId,
-        ...(codexPolicy ? codexTurnPolicyArgs(codexPolicy) : configPolicy),
+        ...(codexPolicy ? codexTurnPolicyArgs(codexPolicy, managed.session) : configPolicy),
         ...reviewerArgs,
         ...(collaborationMode ? { collaborationMode } : {}),
       },
@@ -65701,7 +65703,7 @@ export function createAgentChatService(args: {
     const bundledPluginPaths = claudeAgentSkillPluginRoots(claudeEnv);
     const pluginPaths = adeSkillCatalogFor(managed.session) === "none"
       ? []
-      : [...new Set([...bundledPluginPaths, ...discoverClaudePluginPaths(managed.laneWorktreePath)])];
+      : [...new Set([...bundledPluginPaths, ...(managed.session.surface === "verify" ? [] : discoverClaudePluginPaths(managed.laneWorktreePath))])];
     // ADE ships one plugin directory per agent-skill root; on Windows the
     // per-plugin argv can outgrow the 32,767-character command line. Managed
     // binaries take the list over stdin instead; a user-supplied binary keeps
@@ -96372,6 +96374,8 @@ export function createAgentChatService(args: {
       includeArchived?: boolean;
       /** Side chats live inside their main chat and are left out unless asked for. */
       includeSideChats?: boolean;
+      /** Verify reviewers too, for a reader that has to know which rows to hide. */
+      includeVerify?: boolean;
       sessionIds?: readonly string[];
       openOnly?: boolean;
       /** Bypass the default 500-row listing cap (used by permanent delete cleanup). */
@@ -96415,6 +96419,7 @@ export function createAgentChatService(args: {
     const includeAutomation = options?.includeAutomation === true;
     const includeArchived = options?.includeArchived !== false;
     const includeSideChats = options?.includeSideChats === true;
+    const includeVerify = options?.includeVerify === true;
 
     // One scope for the whole call: the config, the accounts and each owner are read once, not per row.
     const scope = createSummaryCallScope({ batchClaudePointers: summarizedRows.length > 1 });
@@ -96449,7 +96454,8 @@ export function createAgentChatService(args: {
     return summaries
       .filter((summary) => includeIdentity || !summary.identityKey)
       .filter((summary) => includeSideChats || !summary.sideChatParentSessionId)
-      .filter((summary) => includeAutomation || (summary.surface !== "automation" && summary.surface !== "verify"))
+      .filter((summary) => includeAutomation || summary.surface !== "automation")
+      .filter((summary) => includeAutomation || includeVerify || summary.surface !== "verify")
       .filter((summary) => includeArchived || summary.archivedAt == null);
   };
 

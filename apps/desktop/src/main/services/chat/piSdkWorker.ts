@@ -52,6 +52,7 @@ import {
   createPiExtensionUiContext,
   createPiUiBridge,
   withPiApproval,
+  withPiCheckoutOnly,
   withPiReadOnlyShell,
   type PiApprovalGate,
   type PiToolDefinitionLike,
@@ -100,6 +101,8 @@ const PI_TOOL_DEFINITION_FACTORIES: Record<string, string> = {
   // gated exactly like bash; ADE only asks for it on win32.
   powershell: "createPowerShellToolDefinition",
 };
+/** Pi's search tools, which only a reader held to its checkout has rebuilt. */
+const PI_SEARCH_TOOL_FACTORIES: Record<string, string> = { grep: "createGrepToolDefinition", find: "createFindToolDefinition", ls: "createLsToolDefinition" };
 /** Derived so the gateable set and the factory map cannot drift apart. */
 const PI_GATEABLE_TOOLS = new Set(Object.keys(PI_TOOL_DEFINITION_FACTORIES));
 const PI_READ_ONLY_TOOL_SET = new Set<string>(PI_READ_ONLY_TOOLS);
@@ -435,9 +438,11 @@ function buildCustomTools(
   const requested = new Set(requestedTools);
   // A read-only session's shells run behind the read-only command check, not
   // an approval card: a command that reads runs, any other is refused.
+  // A Verify reviewer's file readers are held to the checkout as well.
+  const checkoutOnly = init.readOnly === true && init.refuseOwnStatus === "checkout-only";
   const readOnlyShells = init.readOnly === true ? requestedTools.filter((tool) => PI_SHELL_TOOL_SET.has(tool)) : [];
   const gated = init.readOnly === true
-    ? readOnlyShells
+    ? [...readOnlyShells, ...(checkoutOnly ? requestedTools.filter((tool) => PI_READ_ONLY_TOOL_SET.has(tool)) : [])]
     : (init.approvalTools ?? []).filter((tool) => PI_GATEABLE_TOOLS.has(tool) && requested.has(tool));
   if (!gated.length) return { tools, ungateable };
   const gate = init.readOnly === true ? readOnlyShellGate : sharedApprovalGate();
@@ -449,7 +454,7 @@ function buildCustomTools(
     ? nonEmpty((settings.getShellCommandPrefix as Callable).call(settings))
     : null;
   for (const toolName of gated) {
-    const factoryName = PI_TOOL_DEFINITION_FACTORIES[toolName];
+    const factoryName = PI_TOOL_DEFINITION_FACTORIES[toolName] ?? PI_SEARCH_TOOL_FACTORIES[toolName];
     const factory = factoryName ? sdk[factoryName] : undefined;
     if (typeof factory !== "function") {
       // Nothing to wrap, so the caller withholds the tool. Granting it ungated
@@ -466,7 +471,9 @@ function buildCustomTools(
         }
       : undefined;
     const definition = (factory as Callable).call(null, init.cwd, options) as PiToolDefinitionLike;
-    tools.push(finish(init.readOnly === true
+    tools.push(finish(PI_READ_ONLY_TOOL_SET.has(toolName) && checkoutOnly
+      ? withPiCheckoutOnly(definition, init.cwd)
+      : init.readOnly === true
       ? withPiReadOnlyShell(definition, toolName === "bash" ? shellPath : null, { cwd: init.cwd, refuseOwnStatus: init.refuseOwnStatus ?? false })
       : withPiApproval(definition, gate)));
   }

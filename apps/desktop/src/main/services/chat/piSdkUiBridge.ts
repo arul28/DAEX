@@ -10,11 +10,13 @@
  * Deliberately free of Pi imports: the desktop process bundles this file into
  * the worker, which loads the user's Pi installation only after init validation.
  */
+import path from "node:path";
 import { waitingOnYouDescription } from "../../../shared/types/chat";
 import { QUESTION_UNANSWERED_MODEL_MESSAGE, withTypedReplyNote } from "../../../shared/pendingInputAnswers";
 import { OPTION_PREVIEW_TOOL_DESCRIPTION } from "../../../shared/questionOptions";
 import { PI_APPROVAL_ALLOW, PI_APPROVAL_ALLOW_SESSION } from "./piSdkEventMapper";
 import { shellCommandIsReadOnly, shellCommandIsReadOnlyInShell, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
+import { resolvePathWithinRoot } from "../shared/utils";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
 import { PI_SHELL_TOOLS } from "../../../shared/piTools";
 import {
@@ -691,6 +693,31 @@ export function withPiReadOnlyShell(definition: PiToolDefinitionLike, shellPath:
       return definition.execute(toolCallId, params, signal, onUpdate, ctx);
     },
   };
+}
+
+/** One of Pi's file readers (`read`, `grep`, `find`, `ls`) for a Verify reviewer: a path outside the checkout, a link to one included, is refused. */
+export function withPiCheckoutOnly(definition: PiToolDefinitionLike, root: string): PiToolDefinitionLike {
+  return {
+    ...definition,
+    execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+      const asked = params && typeof params === "object" ? (params as Record<string, unknown>).path : undefined;
+      if (asked !== undefined && asked !== null && !staysInCheckout(root, asked)) {
+        throw new Error("This chat only reads files in this checkout.");
+      }
+      return definition.execute(toolCallId, params, signal, onUpdate, ctx);
+    },
+  };
+}
+
+function staysInCheckout(root: string, asked: unknown): boolean {
+  // Pi takes `@file` for `file`, and `~` and a `file:` address for places of their own.
+  if (typeof asked !== "string" || /^@?\s*(?:~|file:)/i.test(asked.trim())) return false;
+  try {
+    for (const spelling of [asked, asked.replace(/^@/, "")]) resolvePathWithinRoot(root, path.resolve(root, spelling), { allowMissing: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function piApprovalRequest(toolName: string, args: unknown): PiSdkUiRequestPayload {
