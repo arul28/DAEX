@@ -65786,6 +65786,9 @@ export function createAgentChatService(args: {
         fastMode: sessionEffectiveFastMode(managed.session),
         ...(workflowSizeGuideline ? { workflowSizeGuideline } : {}),
         dialogExpiry: "never",
+        // A hook of the person's own can name a script by a relative path, which in a reviewer's folder is the
+        // pull request's. DAEX's hooks, and the sign-in those settings may hold, still work.
+        ...(managed.session.surface === "verify" ? { disableAllHooks: true } : {}),
         // Full access has no sandbox (owner's rule): bypass stops the prompts,
         // and this keeps a Bash sandbox the person's own settings turned on
         // from confining commands. Flag settings outrank user and project

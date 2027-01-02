@@ -121,14 +121,15 @@ export const COMPOSE_FILES = ["compose.yaml", "compose.yml", "docker-compose.yml
  */
 async function removeComposeProject(project: string): Promise<boolean> {
   const docker = async (args: readonly string[]) => await runReapedCommand("docker", args, { cwd: process.cwd(), env: verifyCommandEnv(), timeoutMs: 30_000, maxBuffer: 1024 * 1024 });
+  let gone = true;
   for (const [list, remove] of [[["ps", "-aq"], ["rm", "-f", "-v"]], [["network", "ls", "-q"], ["network", "rm"]], [["volume", "ls", "-q"], ["volume", "rm", "-f"]], [["image", "ls", "-q"], ["image", "rm", "-f"]]] as const) {
     const found = await docker([...list, "--filter", `label=com.docker.compose.project=${project}`]);
     // No Docker here, or it is not running: then nothing of it runs either.
-    if (found.exitCode !== 0) return true;
+    if (found.exitCode !== 0) return gone;
     const ids = [...new Set(found.stdout.split(/\s+/).filter(Boolean))];
-    if (ids.length && (await docker([...remove, ...ids])).exitCode !== 0) return false;
+    if (ids.length && (await docker([...remove, ...ids])).exitCode !== 0) gone = false;
   }
-  return true;
+  return gone;
 }
 
 /** A copy of the repository at one commit, in a folder of its own. */
@@ -178,11 +179,11 @@ export async function createVerifyCheckout(projectRoot: string, dir: string, sha
     for (const entry of ignored) if (!installed.has(entry)) await removeTreeOffProcess(path.join(dir, entry));
   };
 
-  let servicesSeen = false;
   return {
     dir, sha, env,
-    hasServices: (recipe) => servicesSeen ||= Boolean(recipe && /\bdocker\b/i.test([...recipe.install, recipe.start ?? "", ...recipe.smoke].join("\n"))) || COMPOSE_FILES.some((file) => fs.existsSync(path.join(dir, file))),
-    stopServices: async () => !servicesSeen || await removeComposeProject(project),
+    hasServices: (recipe) => Boolean(recipe && /\bdocker\b/i.test([...recipe.install, recipe.start ?? "", ...recipe.smoke].join("\n"))) || COMPOSE_FILES.some((file) => fs.existsSync(path.join(dir, file))),
+    // Always asked: a script of the project can start Docker without its recipe saying so.
+    stopServices: () => removeComposeProject(project),
     async install(commands, options) {
       const until = Date.now() + options.timeoutMs;
       for (const command of commands) {

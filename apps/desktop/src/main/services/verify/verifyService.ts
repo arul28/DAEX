@@ -94,6 +94,9 @@ const DISPOSE_MS = 4_000;
 /** Longer than any review can take: a folder older than this was left behind. */
 const LEFTOVER_MS = 3 * 60 * 60_000;
 
+/** How the name of a temporary folder for checkouts starts. */
+const TEMPORARY = "daex-verify-";
+
 const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 /** The chat settings of the repository's model. A plan is as good as a key here: the person picked it for this. */
@@ -173,8 +176,9 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     mine.add(name);
     await fs.promises.mkdir(root, { recursive: true });
     // Made at once, so another DAEX that opens this project sees it is in use.
-    if (isAtOwnPlace(projectRoot, root)) await fs.promises.mkdir(path.join(root, name), { recursive: true });
-    return isAtOwnPlace(projectRoot, root) ? path.join(root, name) : path.join(await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-verify-")), name);
+    const dir = path.join(isAtOwnPlace(projectRoot, root) ? root : await fs.promises.mkdtemp(path.join(os.tmpdir(), TEMPORARY)), name);
+    await fs.promises.mkdir(dir, { recursive: true });
+    return dir;
   };
   const removeWorkDir = async (dir: string): Promise<void> => {
     if (path.dirname(dir) !== root) await removeTreeOffProcess(path.dirname(dir));
@@ -377,6 +381,8 @@ export function createVerifyService(deps: VerifyServiceDeps) {
       const dir = workDir = await newWorkDir(path.basename(run.id));
       const commits = await fetchVerifyCommits(projectRoot, run, abort.signal);
       refs = commits.refs;
+      // The target branch may have moved since the event. The next review compares with what this one really saw.
+      report({ baseSha: commits.target });
       const lane = await deps.laneService.create({
         name: `Verify #${run.prNumber}`, branchName: `daex-verify/${run.id}`, startPoint: sandbox.runsCode ? commits.head : commits.base,
         createdBy: { kind: "verify", label: `#${run.prNumber}`, verifyRunId: run.id },
@@ -496,17 +502,30 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     // What a review left when DAEX was closed in the middle of it. One may have started meanwhile, so its own names are left out.
     // A second DAEX with this project open may be at work too: what is younger than any review can be is left for later.
     const sweep = async (): Promise<void> => {
+      // The refs first: a review makes its folder before its refs, so each ref seen here has its folder below.
+      const stale = await runGit(["for-each-ref", "--format=%(refname)", "refs/daex/verify"], { cwd: projectRoot, timeoutMs: 15_000 });
       const inUse = new Set(mine);
       let young = false;
-      for (const name of await fs.promises.readdir(root).catch(() => [] as string[])) {
+      const namesIn = (dir: string) => fs.promises.readdir(dir).catch(() => [] as string[]);
+      const isYoung = async (dir: string): Promise<boolean> => {
+        const made = await fs.promises.lstat(dir).catch(() => null);
+        return made !== null && Date.now() - Math.max(made.birthtimeMs, made.mtimeMs) < LEFTOVER_MS;
+      };
+      for (const name of await namesIn(root)) {
         if (mine.has(name)) continue;
-        const made = await fs.promises.lstat(path.join(root, name)).catch(() => null);
-        if (made && Date.now() - Math.max(made.birthtimeMs, made.mtimeMs) < LEFTOVER_MS) {
+        if (await isYoung(path.join(root, name))) {
           inUse.add(name);
           young = true;
         } else await removeWorkDir(path.join(root, name));
       }
-      const stale = await runGit(["for-each-ref", "--format=%(refname)", "refs/daex/verify"], { cwd: projectRoot, timeoutMs: 15_000 });
+      // Where the cache folder is a link, the folders are temporary ones (`newWorkDir`).
+      for (const holder of (await namesIn(os.tmpdir())).filter((name) => name.startsWith(TEMPORARY))) {
+        if (!(await isYoung(path.join(os.tmpdir(), holder)))) continue;
+        for (const name of await namesIn(path.join(os.tmpdir(), holder))) {
+          inUse.add(name);
+          young = true;
+        }
+      }
       await dropRefs(stale.stdout.split("\n").map((line) => line.trim()).filter((ref) => ref && !inUse.has(ref.split("/")[3] ?? "")));
       if (young && !disposed) later(LEFTOVER_MS, () => void sweep().catch((error: unknown) => warn("verify.cleanup_failed", error)));
     };

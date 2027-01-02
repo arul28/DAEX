@@ -360,6 +360,8 @@ export type VerifyRunUpdate = {
   steps?: VerifyRunStep[];
   chats?: VerifyRunChat[];
   laneId?: string | null;
+  /** The newest commit of the target branch that the review really saw: it may have moved since the event. */
+  baseSha?: string;
   findings?: VerifyFinding[];
   rechecks?: VerifyRecheck[];
   error?: string | null;

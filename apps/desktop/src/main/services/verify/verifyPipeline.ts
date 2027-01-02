@@ -153,35 +153,42 @@ async function openSide(assignment: VerifyRunAssignment, io: VerifyPipelineIo, n
 }
 type Side = Awaited<ReturnType<typeof openSide>>;
 
-/** An agent's turn that ends in time: when its time is up it is told to write down what it has. `finished`: it got to do that. */
-async function askInTime(io: VerifyPipelineIo, sessionId: string, prompt: string, until: number): Promise<{ text: string; finished: boolean }> {
+/**
+ * An agent's turn that ends in time: when its time is up it is told to write down what it has.
+ * `finished`: it got to do that. `cut`: it was told to, so it may not have read everything.
+ */
+async function askInTime(io: VerifyPipelineIo, sessionId: string, prompt: string, until: number): Promise<{ text: string; finished: boolean; cut: boolean }> {
   const left = until - Date.now();
-  if (left <= 0) return { text: "", finished: false };
+  if (left <= 0) return { text: "", finished: false, cut: true };
   const wrapUp = Math.min(WRAP_UP_MS, left / 4);
   const first = await io.agents.ask(sessionId, prompt, { timeoutMs: Math.max(5_000, left - wrapUp), signal: io.signal });
-  if (first.finished) return first;
+  if (first.finished) return { ...first, cut: false };
   const rest = await io.agents.ask(sessionId, WRAP_UP_PROMPT, { timeoutMs: Math.max(5_000, until - Date.now()), signal: io.signal }).catch((error: unknown) => {
     io.signal.throwIfAborted();
     io.log("verify.wrap_up_failed", { sessionId, error: String(error) });
     return { text: "", finished: false };
   });
-  return { text: `${first.text}\n${rest.text}`, finished: rest.finished };
+  return { text: `${first.text}\n${rest.text}`, finished: rest.finished, cut: true };
 }
 
 async function detect(assignment: VerifyRunAssignment, io: VerifyPipelineIo, lens: VerifyLens, shard: VerifyShard, label: string, until: number) {
   const sessionId = await io.agents.open("detective", label);
   const first = await askInTime(io, sessionId, detectivePrompt(assignment, lens, shard, assignment.priorFindings), until);
-  let { text, finished } = first;
+  let { text, finished, cut } = first;
   const paths = shard.files.map((file) => file.path);
   const unread = () => { const checked = checkedFilesIn(text, paths); return paths.filter((file) => !checked.has(file)); };
   // A reviewer that found one good bug likes to stop there. It is sent back once for what it did not read.
-  if (first.finished && unread().length && until - Date.now() > WRAP_UP_MS) {
-    const more = await askInTime(io, sessionId, keepLookingPrompt(unread()), until);
-    text += `\n${more.text}`;
-    finished = more.finished;
+  if (first.finished && unread().length) {
+    if (until - Date.now() > WRAP_UP_MS) {
+      const more = await askInTime(io, sessionId, keepLookingPrompt(unread()), until);
+      text += `\n${more.text}`;
+      finished = more.finished;
+      cut ||= more.cut;
+    } else cut = true;
   }
-  // A file marked as read says nothing of bugs the reviewer did not get to write down.
-  return { candidates: candidatesIn(text), read: [...checkedFilesIn(text, paths)], done: finished };
+  // A file marked as read says nothing of bugs the reviewer did not get to write down, and another
+  // reviewer's mark on a file says nothing of what this one would have seen there.
+  return { candidates: candidatesIn(text), read: [...checkedFilesIn(text, paths)], done: finished && !(cut && unread().length) };
 }
 
 type Tested = { candidate: VerifyCandidate; explanation: string; outcome: "static" | "on_head" | "dropped"; script: VerifyReproScript | null; head: ScriptRun[] | null; /** Nobody got to an answer. */ untested?: boolean };
@@ -337,6 +344,9 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     const candidates = suspected.slice(0, MAX_CANDIDATES);
     // Too many to test each. The judge still reads the rest.
     const unscripted = suspected.slice(MAX_CANDIDATES, VERIFY_LIMITS.findingsPerRun);
+    const unheard = suspected.length - candidates.length - unscripted.length;
+    // Nobody looks at these, so whatever the judge says of the rest, this is no clean result.
+    if (unheard) board.set("detectives", "failed", `${board.steps.find((step) => step.id === "detectives")?.detail}, ${unheard} too many to check`);
     const fresh: VerifyFinding[] = [];
     if (candidates.length) {
       board.set("scientist", "running", `Testing ${plural(candidates.length, "suspicion")}`);
@@ -395,16 +405,17 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     if (fresh.length || earlier.length) {
       board.set("judge", "running");
       const verdicts: ReturnType<typeof judgeVerdictsIn> = new Map();
-      // A proven bug stays without an answer. One that was only read needs one.
-      const unanswered = (finding: VerifyFinding) => finding.tier !== "PROVEN" && !verdicts.has(finding.id);
-      const unansweredOld = (finding: VerifyFinding) => !verdicts.has(finding.id);
+      // A proven bug stays without an answer, but the judge was not through with its work then.
+      const unanswered = (finding: VerifyFinding) => !verdicts.has(finding.id);
+      let finished = false;
       try {
         if (Date.now() >= endOf("judge")) throw new Error("The time was up before the judge could start.");
         const sessionId = await io.agents.open("judge", "Judge");
         for (let [asked, old] = [fresh, earlier], turn = 0; turn < 2 && (asked.length || old.length); turn += 1) {
-          const { text } = await askInTime(io, sessionId, judgePrompt(assignment, asked, old), endOf("judge"));
-          for (const [id, verdict] of judgeVerdictsIn(text)) verdicts.set(id, verdict);
-          [asked, old] = [fresh.filter(unanswered), earlier.filter(unansweredOld)];
+          const answer = await askInTime(io, sessionId, judgePrompt(assignment, asked, old), endOf("judge"));
+          finished = answer.finished;
+          for (const [id, verdict] of judgeVerdictsIn(answer.text)) verdicts.set(id, verdict);
+          [asked, old] = [fresh.filter(unanswered), earlier.filter(unanswered)];
         }
       } catch (error) {
         io.signal.throwIfAborted();
@@ -415,9 +426,9 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         const verdict = verdicts.get(finding.id);
         rechecks.push({ findingId: finding.id, status: verdict?.keep ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
       }
-      const left = fresh.filter(unanswered).length + earlier.filter(unansweredOld).length;
-      board.set("judge", verdicts.size && !left ? "done" : "failed", !verdicts.size ? "The judge did not answer. Only proven bugs are kept"
-        : `${plural(kept.length, "bug")} kept${left ? `, no answer about ${left}` : ""}`);
+      const left = fresh.filter(unanswered).length + earlier.filter(unanswered).length;
+      board.set("judge", finished && !left ? "done" : "failed", !verdicts.size ? "The judge did not answer. Only proven bugs are kept"
+        : `${plural(kept.length, "bug")} kept${left ? `, no answer about ${left}` : finished ? "" : ", stopped before its end"}`);
     } else {
       board.set("judge", "skipped", "Nothing to judge");
     }

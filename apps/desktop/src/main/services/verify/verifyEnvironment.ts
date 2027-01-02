@@ -14,6 +14,7 @@ import {
   type VerifyEnvironmentConfig,
   type VerifyEnvironmentProposal,
 } from "../../../shared/verify/verifyTypes";
+import { quoteWindowsCmdArg } from "../shared/processExecution";
 import { COMPOSE_FILES, readVerifyPage, runVerifyCommand, startVerifyApp, withoutSecrets, type VerifyApp } from "./verifyWorkspace";
 
 const READ_LIMIT = 256 * 1024;
@@ -61,6 +62,9 @@ const readmeCommands = (text: string): string[] =>
     .filter((line) => /^(?:npm|pnpm|yarn|bun|npx|docker compose|docker-compose|make|python3?|uv|poetry|cargo|go|just)\s/.test(line) && line.length <= VERIFY_LIMITS.command)
     .slice(0, 12);
 
+/** For the shell that runs a recipe. cmd.exe reads `&`, `|` and `<` in any word that is not in quotes. */
+const quoted = (word: string): string => (process.platform === "win32" ? quoteWindowsCmdArg(word) : quoteShellArg(word));
+
 /** What a person would be proposed for this project. Reads files only; nothing is run or saved. */
 export function detectVerifyEnvironment(root: string, template: LaneTemplate | null = null): VerifyEnvironmentProposal {
   const evidence: string[] = [];
@@ -78,8 +82,8 @@ export function detectVerifyEnvironment(root: string, template: LaneTemplate | n
 
   const install: string[] = [];
   for (const dependency of template?.dependencies ?? []) {
-    const command = dependency.command.map((part) => (/^[\w@%+=:,./-]+$/.test(part) ? part : quoteShellArg(part))).join(" ");
-    if (command) install.push(dependency.cwd ? `cd ${quoteShellArg(dependency.cwd)} && ${command}` : command);
+    const command = dependency.command.map((part) => (/^[\w@%+=:,./-]+$/.test(part) ? part : quoted(part))).join(" ");
+    if (command) install.push(dependency.cwd ? `cd ${quoted(dependency.cwd)} && ${command}` : command);
   }
   if (install.length) found(`The lane template “${template!.name}” installs the dependencies.`);
   else if (lock) { install.push(lock.install); found(`${lock.file} is there, so ${lock.manager} installs the dependencies.`); }

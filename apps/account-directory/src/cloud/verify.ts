@@ -490,10 +490,10 @@ async function updateRun(env: VerifyEnv, userId: string, runId: string, body: Re
         .bind(now, userId, row.repo_key, row.pr_number, findingId, runId, runId));
     }
   }
-  statements.push(env.DB.prepare(`update cloud_verify_runs set status = ?, steps_json = ?, chats_json = ?, rechecks_json = ?, lane_id = ?, credits_milli = max(credits_milli, ?), error = ?, ended_at = ?, updated_at = ?
+  statements.push(env.DB.prepare(`update cloud_verify_runs set status = ?, steps_json = ?, chats_json = ?, rechecks_json = ?, lane_id = ?, base_sha = ?, credits_milli = max(credits_milli, ?), error = ?, ended_at = ?, updated_at = ?
       where run_id = ? and status = 'running'`)
     .bind(ends ? body.status as string : "running", steps ? JSON.stringify(steps) : row.steps_json, chats ? JSON.stringify(chats) : row.chats_json, rechecks ? JSON.stringify(rechecks) : row.rechecks_json,
-      body.laneId === undefined ? row.lane_id : shortString(body.laneId, 80), credits, body.error === undefined ? row.error : clippedText(body.error, 500), ends ? now : null, now, runId));
+      body.laneId === undefined ? row.lane_id : shortString(body.laneId, 80), typeof body.baseSha === "string" && VERIFY_SHA.test(body.baseSha) ? body.baseSha : row.base_sha, credits, body.error === undefined ? row.error : clippedText(body.error, 500), ends ? now : null, now, runId));
   await env.DB.batch(statements);
   if (ends) logCloud("cloud.verify_run_ended", { status: body.status, findings: findings?.length ?? null });
   return json({ run: runOf((await runRow(env, userId, runId))!) });

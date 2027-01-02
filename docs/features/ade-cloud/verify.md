@@ -65,8 +65,9 @@ in the apps and the iPhone screens are not built yet.
   another provider's own file tools may also read elsewhere on the computer. That
   is one more reason why forks are skipped unless the person changes that.
 - **The pull request's own settings start nothing.** A reviewer's Claude loads
-  only the person's settings, the lane is checked out without git hooks, and DAEX
-  does not mark its folder as trusted for the agent CLIs.
+  only the person's settings, with their hooks off (one can name a script by a
+  relative path, which here is the pull request's). The lane is checked out
+  without git hooks, and DAEX does not mark its folder as trusted for the agent CLIs.
 - **Nothing of a fork is run.** Its review reads the diff in a lane of the base
   commit, with no secret. GitHub says whether it is a fork, never a client.
 - **No sign-in reaches the code under review.** Commands get only the

@@ -8,11 +8,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { LaneTemplate } from "../../../shared/types";
 import { verifySandboxPolicy } from "../../../shared/verify/verifyPolicy";
 import { defaultVerifyRepoConfig, pendingVerifySteps, type VerifyChatRole, type VerifyFinding, type VerifyRun, type VerifyRunAssignment } from "../../../shared/verify/verifyTypes";
+import { detectVerifyEnvironment } from "./verifyEnvironment";
 import { dedupeCandidates, judgedFindings, judgeVerdictsIn, type VerifyCandidate } from "./verifyFindings";
 import { createStepBoard, runVerifyReview, type VerifyAgents } from "./verifyPipeline";
-import { verifyCommandEnv } from "./verifyWorkspace";
+import { runVerifyCommand, verifyCommandEnv } from "./verifyWorkspace";
 
 let root: string;
 let repo: string;
@@ -139,6 +141,11 @@ it("does not call a review done when the judge leaves a bug out, and reads a fil
   const first = { id: "" };
   const never = await review(assignment(), { ...answers, judge: (prompt) => { first.id ||= /^id: (\S+)$/m.exec(prompt)![1]!; return JSON.stringify({ id: first.id, keep: false, reason: "NOT_A_BUG" }); } });
   expect([stepOf(never), never.findings]).toEqual(["failed", []]);
+  expect(stepOf(await review(assignment(), { ...answers, judge: (prompt) => `${yes(prompt)}\nOUT OF TIME` }))).toBe("failed");
+  // More suspicions than the judge can be asked about: dropping all it saw does not make the review clean.
+  const many = Array.from({ length: 31 }, (_, at) => JSON.stringify({ file: `other${at}.cjs`, line: 1, severity: "high", title: "It throws", explanation: "On an empty list." })).join("\n");
+  const flooded = await review(assignment(), { ...answers, detective: () => `CHECKED sum.cjs\n${many}`, judge: judge({ keep: false, reason: "NOT_A_BUG" }) });
+  expect([stepOf(flooded), flooded.steps.find((step) => step.id === "detectives")?.status, flooded.findings]).toEqual(["done", "failed", []]);
 
   git("mv", "sum.cjs", "moved.cjs");
   git("commit", "-qm", "move");
@@ -160,6 +167,15 @@ it("does not call reviewers done that were stopped before they wrote down their 
   expect(await stateOf(() => "CHECKED sum.cjs\nOUT OF TIME")).toBe("failed");
   let turns = 0;
   expect(await stateOf(() => (turns++ < 3 ? "CHECKED sum.cjs\nOUT OF TIME" : "Nothing found."))).toBe("done");
+  // One read the file; the other two had no time to, and say so only by not naming it.
+  turns = 0;
+  expect(await stateOf(() => ["CHECKED sum.cjs", "OUT OF TIME", "OUT OF TIME"][turns++] ?? "Nothing found.")).toBe("failed");
+});
+
+it("proposes a lane template's command so that the shell passes each word on as it is", async () => {
+  const template = { name: "t", dependencies: [{ command: ["node", "-e", "console.log(process.argv[1])", "a&b|c"] }] } as unknown as LaneTemplate;
+  const command = detectVerifyEnvironment(repo, template).bootRecipe!.install[0]!;
+  expect((await runVerifyCommand(command, { cwd: repo, timeoutMs: 20_000 })).stdout.trim()).toBe("a&b|c");
 });
 
 it("puts the same bug together across reviewers and keeps two bugs on one line apart", () => {

@@ -208,14 +208,14 @@ it("keeps findings, their threads and what the person said about them over the n
   await turnOn();
   await deliver();
   const first = (await claim()).assignment!.run.id;
-  await call("POST", `/cloud/verify/runs/${first}/update`, { findings: [finding(), finding({ id: "f2" })] });
+  await call("POST", `/cloud/verify/runs/${first}/update`, { findings: [finding(), finding({ id: "f2" })], baseSha: sha("9") });
   expect((await call("POST", `/cloud/verify/runs/${first}/publish`)).status).toBe(200);
   await call("POST", `/cloud/verify/runs/${first}/update`, { status: "completed", steps: pendingVerifySteps().map((step) => ({ ...step, status: "done" })) });
   const said = await read<{ memoryRules: Array<{ id: string; text: string }> }>(call("POST", `/cloud/verify/runs/${first}/findings/f2/feedback`, { feedback: "intended_behavior" }));
   expect(said.memoryRules).toMatchObject([{ text: "Intended in src/a.ts: Loses the last row", sourceFindingId: "f2" }]);
   await deliver({ headSha: sha("b") }, "s", NOW + 1);
   const { assignment } = await claim("mac-1", NOW + 1);
-  expect(assignment).toMatchObject({ lastReviewedSha: sha("a"), priorFindings: [{ id: "f1", githubThreadId: "T1" }] });
+  expect(assignment).toMatchObject({ lastReviewedSha: sha("a"), lastReviewedBaseSha: sha("9"), priorFindings: [{ id: "f1", githubThreadId: "T1" }] });
   expect(assignment!.config.memoryRules).toHaveLength(1);
   await call("POST", `/cloud/verify/runs/${assignment!.run.id}/update`, { rechecks: [{ findingId: "f1", status: "fixed" }], findings: [finding({ id: "f2" })], status: "completed" }, { at: NOW + 1 });
   expect((await read<VerifyRunDetail>(call("GET", `/cloud/verify/runs/${first}`))).findings.find((entry) => entry.id === "f1")?.resolvedAt).toBe(NOW + 1);

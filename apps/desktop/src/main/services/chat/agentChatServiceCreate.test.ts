@@ -1484,7 +1484,7 @@ describe("createAgentChatService", () => {
       const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", surface: "verify", verifyRunId: "run-1" });
       await service.sendMessage({ sessionId, text: "Read it." });
       await vi.waitFor(() => expect(claudeSdkCreateSessionCompat).toHaveBeenCalled());
-      expect(vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0]).toMatchObject({ settingSources: ["user"] });
+      expect(vi.mocked(claudeSdkCreateSessionCompat).mock.calls[0]?.[0]).toMatchObject({ settingSources: ["user"], settings: { disableAllHooks: true } });
     });
     it("keeps a Verify reviewer's Codex commands offline", async () => {
       const { service } = createService();
