@@ -25,7 +25,9 @@ const persistentGithubKey = (key: string) => key.startsWith("github-reminder:") 
 const CHIP_KEY_PREFIX = "chip:";
 /** Hidden chips kept, newest first: they never expire, so the count bounds them. */
 const CHIP_KEYS_MAX = 500;
-const neverExpires = (key: string) => persistentGithubKey(key) || key.startsWith(CHIP_KEY_PREFIX);
+/** The PRs tab's offer of DAEX Verify. Closed once, it stays closed. */
+export const VERIFY_PRS_PROMO_KEY = "verify-prs-promo";
+const neverExpires = (key: string) => persistentGithubKey(key) || key.startsWith(CHIP_KEY_PREFIX) || key === VERIFY_PRS_PROMO_KEY;
 /** The key a hidden composer status chip is kept under. */
 export const chipHideKey = (...parts: string[]) => `${CHIP_KEY_PREFIX}${parts.join(":")}`;
 /** Account-wide dismissal key for optional GitHub setup reminders. */
@@ -88,7 +90,7 @@ export function dismissBanner(key: string, fingerprint: string, nowMs: number = 
   const map = readMap();
   map[trimmed] = { fingerprint, dismissedAt: nowMs };
   for (const [k, entry] of Object.entries(map)) {
-    if (k !== trimmed && !persistentGithubKey(k) && !k.startsWith("github-app-") && !k.startsWith("github-cli:") && nowMs - entry.dismissedAt >= BANNER_DISMISS_GRACE_MS && !k.startsWith(CHIP_KEY_PREFIX)) delete map[k];
+    if (k !== trimmed && !k.startsWith("github-app-") && !k.startsWith("github-cli:") && nowMs - entry.dismissedAt >= BANNER_DISMISS_GRACE_MS && !neverExpires(k)) delete map[k];
   }
   const chips = Object.keys(map).filter((k) => k.startsWith(CHIP_KEY_PREFIX));
   if (chips.length > CHIP_KEYS_MAX) {

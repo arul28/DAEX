@@ -22,6 +22,7 @@ export const OPEN_PLACES: readonly OpenPlace[] = [
   { id: "lanes", label: "Lanes", keywords: ["worktrees", "branches"], target: { kind: "route", route: "/lanes" } },
   { id: "files", label: "Files", keywords: ["editor", "code"], target: { kind: "route", route: "/files" } },
   { id: "prs", label: "Pull requests", keywords: ["pr", "prs", "pull request", "review"], target: { kind: "route", route: "/prs" } },
+  { id: "verify", label: "Verify", keywords: ["daex verify", "pr review", "review bot", "find bugs", "test a pull request"], target: { kind: "route", route: "/verify" } },
   { id: "automations", label: "Automations", keywords: ["rules", "webhooks", "schedules"], target: { kind: "route", route: "/automations" } },
   { id: "history", label: "History", keywords: ["proof", "activity", "timeline"], target: { kind: "route", route: "/history" } },
   { id: "cto", label: "CTO", keywords: ["cto", "orchestrator"], target: { kind: "route", route: "/cto" } },

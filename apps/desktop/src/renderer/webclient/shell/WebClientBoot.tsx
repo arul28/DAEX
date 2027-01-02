@@ -333,7 +333,7 @@ export function WebClientBoot() {
       if (disposed) return;
 
       if (!browserAccountIsSignedIn(snapshot.state)) {
-        // A page with no deeplink target (Settings, Scouts, Activity, Upstream)
+        // A page with no deeplink target (Settings, Scouts, Activity, Upstream, Verify)
         // waits for the sign-in too. Signed in, the address itself opens it.
         if (linkInUrl && !pendingTarget) stashPendingPage(landingUrl);
         if (inviteInUrl) holdPendingInvite(inviteInUrl, { linked: true });

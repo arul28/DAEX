@@ -4,12 +4,17 @@
  *
  * A Verify chat is never a Work chat. Its row names its run (`verifyRunId`), so a click on
  * one, from a list, a notification or a link, asks `verifyChatRouteOf` first.
+ *
+ * Links (`type=verify`) are in `shared/deeplinks.ts`. This file imports nothing, so the website
+ * reads a link with the same rules.
  */
-import { ADE_DEEPLINK_HTTPS_BASE_URL, ADE_DEEPLINK_HTTPS_PATH, isAdeDeeplinkHttpsHost } from "../deeplinks";
 
 export const VERIFY_ROUTE = "/verify";
 
 export type VerifyRepoRef = { owner: string; repo: string };
+/** The tabs of a repository's settings, the first one shown when none is named. */
+export const VERIFY_REPO_TABS = ["rules", "compute", "app", "memory"] as const;
+export type VerifyRepoTab = (typeof VERIFY_REPO_TABS)[number];
 export type VerifyChatRef = { runId: string; sessionId: string };
 /** What a Verify route or link names. */
 export type VerifyTarget =
@@ -26,6 +31,11 @@ const ID = /^[A-Za-z0-9_-]{1,80}$/;
 export function verifyRepoRefOf(fullName: string): VerifyRepoRef | null {
   const [owner = "", repo = "", ...rest] = fullName.split("/");
   return !rest.length && OWNER.test(owner) && NAME.test(repo) && repo !== "." && repo !== ".." ? { owner, repo } : null;
+}
+
+/** The tab a target's `?tab=` names, kept when the web app opens that address again. */
+export function verifyTabOf(target: VerifyTarget, params: URLSearchParams): VerifyRepoTab | null {
+  return target.kind === "repo" ? VERIFY_REPO_TABS.find((entry) => entry === params.get("tab")) ?? null : null;
 }
 
 export function isVerifyRoute(pathname: string): boolean {
@@ -62,21 +72,9 @@ export function verifyChatRouteOf(chat: { sessionId?: string | null; verifyRunId
   return chat.verifyRunId && chat.sessionId ? verifyChatRoute({ runId: chat.verifyRunId, sessionId: chat.sessionId }) : null;
 }
 
-/** A web link to a Verify page (`/open?type=verify&…`): what a comment on GitHub carries. */
-export function verifyDeeplink(target: VerifyTarget): string {
-  const params = new URLSearchParams({ type: "verify" });
-  if (target.kind === "repo") params.set("repo", `${target.owner}/${target.repo}`);
-  if (target.kind === "run" || target.kind === "chat") params.set("run", target.runId);
-  if (target.kind === "chat") params.set("session", target.sessionId);
-  return `${ADE_DEEPLINK_HTTPS_BASE_URL}?${params.toString()}`;
-}
-
-/** What a `type=verify` link names, or null for any other link. */
-export function verifyTargetOfDeeplink(raw: string): VerifyTarget | null {
-  let url: URL;
-  try { url = new URL(raw); } catch { return null; }
-  if (url.protocol !== "https:" || !isAdeDeeplinkHttpsHost(url.hostname) || url.pathname !== ADE_DEEPLINK_HTTPS_PATH || url.searchParams.get("type") !== "verify") return null;
-  const [repo, run, session] = ["repo", "run", "session"].map((key) => url.searchParams.get(key));
+/** What the parameters of a `type=verify` link name, or null for parameters no page has. `repo` and `pr` beside a `run` say nothing more. */
+export function verifyTargetOfParams(params: URLSearchParams): VerifyTarget | null {
+  const [repo, run, session] = ["repo", "run", "session"].map((key) => params.get(key)?.trim());
   if (run) return verifyTargetOfRoute(session ? `${VERIFY_ROUTE}/run/${run}/chat/${session}` : `${VERIFY_ROUTE}/run/${run}`);
   return verifyTargetOfRoute(repo ? `${VERIFY_ROUTE}/repo/${repo}` : VERIFY_ROUTE);
 }

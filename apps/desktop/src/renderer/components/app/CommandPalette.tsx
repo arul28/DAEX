@@ -181,6 +181,7 @@ import { InlineErrorNotice } from "../ui/notice";
 import { BRAND } from "../../../shared/brand";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
+import { VERIFY_ROUTE } from "../../../shared/verify/verifyRoutes";
 import { brandSearchQueries } from "../../../shared/brandSearch";
 
 export type CommandPaletteIntent =
@@ -923,6 +924,18 @@ function CommandPaletteBody({
               keywords: ["upstream", "open source", "oss", "donate", "issues", "contribute"],
               group: "Navigation" as const,
               run: () => navigate(UPSTREAM_ROUTE),
+            },
+          ]
+        : []),
+      ...(cloudEnabled
+        ? [
+            {
+              id: "go-verify",
+              title: `Go to ${BRAND.VERIFY_NAME}`,
+              hint: "Find and prove bugs in your pull requests",
+              keywords: ["verify", "review", "pull request", "bugs", "proof", "check", "test"],
+              group: "Navigation" as const,
+              run: () => navigate(VERIFY_ROUTE),
             },
           ]
         : []),

@@ -3,7 +3,9 @@
  * read wrongly edits or resolves the wrong one, so those are the contracts.
  */
 import { expect, it } from "vitest";
-import { buildVerifyInlineComment, formatVerifyMarker, parseVerifyMarkerFromComment, planVerifyGithubPublish, type VerifyPriorThread } from "./verifyGithubFormat";
+import { GITHUB_APP_SLUGS } from "../github/githubAppIdentity";
+import { VERIFY_CHECK_NAME, buildVerifyInlineComment, formatVerifyMarker, parseVerifyMarkerFromComment, planVerifyGithubPublish, type VerifyPriorThread } from "./verifyGithubFormat";
+import { isVerifyCheck, trustedVerifyMarker } from "./verifyTrust";
 import { defaultVerifyRepoConfig, pendingVerifySteps, type VerifyFinding, type VerifyRecheck, type VerifyRun } from "./verifyTypes";
 
 const SHA = "a".repeat(40);
@@ -28,6 +30,19 @@ it("finds its own marker again, and takes none that is malformed, quoted or not 
     null, "", "Nice", `> ${text}`, `Hello ${text}`, text.replace("v=1", "v=2"), text.replace(SHA, "abc"), text.replace("PROVEN", "SURE"), text.replace("finding=f1", "finding=f1 finding=f2"),
     text.replace("run-1", "../x"), `<!-- daex:verify v=1 kind=summary run=run-1 --><!-- sha=${SHA} -->`,
   ]) expect(parseVerifyMarkerFromComment(bad)).toBeNull();
+});
+
+it("trusts a marker or a check only when GitHub says DAEX's App made it", () => {
+  const body = formatVerifyMarker({ kind: "summary", runId: "run-1", sha: SHA });
+  const [slug] = GITHUB_APP_SLUGS;
+  for (const author of GITHUB_APP_SLUGS) expect(trustedVerifyMarker({ author: `${author}[bot]`, body })).toMatchObject({ runId: "run-1" });
+  expect(trustedVerifyMarker({ author: slug, authorIsBot: true, body })).toMatchObject({ runId: "run-1" });
+  // Anyone can take a login like the App's, and other apps exist.
+  for (const fake of [{ author: slug }, { author: slug, authorIsBot: false }, { author: "octocat" }, { author: "other-app[bot]" }, { author: `x${slug}[bot]` }, { author: null, authorIsBot: true }]) {
+    expect(trustedVerifyMarker({ ...fake, body })).toBeNull();
+  }
+  expect(isVerifyCheck({ name: VERIFY_CHECK_NAME, appSlug: slug })).toBe(true);
+  for (const appSlug of [null, undefined, "", "github-actions"]) expect(isVerifyCheck({ name: VERIFY_CHECK_NAME, appSlug })).toBe(false);
 });
 
 it("lets nothing a model wrote act in a comment", () => {

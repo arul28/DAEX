@@ -2,19 +2,20 @@
 
 Reviews of GitHub pull requests that prove the bugs they report. A review runs
 on the person's own computer with the model they picked, and `daex[bot]` posts
-what it found. The engine, the server, the relay and the CLI are here. The page
-in the apps and the iPhone screens are not built yet.
+what it found. The iPhone screens are not built yet.
 
 ## Where the code is
 
 | Part | Path |
 |---|---|
-| Contract | `apps/desktop/src/shared/verify/`: `verifyTypes.ts` (settings, runs, findings, and the parsers every side uses), `verifyPolicy.ts` (what starts a review, what its computer may hold), `verifyGithubFormat.ts` (the hidden marker, the comments, and the plan of what to post), `verifyRoutes.ts` (routes and `type=verify` links), `verifyBridge.ts` (`window.ade.verify`) |
-| Server | `apps/account-directory/src/cloud/verify.ts` (`/cloud/verify/*`), `verifyGithubAccess.ts` (GitHub reads as the account), `verifyCredits.ts` (rates), migration `0180_cloud_verify.sql` |
+| Contract | `apps/desktop/src/shared/verify/`: `verifyTypes.ts` (settings, runs, findings, and the parsers every side uses), `verifyPolicy.ts` (what starts a review, what its computer may hold), `verifyGithubFormat.ts` (the hidden marker, the comments, and the plan of what to post), `verifyRoutes.ts` (routes and `type=verify` links), `verifyBridge.ts` (`window.ade.verify`), `verifyTrust.ts` (whether DAEX's App wrote a comment or made a check) |
+| Server | `apps/account-directory/src/cloud/verify.ts` (`/cloud/verify/*`), `verifyGithubAccess.ts` (GitHub reads as the account), `verifyCredits.ts` (rates), migrations `0180_cloud_verify.sql` and `0181_cloud_verify_run_model.sql` |
 | GitHub | `apps/webhook-relay/src/verifyGithub.ts` (events in, reviews out), `githubAppAuth.ts` (the App's key) |
 | Engine | `apps/desktop/src/main/services/verify/`: `verifyService.ts` (takes runs, lanes, chats, reports), `verifyPipeline.ts` (one review), `verifyFindings.ts` (what counts as proof), `verifyPrompts.ts`, `verifyDiff.ts`, `verifyWorkspace.ts` (checkouts, commands, the app), `verifyEnvironment.ts` (finding out how a project starts, and testing it) |
 | Brain | `apps/ade-cli/src/bootstrap.ts`, action domain `verify`, sync commands `verify.*`, `cliVerify.ts` (`daex verify`) |
-| Preview | `browserMockVerify.ts`: `?mockVerify=new\|working\|clean\|offline\|no-github\|failed\|old-server` |
+| Page | `apps/desktop/src/renderer/components/verify/`: `VerifyPage.tsx` (routes), `VerifyHome.tsx`, `VerifyFirstVisit.tsx`, `VerifyRunDetail.tsx`, `VerifyChat.tsx`, `VerifyRepoConfig.tsx` and its four tabs, `verifyWords.ts` (every label), `verify.css`; `state/verifyHomeStore.ts` (the one read both tabs share) |
+| PRs tab | `prs/shared/PrVerifyCard.tsx`, `state/postedVerifyRuns.ts`, and the "Try DAEX Verify" banner in `GitHubTabView.tsx` |
+| Preview | `browserMockVerify.ts` and `browserMockVerifyAround.ts`: `?mockVerify=new\|working\|stale\|clean\|offline\|no-github\|failed\|old-server` |
 
 ## How a review goes
 
@@ -32,7 +33,7 @@ in the apps and the iPhone screens are not built yet.
 3. Three reviewers read the change, each with its own question and its own order
    of files. A diff over 30,000 characters is split. The same bug found twice
    counts once.
-4. A scientist writes one script for each suspicion. The engine, not the agent,
+4. A scientist writes one script for each possible bug. The engine, not the agent,
    runs it twice with the pull request and twice without.
 5. A judge checks what is left.
 6. The server asks the relay to post: a check, at most eight comments on lines,
@@ -94,6 +95,17 @@ in the apps and the iPhone screens are not built yet.
   `createdBy.kind: "verify"` and their chats `surface: "verify"` and
   `verifyRunId`. The host leaves them out of every list. Only the newest ten
   lanes are kept.
+- **The page reads only while someone looks at it.** `useVerifyHome` runs on
+  `/verify`: once when it opens, and again while a review is live. GitHub is asked
+  for the list of repositories at most every five minutes. The PRs tab asks the
+  account, never GitHub, 1.5 s after its list is drawn, and keeps the answer ten
+  minutes. Home and a cold start read nothing.
+- **A review's lanes and chats show only in Verify.** The renderer keeps the lanes
+  that runs named (`state/verifyLanes.ts`) and takes them out of every list in
+  `state/upstreamLanes.ts`, in case an older host still sends them.
+- **A card in the PRs tab needs GitHub's word** that the App wrote the comment
+  (`trustedVerifyMarker`, read where the timeline is built). A login that looks
+  like the App's is not enough, and such a comment stays plain text.
 - **Any model may be used**, a Claude or ChatGPT plan too: the person picks it
   for this. DAEX Free Models can't.
 - **One account reviews a repository at a time**, and only one that can push
@@ -120,7 +132,7 @@ pull request. Nothing calls it until reviews run on DAEX Cloud.
 
 ## Deploy
 
-Apply migration `0180_cloud_verify.sql`, then deploy the account directory, then
+Apply migrations `0180_cloud_verify.sql` and `0181_cloud_verify_run_model.sql`, then deploy the account directory, then
 the relay. Both already share `CLOUD_EVENT_WAKE_SECRET`. The GitHub App needs
 "Checks: write" and "Pull requests: write". Without the first, a review is
 posted without its check and the run says `checksPermissionMissing`. Resolving a

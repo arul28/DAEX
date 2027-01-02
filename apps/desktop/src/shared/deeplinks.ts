@@ -1,5 +1,6 @@
 import { LANE_SHARE_GRANT_ID_PATTERN, laneShareLinkTokenOf } from "./laneShareDirectory";
 import { isBotId } from "./types/bots";
+import { verifyRouteOf, verifyTargetOfParams, verifyTargetOfRoute, type VerifyTarget } from "./verify/verifyRoutes";
 import { isAccountProjectId, isValidOpaqueId, readSettingsLink, type SettingsLinkTarget } from "./settingsLinkParams";
 
 export { ACCOUNT_PROJECT_ID_PATTERN, isAccountProjectId } from "./settingsLinkParams";
@@ -14,6 +15,7 @@ export { ACCOUNT_PROJECT_ID_PATTERN, isAccountProjectId } from "./settingsLinkPa
 //   ade://commit/<sha>[?lane=<uuid>]
 //   ade://artifact/<id>
 //   ade://bot/<scout id>          (DAEX Scouts; opens /bots/<id>)
+//   ade://verify[/repo/<owner>/<repo>|/run/<id>[/chat/<session id>]] (DAEX Verify; the same path as its route)
 //   ade://call/bot/<scout id>     (starts a live DAEX Voice call with a Scout)
 //   ade://call/session/<id>[?lane=<uuid>] (starts a live DAEX Voice call with a chat)
 //   ade://repo/<owner>/<repo>/branch/<branch>[?pr=<n>]
@@ -378,6 +380,16 @@ export type DeeplinkBotTarget = {
 };
 
 /**
+ * A DAEX Verify page: what a comment on a pull request links to
+ * (`https://ade-app.dev/open?type=verify&run=<id>`). An address only: the
+ * account answers whether the review is this person's.
+ */
+export type DeeplinkVerifyTarget = {
+  kind: "verify";
+  verify: VerifyTarget;
+};
+
+/**
  * Start a live DAEX Voice call directly with a Scout (`daex://call/bot/<botId>`,
  * `https://ade-app.dev/open?type=call&bot=<botId>`) or a chat session
  * (`daex://call/session/<sessionId>`, `https://ade-app.dev/open?type=call&session=<sessionId>`).
@@ -410,6 +422,7 @@ export function botRoutePath(botId: string): string {
 export type DeeplinkTarget =
   | DeeplinkSettingsTarget
   | DeeplinkBotTarget
+  | DeeplinkVerifyTarget
   | DeeplinkCallTarget
   | DeeplinkLaneShareTarget
   | DeeplinkLaneShareLinkTarget
@@ -762,6 +775,8 @@ function buildAdeUrl(target: DeeplinkTarget): string {
       return `${ADE_DEEPLINK_SCHEME}://lane-share-link/${encodeURIComponent(target.token)}`;
     case "bot":
       return `${ADE_DEEPLINK_SCHEME}://bot/${encodeURIComponent(target.botId)}`;
+    case "verify":
+      return `${ADE_DEEPLINK_SCHEME}:/${verifyRouteOf(target.verify)}`;
     case "call": {
       if (target.targetKind === "bot") {
         return `${ADE_DEEPLINK_SCHEME}://call/bot/${encodeURIComponent(target.botId)}`;
@@ -862,6 +877,12 @@ function buildHttpsUrl(target: Exclude<DeeplinkTarget, DeeplinkOpenPlaceTarget |
     case "bot":
       params.set("type", "bot");
       params.set("id", target.botId);
+      break;
+    case "verify":
+      params.set("type", "verify");
+      if (target.verify.kind === "repo") params.set("repo", `${target.verify.owner}/${target.verify.repo}`);
+      if (target.verify.kind === "run" || target.verify.kind === "chat") params.set("run", target.verify.runId);
+      if (target.verify.kind === "chat") params.set("session", target.verify.sessionId);
       break;
     case "call":
       params.set("type", "call");
@@ -1035,6 +1056,10 @@ function parseAdeUrl(url: URL, rawUrl: string): ParseResult {
     return buildBotTarget(pathSegments.length === 1 ? safeDecode(pathSegments[0]) : "", rawUrl);
   }
 
+  if (host === "verify") {
+    return buildVerifyTarget(verifyTargetOfRoute(["/verify", ...pathSegments.map(safeDecode)].join("/")), rawUrl);
+  }
+
   if (host === "call") {
     const subkind = pathSegments[0]?.toLowerCase() ?? "";
     const targetId = pathSegments.length === 2 ? safeDecode(pathSegments[1]) : "";
@@ -1058,6 +1083,11 @@ function buildBotTarget(botIdRaw: string, rawUrl: string): ParseResult {
   const botId = botIdRaw.trim();
   if (!isBotId(botId)) return { ok: false, error: { kind: "malformed", reason: "invalid scout id" }, rawUrl };
   return { ok: true, target: { kind: "bot", botId }, rawUrl };
+}
+
+function buildVerifyTarget(verify: VerifyTarget | null, rawUrl: string): ParseResult {
+  if (!verify) return { ok: false, error: { kind: "malformed", reason: "invalid verify page" }, rawUrl };
+  return { ok: true, target: { kind: "verify", verify }, rawUrl };
 }
 
 function buildCallBotTarget(botIdRaw: string, rawUrl: string): ParseResult {
@@ -1176,6 +1206,7 @@ function parseHttpsParams(url: URL, rawUrl: string): ParseResult {
   if (type === "lane-share") return buildLaneShareTarget(url.searchParams.get("id") ?? "", rawUrl);
   if (type === "lane-share-link") return buildLaneShareLinkTarget(url.searchParams.get("id") ?? "", rawUrl);
   if (type === "bot") return buildBotTarget(url.searchParams.get("id") ?? "", rawUrl);
+  if (type === "verify") return buildVerifyTarget(verifyTargetOfParams(url.searchParams), rawUrl);
   if (type === "call") {
     const botId = url.searchParams.get("bot")?.trim() ?? "";
     const sessionId = url.searchParams.get("session")?.trim() ?? "";
@@ -1433,6 +1464,8 @@ export function describeTarget(target: DeeplinkTarget): string {
       return "share link";
     case "bot":
       return BRAND.BOT_NOUN;
+    case "verify":
+      return target.verify.kind === "repo" ? `${BRAND.VERIFY_NAME} for ${target.verify.owner}/${target.verify.repo}` : BRAND.VERIFY_NAME;
     case "call":
       return target.targetKind === "bot" ? `call ${BRAND.BOT_NOUN}` : "voice call";
     case "open":
@@ -1534,6 +1567,8 @@ export function deeplinkToNavigationTarget(target: DeeplinkTarget): AppNavigatio
       // The Scouts tab's page for one scout (W5's route). Account-level: no
       // project or machine to open first.
       return { kind: "route", route: botRoutePath(target.botId) };
+    case "verify":
+      return { kind: "route", route: verifyRouteOf(target.verify) };
     case "call":
       if (target.targetKind === "bot") {
         return { kind: "route", route: `${botRoutePath(target.botId)}?call=1` };

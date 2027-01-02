@@ -169,6 +169,7 @@ jobs:
               - "apps/desktop/src/shared/updateVersions.ts"
               - "apps/desktop/src/shared/upstreamJoin/**"
               - "apps/desktop/src/shared/upstreamMark.ts"
+              - "apps/desktop/src/shared/verify/verifyRoutes.ts"
               - "apps/desktop/src/shared/workGroups.ts"
               - "apps/desktop/src/shared/workSort.ts"
               - "package-lock.json"

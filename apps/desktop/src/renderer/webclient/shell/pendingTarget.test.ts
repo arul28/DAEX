@@ -37,6 +37,9 @@ describe("the page kept across a sign-in", () => {
     [`${APP}/activity`, "/activity"],
     [`${APP}/attention`, "/activity"],
     [`${APP}/upstream/owner/repo/12`, "/upstream/owner/repo/12"],
+    [`${APP}/verify/repo/owner/repo`, "/verify/repo/owner/repo"],
+    [`${APP}/verify/repo/owner/repo?tab=app&code=SECRET`, "/verify/repo/owner/repo?tab=app"],
+    [`${APP}/verify/run/run-1`, "/verify/run/run-1"],
   ])("keeps the page of %s until the time limit", (address, page) => {
     stashPendingPage(address, SAVED_AT);
     expect(readPendingPage(SAVED_AT + PENDING_TARGET_TTL_MS)).toBe(page);
@@ -47,11 +50,13 @@ describe("the page kept across a sign-in", () => {
     [`${APP}/settings?code=SECRET&state=SECRET&tab=general&invite=SECRET#access_token=SECRET`, "/settings?tab=general"],
     [`${APP}/settings?tab=sk-live-51habc123def456#ghp-abc123def4567890`, "/settings"],
     [`${APP}/upstream/anything/tok_SECRET`, "/upstream"],
+    [`${APP}/verify/anything/tok_SECRET`, "/verify"],
     [`${APP}/settings?tab=eyJSECRET.eyJSECRET.SECRET`, "/settings"],
     [`${APP}/settings?tab=//evil.example/SECRET`, "/settings"],
     [`${APP}/bots?token=SECRET&new=1`, "/bots"],
     [`${APP}/activity?next=https://evil.example/SECRET`, "/activity"],
     [`${APP}/upstream?code=SECRET`, "/upstream"],
+    [`${APP}/verify/run/run-1?code=SECRET`, "/verify/run/run-1"],
   ])("stores no other part of %s", (address, page) => {
     stashPendingPage(address, SAVED_AT);
     expect(readPendingPage(SAVED_AT)).toBe(page);

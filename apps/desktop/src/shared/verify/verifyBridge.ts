@@ -14,8 +14,8 @@ type Pin = OpenProjectBinding | null;
 type Answer<T> = Promise<AdeCloudAccountAnswer<T>>;
 
 export type VerifyBridge = {
-  /** The page. A null result: this server has no Verify yet. */
-  home(): Answer<VerifyHome | null>;
+  /** The page. A null result: this server has no Verify yet. `available` false asks GitHub nothing, for a page that reads often. */
+  home(args?: { available?: boolean }): Answer<VerifyHome | null>;
   /** Only what `config` names changes. `pin` is the project's computer, which starts looking for work at once. */
   saveRepo(args: { repo: string; config: VerifyRepoConfigChange }, pin?: Pin): Answer<VerifySavedRepo>;
   startRun(args: { repo: string; prNumber: number }, pin?: Pin): Answer<{ run: VerifyRun }>;
@@ -38,7 +38,7 @@ export function createVerifyBridge(accountCall: AdeCloudAccountCallFn, engine: <
     return given;
   };
   return {
-    home: () => accountCall({ call: "verifyHome" }),
+    home: (args) => accountCall({ call: "verifyHome", ...(args?.available === false ? { available: false } : {}) }),
     saveRepo: ({ repo, config }, pin) => thenWake(accountCall({ call: "verifySaveRepo", repo, config }), pin),
     startRun: ({ repo, prNumber }, pin) => thenWake(accountCall({ call: "verifyStart", repo, prNumber }), pin),
     getRun: ({ runId }) => accountCall({ call: "verifyRun", runId }),

@@ -7,6 +7,7 @@ import {
   upstreamChatOfRoute,
   upstreamIssueOfRoute,
 } from "../../../shared/upstreamRoutes";
+import { isVerifyRoute, VERIFY_ROUTE, verifyRouteOf, verifyTabOf, verifyTargetOfRoute } from "../../../shared/verify/verifyRoutes";
 import { SETTINGS_PROJECT_PARAM, isAccountProjectId } from "../../../shared/settingsLinkParams";
 import { createLinkStash } from "./linkStash";
 
@@ -82,7 +83,7 @@ function settingsSlug(value: string | null): string | null {
 
 /**
  * The page of the app `address` names, when it is one that needs no project
- * and has no deeplink target: Upstream, Settings, the Scouts list or Activity.
+ * and has no deeplink target: Upstream, Verify, Settings, the Scouts list or Activity.
  * Null for any other address.
  *
  * Only known routes pass, with the Settings tab, card and project as the only
@@ -101,6 +102,11 @@ export function pendingPageOf(address: string): string | null {
     const known = pathname === UPSTREAM_TASKS_ROUTE || pathname === UPSTREAM_ADD_ROUTE
       || upstreamIssueOfRoute(pathname) || upstreamChatOfRoute(pathname);
     return known ? pathname : UPSTREAM_ROUTE;
+  }
+  if (isVerifyRoute(pathname)) {
+    const known = verifyTargetOfRoute(pathname);
+    const tab = known && verifyTabOf(known, url.searchParams);
+    return known ? `${verifyRouteOf(known)}${tab ? `?tab=${tab}` : ""}` : VERIFY_ROUTE;
   }
   switch (pathname) {
     case "/settings": {

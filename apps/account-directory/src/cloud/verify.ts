@@ -11,7 +11,8 @@
  * There is no timer. A run whose computer went away is closed when somebody next reads or asks.
  */
 import type { GithubAppEnv } from "../githubApp/grants";
-import { verifyDeeplink, verifyRepoRefOf } from "../../../desktop/src/shared/verify/verifyRoutes";
+import { buildDeeplink } from "../../../desktop/src/shared/deeplinks";
+import { verifyRepoRefOf } from "../../../desktop/src/shared/verify/verifyRoutes";
 import { verifyIsIncomplete } from "../../../desktop/src/shared/verify/verifyGithubFormat";
 import { verifyComputeRefusal, verifyNeedsPaths, verifyRunDecision, verifySandboxPolicy, verifyTargetFor } from "../../../desktop/src/shared/verify/verifyPolicy";
 import {
@@ -59,7 +60,7 @@ type RunRow = {
   run_id: string; user_id: string; repo_key: string; repo: string; pr_number: number; pr_title: string; author: string | null; is_fork: number;
   head_sha: string; base_sha: string; head_ref: string; base_ref: string; trigger_kind: VerifyRunTrigger; status: VerifyRunStatus;
   target_json: string; steps_json: string; chats_json: string; rechecks_json: string; publish_json: string | null;
-  machine_key: string | null; lane_id: string | null; scope_json: string | null; credits_milli: number; error: string | null; superseded_by: string | null;
+  machine_key: string | null; lane_id: string | null; model_id?: string | null; scope_json: string | null; credits_milli: number; error: string | null; superseded_by: string | null;
   created_at: number; started_at: number | null; ended_at: number | null; updated_at: number;
 };
 type FindingRow = { finding_id: string; finding_json: string; thread_id: string | null; feedback: VerifyFeedback; resolved_at: number | null };
@@ -69,7 +70,7 @@ const runOf = (row: RunRow): VerifyRun => ({
   id: row.run_id, repo: row.repo, prNumber: row.pr_number, prTitle: row.pr_title, prUrl: `https://github.com/${row.repo}/pull/${row.pr_number}`,
   author: row.author, isFork: row.is_fork === 1, headSha: row.head_sha, baseSha: row.base_sha, headRef: row.head_ref, baseRef: row.base_ref,
   trigger: row.trigger_kind, status: row.status, steps: JSON.parse(row.steps_json) as VerifyRun["steps"], chats: JSON.parse(row.chats_json) as VerifyRunChat[],
-  target: JSON.parse(row.target_json) as VerifyMachineTarget, machineKey: row.machine_key, laneId: row.lane_id, rechecks: JSON.parse(row.rechecks_json) as VerifyRecheck[],
+  target: JSON.parse(row.target_json) as VerifyMachineTarget, machineKey: row.machine_key, laneId: row.lane_id, modelId: row.model_id ?? null, rechecks: JSON.parse(row.rechecks_json) as VerifyRecheck[],
   publish: row.publish_json ? JSON.parse(row.publish_json) as VerifyRun["publish"] : null, creditsMilli: row.credits_milli, error: row.error, supersededBy: row.superseded_by,
   createdAt: row.created_at, startedAt: row.started_at, endedAt: row.ended_at, updatedAt: row.updated_at,
 });
@@ -124,7 +125,7 @@ export async function routeVerify(request: Request, path: string, env: VerifyEnv
   const parts = path.slice(CLOUD_PATHS.verify.length + 1).split("/");
   const { method } = request;
   if (!await takeRequest(env, userId, method === "GET" ? "verify_reads" : "verify_writes", now)) return tooManyRequests();
-  if (method === "GET" && path === CLOUD_PATHS.verifyHome) return json(await verifyHome(env, userId, now));
+  if (method === "GET" && path === CLOUD_PATHS.verifyHome) return json(await verifyHome(env, userId, now, new URL(request.url).searchParams.get("available") !== "0"));
   if (method === "POST" && path === CLOUD_PATHS.verifyClaim) return claimRun(env, userId, await readJson(request), now);
   if (parts[0] === "runs" && VERIFY_ID.test(parts[1] ?? "")) return routeRun(request, env, userId, parts[1]!, parts.slice(2), now);
   if (parts[0] === "repos" && parts.length >= 3) {
@@ -148,7 +149,9 @@ async function routeRun(request: Request, env: VerifyEnv, userId: string, runId:
   if (request.method === "GET" && !what) {
     await closeLost(env, userId, now);
     const row = await runRow(env, userId, runId);
-    return row ? json({ run: runOf(row), findings: await findingsOf(env, userId, runId) } satisfies VerifyRunDetail) : noRun();
+    if (!row) return noRun();
+    const [findings, saved] = await Promise.all([findingsOf(env, userId, runId), savedRepo(env, userId, row.repo)]);
+    return json({ run: runOf(row), findings, ...(saved ? { proofPolicy: saved.config.proofPolicy } : {}) } satisfies VerifyRunDetail);
   }
   if (request.method === "POST" && rest.length === 1) {
     if (what === "update") return updateRun(env, userId, runId, await readJson(request), now);
@@ -165,10 +168,11 @@ async function routeRun(request: Request, env: VerifyEnv, userId: string, runId:
   return fail("not_found", "DAEX Cloud has no such route.", 404);
 }
 
-async function verifyHome(env: VerifyEnv, userId: string, now: number): Promise<VerifyHome> {
+/** `available` false leaves out the repositories that could be added: only they are asked of GitHub, and a page that follows a review reads often. */
+async function verifyHome(env: VerifyEnv, userId: string, now: number, listAvailable: boolean): Promise<VerifyHome> {
   await closeLost(env, userId, now);
   const month = monthStart(now);
-  const [[repos, rules, recent, latest, credits, open, stats], available] = await Promise.all([
+  const [[repos, rules, recent, latest, credits, open, stats, found], available] = await Promise.all([
     env.DB.batch([
       env.DB.prepare("select * from cloud_verify_repos where user_id = ? order by enabled desc, updated_at desc limit ?").bind(userId, MAX_REPOS),
       env.DB.prepare("select * from cloud_verify_memory_rules where user_id = ? order by created_at, rule_id").bind(userId),
@@ -183,34 +187,39 @@ async function verifyHome(env: VerifyEnv, userId: string, now: number): Promise<
       env.DB.prepare(`select (select count(*) from cloud_verify_runs where user_id = ?1 and created_at >= ?2) as runs,
         count(distinct finding_id) as found, count(distinct case when tier = 'PROVEN' then finding_id end) as proven, count(distinct case when resolved_at is not null then finding_id end) as fixed
         from cloud_verify_findings where user_id = ?1 and created_at >= ?2`).bind(userId, month),
+      env.DB.prepare(`select run_id, sum(tier = 'PROVEN') as proven, sum(tier <> 'PROVEN') as seen from cloud_verify_findings
+        where user_id = ?1 and coalesce(feedback, '') <> 'intended_behavior' and (run_id in (select run_id from cloud_verify_runs where user_id = ?1 order by created_at desc, run_id limit ?2)
+          or run_id in (select run_id from (select run_id, row_number() over (partition by repo_key order by created_at desc, run_id) as place from cloud_verify_runs where user_id = ?1) where place = 1)) group by run_id`).bind(userId, RECENT_RUNS),
     ]),
-    verifyAvailableRepos(env, userId),
-  ]) as [D1Result<never>[], Awaited<ReturnType<typeof verifyAvailableRepos>>];
+    listAvailable ? verifyAvailableRepos(env, userId) : null,
+  ]) as [D1Result<never>[], Awaited<ReturnType<typeof verifyAvailableRepos>> | null];
   const rowsOf = <T>(result: D1Result<never> | undefined): T[] => (result?.results ?? []) as T[];
   const byRepo = <T extends { repo_key: string }>(rows: T[]) => new Map(rows.map((row) => [row.repo_key, row]));
   const lastRuns = byRepo(rowsOf<RunRow>(latest));
   const spent = byRepo(rowsOf<{ repo_key: string; credits: number }>(credits));
   const openBugs = byRepo(rowsOf<{ repo_key: string; open: number }>(open));
   const allRules = rowsOf<RuleRow>(rules);
+  const bugsOf = new Map(rowsOf<{ run_id: string; proven: number; seen: number }>(found).map((row) => [row.run_id, { proven: row.proven, read: row.seen }]));
   const saved = rowsOf<RepoRow>(repos).map((row): VerifyRepoSummary => {
     const last = lastRuns.get(row.repo_key);
     return {
       repo: row.repo, config: configOf(row, allRules.filter((rule) => rule.repo_key === row.repo_key)), snapshot: snapshotOf(row),
-      lastRun: last ? runOf(last) : null, openFindings: openBugs.get(row.repo_key)?.open ?? 0, creditsThisMonthMilli: spent.get(row.repo_key)?.credits ?? 0, updatedAt: row.updated_at,
+      lastRun: last ? { ...runOf(last), bugs: bugsOf.get(last.run_id) ?? { proven: 0, read: 0 } } : null, openFindings: openBugs.get(row.repo_key)?.open ?? 0, creditsThisMonthMilli: spent.get(row.repo_key)?.credits ?? 0, updatedAt: row.updated_at,
     };
   });
   const counted = rowsOf<{ runs: number; found: number; proven: number; fixed: number }>(stats)[0];
   const known = new Set(saved.map((entry) => entry.repo.toLowerCase()));
   return {
     repos: saved,
-    recentRuns: rowsOf<RunRow>(recent).map(runOf),
+    recentRuns: rowsOf<RunRow>(recent).map((row) => ({ ...runOf(row), bugs: bugsOf.get(row.run_id) ?? { proven: 0, read: 0 } })),
     stats: {
       runsThisMonth: counted?.runs ?? 0, bugsFound: counted?.found ?? 0, bugsProven: counted?.proven ?? 0, bugsFixed: counted?.fixed ?? 0,
       creditsThisMonthMilli: [...spent.values()].reduce((sum, row) => sum + row.credits, 0),
     } satisfies VerifyStats,
-    availableRepos: available.state === "ok" ? available.value.repos.filter((entry) => !known.has(entry.repo.toLowerCase())) : [],
+    availableRepos: available?.state === "ok" ? available.value.repos.filter((entry) => !known.has(entry.repo.toLowerCase())) : [],
     cloudRates: verifyCloudRates(),
-    github: available.state === "ok" ? (available.value.complete ? "ok" : "unavailable") : available.state === "not_connected" ? "not_connected" : "unavailable",
+    ...(available ? {} : { availableRead: false }),
+    github: !available ? "ok" : available.state === "ok" ? (available.value.complete ? "ok" : "unavailable") : available.state === "not_connected" ? "not_connected" : "unavailable",
   };
 }
 
@@ -490,10 +499,10 @@ async function updateRun(env: VerifyEnv, userId: string, runId: string, body: Re
         .bind(now, userId, row.repo_key, row.pr_number, findingId, runId, runId));
     }
   }
-  statements.push(env.DB.prepare(`update cloud_verify_runs set status = ?, steps_json = ?, chats_json = ?, rechecks_json = ?, lane_id = ?, base_sha = ?, credits_milli = max(credits_milli, ?), error = ?, ended_at = ?, updated_at = ?
+  statements.push(env.DB.prepare(`update cloud_verify_runs set status = ?, steps_json = ?, chats_json = ?, rechecks_json = ?, lane_id = ?, model_id = ?, base_sha = ?, credits_milli = max(credits_milli, ?), error = ?, ended_at = ?, updated_at = ?
       where run_id = ? and status = 'running'`)
     .bind(ends ? body.status as string : "running", steps ? JSON.stringify(steps) : row.steps_json, chats ? JSON.stringify(chats) : row.chats_json, rechecks ? JSON.stringify(rechecks) : row.rechecks_json,
-      body.laneId === undefined ? row.lane_id : shortString(body.laneId, 80), typeof body.baseSha === "string" && VERIFY_SHA.test(body.baseSha) ? body.baseSha : row.base_sha, credits, body.error === undefined ? row.error : clippedText(body.error, 500), ends ? now : null, now, runId));
+      body.laneId === undefined ? row.lane_id : shortString(body.laneId, 80), shortString(body.modelId, 200) ?? row.model_id ?? null, typeof body.baseSha === "string" && VERIFY_SHA.test(body.baseSha) ? body.baseSha : row.base_sha, credits, body.error === undefined ? row.error : clippedText(body.error, 500), ends ? now : null, now, runId));
   await env.DB.batch(statements);
   if (ends) logCloud("cloud.verify_run_ended", { status: body.status, findings: findings?.length ?? null });
   return json({ run: runOf((await runRow(env, userId, runId))!) });
@@ -537,7 +546,7 @@ async function postRun(env: VerifyEnv, config: VerifyRepoConfig, row: RunRow, se
       and finding_id not in (select finding_id from cloud_verify_findings where user_id = ?1 and repo_key = ?2 and pr_number = ?3 and resolved_at is null)`)
     .bind(userId, row.repo_key, row.pr_number).all<Pick<FindingRow, "finding_id">>();
   const ask: VerifyPublishRequest = {
-    run: runOf(row), findings: await findingsOf(env, userId, runId), fixedEarlier: (fixed ?? []).map((entry) => entry.finding_id), runLink: verifyDeeplink({ kind: "run", runId }),
+    run: runOf(row), findings: await findingsOf(env, userId, runId), fixedEarlier: (fixed ?? []).map((entry) => entry.finding_id), runLink: buildDeeplink({ kind: "verify", verify: { kind: "run", runId } }),
     config: { proofPolicy, checkRunMode, commentOnCleanPr, singleUpdatingSummary, autoResolveFixedThreads },
   };
   let answer: VerifyPublishResult;

@@ -48,6 +48,7 @@ import { buildUnifiedChecks, summarizePipelineStates } from "../shared/prUnified
 import { buildPrChatPrompt, prFailingCheckNames, prOpenFindings, runPrResolveConflicts } from "../shared/prChatActions";
 import { resolvePrNextStepFromStatus, type PrNextStepAction } from "../../../../shared/prNextStep";
 import { isPrBotAuthor } from "../../../../shared/prBotIdentity";
+import { trustedVerifyMarker } from "../../../../shared/verify/verifyTrust";
 import { PR_DESCRIPTION_BOT_EVENT_PREFIX, splitPrBodyBotSections } from "../../../../shared/prBodyBotSections";
 import type { PrNeedsAttentionItem } from "../../../../shared/prConversationDigest";
 import { PrMarkdownEnvContext, type PrChatQuote, type PrMarkdownEnv } from "../shared/prMarkdownContext";
@@ -490,6 +491,7 @@ export function buildTimelineEvents(args: {
       state: review.state,
       body: review.body,
       isBot: isPrBotAuthor(review.reviewer, review.reviewerIsBot),
+      verify: trustedVerifyMarker({ author: review.reviewer, authorIsBot: review.reviewerIsBot, body: review.body }),
     });
   }
 
@@ -528,6 +530,7 @@ export function buildTimelineEvents(args: {
         commentId: comment.id,
         body: comment.body,
         isBot: isPrBotAuthor(comment.author, comment.authorIsBot),
+        verify: trustedVerifyMarker(comment),
         commentGithubId: comment.githubId ?? null,
         commentNodeId: comment.nodeId ?? null,
         reactions: comment.reactions ?? [],
@@ -574,6 +577,7 @@ export function buildTimelineEvents(args: {
         commentId: act.id,
         body: act.body,
         isBot: isPrBotAuthor(act.author),
+        verify: trustedVerifyMarker(act),
       });
       continue;
     }

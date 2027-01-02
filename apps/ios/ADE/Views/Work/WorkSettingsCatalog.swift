@@ -402,6 +402,7 @@ enum WorkSettingsCatalog {
     "lanes": "Lanes",
     "files": "Files",
     "prs": "Pull requests",
+    "verify": "Verify",
     "automations": "Automations",
     "history": "History",
     "cto": "CTO",

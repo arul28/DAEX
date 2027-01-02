@@ -17,6 +17,7 @@ import {
   MessageSquare,
   Phone,
   Settings,
+  ShieldCheck,
   Users,
   type LucideIcon,
 } from "lucide-react";
@@ -26,6 +27,7 @@ import { cn } from "../../lib/cn";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import { MARKETING_FEATURES } from "../../lib/marketingAnalytics";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { verifyRouteOf, verifyTargetOfParams, type VerifyTarget } from "../../../../desktop/src/shared/verify/verifyRoutes";
 import { isAccountProjectId, readSettingsLink } from "../../../../desktop/src/shared/settingsLinkParams";
 
 type OpenTarget =
@@ -53,6 +55,7 @@ type OpenTarget =
   | { kind: "lane-share"; grantId: string }
   | { kind: "lane-share-link"; token: string }
   | { kind: "bot"; botId: string }
+  | { kind: "verify"; verify: VerifyTarget }
   | { kind: "call"; targetKind: "bot"; botId: string }
   | {
       kind: "call";
@@ -269,6 +272,10 @@ function parseQuery(search: string): OpenTarget {
     const botId = (params.get("id") ?? "").trim();
     if (BOT_ID_RE.test(botId)) return { kind: "bot", botId };
   }
+  if (type === "verify") {
+    const verify = verifyTargetOfParams(params);
+    if (verify) return { kind: "verify", verify };
+  }
   if (type === "call") {
     const botId = (params.get("bot") ?? "").trim();
     const sessionId = (params.get("session") ?? "").trim();
@@ -371,6 +378,8 @@ function buildAdeUrl(target: OpenTarget): string | null {
       return `${LINK_SCHEME}://lane-share-link/${encodeURIComponent(target.token)}`;
     case "bot":
       return `${LINK_SCHEME}://bot/${encodeURIComponent(target.botId)}`;
+    case "verify":
+      return `${LINK_SCHEME}:/${verifyRouteOf(target.verify)}`;
     case "call": {
       if (target.targetKind === "bot") {
         return `${LINK_SCHEME}://call/bot/${encodeURIComponent(target.botId)}`;
@@ -499,6 +508,13 @@ function describeTarget(target: OpenTarget): { title: string; summary: string; v
       return {
         title: `Open your ${BRAND.BOT_NOUN} in ${BRAND.NAME}`,
         summary: "Opens its chat, where you can answer it.",
+      };
+    case "verify":
+      return {
+        title: target.verify.kind === "run" || target.verify.kind === "chat" ? `See this review in ${BRAND.VERIFY_NAME}` : `Open ${BRAND.VERIFY_NAME}`,
+        summary: target.verify.kind === "run" || target.verify.kind === "chat"
+          ? "Shows what was checked, each bug, and how it was proven."
+          : "Checks pull requests and proves the bugs by running them.",
       };
     case "call":
       return {
@@ -1013,6 +1029,7 @@ const KIND_ICONS: Record<OpenTarget["kind"], LucideIcon> = {
   bot: Bot,
   call: Phone,
   settings: Settings,
+  verify: ShieldCheck,
   unknown: Link2Off,
 };
 

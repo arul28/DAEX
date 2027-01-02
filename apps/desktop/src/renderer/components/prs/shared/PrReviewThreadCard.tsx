@@ -42,6 +42,8 @@ import { PrCommentEditForm } from "./PrCommentEditForm";
 import { PrReactionBar } from "./PrReactionBar";
 import { Banner } from "../../ui/notice";
 import { usePrCommentEdit } from "./usePrCommentEdit";
+import { PrVerifyCard } from "./PrVerifyCardLazy";
+import { trustedVerifyMarker } from "../../../../shared/verify/verifyTrust";
 import { usePrRuntimePin } from "../state/prMachines";
 
 export type PrReviewThreadCardHandle = {
@@ -252,6 +254,7 @@ function CommentRow({
     viewerLogin,
   });
 
+  const verify = trustedVerifyMarker(comment);
   let bodyNode: ReactNode = null;
   if (editing) {
     bodyNode = (
@@ -284,6 +287,8 @@ function CommentRow({
         ) : null}
       </>
     );
+  } else if (verify) {
+    bodyNode = <PrVerifyCard marker={verify} body={body ?? ""} repo={`${repoOwner}/${repoName}`} />;
   } else if (body) {
     bodyNode = (
       <PrMarkdown repoOwner={repoOwner} repoName={repoName} dense>
