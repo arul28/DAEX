@@ -5557,7 +5557,8 @@ function stampChatRuntimeActor(
     return isRecord(args.create) ? { ...args, create: stamp(args.create) } : args;
   }
   if (action !== "startLaunch") return stamp(args);
-  if (isRecord(args.cli)) args = { ...args, cli: withoutImplicitGrokKey(args.cli, actor) };
+  // A CLI launch names its provider beside `cli`, which may be missing.
+  if (args.kind === "cli") args = { ...args, cli: withoutImplicitGrokKey(args.provider, isRecord(args.cli) ? args.cli : {}, actor) };
   const chat = isRecord(args.chat) ? args.chat : null;
   const create = chat && isRecord(chat.create) ? chat.create : null;
   return chat && create ? { ...args, chat: { ...chat, create: stamp(create) } } : args;
@@ -5568,9 +5569,9 @@ function stampChatRuntimeActor(
  * use. Only the person's own launch may: one an agent or a Scout makes names
  * its key, or stays on the account sign-in.
  */
-function withoutImplicitGrokKey(launch: Record<string, unknown>, actor: AgentChatRuntimeActor | null): Record<string, unknown> {
+function withoutImplicitGrokKey(provider: unknown, launch: Record<string, unknown>, actor: AgentChatRuntimeActor | null): Record<string, unknown> {
   const namesItsSignIn = launch.presetId || launch.credentialId || launch.instanceId || launch.connectionKeyVersion || launch.cloudKeyVersion;
-  return actor && launch.provider === "grok" && !namesItsSignIn ? { ...launch, disableAutomaticApiKey: true } : launch;
+  return actor && asOptionalTrimmedString(provider) === "grok" && !namesItsSignIn ? { ...launch, disableAutomaticApiKey: true } : launch;
 }
 
 function chatUpdateSessionMutatesSpawnKind(chatArgs: Record<string, unknown>): boolean {
@@ -9662,7 +9663,7 @@ async function runTool(args: {
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       if (actor) requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
       if (isRecord(scopedObjectArgs.runtimeCliLaunch)) {
-        scopedObjectArgs = { ...scopedObjectArgs, runtimeCliLaunch: withoutImplicitGrokKey(scopedObjectArgs.runtimeCliLaunch, actor) };
+        scopedObjectArgs = { ...scopedObjectArgs, runtimeCliLaunch: withoutImplicitGrokKey(scopedObjectArgs.runtimeCliLaunch.provider, scopedObjectArgs.runtimeCliLaunch, actor) };
       }
     }
     if ((domain === "ios_simulator" || domain === "android_emulator") && action === "deviceLease" && !argsList && !hasScalarArg) {
@@ -12936,7 +12937,7 @@ export function createAdeRpcRequestHandler(args: {
         const actor = await callerRuntimeActor(runtime, session, isUserClientSession(session));
         const result = await runtime.ptyService.create({
           ...ptyArgs,
-          ...(isRecord(ptyArgs.runtimeCliLaunch) ? { runtimeCliLaunch: withoutImplicitGrokKey(ptyArgs.runtimeCliLaunch, actor) } : {}),
+          ...(isRecord(ptyArgs.runtimeCliLaunch) ? { runtimeCliLaunch: withoutImplicitGrokKey(ptyArgs.runtimeCliLaunch.provider, ptyArgs.runtimeCliLaunch, actor) } : {}),
         } as Parameters<typeof runtime.ptyService.create>[0]);
         return {
           ...result,
