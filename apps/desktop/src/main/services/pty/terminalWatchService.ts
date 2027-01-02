@@ -177,7 +177,9 @@ function iso(ms: number | null): string | null {
  * that was already on screen never wakes anyone.
  *
  * Watches live in memory. They end when this brain stops, as the terminals
- * they watch do; an agent re-arms after a restart.
+ * they watch do; on shutdown (`dispose()`), active watches emit a final
+ * restart notice (`brain_restarted` locally, `machine_restarted` remotely) so
+ * chats aren't left silently hanging and can re-arm after a restart.
  */
 export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
   const { logger } = deps;
@@ -825,14 +827,23 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
   /** A replacement on the same terminal does not count against the limits. */
   const assertCapacity = (chatSessionId: string, terminalId: string | null, isRemoteTarget = false) => {
     const others = [...watches.values()].filter((watch) => watch.terminalId !== terminalId || watch.chatSessionId !== chatSessionId);
+    const localForChat = others.filter((watch) => watch.chatSessionId === chatSessionId);
+    const remoteListForChat = isRemoteTarget
+      ? []
+      : (deps.remoteWatches?.list({ chatSessionId }).filter((w) => w.status === "active") ?? []);
     const remoteForChat = isRemoteTarget
       ? 0
       : (deps.remoteWatches?.count
         ? deps.remoteWatches.count(chatSessionId)
-        : (deps.remoteWatches?.list({ chatSessionId }).filter((w) => w.status === "active").length ?? 0));
-    const forChat = others.filter((watch) => watch.chatSessionId === chatSessionId).length + remoteForChat;
+        : remoteListForChat.length);
+    const forChat = localForChat.length + remoteForChat;
     if (forChat >= MAX_WATCHES_PER_CHAT) {
-      throw new Error(`This chat already watches ${forChat} terminals, the most it can. Stop one first (\`daex terminal unwatch <watch id>\`).`);
+      const activeList = [
+        ...localForChat.map((w) => `${w.id} (wakeCount: ${w.wakeCount})`),
+        ...remoteListForChat.map((w) => `${w.watchId} (wakeCount: ${w.wakeCount})`),
+      ];
+      const activeDetail = activeList.length ? ` Active watches: ${activeList.join(", ")}.` : "";
+      throw new Error(`This chat already watches ${forChat} terminals, the most it can.${activeDetail} Stop one first (\`daex terminal unwatch <watch id>\`).`);
     }
     if (others.length >= MAX_WATCHES_TOTAL) {
       throw new Error("Too many terminal watches are running on this machine. Stop some first.");
@@ -1180,6 +1191,64 @@ export function createTerminalWatchService(deps: TerminalWatchServiceDeps) {
               wakeToken: watch.remoteWatcher.wakeToken,
               payload,
             }).catch(() => undefined);
+          }
+        } else if (!watch.remoteWatcher && watch.stoppedAtMs == null) {
+          const row = deps.sessionService.get(watch.chatSessionId);
+          if (row && isChatToolType(row.toolType) && !row.archivedAt && !deps.isChatMovedAway?.(watch.chatSessionId)) {
+            const finalReason: TerminalWatchStopReason = watch.finalReason ?? "brain_restarted";
+            const raw = watch.pending.join("");
+            let excerpt = buildTerminalWatchExcerpt(cleanTerminalOutput(raw), watch.matcher, EXCERPT_MAX_BYTES);
+            let excerptIsTail = false;
+            if (!excerpt && finalReason === "terminal_exited") {
+              excerpt = buildTerminalWatchExcerpt(cleanTerminalOutput(watch.recentTail).slice(-12), null, 1_500);
+              excerptIsTail = Boolean(excerpt);
+            }
+            const wake = buildTerminalWatchWakeMessage({
+              watchId: watch.id,
+              terminalId: watch.terminalId,
+              terminalTitle: watch.terminalTitle,
+              match: watch.matcher?.label ?? null,
+              wakeCount: watch.wakeCount,
+              bytesSinceWake: watch.bytesSinceWake,
+              droppedChars: watch.droppedChars,
+              excerpt,
+              excerptIsTail,
+              finalReason,
+              exitCode: watch.exitCode,
+              nowMs: now(),
+            });
+            watch.stoppedAtMs = now();
+            watch.stopReason = finalReason;
+            watch.holding = false;
+            try {
+              void Promise.resolve(deps.messageSession({
+                sessionId: watch.chatSessionId,
+                kind: "wake",
+                text: wake.text,
+                metadata: {
+                  terminalWatchWake: {
+                    watchId: watch.id,
+                    terminalId: watch.terminalId,
+                    card: wake.card,
+                  },
+                },
+              })).catch((error: unknown) => {
+                logger.warn("terminal_watch.shutdown_notice_failed", {
+                  watchId: watch.id,
+                  chatSessionId: watch.chatSessionId,
+                  terminalId: watch.terminalId,
+                  error: getErrorMessage(error),
+                });
+              });
+            } catch (error) {
+              logger.warn("terminal_watch.shutdown_notice_failed", {
+                watchId: watch.id,
+                chatSessionId: watch.chatSessionId,
+                terminalId: watch.terminalId,
+                error: getErrorMessage(error),
+              });
+            }
+            notifyChat(watch.chatSessionId);
           }
         }
       }

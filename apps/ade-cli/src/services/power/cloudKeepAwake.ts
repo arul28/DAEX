@@ -663,6 +663,8 @@ export type CloudKeepAwake = {
    * the call (`chat.sendMessage`), so a long hold can say what kept it awake.
    */
   noteUse(what?: string): Promise<void>;
+  /** Lift an unasked idle-sleep freeze before the door without resetting idle clocks until the call succeeds. */
+  liftIdleFreezeBeforeAsk(): void;
   /**
    * Someone is typing in a chat of this machine. Counts as use (the machine
    * sleeps three minutes after the last keystroke) only within
@@ -1869,6 +1871,10 @@ export function createCloudKeepAwake(options: CloudKeepAwakeOptions): CloudKeepA
       freeze = null;
       if (timer) clearInterval(timer);
       timer = null;
+    },
+    liftIdleFreezeBeforeAsk() {
+      if (!enabled) return;
+      useEndsFreezeBeforeAsk();
     },
     async noteUse(what) {
       if (!enabled) return;

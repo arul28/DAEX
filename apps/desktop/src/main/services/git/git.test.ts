@@ -90,13 +90,6 @@ describe("runGitOrThrow", () => {
     fs.utimesSync(lockPath, staleDate, staleDate);
 
     const add = runGitOrThrow(["add", "-A", "--", "."], { cwd: worktreeRoot, timeoutMs: 15_000 });
-    if (process.platform === "win32") {
-      // The Windows host cannot rule out an open handle, even on an old lock.
-      await expect(add).rejects.toThrow(/index\.lock/);
-      expect(fs.existsSync(lockPath)).toBe(true);
-      expect(git(worktreeRoot, ["diff", "--cached", "--name-only"])).toBe("");
-      return;
-    }
     await add;
 
     expect(fs.existsSync(lockPath)).toBe(false);
@@ -134,15 +127,39 @@ describe("runGit", () => {
 
     const result = await runGit(["add", "-A", "--", "."], { cwd: repoRoot, timeoutMs: 8_000 });
 
-    if (process.platform === "win32") {
-      expect(result.exitCode).not.toBe(0);
-      expect(result.stderr).toContain("index.lock");
-      expect(fs.existsSync(lockPath)).toBe(true);
-      return;
-    }
     expect(result.exitCode).toBe(0);
     expect(fs.existsSync(lockPath)).toBe(false);
   });
+
+  it("does not remove a fresh index.lock when a git command times out", async () => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-timeout-lock-"));
+    git(repoRoot, ["init", "-q", "-b", "main"]);
+    git(repoRoot, ["config", "user.email", "ade@test.local"]);
+    git(repoRoot, ["config", "user.name", "ADE Test"]);
+    fs.writeFileSync(path.join(repoRoot, "README.md"), "hi\n", "utf8");
+    git(repoRoot, ["add", "."]);
+    git(repoRoot, ["commit", "-q", "-m", "init"]);
+    try {
+      const gitDir = git(repoRoot, ["rev-parse", "--absolute-git-dir"]);
+      const hookPath = path.join(gitDir, "hooks", "pre-commit");
+      const lockPath = path.join(gitDir, "index.lock");
+      const shellLockPath = lockPath.replace(/\\/g, "/");
+      fs.writeFileSync(hookPath, `#!/bin/sh\n: > "${shellLockPath}"\nexec sleep 10\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(repoRoot, "README.md"), "staged\n", "utf8");
+      git(repoRoot, ["add", "README.md"]);
+
+      const timedOut = await runGit(["commit", "-m", "slow commit"], { cwd: repoRoot, timeoutMs: 1_200 });
+      expect(timedOut).toMatchObject({ exitCode: 124, timedOut: true });
+
+      fs.rmSync(hookPath, { force: true });
+      // A fresh lock may belong to another git process whose hook closed the fd;
+      // never bypass the 2-minute minimum age on timeout.
+      expect(fs.existsSync(lockPath)).toBe(true);
+      expect(fs.readdirSync(gitDir).some((entry) => entry.startsWith("index.lock.stale-"))).toBe(false);
+    } finally {
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   it("does not rename a recent index.lock", async () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-git-lock-fresh-"));

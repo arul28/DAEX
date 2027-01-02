@@ -264,25 +264,35 @@ export function formatAppleTests(value: unknown): string {
   const result = isRecord(value) ? value : {};
   const count = (field: unknown) => (typeof field === "number" ? String(field) : "?");
   const passed = result.passed === true;
+  const buildOnly = result.buildOnly === true;
   const executed = typeof result.testsExecuted === "number" ? result.testsExecuted : null;
   const crashed = new Set(Array.isArray(result.crashedTests) ? result.crashedTests : []);
   const crashedCount = typeof result.testsCrashed === "number" ? result.testsCrashed : crashed.size;
   const reason = asString(result.reason);
-  const head = result.timedOut === true
-    ? "Tests timed out."
-    : passed
-      ? "Tests passed."
-      : executed === null && !reason ? "Tests failed (the build may not have finished)." : "Tests failed.";
-  const counts = executed === null
-    ? "No test totals in the log."
-    : `${count(result.testsExecuted)} run, ${count(result.testsFailed)} failed${crashedCount ? ` (${crashedCount} crashed)` : ""}, ${count(result.testsSkipped ?? 0)} skipped`
-      + (typeof result.durationMs === "number" ? ` in ${Math.round(result.durationMs / 1000)} s` : "")
-      + ".";
+  const headLine = buildOnly
+    ? (result.timedOut === true
+      ? "Build for testing timed out."
+      : passed
+        ? "Build for testing succeeded."
+        : "Build for testing failed.")
+    : (() => {
+      const head = result.timedOut === true
+        ? "Tests timed out."
+        : passed
+          ? "Tests passed."
+          : executed === null && !reason ? "Tests failed (the build may not have finished)." : "Tests failed.";
+      const counts = executed === null
+        ? "No test totals in the log."
+        : `${count(result.testsExecuted)} run, ${count(result.testsFailed)} failed${crashedCount ? ` (${crashedCount} crashed)` : ""}, ${count(result.testsSkipped ?? 0)} skipped`
+          + (typeof result.durationMs === "number" ? ` in ${Math.round(result.durationMs / 1000)} s` : "")
+          + ".";
+      return `${head} ${counts}`;
+    })();
   const generated = xcodeGenNote(result.generatedXcodeProjects);
   const lastActiveTest = asString(result.lastActiveTest);
   const lines: string[] = [
     ...(generated ? [generated] : []),
-    `${head} ${counts}`,
+    headLine,
     ...(!passed && reason ? [`Reason: ${reason}`] : []),
     ...(!passed && lastActiveTest ? [`Last active test (did not finish): ${lastActiveTest}`] : []),
     `${asString(result.scheme) ?? "?"} on ${asString(result.deviceName) ?? "the lane's device"} (${asString(result.deviceUdid) ?? "?"}).`,

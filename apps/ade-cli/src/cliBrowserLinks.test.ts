@@ -42,11 +42,12 @@ it("preserves non-secret query params and hashes in linkHint while redacting sec
       center: { x: 100, y: 80 },
     },
   ];
-  const rendered = formatBrowserObservation({ dom: { elements } });
+  const rendered = formatBrowserObservation({ dom: { elements, focusKey: "input||email|Email|#email" } });
   expect(rendered).toContain("app.example/docs?view=drafts&tab=2#pricing");
   expect(rendered).not.toMatch(/leak1|leak2|leak3/);
   expect(rendered).toContain("Invoice #1042");
   expect(rendered).toContain("Invoice #1043");
+  expect(rendered).toContain("input||email|Email|#email");
 });
 
 it("formats Apple tapElement as tap (N-01), allows 64 pure drags in batch fast path (N-02), and prints escalation detail", () => {

@@ -3200,6 +3200,37 @@ app.whenReady().then(async () => {
     },
     onBrowserSettingsChange: (settings) => broadcast(IPC.builtInBrowserSettingsEvent, settings),
     onHandoff: browserHandoffListener,
+    isParentChat: (parentChatSessionId, childChatSessionId) => {
+      const parent = parentChatSessionId.trim();
+      let current = childChatSessionId.trim();
+      if (!parent || !current || parent === current) return false;
+      const seen = new Set<string>([current]);
+      for (let depth = 0; depth < 8; depth += 1) {
+        let nextParent: string | null = null;
+        for (const ctx of projectContexts.values()) {
+          nextParent = ctx.agentChatService?.getSessionOrchestrationParentId?.(current)?.trim()
+            || ctx.sessionService?.get(current)?.orchestrationParentSessionId?.trim()
+            || null;
+          if (nextParent) break;
+        }
+        if (!nextParent) return false;
+        if (nextParent === parent) return true;
+        if (seen.has(nextParent)) return false;
+        seen.add(nextParent);
+        current = nextParent;
+      }
+      return false;
+    },
+    isChatInactive: (chatSessionId) => {
+      const id = chatSessionId.trim();
+      if (!id) return false;
+      for (const ctx of projectContexts.values()) {
+        const session = ctx.sessionService?.get(id);
+        if (!session) continue;
+        return Boolean(session.endedAt || session.archivedAt || session.status !== "running");
+      }
+      return false;
+    },
   });
   registerBrowserTabPasswordsIpc({
     passwords: localPasswords,

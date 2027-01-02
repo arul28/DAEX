@@ -1971,7 +1971,11 @@ async function startPhone(
   const slot = context.slot;
   const strict = body.strictProvider === true;
   if (slot !== CLOUD_PHONE_DEFAULT_SLOT && maxPhones <= 1) {
-    return fail("phone_limit_reached", "Only one DAEX Cloud iPhone can run at a time on this account.", 403);
+    return fail(
+      "phone_limit_reached",
+      "Named phone slots (--slot) are only available on accounts that allow more than one DAEX Cloud iPhone at a time. This account allows 1 phone; omit --slot to use the default phone.",
+      403,
+    );
   }
   let requestedMaxMinutes = CLOUD_PHONE_MAX_MINUTES;
   if (body.maxMinutes !== undefined) {

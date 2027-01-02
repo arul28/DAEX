@@ -81,7 +81,7 @@ import {
   firstAnswer,
   type CardRequestChatInput,
 } from "../chat/chatCardRequest";
-import { detectAppleAppFact, type DynamicExpoConfigIntrospector } from "./applePlanAppDetect";
+import { appUsesMetalShaders, detectAppleAppFact, type DynamicExpoConfigIntrospector } from "./applePlanAppDetect";
 import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
 import { evaluateCloudPhoneOperationEligibility, type CloudPhoneEligibilityFacts } from "../adeCloud/cloudPhoneEligibility";
 import { ENTITLEMENT_WARNING_TEMPLATES } from "./appDropShareProvider";
@@ -155,6 +155,8 @@ export type RawHostProbeResult = {
   machineName?: string | null;
   xcodeVersion?: string | null;
   iosSdkVersion?: string | null;
+  /** Whether `xcrun --sdk iphoneos metal --version` succeeded on this Mac (null/undefined when unknown). */
+  metalToolchainAvailable?: boolean | null;
   hasLaneSimulator?: boolean;
   laneSimulatorUdid?: string | null;
   detail?: string | null;
@@ -394,6 +396,8 @@ async function runQuick(cmd: string, args: string[], timeoutMs = 4_000): Promise
   }
 }
 
+const MISSING_METAL_TOOLCHAIN_DETAIL = "This project compiles .metal shaders, but the Xcode Metal Toolchain component is not installed on this Mac. Run `xcodebuild -downloadComponent MetalToolchain`.";
+
 export function classifyMacReadiness(input: {
   developerDir: string | null;
   xcodeVersion: string | null;
@@ -402,6 +406,8 @@ export function classifyMacReadiness(input: {
   iosRuntimeCount: number;
   minXcodeVersion: string | null;
   isCloudMac?: boolean;
+  needsMetalToolchain?: boolean;
+  metalToolchainAvailable?: boolean | null;
 }): { readiness: AppleHostReadiness; detail: string | null } {
   const combinedErr = input.xcodeStderr.toLowerCase();
   if (/license|agreeing to the xcode/.test(combinedErr)) {
@@ -440,6 +446,12 @@ export function classifyMacReadiness(input: {
       detail: "Xcode is installed, but no iOS Simulator runtime is downloaded yet.",
     };
   }
+  if (input.needsMetalToolchain && input.metalToolchainAvailable === false) {
+    return {
+      readiness: "first-launch-needed",
+      detail: MISSING_METAL_TOOLCHAIN_DETAIL,
+    };
+  }
   return {
     readiness: input.isCloudMac ? "cloud-mac" : "ready",
     detail: null,
@@ -453,6 +465,7 @@ function tidyHostName(name: string): string {
 
 export async function defaultProbeHost(input: {
   minXcodeVersion: string | null;
+  needsMetalToolchain?: boolean;
 }): Promise<RawHostProbeResult> {
   const platform = process.platform === "darwin"
     ? "darwin"
@@ -483,12 +496,13 @@ export async function defaultProbeHost(input: {
     };
   }
 
-  const [computerNameRes, devDirRes, verRes, sdkRes, runtimesRes] = await Promise.all([
+  const [computerNameRes, devDirRes, verRes, sdkRes, runtimesRes, metalRes] = await Promise.all([
     runQuick("scutil", ["--get", "ComputerName"], 2_000),
     runQuick("xcode-select", ["-p"]),
     runQuick("xcodebuild", ["-version"]),
     runQuick("xcrun", ["--sdk", "iphoneos", "--show-sdk-version"]),
     runQuick("xcrun", ["simctl", "list", "runtimes", "-j"]),
+    runQuick("xcrun", ["--sdk", "iphoneos", "metal", "--version"]),
   ]);
 
   const developerDir = devDirRes.ok ? devDirRes.stdout.trim() : null;
@@ -496,6 +510,12 @@ export async function defaultProbeHost(input: {
   const xcodeVersion = verMatch ? verMatch[1]! : null;
   let iosRuntimeCount = 0;
   const iosSdkVersion = sdkRes.ok ? sdkRes.stdout.trim() || null : null;
+  const metalOutput = `${metalRes.stdout}\n${metalRes.stderr}`;
+  const metalToolchainAvailable: boolean | null = metalRes.ok
+    ? true
+    : /missing\s+metal\s+toolchain|MetalToolchain|unable to find utility\s+["']?metal["']?|cannot execute tool\s+['"]?metal['"]?/i.test(metalOutput)
+      ? false
+      : null;
   if (runtimesRes.ok) {
     try {
       const parsed = JSON.parse(runtimesRes.stdout) as { runtimes?: Array<{ isAvailable?: boolean; platform?: string; name?: string; version?: string }> };
@@ -520,6 +540,8 @@ export async function defaultProbeHost(input: {
     iosRuntimeCount,
     minXcodeVersion: input.minXcodeVersion,
     isCloudMac: isCloudHost,
+    needsMetalToolchain: input.needsMetalToolchain,
+    metalToolchainAvailable,
   });
 
   return {
@@ -530,6 +552,7 @@ export async function defaultProbeHost(input: {
     machineName: (computerNameRes.ok ? computerNameRes.stdout.trim() : "") || machineName,
     xcodeVersion,
     iosSdkVersion,
+    metalToolchainAvailable,
     detail: classified.detail,
   };
 }
@@ -3365,6 +3388,11 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       && compareVersionStrings(hostRaw.xcodeVersion, appFact.minXcodeVersion) < 0) {
       hostRaw.readiness = "xcode-too-old";
       hostRaw.detail = `This project requires Xcode ${appFact.minXcodeVersion}+, but this Mac has Xcode ${hostRaw.xcodeVersion}.`;
+    }
+    if (appUsesMetalShaders(appFact) && hostRaw.metalToolchainAvailable === false
+      && isLocalMacReady(hostRaw.readiness)) {
+      hostRaw.readiness = "first-launch-needed";
+      hostRaw.detail = MISSING_METAL_TOOLCHAIN_DETAIL;
     }
     // Keep generated steps portable to peers and scoped to the same checkout.
     const relative = (dir: string) => path.relative(effectiveRoot, dir).split(path.sep).join("/") || ".";

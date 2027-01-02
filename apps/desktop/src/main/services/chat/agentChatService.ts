@@ -422,6 +422,7 @@ import {
 } from "../../../shared/crossMachineMoveLock";
 import { chatIdleStateUnknownHere } from "../../../shared/chatWait";
 import { isUserOnlyConsentCard, USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
+import { recordCloudMentionPreApprovals } from "../adeCloud/cloudRunnerMentionApproval";
 import { CONNECT_METHOD_QUESTION_ID, connectMethod, connectProviderSpec, isSelfRunConnectMethod, readIntegrationConnectRequestCard } from "../../../shared/integrationConnect";
 import { readMcpServerRequestCard } from "../../../shared/mcpServerRequest";
 import { personalHostPathContext, validatePersonalAttachmentRoots } from "./personalHostPaths";
@@ -3435,6 +3436,8 @@ type DeferredChildNote = {
   id: string;
   text: string;
   fromSessionId: string;
+  /** `"parent_queue"` preserves `spawnDispatch` when a parent Lead queues behind a person-only approval card. */
+  kind?: "child_note" | "parent_queue";
 };
 
 function childNoteId(sender: string, key: string): string {
@@ -3446,7 +3449,7 @@ function reportChatProviderFailure(managed: ManagedChatSession, ...failure: Para
 }
 
 function rememberChildNote(managed: ManagedChatSession, event: AgentChatEvent): void {
-  if (event.type !== "user_message" || !event.metadata?.agentRelay || typeof event.clientSendId !== "string"
+  if (event.type !== "user_message" || (!event.metadata?.agentRelay && !event.metadata?.spawnDispatch) || typeof event.clientSendId !== "string"
     || !event.clientSendId.startsWith("child-note:")) return;
   (managed.deliveredChildNoteIds ??= new Set()).add(event.clientSendId);
 }
@@ -3455,7 +3458,8 @@ function isDeferredChildNote(value: unknown): value is DeferredChildNote {
   const note = asRecord(value);
   return typeof note?.id === "string" && note.id.startsWith("child-note:")
     && typeof note.fromSessionId === "string" && Boolean(note.fromSessionId.trim())
-    && typeof note.text === "string" && Boolean(note.text.trim());
+    && typeof note.text === "string" && Boolean(note.text.trim())
+    && (note.kind === undefined || note.kind === "child_note" || note.kind === "parent_queue");
 }
 
 /**
@@ -7981,6 +7985,8 @@ type ManagedChatSession = {
   sessionApprovalGrants?: Set<string>;
   localPendingInputs: Map<string, {
     request: PendingInputRequest;
+    /** Absolute epoch ms when this card expires, if `timeoutMs` was set. */
+    deadlineAtMs?: number;
     /** The ACP runtime that waits for the answer. Only it can say that the agent stopped waiting. */
     acpRuntime?: AcpRuntime;
     resolve: (response: {
@@ -14664,8 +14670,11 @@ export function createAgentChatService(args: {
     markDismissed: () => void;
   } | null;
   getTestService?: () => { listSuites: () => any[]; run: (args: any) => Promise<any>; stop: (args: any) => void; listRuns: (args?: any) => any[]; getLogTail: (args: any) => string } | null;
-  /** Terminal watches for the CTO's watchTerminal tools; built after this service, so read lazily. */
-  getTerminalWatchService?: () => CtoOperatorToolDeps["terminalWatchService"];
+  /** Terminal watches for the CTO's watchTerminal tools and continuation checks; built after this service, so read lazily. */
+  getTerminalWatchService?: () => (
+    NonNullable<CtoOperatorToolDeps["terminalWatchService"]>
+    & { listWatches?: (args?: { chatSessionId?: string; terminalId?: string }) => Array<{ watchId: string; status: string; startedAt: string; expiresAt: string }> }
+  ) | null;
   ptyService?: (
     Pick<
       ReturnType<typeof createPtyService>,
@@ -34651,6 +34660,50 @@ export function createAgentChatService(args: {
     );
   };
 
+  /** Running native subagent helpers inside a Lead's own runtime (excluding passive monitors and plain background shells). */
+  const countRunningNativeHelpers = (runtime: ChatRuntime | null): number => {
+    if (!runtime) return 0;
+    switch (runtime.kind) {
+      case "claude": {
+        let count = 0;
+        const countedTaskIds = new Set<string>();
+        for (const [taskId, subagent] of runtime.activeSubagents.entries()) {
+          if (subagent.skipTranscript || subagent.hookOnly) continue;
+          countedTaskIds.add(taskId);
+          count += 1;
+        }
+        for (const taskId of runtime.liveBackgroundTaskIds) {
+          if (countedTaskIds.has(taskId)) continue;
+          const taskType = runtime.backgroundTaskTypeById.get(taskId) ?? null;
+          if (taskType === "local_bash" || taskType === "background_task") continue;
+          if (classifyBackgroundWorkKind(taskType) === "working") count += 1;
+        }
+        return count;
+      }
+      case "codex":
+        return runtime.activeSubagents.size;
+      case "opencode":
+        return [...runtime.subagents.values()].filter((child) => !child.settled).length;
+      case "muse": {
+        const running = new Set<string>();
+        for (const [itemId, item] of runtime.subagentItems) {
+          if (item.running && !item.paused) running.add(itemId);
+        }
+        for (const [itemId, taskType] of runtime.runningBackgroundItems) {
+          if (taskType === "background_task") continue;
+          if (classifyBackgroundWorkKind(taskType) === "working") running.add(itemId);
+        }
+        return running.size;
+      }
+      case "acp":
+        return runtime.backgroundWork?.runningCount() ?? 0;
+      case "droid":
+      case "pi":
+      case "copilot":
+        return 0;
+    }
+  };
+
   /** A passive monitor may never send another report. It cannot hold back the Lead's final reply. */
   const countRunningCrew = (leadSessionId: string): number => {
     let count = getExternalParentRouter()?.countActiveRemoteChildren?.(leadSessionId) ?? 0;
@@ -34663,6 +34716,10 @@ export function createAgentChatService(args: {
         || runtimeMidTurn(child)
         || background.workingCount > 0
       ) count += 1;
+    }
+    const lead = managedSessions.get(leadSessionId);
+    if (lead && !lead.deleted) {
+      count += countRunningNativeHelpers(lead.runtime ?? null);
     }
     return count;
   };
@@ -34872,6 +34929,15 @@ export function createAgentChatService(args: {
       && isPersonTypedMessage(decoratedEvent.metadata)
     ) {
       noteRealHumanMessage(managed.session.id);
+      if (!isDroppedSteerDeliveryState(decoratedEvent.deliveryState)) {
+        recordCloudMentionPreApprovals({
+          chatSessionId: managed.session.id,
+          laneId: managed.session.laneId ?? null,
+          projectRoot,
+          text: decoratedEvent.displayText ?? decoratedEvent.text,
+          metadata: decoratedEvent.metadata,
+        });
+      }
     }
     if (!options.historicalReceipt && decoratedEvent.type === "user_message" && isPersonAuthoredUserMessage(decoratedEvent.metadata)) {
       if (managed.ctoReactionActionPending) {
@@ -37289,8 +37355,19 @@ export function createAgentChatService(args: {
                   // The first dispatch already expanded mentions and consumed its
                   // client send id. Revalidate the files through the normal send.
                   await sendMessage(markChatMentionsExpanded(retry));
+                } else if (answer.timedOut && !managed.deleted
+                  && sequence === managed.lastUserMessageSequence
+                  && signInAttentionRaised.delete(managed.session.id)) {
+                  writeTurnVerdict(() => sessionService.clearAttentionRequest(managed.session.id, "provider_structured"));
                 }
-              }).catch(() => logger.warn("agent_chat.claude_sign_in_pending", { sessionId: managed.session.id }));
+              }).catch(() => {
+                logger.warn("agent_chat.claude_sign_in_pending", { sessionId: managed.session.id });
+                if (!managed.deleted
+                  && sequence === managed.lastUserMessageSequence
+                  && signInAttentionRaised.delete(managed.session.id)) {
+                  writeTurnVerdict(() => sessionService.clearAttentionRequest(managed.session.id, "provider_structured"));
+                }
+              });
             });
           }
           writeTurnVerdict(() => sessionService.requestAttention(
@@ -68747,15 +68824,16 @@ export function createAgentChatService(args: {
   };
 
   // Only use existing, independently armed DAEX-guaranteed continuations (PR
-  // watches and future one-shot wakeups). Never create a timer to save a wake,
-  // and never rely on background shells or passive monitors that do not
-  // guarantee a next turn. Returns null when either lookup fails so callers
-  // fail open (never storing an empty baseline that makes existing watches or
-  // timers look newly armed once reads recover).
+  // watches, active terminal watches, and future one-shot wakeups). Never
+  // create a timer to save a wake, and never rely on unguarded background
+  // shells or passive monitors that do not guarantee a next turn. Returns null
+  // when any lookup fails so callers fail open (never storing an empty baseline
+  // that makes existing watches or timers look newly armed once reads recover).
   const readContinuationSnapshot = (sessionId: string): ReportContinuationSnapshot | null => {
     let prWatchToken: string | null = null;
     let prWatches: ReportContinuationSnapshot["prWatches"] = [];
     const wakeups = new Set<string>();
+    const terminalWatches = new Set<string>();
     try {
       const activeWatches = args.listActivePrWatches?.();
       if (activeWatches && (activeWatches as unknown as Record<symbol, unknown>)[ACTIVE_PR_WATCHES_READ_FAILED] === true) {
@@ -68797,7 +68875,24 @@ export function createAgentChatService(args: {
     } catch {
       return null;
     }
-    return { prWatchToken, prWatches, wakeups };
+    try {
+      const terminalWatchService = getTerminalWatchService?.();
+      if (terminalWatchService?.listWatches) {
+        const now = Date.now();
+        for (const watch of terminalWatchService.listWatches({ chatSessionId: sessionId })) {
+          if (watch.status !== "active") continue;
+          const expiresAtMs = Date.parse(watch.expiresAt);
+          if (Number.isFinite(expiresAtMs) && expiresAtMs <= now) continue;
+          terminalWatches.add(`term:${watch.watchId}:${watch.startedAt}`);
+        }
+      }
+    } catch (error) {
+      logger.warn("agent_chat.continuation_terminal_watches_read_failed", {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return { prWatchToken, prWatches, wakeups, terminalWatches };
   };
 
   const reportContinuation = (sessionId: string): string | null => {
@@ -68805,6 +68900,9 @@ export function createAgentChatService(args: {
     if (!snapshot) return null;
     if (snapshot.prWatchToken) return snapshot.prWatchToken;
     for (const token of snapshot.wakeups) return token;
+    if (snapshot.terminalWatches) {
+      for (const token of snapshot.terminalWatches) return token;
+    }
     return null;
   };
 
@@ -71881,7 +71979,10 @@ export function createAgentChatService(args: {
     const alertArmed = Boolean(alert?.turnId === resolvedTurnId && alert.parentId === parentSessionId);
     if (alert?.turnId === resolvedTurnId) delete child.alertParent;
     const endContinuations = readContinuationSnapshot(childSessionId);
-    const activeContinuation = endContinuations?.prWatchToken ?? endContinuations?.wakeups.values().next().value ?? null;
+    const activeContinuation = endContinuations?.prWatchToken
+      ?? endContinuations?.wakeups.values().next().value
+      ?? endContinuations?.terminalWatches?.values().next().value
+      ?? null;
     const turnStart = child.turnStartContinuations;
     const matchedTurnStartContinuations = turnStart
       && (turnStart.turnId === resolvedTurnId || (turnStart.turnId === null && resolvedTurnId.startsWith("event-")))
@@ -90965,7 +91066,7 @@ export function createAgentChatService(args: {
 
   class ChildNoteDeferred extends Error {}
   function assertChildNoteReady(managed: ManagedChatSession, metadata: AgentChatSendArgs["metadata"]): void {
-    if (managed.deliveringChildNote && metadata?.agentRelay && metadata.plainPrompt
+    if (managed.deliveringChildNote && (metadata?.agentRelay || metadata?.spawnDispatch) && metadata.plainPrompt
       && (serviceDisposed || managed.closed || managed.deleted || childNoteBlocked(managed))) {
       throw new ChildNoteDeferred(PENDING_INPUT_SEND_BLOCKED_MESSAGE);
     }
@@ -91006,7 +91107,9 @@ export function createAgentChatService(args: {
         sessionId,
         clientSendId: next.id,
         text: next.text,
-        metadata: { agentRelay: { fromSessionId: next.fromSessionId }, plainPrompt: true },
+        metadata: next.kind === "parent_queue"
+          ? { spawnDispatch: { parentSessionId: next.fromSessionId, dispatchedAt: nowIso() }, plainPrompt: true }
+          : { agentRelay: { fromSessionId: next.fromSessionId }, plainPrompt: true },
       }, { awaitDispatch: true, pendingTurnStart });
       if (!managed.deliveredChildNoteIds?.has(next.id)) return;
       await flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${sessionId}.jsonl`), { throwOnError: true });
@@ -91258,18 +91361,40 @@ export function createAgentChatService(args: {
       ? { namesSteer: true, guestId: guestIdOf(args.metadata) } : undefined,
   ));
 
+  const formatPendingInputDeadlineSuffix = (managed: ManagedChatSession): string => {
+    let earliestMs: number | null = null;
+    for (const pending of managed.localPendingInputs.values()) {
+      if (typeof pending.deadlineAtMs !== "number" || !Number.isFinite(pending.deadlineAtMs)) continue;
+      if (earliestMs === null || pending.deadlineAtMs < earliestMs) earliestMs = pending.deadlineAtMs;
+    }
+    if (earliestMs === null) return "";
+    const remainingMs = Math.max(0, earliestMs - Date.now());
+    const remainingSecs = Math.ceil(remainingMs / 1_000);
+    const remainingLabel = remainingSecs >= 60
+      ? `~${Math.ceil(remainingMs / 60_000)}m`
+      : `${remainingSecs}s`;
+    return ` Card deadline: ${new Date(earliestMs).toISOString()} (${remainingLabel} remaining).`;
+  };
+
   const pendingInputBlocksMessageError = (managed: ManagedChatSession): Error => {
     const sessionId = managed.session.id;
+    const openRequests = openPendingInputRequests(managed);
+    const deadlineSuffix = formatPendingInputDeadlineSuffix(managed);
     // Name the commands only when they have a card to work on.
-    if (!openPendingInputRequests(managed).length) {
+    if (!openRequests.length) {
       return new Error(
-        `${PENDING_INPUT_SEND_BLOCKED_MESSAGE} ${BRAND.NAME} could not read what it asks, so only the person can answer it, in that chat.`,
+        `${PENDING_INPUT_SEND_BLOCKED_MESSAGE} ${BRAND.NAME} could not read what it asks, so only the person can answer it, in that chat.${deadlineSuffix}`,
+      );
+    }
+    if (openRequests.every((request) => isUserOnlyConsentCard(request.providerMetadata ?? null))) {
+      return new Error(
+        `${PENDING_INPUT_SEND_BLOCKED_MESSAGE} Only the person can answer this approval card in that chat.${deadlineSuffix}`,
       );
     }
     return new Error(
       `${PENDING_INPUT_SEND_BLOCKED_MESSAGE} See the pending input with \`daex chat pending ${sessionId} --text\`, `
       + `answer it with \`daex chat respond ${sessionId} --option <n> | --text "<answer>" | --approve | --deny\` `
-      + "(chat.respondToInput).",
+      + `(chat.respondToInput).${deadlineSuffix}`,
     );
   };
 
@@ -91301,19 +91426,35 @@ export function createAgentChatService(args: {
     // of starting a second turn that fails as `"Turn already active"`.
     const normalizedKind = normalizeMessageSessionKind(kind);
     const sender = metadata?.agentRelay?.fromSessionId?.trim();
-    const noteSender = sender && sender !== sessionId && !options?.sentByUser
+    const dispatchParent = metadata?.spawnDispatch?.parentSessionId?.trim();
+    const plainDeferredEligible = !options?.sentByUser
+      && !attachments.length && !contextAttachments.length && text.trim() && !leadingPromptCommandCharacter(text);
+    const noteSender = sender && sender !== sessionId && plainDeferredEligible
       && (normalizedKind === "auto" || normalizedKind === "queue")
-      && !attachments.length && !contextAttachments.length && text.trim() && !leadingPromptCommandCharacter(text)
       && (getSessionOrchestrationParentId(sender) ?? sessionService.get(sender)?.orchestrationParentSessionId) === sessionId
       ? sender : null;
+    const targetParentId = getSessionOrchestrationParentId(sessionId) ?? sessionService.get(sessionId)?.orchestrationParentSessionId?.trim() ?? null;
+    const parentCandidate = dispatchParent || sender || null;
+    const parentQueueSender = !noteSender && parentCandidate && parentCandidate !== sessionId && plainDeferredEligible
+      && normalizedKind === "queue"
+      && targetParentId === parentCandidate
+      ? parentCandidate : null;
+    const isPersonOnlyCloudApprovalWait = (target: ManagedChatSession): boolean => {
+      const openCards = openPendingInputRequests(target);
+      return openCards.length > 0 && openCards.every((req) => isUserOnlyConsentCard(req.providerMetadata ?? null));
+    };
     // A startup approval can itself be what the pending send is waiting on.
     const live = managedSessions.get(sessionId);
-    if (hasTurnStartInFlight(sessionId) && !(noteSender && live && childNoteBlocked(live))) {
+    const deferredParentWait = Boolean(parentQueueSender && live && childNoteBlocked(live) && isPersonOnlyCloudApprovalWait(live));
+    if (hasTurnStartInFlight(sessionId) && !((noteSender && live && childNoteBlocked(live)) || deferredParentWait)) {
       await waitForTurnStartInFlight(sessionId);
     }
     const managed = ensureManagedSession(sessionId);
     const statusBefore = managed.session.status;
-    const awaitingInputBefore = hasLivePendingInput(managed) || Boolean(noteSender && childNoteBlocked(managed));
+    const parentCanDefer = Boolean(parentQueueSender && (isPersonOnlyCloudApprovalWait(managed) || managed.deferredChildNotes?.length));
+    const deferredSender = noteSender ?? (parentCanDefer ? parentQueueSender : null);
+    const deferredKind: DeferredChildNote["kind"] = noteSender ? "child_note" : "parent_queue";
+    const awaitingInputBefore = hasLivePendingInput(managed) || Boolean(deferredSender && childNoteBlocked(managed));
     const remoteTwSendId = metadata?.terminalWatchWake ? normalizeClientSendId(clientSendId) : null;
     if (
       remoteTwSendId
@@ -91327,17 +91468,17 @@ export function createAgentChatService(args: {
         throw new Error("Could not verify prior terminal watch delivery from chat history.");
       }
     }
-    const key = noteSender && normalizeClientSendId(clientSendId);
-    const retryId = noteSender && key ? childNoteId(noteSender, key) : null;
+    const key = deferredSender && normalizeClientSendId(clientSendId);
+    const retryId = deferredSender && key ? childNoteId(deferredSender, key) : null;
     if (retryId && managed.deliveredChildNoteIds?.has(retryId)) {
       return { sessionId, kind: normalizedKind, statusBefore, awaitingInputBefore, routedAction: "sendMessage", delivery: "sent" };
     }
-    if (noteSender && (awaitingInputBefore || managed.deferredChildNotes?.length) && !managed.deleted && !managed.closed) {
+    if (deferredSender && (awaitingInputBefore || managed.deferredChildNotes?.length) && !managed.deleted && !managed.closed) {
       const queue = managed.deferredChildNotes ??= [];
-      const id = retryId ?? childNoteId(noteSender, randomUUID());
+      const id = retryId ?? childNoteId(deferredSender, randomUUID());
       if (!queue.some((note) => note.id === id)) {
         if (queue.length >= MAX_PENDING_STEERS) throw new Error("The child note queue is full.");
-        queue.push({ id, text, fromSessionId: noteSender });
+        queue.push({ id, text, fromSessionId: deferredSender, ...(deferredKind === "parent_queue" ? { kind: "parent_queue" } : {}) });
         if (!persistChatState(managed, { fsync: true, callerHandlesFailure: true })) {
           queue.pop();
           throw new Error("Could not save the child note.");
@@ -113560,8 +113701,10 @@ export function createAgentChatService(args: {
         resolve({ decision: "cancel" });
         return;
       }
+      const deadlineAtMs = args.timeoutMs && args.timeoutMs > 0 ? Date.now() + args.timeoutMs : undefined;
       managed.localPendingInputs.set(itemId, {
         request,
+        ...(deadlineAtMs !== undefined ? { deadlineAtMs } : {}),
         resolve,
         ...(args.beforeAccept ? { beforeAccept: args.beforeAccept } : {}),
         ...(args.deliver ? { deliver: args.deliver } : {}),
@@ -116403,7 +116546,11 @@ ${schedule.prompt}`
       }
       return result;
     },
-    expandCliContinuation: async ({ sessionId, text, attachments }: { sessionId: string; text: string; attachments?: AgentChatFileRef[] }) => {
+    expandCliContinuation: async ({ sessionId, text, attachments }: {
+      sessionId: string;
+      text: string;
+      attachments?: AgentChatFileRef[];
+    }) => {
       if (attachments?.length) {
         const row = agentCliActions.target(sessionId, "continue");
         if (!row) throw new AdeExpectedError("This CLI session is unavailable.", "user");
@@ -116411,6 +116558,16 @@ ${schedule.prompt}`
       }
       if (!text?.includes("@") || !isTrackedAgentCliSession(sessionId)) return text;
       return (await chatMentionService.applyChatMentionExpansion({ sessionId, text })).text;
+    },
+    /** Commit `@cloud:` pre-approvals only after a host-verified human CLI message is accepted. */
+    recordCliPersonCloudMentions: ({ sessionId, text }: { sessionId: string; text: string }) => {
+      if (!text?.includes("@cloud:") || !isTrackedAgentCliSession(sessionId)) return;
+      recordCloudMentionPreApprovals({
+        chatSessionId: sessionId,
+        laneId: sessionService.get(sessionId)?.laneId ?? null,
+        projectRoot,
+        text,
+      });
     },
     // Args only: a check never comes from outside this service.
     createScheduledWork: (args: AgentChatCreateScheduledWorkArgs) => createScheduledWork(args),

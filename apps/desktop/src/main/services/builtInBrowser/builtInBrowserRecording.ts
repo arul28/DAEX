@@ -209,34 +209,65 @@ function captureStartScript(fps: number): string {
     push(2, 0, t, new TextEncoder().encode(JSON.stringify({ codec: config.codec, width: w, height: h })));
     return true;
   }
+  var scaleCanvas = null;
+  function fitFrameOntoCanvas(canvas, frame) {
+    var ctx = canvas.getContext("2d");
+    var cw = canvas.width, ch = canvas.height;
+    var fw = frame.displayWidth, fh = frame.displayHeight;
+    if (fw === cw && fh === ch) {
+      ctx.drawImage(frame, 0, 0, cw, ch);
+      return;
+    }
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, cw, ch);
+    var fit = Math.min(cw / fw, ch / fh);
+    var drawW = Math.round(fw * fit);
+    var drawH = Math.round(fh * fit);
+    var drawX = Math.floor((cw - drawW) / 2);
+    var drawY = Math.floor((ch - drawH) / 2);
+    ctx.drawImage(frame, drawX, drawY, drawW, drawH);
+  }
   async function encodeH264(frame, t) {
     var w = frame.displayWidth - (frame.displayWidth % 2);
     var h = frame.displayHeight - (frame.displayHeight % 2);
-    if (w < 2 || h < 2) return;
-    if (!state.encoder || w !== state.encW || h !== state.encH) {
+    if (w < 2 || h < 2) return null;
+    if (!state.encoder) {
       if (!(await configure(w, h, t))) throw new Error("The H.264 encoder refused " + w + "x" + h + ".");
     }
     // Stay real time: a busy encoder drops this frame rather than queueing it.
-    if (state.encoder.encodeQueueSize > 3) return;
+    if (state.encoder.encodeQueueSize > 3) return null;
     var key = state.forceKey || t - state.lastKeyT >= KEY_INTERVAL_S;
-    var cropped = w !== frame.displayWidth || h !== frame.displayHeight
-      ? new VideoFrame(frame, { visibleRect: { x: 0, y: 0, width: w, height: h } })
-      : null;
+    var owned = null;
+    if (w !== state.encW || h !== state.encH) {
+      // Lock the capture dimensions to the initial encoder geometry so mid-video
+      // pane resizes or viewport scale changes never reconfigure or jump scale.
+      if (!scaleCanvas || scaleCanvas.width !== state.encW || scaleCanvas.height !== state.encH) {
+        scaleCanvas = new OffscreenCanvas(state.encW, state.encH);
+      }
+      fitFrameOntoCanvas(scaleCanvas, frame);
+      owned = new VideoFrame(scaleCanvas, { timestamp: frame.timestamp });
+    } else if (w !== frame.displayWidth || h !== frame.displayHeight) {
+      owned = new VideoFrame(frame, { visibleRect: { x: 0, y: 0, width: w, height: h } });
+    }
+    var toEncode = owned || frame;
+    var cloned = null;
     try {
-      state.encoder.encode(cropped || frame, { keyFrame: key });
+      state.encoder.encode(toEncode, { keyFrame: key });
+      cloned = toEncode.clone();
     } finally {
-      if (cropped) cropped.close();
+      if (owned) owned.close();
     }
     if (key) state.lastKeyT = t;
     state.forceKey = false;
     state.frames += 1;
+    return cloned;
   }
   var jpegCanvas = null;
   async function encodeJpeg(frame, t) {
     if (t - state.lastJpegT < 1 / JPEG_MAX_FPS) return;
     var w = frame.displayWidth, h = frame.displayHeight;
-    if (!jpegCanvas || jpegCanvas.width !== w || jpegCanvas.height !== h) jpegCanvas = new OffscreenCanvas(w, h);
-    jpegCanvas.getContext("2d").drawImage(frame, 0, 0, w, h);
+    if (!jpegCanvas) jpegCanvas = new OffscreenCanvas(w, h);
+    fitFrameOntoCanvas(jpegCanvas, frame);
     var blob = await jpegCanvas.convertToBlob({ type: "image/jpeg", quality: 0.85 });
     var data = new Uint8Array(await blob.arrayBuffer());
     push(1, 0, t, data);
@@ -251,10 +282,12 @@ function captureStartScript(fps: number): string {
     }
     var t = sourceTime(frame.timestamp);
     if (state.mode === "h264") {
-      await encodeH264(frame, t);
+      var encoded = await encodeH264(frame, t);
       // Kept for stop: a still tab sends no frames, and the capture must last until then.
-      if (state.last) state.last.close();
-      state.last = frame.clone();
+      if (encoded) {
+        if (state.last) state.last.close();
+        state.last = encoded;
+      }
     } else {
       await encodeJpeg(frame, t);
     }

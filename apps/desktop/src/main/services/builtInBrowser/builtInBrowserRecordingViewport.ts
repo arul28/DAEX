@@ -214,7 +214,12 @@ export function createBuiltInBrowserRecordingViewport(deps: {
   ): void => {
     const state = recordingViewportState(tab);
     if (box && box.width > 0 && box.height > 0) state.box = { width: box.width, height: box.height };
-    const target = tabUsesRecordingViewport(tab) ? recordingViewportFit(state.box) : null;
+    const active = tabUsesRecordingViewport(tab);
+    // Once recording has started with an established scale, lock that scale
+    // until recording ends so pane resizes or park/attend transitions never
+    // shift viewport scale mid-video.
+    if (active && Boolean(tab.recording) && state.target != null) return;
+    const target = active ? recordingViewportFit(state.box) : null;
     if (target === state.target) return;
     state.target = target;
     queueRecordingViewport(tab, state);

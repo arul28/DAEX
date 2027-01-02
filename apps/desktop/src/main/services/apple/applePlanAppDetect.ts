@@ -233,9 +233,18 @@ async function collectFiles(
   const walk = async (dir: string, relBase: string, depth: number): Promise<void> => {
     if (depth > maxDepth || results.length >= MAX_SCAN_FILES) return;
     // Inspect top-level build manifests before sampling nested Swift
-    // sources. A large Sources/ tree must not crowd out the test targets.
+    // sources. A large Sources/ tree must not crowd out the test targets
+    // or Metal shader files.
     const entries = await listSubEntries(dir);
-    const priority = (name: string) => name.endsWith(".xcodeproj") || name === "project.yml" || name === "Package.swift" ? 0 : name === "ios" ? 1 : 2;
+    const priority = (name: string) => (
+      name.endsWith(".xcodeproj") || name === "project.yml" || name === "Package.swift"
+        ? 0
+        : name === "ios"
+          ? 1
+          : name.endsWith(".metal")
+            ? 2
+            : 3
+    );
     entries.sort((a, b) => priority(a.name) - priority(b.name));
     for (const entry of entries) {
       if (results.length >= MAX_SCAN_FILES) break;
@@ -588,7 +597,7 @@ async function classifySingleAppDir(
     capabilityEvidence: [...evidence].sort(), existingTooling: { easJson: hasEasJson, matchfile: hasMatchfileRoot || hasMatchfileFastlane },
     platformTargets: [], minXcodeVersion: null, reasons, hasXCTestTarget: false, jsTestRunners: [] };
 
-  // 3. Scan entitlements, pbxproj, Package.swift, and Swift source files for Apple capabilities & platform targets
+  // 3. Scan entitlements, pbxproj, Package.swift, Metal shaders, and Swift source files for Apple capabilities & platform targets
   const appleFiles = await collectFiles(
     dir,
     (_rel, name) =>
@@ -598,8 +607,17 @@ async function classifySingleAppDir(
       || name === "project.yml"
       || name === "Podfile"
       || name === ".xcode-version"
+      || name.endsWith(".metal")
       || name.endsWith(".swift"),
   );
+  const readableAppleFiles: string[] = [];
+  for (const filePath of appleFiles) {
+    if (filePath.endsWith(".metal")) {
+      evidence.add(`metal:file:${path.basename(filePath)}`);
+    } else {
+      readableAppleFiles.push(filePath);
+    }
+  }
 
   let minXcodeVersion: string | null = null;
   let hasXCTestTarget = false;
@@ -649,7 +667,7 @@ async function classifySingleAppDir(
     }
   }
 
-  for await (const { filePath, text } of readAppleFiles(appleFiles)) {
+  for await (const { filePath, text } of readAppleFiles(readableAppleFiles)) {
     const base = path.basename(filePath);
     if (!text) continue;
 
@@ -725,6 +743,9 @@ async function classifySingleAppDir(
         capabilities.icloud = true;
         evidence.add(`${base}:CloudKit`);
       }
+      if (/sourcecode\.metal\b|[\w.-]+\.metal\b/.test(text)) {
+        evidence.add(`metal:${base}`);
+      }
       if (/SDKROOT\s*[:=]\s*"?iphoneos"?|SUPPORTED_PLATFORMS[^\n]*iphoneos|platform:\s*iOS/i.test(settingsText)) {
         targets.add("ios");
       }
@@ -765,12 +786,18 @@ async function classifySingleAppDir(
         capabilities.iap = true;
         evidence.add("Package.swift:IAP");
       }
+      if (/[\w.-]+\.metal\b|\b(?:MetalPetal|mlx-swift|swift-metal|llama\.cpp|whisper\.cpp)\b/i.test(text)) {
+        evidence.add("metal:Package.swift");
+      }
     }
 
     if (base === "Podfile") {
       if (/RevenueCat|PurchasesHybridCommon/i.test(text)) {
         capabilities.iap = true;
         evidence.add("Podfile:RevenueCat");
+      }
+      if (/[\w.-]+\.metal\b|\b(?:MetalPetal|mlx-swift)\b/i.test(text)) {
+        evidence.add("metal:Podfile");
       }
     }
 
@@ -790,6 +817,9 @@ async function classifySingleAppDir(
       if (/registerForRemoteNotifications\b|UNUserNotificationCenter\b/.test(text)) {
         capabilities.push = true;
         evidence.add(`swift:${base}:Push`);
+      }
+      if (/\bShaderLibrary\b/.test(text)) {
+        evidence.add(`metal:swift:${base}`);
       }
     }
   }
@@ -832,6 +862,11 @@ async function classifySingleAppDir(
     minXcodeVersion,
     reasons,
   };
+}
+
+/** Whether the detected app contains `.metal` shader files or Metal shader dependencies requiring Xcode's Metal Toolchain. */
+export function appUsesMetalShaders(app: Pick<MobilePlanFacts["app"], "capabilityEvidence">): boolean {
+  return app.capabilityEvidence.some((entry) => entry.startsWith("metal:"));
 }
 
 /**
