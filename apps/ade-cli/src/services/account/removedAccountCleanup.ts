@@ -10,6 +10,9 @@ import {
 } from "../../../../desktop/src/main/services/providerLogins/providerLoginApply";
 import { clearProviderLoginState, readSavedLoginState } from "../../../../desktop/src/main/services/providerLogins/providerLoginState";
 import { retireMarkedCodexCopies } from "../../../../desktop/src/main/services/providerLogins/providerLoginCodexAccounts";
+import { codexHomeSignedInByDaex } from "../../../../desktop/src/main/services/adeCloud/cloudCodexPlan";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { PLAN_PROVIDERS } from "../../../../desktop/src/shared/providerPlans";
 import { createProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import { shortHash } from "../../../../desktop/src/main/services/providerLogins/providerLoginPayload";
 import { setCopilotCarriedToken } from "../../../../desktop/src/main/services/providerLogins/providerLoginCopilotEnv";
@@ -113,9 +116,20 @@ async function removeCopiedProviderSignIns(
   }
   setCopilotCarriedToken(null);
   const marks = readSavedLoginState(adeDir);
-  if (marks?.codexAccounts) {
-    const homes = createProviderInstanceStore({ adeDir, env }).conversationHomes("codex");
-    retireMarkedCodexCopies(marks, homes, logger);
+  if (marks?.codexAccounts || isAdeCloudComputer(env)) {
+    const store = createProviderInstanceStore({ adeDir, env });
+    const homes = store.conversationHomes("codex");
+    if (marks?.codexAccounts) retireMarkedCodexCopies(marks, homes, logger);
+    if (isAdeCloudComputer(env)) {
+      for (const home of homes) {
+        if (codexHomeSignedInByDaex(home.configHome)) {
+          safeRemove(path.join(home.configHome, "auth.json"), false, logger, "codex-cloud-plan/auth.json");
+        }
+      }
+      for (const provider of PLAN_PROVIDERS) {
+        store.syncSavedPlans(provider, { main: null, accounts: [] });
+      }
+    }
   }
   clearProviderLoginState(adeDir, marks?.codexAccounts);
 }

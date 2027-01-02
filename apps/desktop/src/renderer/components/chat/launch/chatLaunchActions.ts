@@ -8,6 +8,7 @@ import {
   getChatLaunchLocalRecord,
   markChatLaunchStartFailed,
   noteChatLaunchCancelHere,
+  dismissChatLaunches,
   noteChatLaunchPromptRestored,
   recordChatLaunchAcceptedHeldPaths,
   removeChatLaunch,
@@ -417,6 +418,18 @@ function restoreRequestFor(
       contextAttachments: entry.snapshot.prompt.contextAttachments,
     },
   };
+}
+
+/** Takes a failed launch off this window and gives its prompt back: the send cleared the prompt box. */
+export function hideChatLaunch(launchId: string): void {
+  const entry = getChatLaunchEntry(launchId);
+  if (entry) {
+    const restore = restoreRequestFor(launchId, entry);
+    noteChatLaunchPromptRestored(launchId);
+    queueChatLaunchDraftRestore(restore);
+    announceChatLaunchClosed(closedNoticeFor(entry), restore);
+  }
+  dismissChatLaunches([launchId]);
 }
 
 /** The host refuses because the agent is already running. The launch stays. */

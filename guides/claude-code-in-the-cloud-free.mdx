@@ -11,7 +11,7 @@ Claude Code can clone your repository, edit files and run tests on a DAEX Cloud 
 
 - A DAEX account. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or in the [iPhone app](/devices/iphone-app).
 - A project on DAEX or GitHub. You can start a new project privately on DAEX with no GitHub account, or pick a GitHub repository. Cloud computers start from the branch you pushed.
-- An Anthropic or compatible API key for a Cloud chat, or a Claude Pro or Max subscription for a Cloud CLI session.
+- A Claude Pro or Max subscription, or an Anthropic or compatible API key.
 
 No Claude subscription? DAEX [Free Models](/agents/free-models) run with no AI account.
 
@@ -22,10 +22,10 @@ No Claude subscription? DAEX [Free Models](/agents/free-models) run with no AI a
     Open [app.ade-app.dev](https://app.ade-app.dev) and sign in. Under **Get started with DAEX**, click **Add a project** to start a new project on DAEX or pick a GitHub repository (connect GitHub first for private repositories).
   </Step>
   <Step title="Connect Claude for DAEX Cloud">
-    For a chat, [add an API key](/agents/pick-an-agent#connect-your-api-provider) in **Settings > Providers > API keys** and select Claude Code under **Agents**. To use a Claude subscription instead, start a **CLI session** from the desktop app and run `claude auth login` in the cloud computer’s private terminal when prompted.
+    Run `claude setup-token` on your own computer and paste the token in **Settings > DAEX Cloud > Sign-ins on DAEX Cloud**. [Every Cloud computer can then use your subscription](/agents/pick-an-agent#use-your-subscription-on-daex-cloud). To use an API key instead, [add it](/agents/pick-an-agent#connect-your-api-provider) in **Settings > Providers > API keys** and select Claude Code under **Agents**.
   </Step>
   <Step title="Start a lane on DAEX Cloud">
-    Start a new chat or CLI session. In the **Run on** menu, pick **DAEX Cloud** and leave the size on **Small**. In chat, choose your key in the model picker or [confirm a Cloud default](/agents/pick-an-agent#choose-who-pays-for-a-cloud-chat). Pick a Claude model and send the task. DAEX makes a computer for it, clones the repository and starts Claude Code there.
+    Start a new chat or CLI session. In the **Run on** menu, pick **DAEX Cloud** and leave the size on **Small**. To use a key, choose it in the model picker or [confirm a Cloud default](/agents/pick-an-agent#choose-who-pays-for-a-cloud-chat). Pick a Claude model and send the task. DAEX makes a computer for it, clones the repository and starts Claude Code there.
   </Step>
 </Steps>
 
@@ -57,7 +57,7 @@ Ads are on by default in the US, except California. In California, Canada, the U
 
 ## Chat or CLI
 
-A chat shows Claude’s work as a transcript with tool calls and approval cards. A CLI session runs `claude` in a terminal on the cloud computer. To use a subscription in chat, choose **Run locally + Cloud**. The chat stays on your computer, so it needs to stay awake.
+A chat shows Claude’s work as a transcript with tool calls and approval cards. A CLI session runs `claude` in a terminal on the cloud computer. Both can use your subscription.
 
 <CardGroup cols={2}>
   <Card title="Cloud computers" icon="cloud" href="/cloud/computers">

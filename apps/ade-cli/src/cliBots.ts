@@ -97,9 +97,9 @@ export const SCOUTS_HELP_BODY = `  ${BRAND.BOTS_NAME}: the person's permanent he
   \`show\` prints the ${BRAND.BOT_NOUN}'s chat id, so \`daex chat read <chat>\` works on it.
   \`pin\` takes a ${BRAND.BOT_NOUN} or a chat's id (a chat on this computer, or --machine's); \`list\` shows the pins.
   \`home\` moves a ${BRAND.BOT_NOUN}; \`model\` (alias \`brain\`) sets its model. No one command does both.
-  For a Claude or ChatGPT/Codex subscription, choose another provider's model first.
-  Run daex scouts home <id|name> cloud. After the move, choose the native model again with
-  daex scouts model <id|name> --model <id> --use-api-key to use the saved ${BRAND.CLOUD_NAME} key.
+  On ${BRAND.CLOUD_NAME}, a Claude or ChatGPT model uses the subscription connected for every Cloud computer.
+  To use the saved key instead: daex scouts model <id|name> --model <id> --use-api-key.
+  Where daex providers status says cli_only, choose another provider's model before moving.
   API usage is billed separately. A selected key stays selected within the same provider.
   A ${BRAND.BOT_NOUN} runs only on a model whose chat takes a new message mid-turn: \`model\` refuses any other and
   names the providers that can run one. A model its home doesn't offer is refused with the list it can run.

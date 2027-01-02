@@ -12,6 +12,7 @@ import {
   chatLaunchStore,
   claimChatLaunchWorkGroupFlush,
   clearChatLaunchPendingWorkGroup,
+  dismissChatLaunches,
   getChatLaunchEntry,
   getChatLaunchOriginClientId,
   getChatLaunchPendingWorkGroup,
@@ -24,6 +25,7 @@ import {
   registerChatLaunchLocalRecord,
   resetChatLaunchStartFailure,
   resetChatLaunchStoreForTests,
+  retireChatLaunchBridges,
   setChatLaunchPendingWorkGroup,
   settleChatLaunchWorkGroupFlush,
   useChatLaunchForPane,
@@ -308,6 +310,26 @@ describe("chat launch stand-ins", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("lists a launching CLI under its own id until its terminal's row is there, and drops one the person hid", () => {
+    const cli = (over: Partial<ChatLaunchSnapshot>) => optimistic("launch-1", { kind: "cli", sessionId: null, ...over });
+    const roster = () => selectRosterChatLaunches(chatLaunchRowSourcesNow(), BINDING_A.key, new Set());
+    applyChatLaunchSnapshot(BINDING_A, cli({ sequence: 1 }));
+    expect(mergeChatLaunchRows([], roster())).toMatchObject([{ id: "launch-1", toolType: "claude", ptyId: null, status: "running" }]);
+
+    // Started, and its computer has not listed it yet: the row stays, and the real one wins once it is there.
+    applyChatLaunchSnapshot(BINDING_A, cli({ sessionId: "launch-1", sessionCreated: true, agentStarted: true, phase: "completed", sequence: 2 }));
+    expect(mergeChatLaunchRows([], roster()).map((row) => row.id)).toEqual(["launch-1"]);
+    expect(mergeChatLaunchRows([realRow], roster())).toEqual([realRow]);
+
+    applyChatLaunchSnapshot(BINDING_A, optimistic("launch-2", { kind: "cli", sessionId: null, phase: "failed", sequence: 1 }));
+    retireChatLaunchBridges(["launch-1"]);
+    expect(roster().map((source) => source.snapshot.launchId)).toEqual(["launch-2"]);
+    dismissChatLaunches(["launch-2"], "notice");
+    expect(roster()).toHaveLength(1);
+    dismissChatLaunches(["launch-2"]);
+    expect(roster()).toEqual([]);
   });
 
   it("sends an off-page chat's group edit once, then lets the host's own group show and win", async () => {

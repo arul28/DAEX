@@ -932,12 +932,20 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     resetSharedProviderInstanceStoresForTests();
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-only-"));
   });
-  afterEach(() => {
+  afterEach(async () => {
+    const { setProviderPlanReader } = await import("../../../../desktop/src/main/services/adeCloud/providerPlanSwitch");
+    setProviderPlanReader(null);
+    vi.unstubAllEnvs();
     resetSharedProviderInstanceStoresForTests();
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  const claudeSwitch = async (enabled: boolean) => {
+    const { setProviderPlanReader } = await import("../../../../desktop/src/main/services/adeCloud/providerPlanSwitch");
+    vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "cloudbox01");
+    setProviderPlanReader(async () => ({ signIns: [{ id: "claude-setup", enabled }] }));
+  };
   const claudeEnv = (): NodeJS.ProcessEnv => ({
     HOME: dir, ADE_HOME: dir, CODEX_HOME: path.join(dir, ".codex"), CLAUDE_CONFIG_DIR: path.join(dir, ".claude"),
   });
@@ -1147,6 +1155,15 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     expect(await ready(provider, { cli: true, useStoredKey: vi.fn() })).toBe("missing");
   });
 
+  it("starts an interactive Claude chat on the signed-in computer when Cloud Chat is enabled", async () => {
+    await claudeSwitch(true);
+    await noKeychainLogin();
+    writeClaudeLogin(path.join(dir, ".claude"));
+    const { started } = await bootLaunch(chatRequest("claude"), createProviderReady(async () => [], claudeEnv()));
+    expect(started).toHaveLength(1);
+    expect(started[0]?.chat?.create?.credentialId).toBeUndefined();
+  });
+
   it("refuses a signed-in Claude subscription at boot, before the agent starts", async () => {
     await noKeychainLogin();
     writeClaudeLogin(path.join(dir, ".claude"));
@@ -1176,7 +1193,40 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     expect(reports.some(entry => /can only run in a CLI session/.test(String(entry.error ?? "")))).toBe(false);
   });
 
-  it("refuses a continued chat on a named account at boot rather than restoring it on the default account", async () => {
+  it("starts on the added Claude account that was chosen, and never on another one", async () => {
+    const work = "claude-cloud-work1234";
+    const { encodeCloudSignIn } = await import("../../../../desktop/src/shared/cloudSignIns");
+    const { setProviderPlanReader } = await import("../../../../desktop/src/main/services/adeCloud/providerPlanSwitch");
+    const env = claudeEnv();
+    await claudeSwitch(true);
+    await noKeychainLogin();
+    // This computer's own login works, and must not stand in for the chosen account.
+    writeClaudeLogin(path.join(dir, ".claude"));
+    const request = chatRequest("claude", {
+      launch: { kind: "chat", chat: { create: { instanceId: work }, message: { text: "Fix it" } } },
+    });
+    const vault = {
+      sync: async () => "ready",
+      get: (_scope: string, _kind: string, key: string) =>
+        key === "cloud-claude-setup-v1." + work ? encodeCloudSignIn("sk-ant-oat01-" + "w".repeat(48), 1, "Work") : null,
+    };
+    const ready = createProviderReady(async () => [], env, undefined, undefined, async () => vault);
+    const missing = await bootLaunch(request, ready);
+    expect(missing.started).toEqual([]);
+    expect(missing.reports).toContainEqual(expect.objectContaining({ state: "failed", error: expect.stringContaining("choose another account") }));
+
+    fs.rmSync(path.join(dir, "cloud-launch-cli-only.json"), { force: true });
+    setProviderPlanReader(
+      async () => ({ signIns: [{ id: "claude-setup", enabled: true, accounts: [{ id: work, name: "Work", savedAt: 1 }] }] }),
+      getMachineProviderInstanceStore(env).syncSavedPlans,
+    );
+    const { started } = await bootLaunch(request, ready);
+    expect(started).toHaveLength(1);
+    expect(started[0]?.chat?.create?.instanceId).toBe(work);
+  });
+
+  it.each([true, false])("refuses a continued chat on a named account at boot (subscription chat=%s)", async (enabled) => {
+    await claudeSwitch(enabled);
     await noKeychainLogin();
     writeClaudeLogin(path.join(dir, ".claude"));
     const { reports, started } = await bootLaunch(

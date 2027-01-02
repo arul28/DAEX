@@ -132,11 +132,17 @@ describe("a batch and the Cloud subscription rule", () => {
   /** Rows as planned: the next batch reads them as the account would hold them. */
   const stored = (planned: Awaited<ReturnType<typeof planBotRegistryBatch>>) => planned.map((entry) => ({ ...entry, updatedAt: "2026-12-15T00:00:01.000Z" }));
 
-  it("refuses a model step on a Cloud home, reading the home row a creation's earlier step wrote", async () => {
+  it("takes a subscription model on a Cloud home only while that plan is on, reading the home row a creation's earlier step wrote", async () => {
     // A new scout's home is written first; its model step then sees that home.
     const home = await planBotRegistryBatch([{ part: "home", botId: BOT_SCANNER, value: cloudHome }], []);
     expect(() => planBotRegistryBatch([{ part: "brain", botId: BOT_SCANNER, value: { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null } }], stored(home)))
       .toThrow(/can't use a Claude subscription/);
+    const withPlan = (enabled: boolean) => planBotRegistryBatch(
+      [{ part: "brain", botId: BOT_SCANNER, value: { modelId: SUBSCRIPTION_MODEL, reasoningEffort: null } }], stored(home),
+      { readCloudKeys: async () => ({ unknown: false, signIns: [{ id: "claude-setup", method: "key", saved: false, enabled }] }) },
+    );
+    await expect(withPlan(false)).rejects.toThrow(/can't use a Claude subscription/);
+    expect(await withPlan(true)).toHaveLength(1);
   });
 
   const key = { id: "claude", method: "key", saved: true, eligibleForExplicitUse: true } as const;

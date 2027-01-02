@@ -212,7 +212,8 @@ struct CtoGeneralPage: View {
       BotCloudKeyNotice(
         route: keyRoute,
         unsavedModel: refusedMainPick.map { $0.option.displayName },
-        disabled: modelBusy
+        disabled: modelBusy,
+        onUseSubscription: refusedMainPick == nil && usesDefaultKey ? { Task { await setDefaultKey(false) } } : nil
       ) {
         Task { @MainActor in
           if var pick = refusedMainPick {
@@ -570,7 +571,7 @@ struct CtoGeneralPage: View {
        ctoRuntimeProvider(modelId: previous.modelId, provider: previous.provider) == pick.runtime {
       preferences.instanceId = previous.instanceId
     }
-    // On DAEX Cloud a subscription can't run it: refused before anything is saved.
+    // On DAEX Cloud with the subscription's switch off, only a key runs it: refused before anything is saved.
     let onDefaultKey = preservedCredentialId == BotRegistry.defaultCredentialId
     if homeOnCloud, BotNativeProvider(rawValue: pick.runtime) != nil, preservedPresetId == nil, preservedCredentialId == nil || onDefaultKey {
       let next = BotBrain(modelId: option.id, reasoningEffort: reasoning, useApiKey: onDefaultKey ? true : nil)

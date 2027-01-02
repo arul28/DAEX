@@ -108,6 +108,15 @@ const userKeyAad = (userId: string): string => `ade.cloud.chat.user-key.v1\0${us
 
 /** This user's key, made on first use. Null when `CLOUD_CHAT_MASTER_KEY` is missing or wrong. */
 export async function userKeys(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MASTER_KEY">, userId: string, now: number): Promise<UserKeys | null> {
+  return readOrCreateUserKeys(env, userId, now, true);
+}
+
+/** This user's existing key only (never creates a row). For erasure/cleanup so retries never recreate `cloud_user_keys`. */
+export async function existingUserKeys(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MASTER_KEY">, userId: string): Promise<UserKeys | null> {
+  return readOrCreateUserKeys(env, userId, 0, false);
+}
+
+async function readOrCreateUserKeys(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MASTER_KEY">, userId: string, now: number, create: boolean): Promise<UserKeys | null> {
   const master = await masterKey(env);
   if (!master) {
     logCloud("cloud.chat_key_unavailable", { userId });
@@ -116,6 +125,7 @@ export async function userKeys(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MASTER_KEY
   const read = () => env.DB.prepare("select sealed_key from cloud_user_keys where user_id = ?").bind(userId).first<{ sealed_key: string }>();
   let row = await read();
   if (!row) {
+    if (!create) return null;
     // Insert first, then read back: two first writes race and both must use the winner.
     const fresh = crypto.getRandomValues(new Uint8Array(32));
     const sealed = await sealText(master.key, userKeyAad(userId), fresh);

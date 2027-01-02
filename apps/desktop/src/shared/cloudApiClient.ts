@@ -17,6 +17,7 @@ import { apiConnectionId, apiConnectionPath, connectionPreferencesPath, type Api
 
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
 import { KNOWN_ADE_FREE_MODEL_ALIASES } from "./adeFreeModels";
+import type { CodexPlanSignIn, CodexPlanSignInStatus, CodexPlanToken } from "./providerPlans";
 import type { RoutineEventFilter } from "./routineEventFilter";
 import type {
   AgentLedgerDeleteResponse,
@@ -294,6 +295,8 @@ type RequestOptions = {
   rawResponse?: boolean;
   /** The retry after a `401 account_token_stale`: asks for a renewed token. */
   renewedToken?: boolean;
+  /** The account the first attempt went out for. Its retry never goes out for another one. */
+  subject?: string | null;
   /** Opt in to `If-None-Match` / `304 Not Modified` caching scoped by account subject. */
   conditional?: boolean;
 };
@@ -366,6 +369,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     const combinedWriteEpoch = () => coalescer.currentWriteEpoch() + getSharedCloudWriteEpoch();
     const startWriteEpoch = combinedWriteEpoch();
     let conditionalLookup: ConditionalEtagLookup<unknown> | null = null;
+    let subject: string | null = null;
     if (!init.anonymous) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const late = new Promise<never>((_resolve, reject) => {
@@ -377,9 +381,13 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       tokenWait.catch(() => undefined);
       const token = await Promise.race([tokenWait, late]).finally(() => clearTimeout(timer));
       if (!token) throw markExpected(new CloudApiError(`Sign in to ${BRAND.NAME} to use ${BRAND.CLOUD_NAME}.`, "unauthorized", 401), "user");
+      subject = jwtSubjectScope(token);
+      if (init.subject && subject !== init.subject) {
+        throw markExpected(new CloudApiError(`You switched ${BRAND.NAME} accounts, so this did not go through. Try again.`, "account_changed", 401), "user");
+      }
       headers.authorization = `Bearer ${token}`;
       if (conditionalRead) {
-        conditionalSubject = jwtSubjectScope(token);
+        conditionalSubject = subject;
         if (conditionalSubject && !headers["if-none-match"]) {
           conditionalLookup = etagCache.lookup(conditionalSubject, requestUrl);
           if (conditionalLookup) headers["if-none-match"] = conditionalLookup.etag;
@@ -439,7 +447,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
           response.status === 401 && !init.anonymous && !init.raw && !init.renewedToken
           && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "account_token_stale"
         ) {
-          return await request<T>(method, path, { ...init, renewedToken: true });
+          return await request<T>(method, path, { ...init, renewedToken: true, subject });
         }
         if (response.status === 401 && parsed && typeof parsed === "object" && (parsed as { code?: unknown }).code === "account_token_stale") {
           throw new CloudApiError(`A computer was removed from your account, so ${BRAND.NAME} has to refresh your sign-in. Try again in a few minutes.`, "account_token_stale", 401);
@@ -834,10 +842,20 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     accountSignIns: (options?: { deadlineAtMs: number }) =>
       request<CloudAccountSignInsWithCarried>("GET", CLOUD_PATHS.signIns, { deadlineAtMs: options?.deadlineAtMs }),
     /** An API key saved to the account vault. */
-    saveAccountSignIn: (signInId: string, key: string) =>
-      request<CloudAccountSignIns>("PUT", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`, { body: { key } }),
+    saveAccountSignIn: (signInId: string, key: string, name?: string) =>
+      request<CloudAccountSignIns>("PUT", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`, { body: { key, ...(name ? { name } : {}) } }),
     removeAccountSignIn: (signInId: string) =>
       request<CloudAccountSignIns>("DELETE", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`),
+    /** Starts (or shows again) the ChatGPT sign-in for a Codex account: `codex-plan` or an added one (`providerPlans.ts`). */
+    startCodexSignIn: (accountId: string) =>
+      request<CodexPlanSignIn>("POST", `${CLOUD_PATHS.signIns}/${encodeURIComponent(accountId)}/sign-in`, { body: {} }),
+    readCodexSignIn: (accountId: string, signInId: string) =>
+      request<CodexPlanSignInStatus>("POST", `${CLOUD_PATHS.signIns}/${encodeURIComponent(accountId)}/sign-in/${encodeURIComponent(signInId)}`, { body: {} }),
+    /** From a Cloud computer: the account's current access token. `rejectedSha256`: the one ChatGPT just refused. */
+    codexPlanToken: (accountId: string, instanceId: string, rejectedSha256?: string) =>
+      request<CodexPlanToken>("POST", `${CLOUD_PATHS.signIns}/${encodeURIComponent(accountId)}/token`, {
+        body: rejectedSha256 ? { rejectedSha256 } : {}, headers: { [CLOUD_INSTANCE_HEADER]: instanceId },
+      }),
     /** Models per provider, for a picker before any computer exists. This app knows free models (their Free page and consent), so it asks for them. */
     modelCatalog: () => request<CloudModelCatalog>("GET", `${CLOUD_PATHS.models}?${CLOUD_MODELS_FREE_QUERY}=1&${knownFreeModels}`),
     /* ---- Lanes kept without a computer (impl-renderer-core; ADE Web) ---- */

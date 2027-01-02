@@ -1,4 +1,6 @@
 import { runtimeCatalogModelIds } from "./runtimeCatalogModelIds";
+import { isPlanProvider } from "../../../shared/providerPlans";
+import { planConnection, savedPlanNow, useProviderPlans } from "../../lib/providerPlanSwitch";
 import { isProviderSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
@@ -10599,6 +10601,11 @@ function AgentChatPaneContent({
     if (!selectedSessionId && draftOpenCode) return "opencode";
     return resolveChatRuntimeProvider(resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors));
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget, draftOpenCode, sessionRoutePick, activeLaunchTarget]);
+  const plans = useProviderPlans();
+  const planRunsInCloudChat = (provider: string | null) => isPlanProvider(provider) && plans[provider].enabled;
+  // An open chat keeps its API key until it moves to another provider, or the person picks an account.
+  const planRunsInOpenChat = (provider: string | null) => planRunsInCloudChat(provider)
+    && (!selectedSession?.credentialId || selectedSession.provider !== provider);
   const cloudSubscriptionProvider: "claude" | "codex" | null =
     (sessionProvider === "claude" || sessionProvider === "codex")
     && (selectedSessionId || !draftCredentialId || draftCredentialId === "default")
@@ -19407,35 +19414,6 @@ function AgentChatPaneContent({
     for (const path of snapshot.stagedHeldAttachmentPaths ?? []) sentHeldAttachmentPathsRef.current.add(path);
   }, [companionStateKey, composerDraftStorageKeyValues, initialNativeControls, setAttachmentsRenumbered, updateSubmittedDraftTextEdit, workDraftProjectStateKey]);
 
-  // A CLI launch has no thread until the session exists. The prompt stays in
-  // the composer through fetch and checkout, and leaves once the session is
-  // actually starting. Cancel and dismissing the slide-out during fetch then
-  // cannot drop the text on the floor.
-  const clearedCliLaunchIdsRef = useRef(new Set<string>());
-  const cliLaunchReadyToClear = useChatLaunchSelector(
-    (state) => Object.values(state.entries)
-      .filter((entry) => {
-        const snapshot = entry.snapshot;
-        return snapshot.kind === "cli"
-          && snapshot.originClientId === getChatLaunchOriginClientId()
-          && (snapshot.phase === "awaiting-client" || snapshot.agentStarted || Boolean(snapshot.sessionId));
-      })
-      .map((entry) => entry.launchId)
-      .sort()
-      .join("\n"),
-    (left, right) => left === right,
-  );
-  useEffect(() => {
-    if (!isWorkDraftComposer || !cliLaunchReadyToClear) return;
-    for (const launchId of cliLaunchReadyToClear.split("\n")) {
-      if (!launchId || clearedCliLaunchIdsRef.current.has(launchId)) continue;
-      const draftSnapshot = getChatLaunchLocalRecord(launchId)?.draftSnapshot ?? null;
-      if (!draftSnapshot) continue;
-      clearedCliLaunchIdsRef.current.add(launchId);
-      clearDraftLaunchComposer(draftSnapshot);
-    }
-  }, [clearDraftLaunchComposer, cliLaunchReadyToClear, isWorkDraftComposer]);
-
   useEffect(() => {
     if (!forceDraft) return;
     // A ready launch can outlive the pane that started it. Wait for this
@@ -20202,9 +20180,9 @@ function AgentChatPaneContent({
   // "Auto-create lane" launches (chat or CLI, foreground or background) are
   // owned by the brain: this picks the chat's session id and the lane's id,
   // shows the launch at once, and fires `chatLaunch.start` without waiting.
-  // A foreground chat opens immediately with its prompt bubble and a live
-  // setup card; background chats and CLI launches stay on the draft and report
-  // in the Launches slide-out. Nothing here awaits before the UI moves.
+  // A foreground chat or CLI opens immediately with its prompt and a live
+  // setup card; a background one stays on the draft and reports in the
+  // Launches slide-out. Nothing here awaits before the UI moves.
   /**
    * The chat a draft launch starts, with the same "remember what I launched
    * with" write the direct create path makes. Throws when the model pick or
@@ -20373,13 +20351,14 @@ function AgentChatPaneContent({
           },
         };
       }
-      if (copyFirst && kind === "chat") {
+      if (copyFirst) {
         // Only this window knows the launch until the computer takes it: the
         // draft is saved before anything starts or the composer clears, so
         // closing the window in the middle of the copy keeps it.
         const { repoKey, machine, destination } = copyFirst.start.job;
         const saved = keepCopyDraft({
           launchId,
+          kind: args.kind,
           bindingKey: launchBinding.key,
           projectRoot: projectRoot ?? null,
           draftSnapshot: snapshot,
@@ -20415,19 +20394,17 @@ function AgentChatPaneContent({
     clearNewLaneConfig();
     const launchedLead = run.chat?.create.lead;
     if (launchedLead) showLaunchedLead(launchId, launchedLead, OPTIMISTIC_LAUNCH_TTL_MS);
-    const opensNow = kind === "chat" && mode === "foreground" && canRefreshPinnedProject(launchBinding);
-    if (opensNow) {
+    const opensNow = mode === "foreground" && canRefreshPinnedProject(launchBinding);
+    if (opensNow && kind === "chat") {
       stashComposerDockOrigin(launchId, findDraftComposerHandoffElement(shellRef.current), {
         departingScope: draftDepartingScope(shellRef.current),
       });
     }
-    // CLI keeps the prompt until the session exists (see the effect above).
-    // A chat opens its thread now, so the composer can clear with it.
+    // The composer clears with the send: the chat or CLI has its row now, and a
+    // cancelled or refused launch puts the prompt back.
     // The pictures keep their originals until the launch is confirmed below.
-    if (kind !== "cli") {
-      if (copyFirst) whenChatLaunchTaken(launchId, () => dropCopyDraft(launchId));
-      clearDraftLaunchComposer(snapshot, { preserveOriginals: true });
-    }
+    if (copyFirst) whenChatLaunchTaken(launchId, () => dropCopyDraft(launchId));
+    clearDraftLaunchComposer(snapshot, { preserveOriginals: true });
     if (opensNow) {
       // A new DAEX Cloud lane's chat runs on its new computer, not on
       // `launchBinding` (the repository to clone): its pin is the launch's
@@ -20436,7 +20413,7 @@ function AgentChatPaneContent({
         laneId: newLaneId,
         laneName,
         sessionId: launchId,
-        draftKind: "chat",
+        draftKind: kind,
         launchPending: true,
         // A copy to another computer has no pin until the project is there either.
         ...(cloud || copyFirst ? { pinFromCloudLaunch: true } : { pin: launchBinding }),
@@ -22644,7 +22621,7 @@ function AgentChatPaneContent({
       ? sessionRoutePick.cloudKeyVersion ?? "unverified" : null,
     visible: isTileVisible,
     provider: sessionProvider,
-    nativePick: cloudSubscriptionProvider !== null,
+    nativePick: cloudSubscriptionProvider !== null && !planRunsInOpenChat(cloudSubscriptionProvider),
     machineRoute: Boolean(cloudWorkChat && cloudSubscriptionProvider
       && (!cloudWorkChat.instanceId || isDefaultProviderInstanceId(cloudWorkChat.instanceId))
       && connectionsByProvider?.[cloudSubscriptionProvider]?.authMethod === "custom"),
@@ -22659,6 +22636,7 @@ function AgentChatPaneContent({
   const recovery = pendingCloudChoice && (pendingCloudChoice.id.startsWith("api:")
     || pendingCloudChoice.id === "account:google" || pendingCloudChoice.id === "account:github"
     || pendingCloudChoice.id === "account:grok"
+    || (pendingCloudChoice.id.startsWith("account:") && planRunsInCloudChat(pendingCloudChoice.harness))
     || (pendingCloudChoice.id === "key:xai:default" && !cloudRecovery.grokBlock))
     ? { ...cloudRecovery, blocked: null, geminiBlock: null, grokBlock: null, reason: null }
     : cloudRecovery;
@@ -26414,13 +26392,13 @@ function AgentChatPaneContent({
   // A picked computer that gets its copy with the send stands in for the tab's machine.
   const { pick: draftCopyPick, setPick: setDraftCopyPick } = useDraftCopyPick(workDraftProjectStateKey ?? "");
   // A window that closed in the middle of a copy leaves its draft here, with the computer it was for.
-  const recoversCopyDrafts = isWorkDraftComposer && workDraftKind === "chat";
+  const recoversCopyDrafts = isWorkDraftComposer && (workDraftKind === "chat" || workDraftKind === "cli") ? workDraftKind : null;
   const recoverBindingKey = projectBinding?.key ?? null;
   const recoverAccount = accountScopeValue;
   useEffect(() => {
     // A kept draft names its account: nothing comes back before the account is known.
     if (!recoversCopyDrafts || recoverAccount === undefined || (!recoverBindingKey && !projectRoot)) return;
-    return recoverCopyDrafts({ bindingKey: recoverBindingKey, projectRoot }, ({ machine }) => {
+    return recoverCopyDrafts(recoversCopyDrafts, { bindingKey: recoverBindingKey, projectRoot }, ({ machine }) => {
       if (machine.targetId) setDraftCopyPick({ targetId: machine.targetId, name: machine.name });
     });
   }, [projectRoot, recoverAccount, recoverBindingKey, recoversCopyDrafts, setDraftCopyPick]);
@@ -27495,7 +27473,7 @@ function AgentChatPaneContent({
   const nativeCloudDraft = cloudChatDraft ? cloudSubscriptionProvider : null;
   // The picker can show both providers even when a different model is selected.
   const cloudConnectionTarget = selectedSessionId ? Boolean(cloudWorkChat) : adeCloudMode || directCloudDraft;
-  const draftKeys = useCloudKeyStatus(cloudConnectionTarget && !selectedSessionId && isTileVisible ? "draft" : null);
+  const draftKeys = useCloudKeyStatus(cloudConnectionTarget && !selectedSessionId && isTileVisible ? "draft" : null, true);
   const pickerKeys = cloudWorkChat ? recovery : draftKeys;
   // A Personal file owner is not a project pin. Only Work names a machine here.
   const connectionPin = activeComposerRuntimeBinding;
@@ -27831,18 +27809,25 @@ function AgentChatPaneContent({
       connection: nativeKeyConnection(billingProvider, draftKeyVersion), by: "person", machineKey: DAEX_CLOUD_WHERE_KEY,
     }));
   }, [billingProvider, draftKeyVersion]);
+  const chooseDraftPlan = (provider: "claude" | "codex") => setDraftPayer(payerForChoice({
+    connection: planConnection(provider), machineKey: DAEX_CLOUD_WHERE_KEY, by: "person",
+  }));
   const showCloudBilling = Boolean(billingProvider && (useCloudKey || ((googleDraft || grokDraft) && (canUseKey || nativeSignInKeyBlocked))));
   const directMachineRoute = directCloudDraft && nativeCloudDraft && !draftAccountId && !activeHarnessPresetId
     && connectionsByProvider?.[nativeCloudDraft]?.authMethod === "custom";
-  const cloudClaudeCli = Boolean(nativeCloudDraft && !useCloudKey && (!directMachineRoute || requestedCloudKey));
-  const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
+  const cloudClaudeCli = Boolean(nativeCloudDraft && !(planRunsInCloudChat(nativeCloudDraft) && !requestedCloudKey) && !useCloudKey && (!directMachineRoute || requestedCloudKey));
   const grokUnsettledBlock = grokDraft && !draftPayer.grokAccount && !requestedCloudKey && !draftPayer.automaticCloudKey
     && !isFreeModelId(modelId) && (draftKeyStatus === "loading" || draftKeyStatus === "unknown");
+  // A saved key pays by default, so an unread one could bill without showing it.
+  const planUnsettledBlock = nativeCloudDraft !== null && planRunsInCloudChat(nativeCloudDraft) && !requestedCloudKey
+    && !draftPayer.chosen?.connection && !draftAccountId && !activeHarnessPresetId && !directMachineRoute
+    && (draftKeyStatus === "loading" || draftKeyStatus === "unknown");
+  const cloudClaudePaused = (cloudClaudeCli || planUnsettledBlock) && draftKeyStatus !== "loading";
   const cloudClaudeBlock = grokUnsettledBlock
     ? (draftKeyStatus === "loading"
       ? "Checking saved API keys…"
       : "Couldn’t check your Cloud xAI API key. Retry or choose Grok Build sign-in in the model picker.")
-    : !cloudClaudeCli && !nativeSignInKeyBlocked ? null : draftKeyStatus === "loading"
+    : !cloudClaudeCli && !planUnsettledBlock && !nativeSignInKeyBlocked ? null : draftKeyStatus === "loading"
       ? "Checking saved API keys…" : "Choose how to continue above.";
   cloudDraftBlocked.current = Boolean(cloudClaudeBlock);
   useEffect(() => {
@@ -27858,9 +27843,8 @@ function AgentChatPaneContent({
     // A chat whose ADE Cloud computer was deleted has no computer to sign in
     // on: its next message goes through the account to a new computer.
     if (!signInProvider || awaitingTerminalSignIn === signInProvider || turnActive || subagentView || chatScope || draftSkipsLocalSignIn || chatComputerDeleted) return null;
-    // Signing in on the computer cannot unblock a subscription in Cloud Chat.
-    // The Cloud strip handles missing, rejected and unselected keys instead.
-    if (cloudWorkChat && cloudSubscriptionProvider === signInProvider) return null;
+    // Keep paid key recovery separate from the interactive subscription flow.
+    if (cloudWorkChat && cloudSubscriptionProvider === signInProvider && !planRunsInOpenChat(signInProvider)) return null;
     const machineKey = activeComposerRuntimeBinding?.key ?? "tab";
     // A failed sign-in asks for a login only when this chat runs on that login:
     // a custom provider or a key brings its own, so the harness's sign-out is
@@ -27876,13 +27860,15 @@ function AgentChatPaneContent({
     }
     if (
       !sessionRunsInACloud
+      && !(cloudWorkChat && planRunsInOpenChat(signInProvider) && !activeHarnessPresetId)
       && signInLoginProvider
       && providerLoginMissing(signInLoginProvider, connectionsByProvider?.[signInLoginProvider])
     ) {
       return { provider: signInLoginProvider, reason: "no-login", key: `${machineKey}:${signInLoginProvider}:no-login` };
     }
     return null;
-  }, [activeComposerRuntimeBinding?.key, awaitingTerminalSignIn, chatComputerDeleted, chatSignInFailure, chatSignInOwnerOff, cloudWorkChat, cloudSubscriptionProvider, draftSkipsLocalSignIn, chatScope, sessionRunsInACloud, connectionsByProvider, signInLoginProvider, signInProvider, subagentView, turnActive]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `plans` stands for `planRunsInOpenChat`
+  }, [plans, activeHarnessPresetId, selectedSession?.credentialId, selectedSession?.provider, activeComposerRuntimeBinding?.key, awaitingTerminalSignIn, chatComputerDeleted, chatSignInFailure, chatSignInOwnerOff, cloudWorkChat, cloudSubscriptionProvider, draftSkipsLocalSignIn, chatScope, sessionRunsInACloud, connectionsByProvider, signInLoginProvider, signInProvider, subagentView, turnActive]);
   /**
    * The same card for a draft bound for ADE Cloud, asked of the account's ADE
    * Cloud sign-ins (`useAdeCloudSignInNeed`), not of this computer. Send stays
@@ -28590,6 +28576,9 @@ function AgentChatPaneContent({
       const keyOff = recovery.ready && !recovery.onKey && connectionPicker?.harnesses[provider]?.sources
         .find(source => source.id === key.source)?.connections
         .some(entry => entry.id === key.id && entry.blocked?.kind === "off");
+      // A plan nobody signed in here would only swap one block for another.
+      const planPick = savedPlanNow(provider) ? planConnection(provider) : connectionPicker?.harnesses[provider]?.sources
+        .flatMap(source => source.connections).find(entry => entry.id.startsWith("account:") && !entry.blocked);
       return (
         <CloudChatRecovery
           provider={provider}
@@ -28606,6 +28595,10 @@ function AgentChatPaneContent({
               setCloudKeySheet({ provider, scope: keySheetScope });
             }
           }}
+          onPlan={planRunsInCloudChat(provider) && planPick ? () => setSessionRoutePick({
+            sessionId: cloudWorkChat.sessionId, presetId: null, connection: planPick,
+          }) : undefined}
+          onConnectPlan={planRunsInCloudChat(provider) ? () => navigate(settingsRouteFor("integrations.ade-cloud-sign-ins")) : undefined}
           onCli={ready && !cloudWorkChat.orchestrationParentSessionId && !cloudWorkChat.launchedBySessionId && !cloudWorkChat.automationId ? () => {
             cliPickRequest.current++;
             setCliHandoff({ sessionId: cloudWorkChat.sessionId, provider, modelId });
@@ -28663,7 +28656,7 @@ function AgentChatPaneContent({
       );
     }
     if (!providerSignInShown) {
-      if (!showCloudBilling && !cloudClaudeCli && !adeCloudSignInNeed && !scopeSignInProvider && !modelUpgradeStrip && !cutShortStrip && !openCodeConnectedName) return null;
+      if (!showCloudBilling && !cloudClaudeCli && !cloudClaudePaused && !adeCloudSignInNeed && !scopeSignInProvider && !modelUpgradeStrip && !cutShortStrip && !openCodeConnectedName) return null;
       return (
         <ComposerNoticeStack>
           {scopeSignInProvider ? (
@@ -28694,13 +28687,11 @@ function AgentChatPaneContent({
                 ? chooseCloudKey()
                 : setCloudKeySheet({ scope: keySheetScope, provider: billingProvider === "grok" ? "grok" : "antigravity" }) : undefined}
               canUseKey={canUseKey}
-              onChange={billingProvider !== "antigravity" && billingProvider !== "grok" && !onShowCliDraft ? undefined : () => {
+              planInChat={planRunsInCloudChat(billingProvider)}
+              onChange={billingProvider !== "antigravity" && billingProvider !== "grok" && !onShowCliDraft && !planRunsInCloudChat(billingProvider) ? undefined : () => {
               if (useCloudKey && billingProvider !== "antigravity" && billingProvider !== "grok") {
-                setDraftPayer(payerForChoice({
-                  connection: { harness: billingProvider, id: `account:${billingProvider}`, source: billingProvider === "claude" ? "claude" : "chatgpt" },
-                  machineKey: DAEX_CLOUD_WHERE_KEY, by: "person",
-                }));
-                onShowCliDraft?.();
+                chooseDraftPlan(billingProvider);
+                if (!planRunsInCloudChat(billingProvider)) onShowCliDraft?.();
               } else if (billingProvider === "grok") {
                 setSeenAutoGrokKey(null);
                 if (useCloudKey || grokKeyBlocked) setDraftPayer({ brain: {}, grokAccount: true, grokMachineKey: DAEX_CLOUD_WHERE_KEY });
@@ -28723,6 +28714,7 @@ function AgentChatPaneContent({
                 else setCloudKeySheet({ provider: nativeCloudDraft, scope: keySheetScope });
               }}
               paused={cloudClaudePaused}
+              onPlan={planRunsInCloudChat(nativeCloudDraft) ? () => chooseDraftPlan(nativeCloudDraft) : undefined}
               onCli={() => onShowCliDraft?.()}
               onOffload={() => offloadDraft(
                 adeCloud.os === "mac" ? "@cloud:mac" : `@cloud:linux?size=${adeCloud.tierId}`,
@@ -28789,6 +28781,7 @@ function AgentChatPaneContent({
         >
           <ChatSignInCard
             need={providerSignInShown}
+            cloudSubscription={Boolean(cloudWorkChat && !selectedSession?.credentialId && !activeHarnessPresetId)}
             pin={signInPin}
             runsHere={signInRunsHere}
             machineName={signInMachineName}
@@ -28869,6 +28862,7 @@ function AgentChatPaneContent({
     signInMachineName,
     signInRunsHere,
     stripTerminalSignInKey,
+    plans,
   ]);
   const providerSignInSlot = useMemo(() => {
     const session = selectedSession;
@@ -32268,8 +32262,11 @@ function AgentChatPaneContent({
               : recovery.blocked ?? payerBlock ?? openCodeSendBlockReason ?? cloudClaudeBlock ?? sendBlockedReason ?? continuityRecoverySendBlockReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null}
             onSendBlocked={recovery.blocked ? undefined
               : payerBlock && payerBlock === connectionPicker?.error ? refreshConnections
+              : payerBlock && connectionPicker?.machineRead?.status === "partial" ? connectionPicker.machineRead.retry
               : retryPayerKeptSeparate
-              ?? (payerBlock || cloudClaudePaused ? undefined : openCodeSendBlockReason ? (openCodeKeyElsewhere ? undefined : askForOpenCodeKey) : handleSendBlocked)}
+              ?? (grokUnsettledBlock && draftKeyStatus === "unknown" ? draftKeys.refresh
+                : payerBlock || cloudClaudePaused ? undefined
+                : openCodeSendBlockReason ? (openCodeKeyElsewhere ? undefined : askForOpenCodeKey) : handleSendBlocked)}
             sendBlockExempt={recovery.blocked || openCodeSendBlockReason || payerBlock || cloudClaudePaused ? undefined : sendRunsWithoutSignIn}
             onOpenLinearSettings={openLinearSettings}
             launchPromptClipboardEnabled={launchPromptClipboardEnabled}

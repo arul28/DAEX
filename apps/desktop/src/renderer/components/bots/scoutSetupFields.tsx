@@ -18,6 +18,7 @@ import { retryCloudAccountRead, useCloudAccount, useCloudAccountReadFailed } fro
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice/Banner";
 import { nativeKeyedProviderOf } from "../../../shared/backgroundModel";
+import { useProviderPlan } from "../../lib/providerPlanSwitch";
 import { useHomeKey } from "../shared/HomeApiKey";
 import { BotBrainPicker, useBotHomeModelOptions } from "./BotBrainPicker";
 import { useBotWhereOptions, type BotWhereOption } from "./botWhereOptions";
@@ -156,11 +157,13 @@ export function useScoutSetupForm({
     cloudReadFailed,
   });
   const cloudFull = cloudLine?.full ?? false;
-  // A Cloud Scout cannot open the subscription CLI. Resolve the selected
-  // key before provisioning its computer, even if the key was since removed.
+  // Resolve a selected key before provisioning its computer, even if the key
+  // was since removed. Without one the subscription runs the Scout, unless its
+  // switch is off (`providerPlans.ts`).
   const keyProvider = cloudPicked && brain ? nativeKeyedProviderOf(brain.modelId) : null;
+  const planOn = useProviderPlan(keyProvider).enabled;
   const cloudKey = useHomeKey(keyProvider ?? "codex", "cloud", Boolean(keyProvider && brain?.useApiKey));
-  const needsKey = keyProvider !== null && (!brain?.useApiKey || cloudKey.status !== "ready");
+  const needsKey = keyProvider !== null && (brain?.useApiKey ? cloudKey.status !== "ready" : !planOn);
   const homeBlocked = !disabledHome && (needsKey || !where || cloudFull || cloudState !== "known" || (cloudPicked && scoutCloudSizeBlock(cloudAccount, cloudSizeId) != null));
 
   const createScout = async (projectNote: BotProjectNote): Promise<BotSummary | null> => {

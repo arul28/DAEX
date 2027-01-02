@@ -35,8 +35,11 @@ export function lastFailure(events: readonly AgentChatEventEnvelope[], sessionId
 
 /** Asking a connected computer that doesn't answer can take minutes. Until it does, the keys are "unknown". */
 const KEYS_UNKNOWN_AFTER_MS = 15_000;
+/** A new chat waits for the keys: 3, 6, 12, 24 and 48 seconds after a read that did not settle them. */
+const KEYS_RETRY_MS = 3_000;
+const KEYS_RETRIES = 5;
 
-export function useCloudKeyStatus(scope: string | null) {
+export function useCloudKeyStatus(scope: string | null, retryUnknown = false) {
   const account = useAccountScope();
   const [tick, setTick] = useState(0);
   const readKey = scope && account !== undefined ? JSON.stringify([account, scope, tick]) : null;
@@ -47,14 +50,20 @@ export function useCloudKeyStatus(scope: string | null) {
       return;
     }
     let request = 0;
+    let retries = 0;
+    let retry: number | undefined;
     const refresh = () => {
       const id = ++request;
+      window.clearTimeout(retry);
       const stamp = accountReadStamp();
       void readCloudKeys().catch(() => null).then((rows) => {
         if (id !== request) return;
         // The account was read again meanwhile: without a new read the status stays "loading".
         if (!isAccountReadCurrent(stamp)) return refresh();
         setKeys({ scope: readKey, saved: rows });
+        if (retryUnknown && retries < KEYS_RETRIES && (!rows || rows.claude === "unknown" || rows.codex === "unknown")) {
+          retry = window.setTimeout(refresh, KEYS_RETRY_MS * 2 ** retries++);
+        }
       });
     };
     refresh();
@@ -67,11 +76,12 @@ export function useCloudKeyStatus(scope: string | null) {
     return () => {
       logins?.();
       window.clearTimeout(slow);
+      window.clearTimeout(retry);
       request++;
       off?.();
       window.removeEventListener("focus", refresh);
     };
-  }, [readKey]);
+  }, [readKey, retryUnknown]);
   const status = (id: "codex" | "claude" | "antigravity" | "grok"): CloudKeyStatus => !readKey ? "unknown"
     : keys?.scope !== readKey ? "loading" : keys.saved?.[id] ?? "unknown";
   return { versions: keys?.scope === readKey ? keys.saved?.versions : undefined, codex: status("codex"), claude: status("claude"), antigravity: status("antigravity"), grok: status("grok"), refresh: () => setTick(n => n + 1), readKey };

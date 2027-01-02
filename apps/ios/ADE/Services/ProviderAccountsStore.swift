@@ -54,6 +54,9 @@ struct ProviderAccount: Codable, Equatable, Identifiable {
   var apiKeyLogin: Bool? = nil
   /// Non-key environment access without a named account (e.g. `CLAUDE_CODE_OAUTH_TOKEN`).
   var environmentLogin: Bool? = nil
+  /// This Cloud computer's account is signed in by the DAEX account
+  /// (`CloudPlanProvider`). Its `label` is the name saved there.
+  var cloudToken: Bool? = nil
   var loginBroken: Bool?
   var sameLoginAs: String?
   var replacedAccount: ReplacedLogin?
@@ -78,6 +81,7 @@ struct ProviderAccount: Codable, Equatable, Identifiable {
   var displayName: String {
     if let email { return email }
     if apiKeyLogin == true { return "API key" }
+    if cloudToken == true, let name = nonEmpty(label) { return name }
     if environmentLogin == true { return "Environment login" }
     return hasLogin ? "Signed in, no email" : "Not signed in"
   }
@@ -96,17 +100,19 @@ struct ProviderAccount: Codable, Equatable, Identifiable {
   var hasLogin: Bool { signedIn || loginBroken == true }
   /// The machine's own login, signed in to an email: "Remove login" can take
   /// it out of DAEX there without signing it out (desktop `AccountCard`).
-  var canRemoveLogin: Bool { isMachineLogin && email != nil && hasLogin }
-  /// The host refuses sign-out on the default account.
-  var canSignOut: Bool { !isDefault && hasLogin }
-  /// The host refuses Remove on the default and on the machine's own login.
-  var canRemove: Bool { !isDefault && !isMachineLogin }
+  /// A login the DAEX account put there is disconnected in Cloud sign-ins instead.
+  var canRemoveLogin: Bool { isMachineLogin && email != nil && hasLogin && cloudToken != true }
+  /// The host refuses sign-out on the default account and on a login the DAEX account put there.
+  var canSignOut: Bool { !isDefault && hasLogin && cloudToken != true }
+  /// The host refuses Remove on the default, on the machine's own login and on
+  /// an account the DAEX account put here.
+  var canRemove: Bool { !isDefault && !isMachineLogin && cloudToken != true }
   /// The machine's own login (the one the terminal's CLI uses). The host
   /// refuses to remove it. Desktop `isBaseProviderInstance`.
   var isMachineLogin: Bool { id == provider }
-  /// A working login of its own, so new chats can start on it: signed in,
-  /// not broken, and not a copy of another account's login.
-  var canTakeChats: Bool { signedIn && loginBroken != true && sameLoginAs == nil }
+  /// A working login of its own, so new chats can start on it: signed in (or on
+  /// a login from the DAEX account), not broken, and not a copy of another account's login.
+  var canTakeChats: Bool { (signedIn || cloudToken == true) && loginBroken != true && sameLoginAs == nil }
 
   private func nonEmpty(_ value: String?) -> String? {
     let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

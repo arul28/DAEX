@@ -1,3 +1,10 @@
+import { DAEX_CLOUD_WHERE_KEY } from "../whereScope";
+import {
+  CLAUDE_SETUP_VAULT_KEY, cloudClaudeAccountName, cloudClaudeAccountOfKey, cloudClaudeVaultKey, isClaudeSetupToken, isClaudeSetupVaultKey,
+} from "../../../desktop/src/shared/cloudClaude";
+import {
+  CLAUDE_SETUP_ID, CODEX_PLAN_ID, MAX_PLAN_ACCOUNTS, planAccountProvider, type PlanAccount,
+} from "../../../desktop/src/shared/providerPlans";
 import {
   nativeKeyProvider, cloudProviderKeyEligible, providerKeyMetadataKey, readProviderKeySettings,
 } from "../../../desktop/src/shared/types/apiCredentials";
@@ -24,7 +31,12 @@ import {
 } from "../../../desktop/src/shared/cloudSignIns";
 import { isProviderLoginProvider } from "../../../desktop/src/shared/types/providerLogins";
 import { PROVIDER_LOGINS_CLOUD_SETTING, readCloudSetting, type ProviderLoginsCloudSetting } from "../../../desktop/src/shared/providerLoginsCloudSetting";
+import { isCodexPlanId } from "../../../desktop/src/shared/providerPlans";
+import { planProvidersOn } from "./planSwitch";
+import { codexPlansOn, listCodexPlans, readCodexSignIn, removeCodexPlan, serveCodexToken, startCodexSignIn } from "../codexPlan/plan";
+import { requestMachineKey } from "../machineGrants";
 import { reportOperationalFailure } from "../operationalFailures";
+import { CLOUD_INSTANCE_HEADER, CLOUD_INSTANCE_ID } from "./contract";
 import type { CloudAccountSignIn, CloudAccountSignInId, CloudAccountSignInsWithCarried, CloudCarriedSignIns, CloudCarriedSignInsOn } from "./contract";
 import {
   FOR_CLOUD_HEADERS,
@@ -35,8 +47,8 @@ import {
   type RelayEnv,
   type VaultKeyRecord,
 } from "./accountVault";
-import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
-import { logCloud } from "./store";
+import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "./http";
+import { logCloud, reportCloudFailure, takeRequest } from "./store";
 
 /**
  * The account's ADE Cloud sign-ins, for the web (`/cloud/sign-ins`). The push
@@ -178,7 +190,7 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
       }
     }
     const wanted = listed.value.filter((row: VaultKeyRecord) =>
-      (row.kind === KEY_KIND && signInKeys.has(row.key))
+      (row.kind === KEY_KIND && (signInKeys.has(row.key) || isClaudeSetupVaultKey(row.key)))
       || (row.kind === CLOUD_KEY_API_STORE_KIND && apiStoreKeys.has(row.key)),
     );
     const carried = carriedKeysOf(listed.value);
@@ -194,14 +206,20 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
   return { items, carried: items ? carriedKeysOf(items) : null };
 }
 
-async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAccountSignInsWithCarried> {
-  const [{ items, carried: carriedKeys }, setting] = await Promise.all([
+async function statusOf(env: RelayEnv, authorization: string, userId: string, now: number): Promise<CloudAccountSignInsWithCarried> {
+  const [{ items, carried: carriedKeys }, setting, plansOn, codex] = await Promise.all([
     readSignInItems(env, authorization),
     readCloudSignInSetting(env, authorization),
+    planProvidersOn(env, userId, now),
+    listCodexPlans(env, userId, now).catch((error: unknown) => {
+      reportCloudFailure("codex_plan.list_failed", { userId, error: error instanceof Error ? error.name : "unknown" });
+      return null;
+    }),
   ]);
   const carried = carriedKeys ? carriedOf(carriedKeys) : null;
   const carriedOn = carriedKeys && setting ? carriedOnOf(carriedKeys, setting) : null;
   const found = new Map<string, number | null>();
+  const claudeAccounts: PlanAccount[] = [];
   const apiStoreFound = new Set<string>();
   const withheld = new Set<string>();
   for (const item of items ?? []) {
@@ -210,7 +228,9 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
       withheld.add(item.key);
     } else if (item.kind === KEY_KIND && item.key !== LEGACY_CLAUDE_SIGN_IN_KEY) {
       const stored = parseCloudSignIn(item.value, (token) => token.trim().length > 0);
-      if (stored) found.set(item.key, stored.savedAt);
+      const claudeAccount = cloudClaudeAccountOfKey(item.key);
+      if (stored && claudeAccount) claudeAccounts.push({ id: claudeAccount, name: stored.name ?? "Claude", savedAt: stored.savedAt });
+      else if (stored) found.set(item.key, stored.savedAt);
     } else if (item.kind === CLOUD_KEY_API_STORE_KIND && typeof item.value === "string" && item.value.trim().length > 0) {
       apiStoreFound.add(item.key);
     }
@@ -262,15 +282,29 @@ async function statusOf(env: RelayEnv, authorization: string): Promise<CloudAcco
       savedAt: excluded ? null : found.get(keyOf) ?? null,
     };
   });
+  // A setup token is never an API key or a carried computer login. The row
+  // stays while the switch is off, so a saved token can still be disconnected.
+  signIns.push({
+    enabled: plansOn.claude,
+    id: CLAUDE_SETUP_ID, label: "Claude subscription", providers: [], method: "key", keyName: "Setup token",
+    keyUrl: null, saved: found.has(CLAUDE_SETUP_VAULT_KEY), savedAt: found.get(CLAUDE_SETUP_VAULT_KEY) ?? null,
+    accounts: claudeAccounts.sort((a, b) => (a.savedAt ?? 0) - (b.savedAt ?? 0) || a.id.localeCompare(b.id)),
+  });
+  signIns.push({
+    enabled: plansOn.codex,
+    id: CODEX_PLAN_ID, label: "ChatGPT subscription", providers: [], method: "device", keyName: "ChatGPT sign-in",
+    keyUrl: null, saved: Boolean(codex?.main), savedAt: codex?.main?.savedAt ?? null, accounts: codex?.accounts ?? [],
+    ...(codex?.main ? { name: codex.main.name, ...(codex.main.needsSignIn ? { needsSignIn: true } : {}) } : {}),
+  });
   if (apiStoreFound.has("anthropic")) signIns.push({
     id: "claude", label: "Claude Code", providers: ["claude"], method: "key", keyName: "Anthropic API key",
     keyUrl: null, saved: true, savedAt: null, ...eligibility("claude", true),
   });
-  return { signIns, unknown: items === null || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
+  return { signIns, unknown: items === null || codex === null || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
 }
 
 /** One write of one item through the relay. True when it landed. */
-async function writeItem(env: RelayEnv, authorization: string, item: { kind: string; key: string; value: string }): Promise<boolean> {
+async function writeItem(env: RelayEnv, authorization: string, item: { kind: string; key: string; value: string; where?: { mode: "only"; machines: string[] } }): Promise<boolean> {
   const relay = callerRelayFetch(env, authorization);
   if (!relay) return false;
   const at = new Date().toISOString();
@@ -402,16 +436,112 @@ function signInIdOf(raw: string | undefined): CloudAccountSignInId | null {
   return CLOUD_SIGN_INS.find((spec) => spec.id === raw)?.id ?? null;
 }
 
+/**
+ * `/cloud/sign-ins/<codex id>/...`: the ChatGPT sign-in and, for a registered
+ * Cloud computer only, its current access token. Disconnecting is in
+ * `routeAccountSignIns`, and works with the switch off.
+ */
+async function routeCodexPlan(request: Request, rest: string[], env: RelayEnv, userId: string, now: number): Promise<Response> {
+  const [id, action, signInId] = rest;
+  const notFound = () => fail("not_found", "DAEX Cloud has no such sign-in.", 404);
+  if (request.method !== "POST" || !id || (rest.length !== 2 && rest.length !== 3)) return notFound();
+  // A computer that asks for a token knows the plans, so only the switch counts.
+  if (!(action === "token" ? codexPlansOn(env) : (await planProvidersOn(env, userId, now)).codex)) return fail("switched_off", "ChatGPT sign-ins for all Cloud computers are off right now. Sign in to Codex on each Cloud computer.", 410);
+  if (action === "sign-in" && rest.length === 3 && signInId) {
+    const status = /^[0-9a-f]{32}$/.test(signInId) ? await readCodexSignIn(env, userId, id, signInId, now) : null;
+    return status ? json(status) : notFound();
+  }
+  if (action === "sign-in" && rest.length === 2) {
+    if (!await takeRequest(env, userId, "codex_plan_sign_ins", now)) return tooManyRequests();
+    const started = await startCodexSignIn(env, userId, id, now);
+    return started.ok ? json(started.signIn) : fail(started.code, started.message, started.status);
+  }
+  if (action !== "token" || rest.length !== 2) return notFound();
+  const instanceId = request.headers.has("origin") ? null : request.headers.get(CLOUD_INSTANCE_HEADER)?.trim() ?? null;
+  const callerMachineKey = requestMachineKey(request);
+  const computer = instanceId && CLOUD_INSTANCE_ID.test(instanceId) && callerMachineKey ? await env.DB.prepare(
+    "select machine_key, status from cloud_computers where user_id = ? and instance_id = ? and deleted_at is null",
+  ).bind(userId, instanceId).first<{ machine_key: string | null; status: string }>() : null;
+  // A new computer's key is registered a moment after it starts; reject sleeping/stopped computers and known personal machines in that window.
+  let allowed = Boolean(computer && callerMachineKey);
+  if (allowed && computer) {
+    if (computer.machine_key) {
+      allowed = computer.machine_key === callerMachineKey;
+    } else if (!["running", "provisioning", "waking", "starting", "restarting", "updating"].includes(computer.status)) {
+      allowed = false;
+    } else {
+      const knownMachine = await env.DB.prepare(
+        "select 1 as found from machines where user_id = ? and machine_key = ?",
+      ).bind(userId, callerMachineKey).first<{ found: number }>();
+      if (knownMachine) allowed = false;
+    }
+  }
+  if (!allowed) {
+    return fail("forbidden", "Only a DAEX Cloud computer can use this sign-in.", 403);
+  }
+  const body = await readJson(request);
+  const rejected = typeof body?.rejectedSha256 === "string" && /^[0-9a-f]{64}$/.test(body.rejectedSha256) ? body.rejectedSha256 : null;
+  const outcome = await serveCodexToken(env, userId, id, rejected, now);
+  if (outcome.kind === "token") return json(outcome.token);
+  if (outcome.kind === "not_connected") return fail("not_connected", "No ChatGPT account is saved here.", 404);
+  if (outcome.kind === "needs_sign_in") return fail("needs_sign_in", "ChatGPT ended this sign-in. Sign in again.", 409);
+  const response = fail("unavailable", "DAEX couldn't renew this ChatGPT sign-in right now.", 503);
+  response.headers.set("retry-after", String(outcome.retryAfterSec));
+  return response;
+}
+
 /** `/cloud/sign-ins[/:id]`. */
-export async function routeAccountSignIns(request: Request, path: string, env: RelayEnv, now: number): Promise<Response> {
+export async function routeAccountSignIns(request: Request, path: string, env: RelayEnv, userId: string, now: number): Promise<Response> {
   const authorization = request.headers.get("authorization");
   if (!authorization) return fail("unauthorized", "Sign in to DAEX to use DAEX Cloud.", 401);
   const rest = path.split("/").slice(3);
+  if (isCodexPlanId(rest[0])) {
+    if (request.method !== "DELETE" || rest.length !== 1) return routeCodexPlan(request, rest, env, userId, now);
+    await removeCodexPlan(env, userId, rest[0], now);
+    return json(await statusOf(env, authorization, userId, now));
+  }
   const id = rest.length === 1 ? signInIdOf(rest[0]) : null;
   if (request.method === "PUT" && id === "claude") return fail("bad_request", CLAUDE_PASS_RETIRED, 410);
   if (!callerRelayFetch(env, authorization)) return unavailable();
   if (rest.length === 0) {
-    return request.method === "GET" ? json(await statusOf(env, authorization)) : fail("not_found", "DAEX Cloud has no such sign-in.", 404);
+    return request.method === "GET" ? json(await statusOf(env, authorization, userId, now)) : fail("not_found", "DAEX Cloud has no such sign-in.", 404);
+  }
+  const claudeKey = rest.length === 1 && (rest[0] === CLAUDE_SETUP_ID || planAccountProvider(rest[0]) === "claude") ? cloudClaudeVaultKey(rest[0]) : null;
+  if (claudeKey) {
+    if (request.method === "DELETE") {
+      if (!await deleteItem(env, authorization, KEY_KIND, claudeKey)) return unavailable();
+      return json(await statusOf(env, authorization, userId, now));
+    }
+    if (request.method === "PUT") {
+      if (!(await planProvidersOn(env, userId, now)).claude) {
+        return fail("bad_request", "Claude setup tokens are off right now. Sign in to Claude on each Cloud computer.", 410);
+      }
+      const body = await readJson(request);
+      const token = typeof body?.key === "string" ? body.key.trim() : "";
+      if (!isClaudeSetupToken(token)) return fail("bad_request", "Use the token printed by claude setup-token.", 400);
+      let name: string | undefined;
+      if (claudeKey !== CLAUDE_SETUP_VAULT_KEY) {
+        const held = await readOneValue(env, authorization, KEY_KIND, claudeKey, { forCloud: true });
+        if (held === undefined) return unavailable();
+        // A new token for an account that is already there keeps its name.
+        name = cloudClaudeAccountName(body?.name) ?? parseCloudSignIn(held)?.name;
+        if (!name) return fail("bad_request", "Give this Claude account a name of up to 40 characters.", 400);
+        if (held === null) {
+          const listed = await readVaultKeyList(env, authorization, SCOPE, KEY_KIND);
+          const keys = listed.ok ? listed.value : listed.reason === "no_route" ? await readItems(env, authorization, { forCloud: true }) : null;
+          if (!keys) return unavailable();
+          const added = keys.filter((row) => row.kind === KEY_KIND && typeof row.key === "string" && cloudClaudeAccountOfKey(row.key)).length;
+          if (added >= MAX_PLAN_ACCOUNTS - 1) {
+            return fail("bad_request", `You can save up to ${MAX_PLAN_ACCOUNTS} Claude accounts. Disconnect one first.`, 400);
+          }
+        }
+      }
+      if (!await writeItem(env, authorization, {
+        kind: KEY_KIND, key: claudeKey, value: encodeCloudSignIn(token, now, name),
+        where: { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] },
+      })) return unavailable();
+      return json(await statusOf(env, authorization, userId, now));
+    }
   }
   if (!id) return fail("not_found", "DAEX Cloud has no such sign-in.", 404);
 
@@ -486,7 +616,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       if (!await writeItem(env, authorization, { kind: KEY_KIND, key, value })) return unavailable();
     }
     logCloud("cloud.sign_in_saved", { id });
-    return json(await statusOf(env, authorization));
+    return json(await statusOf(env, authorization, userId, now));
   }
 
   if (request.method === "DELETE") {
@@ -543,7 +673,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       if (id !== "copilot" && !await deleteItem(env, authorization, KEY_KIND, cloudSignInVaultKey(id))) return unavailable();
     }
     logCloud("cloud.sign_in_removed", { id });
-    return json(await statusOf(env, authorization));
+    return json(await statusOf(env, authorization, userId, now));
   }
   return fail("not_found", "DAEX Cloud has no such sign-in.", 404);
 }

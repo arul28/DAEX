@@ -309,13 +309,15 @@ export function ApiKeySuggestionCard({ keys, onDismiss, placeName, onManage, onA
 }
 
 /** A key or token the computer's environment supplies. DAEX shows it and can't change it. */
-export function EnvironmentKeyCard({ name, envVar, tail, inUse, off = false, control, note, detectedOnCloud = false, onSelect = null, blockedReason = null }: {
+export function EnvironmentKeyCard({ name, envVar, tail, inUse, off = false, control, note, detectedOnCloud = false, fromAccount = false, onSelect = null, blockedReason = null }: {
   name: string;
   envVar?: string | null;
   tail?: string | null;
   inUse: boolean;
   /** A key seen on a Cloud computer cannot be selected as a provider account. */
   detectedOnCloud?: boolean;
+  /** A setup token saved on the DAEX account, for every Cloud computer. */
+  fromAccount?: boolean;
   /** Turned off for new chats. `control` is its switch, `note` what off means. */
   off?: boolean;
   control?: ReactNode;
@@ -332,7 +334,7 @@ export function EnvironmentKeyCard({ name, envVar, tail, inUse, off = false, con
       actions={control}
       tags={(
         <>
-          <span className="kit-tag">{detectedOnCloud ? "Detected on this computer" : `Set outside ${BRAND.NAME}`}</span>
+          <span className="kit-tag">{fromAccount ? "All Cloud computers" : detectedOnCloud ? "Detected on this computer" : `Set outside ${BRAND.NAME}`}</span>
           {envVar ? <code className="ade-pv-signcard-note">{envVar}</code> : null}
           {detectedOnCloud ? <span className="ade-pv-signcard-note">To use a key by default for new chats, enable it under {BRAND.CLOUD_NAME} API key.</span> : null}
         </>

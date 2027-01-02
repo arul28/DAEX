@@ -407,9 +407,14 @@ struct ProviderAccountDefaultNotices: View {
       ADESettingsNotice(message: error, tone: .crit, dismiss: { writer.error = nil })
     }
     if connections.offered, choices.loaded {
-      if connections.onCloud {
+      let account = choices.provider == .claude ? "Claude" : "ChatGPT"
+      if connections.onCloud, CloudPlan.isOn(choices.provider.rawValue) {
+        Button("Manage \(account) for all \(Brand.cloudName) computers") {
+          SyncService.shared?.presentSettings(.adeCloud, anchor: "cloud-sign-ins")
+        }
+      } else if connections.onCloud {
         ADESettingsNotice(
-          message: "On \(Brand.cloudName), \(choices.provider == .claude ? "Claude" : "ChatGPT") subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.",
+          message: "On \(Brand.cloudName), \(account) subscriptions run in the CLI only. Chats need an API key. A switch here applies to every cloud computer.",
           tone: .neutral
         )
       }

@@ -500,6 +500,7 @@ function createHarness(overrides: {
     canPerform: ReturnType<typeof vi.fn>;
   } | null;
   launchRefusal?: () => string | null;
+  cloudClaudeToken?: (env: NodeJS.ProcessEnv, root: string | null) => Promise<string | null>;
   getAdeCliAgentEnv?: (env?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
   runtimeSocketPath?: string | null;
   sessionActivityReportingEnabled?: boolean;
@@ -678,6 +679,7 @@ function createHarness(overrides: {
     ...(overrides.aiIntegrationService ? { aiIntegrationService: overrides.aiIntegrationService as any } : {}),
     ...(overrides.diskPressureMonitor !== undefined ? { diskPressureMonitor: overrides.diskPressureMonitor as any } : {}),
     ...(overrides.launchRefusal ? { launchRefusal: overrides.launchRefusal } : {}),
+    ...(overrides.cloudClaudeToken ? { cloudClaudeToken: overrides.cloudClaudeToken } : {}),
     ...(overrides.getAdeCliAgentEnv ? { getAdeCliAgentEnv: overrides.getAdeCliAgentEnv } : {}),
     ...(overrides.runtimeSocketPath !== undefined ? { runtimeSocketPath: overrides.runtimeSocketPath } : {}),
     ...(overrides.sessionActivityReportingEnabled !== undefined
@@ -1147,6 +1149,43 @@ describe("ptyService", () => {
       const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
       const opts = spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
       expect(opts?.env?.CLAUDE_CONFIG_DIR).toBe(WORK_HOME);
+    });
+
+    it.each([
+      ["a person's CLI on a Cloud computer", true, null, true],
+      ["an added account", true, "claude-cloud-work1234", true],
+      ["a personal computer", false, null, false],
+    ] as const)("asks for the setup token of the account that starts, on Cloud only: %s", async (_case, cloud, instanceId, expected) => {
+      const cloudClaudeToken = vi.fn(async () => "setup-token");
+      const registry = path.join(adeHome, "provider-instances.json");
+      const seeded = JSON.parse(mocks.fileContents.get(registry)!);
+      mocks.fileContents.set(registry, JSON.stringify({
+        ...seeded,
+        instances: [{ ...seeded.instances[0], id: "claude-cloud-work1234" }],
+        cloudTokens: { "claude-cloud-work1234": "Work" },
+      }));
+      const { service, loadPty } = createHarness({ cloudClaudeToken });
+      vi.stubEnv("ADE_CLOUD_INSTANCE_ID", cloud ? "cloudbox01" : "");
+      vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "");
+      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
+      try {
+        await service.create({
+          laneId: "lane-1", title: "Claude CLI", cols: 80, rows: 24, tracked: true, toolType: "claude",
+          command: "claude", args: [], startupCommand: "claude",
+          resumeMetadata: {
+            provider: "claude", targetKind: "session", targetId: null,
+            ...(instanceId ? { instanceId } : {}),
+            launch: { permissionMode: "default", ...(instanceId ? { instanceId } : {}) },
+          },
+        });
+        const env = (loadPty.mock.results.at(-1)?.value as { spawn: ReturnType<typeof vi.fn> }).spawn.mock.calls.at(-1)?.[2]?.env;
+        expect(env?.ADE_LANE_ID, "the launch env reached the spawn").toBe("lane-1");
+        expect(env?.CLAUDE_CODE_OAUTH_TOKEN || null).toBe(expected ? "setup-token" : null);
+        if (expected) expect(cloudClaudeToken).toHaveBeenCalledWith(expect.anything(), expect.anything(), instanceId);
+        // The scrub forces every permission mode back to "default".
+        expect(env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined();
+        expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
+      } finally { vi.unstubAllEnvs(); }
     });
 
     it.each(["claude", "codex"] as const)("rejects private %s logins on the Work terminal path", async (provider) => {

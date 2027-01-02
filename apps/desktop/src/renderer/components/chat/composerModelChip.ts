@@ -1150,8 +1150,9 @@ export function composerModelSuggestionsFor(
           && (!original.blocked || original.blocked.kind === "mode")
           && (original.harness === "claude" || original.harness === "codex");
         if (original.blocked) {
-          // Unblock Cloud Claude & ChatGPT subscriptions (CLI-only on Cloud)
-          // and Copilot external chat keys that are only blocked in CLI mode.
+          // Keep Cloud Claude and ChatGPT subscriptions, which a launch can run
+          // in the CLI while their plan switch is off (`providerPlans.ts`), and
+          // Copilot external chat keys that are only blocked in CLI mode.
           const isCopilotChatKey = original.blocked.kind === "unsupported"
             && original.harness === "copilot"
             && Boolean(original.api)
@@ -1171,7 +1172,7 @@ export function composerModelSuggestionsFor(
         }
         // On DAEX Cloud Chat, `adeCloudDraftAuthStatus` marks openai/anthropic as
         // unauthed for Cloud Chat even when a synced ChatGPT/Claude CLI account is
-        // present in `connections`; never drop those CLI-only Cloud accounts here.
+        // present in `connections`; never drop those Cloud accounts here.
         if (entry.kind === "account" && !isCloudCliAccount && entry.needsSignIn !== false && auth?.[family] === "unauthed") continue;
         for (const model of nativeModelsForHarness(entry.harness)) {
           if (model.credentialId && (entry.kind !== "key" || entry.id !== `key:${entry.source}:${model.credentialId}`)) continue;

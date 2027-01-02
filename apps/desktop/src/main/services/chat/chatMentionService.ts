@@ -70,6 +70,7 @@ import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import { adeCloudComputerOs, isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { stripUnboundCloudKeys } from "../adeCloud/cloudSignInBoot";
 import { cloudCodexKeyFileRefusal } from "../ai/providerConnectionStatus";
+import { refreshProviderPlan } from "../adeCloud/providerPlanSwitch";
 import { claudeUsesApiRoute, codexUsesApiRoute } from "../ai/apiBilledRoute";
 import { codexTerminalConfigHome } from "../providerAccounts/machineProviderLoginRunner";
 import { assertNewSessionConnection } from "./sessionConnectionAdmission";
@@ -192,7 +193,7 @@ export type ChatMentionServiceDeps = {
   describeModel?: ((modelId: string) => ModelMentionModelInfo | null) | null;
   /**
    * Optional: dynamically check whether a DAEX Cloud Claude/Codex subscription
-   * chat launch is currently refused by the host (CLI-only on Cloud). When
+   * chat launch is refused by the host (only while that plan's switch is off). When
    * omitted, the mention service evaluates the same API-route check as
    * `agentChatService.cloudSubscriptionRefusal`.
    */
@@ -1608,8 +1609,10 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     instanceId?: string | null;
   }): Promise<string | null> => {
     if (!isAdeCloudComputer()) return null;
+    const planOn = await refreshProviderPlan(check.provider);
     const trimmedInstance = check.instanceId?.trim() || "";
     if (check.provider === "claude") {
+      if (planOn) return null;
       const base = !trimmedInstance || trimmedInstance === defaultProviderInstanceId("claude");
       const env: NodeJS.ProcessEnv = { ...process.env };
       stripUnboundCloudKeys("claude", env);
@@ -1632,7 +1635,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     stripUnboundCloudKeys("codex", checkEnv);
     const staleLogin = await cloudCodexKeyFileRefusal(checkEnv);
     if (staleLogin) return staleLogin;
-    if (await codexUsesApiRoute(checkEnv)) return null;
+    if (planOn || await codexUsesApiRoute(checkEnv)) return null;
     return cliOnlySubscriptionSentence("codex");
   };
 

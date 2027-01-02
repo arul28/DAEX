@@ -18,7 +18,6 @@
  * (Kimi 2.8.1, Qwen 0.28.7, Copilot 1.0.117, Pi 1.7.0). Matched lowercase, as
  * substrings of the screen text with ANSI stripped.
  */
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { TerminalResumeProvider } from "../../../shared/types";
@@ -242,3 +241,6 @@ export const SIGN_IN_REFUSALS: Partial<Record<TerminalResumeProvider, RegExp>> =
   devin: /please log in to use devin[^\n]*/i,
   kimi: /failed to start a session: model [^\n]* is not configured[^\n]*/i,
 };
+
+/** Codex on a token the DAEX account supplies can't renew it, so it prints the refusal as it came. */
+export const SAVED_CODEX_REFUSAL = /unexpected status 401 unauthorized[^\n]*/i;

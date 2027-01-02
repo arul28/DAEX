@@ -191,6 +191,8 @@ import {
   useChatLaunchRowSources,
 } from "../../state/chatLaunchStore";
 import {
+  chatLaunchRowId,
+  isCliLaunchStandIn,
   mergeChatLaunchRows,
   selectKnownLaunchSessionIds,
   selectProjectChatLaunches,
@@ -1182,9 +1184,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const launchPins = useMemo(() => {
     const pins = new Map<string, OpenProjectBinding>();
     for (const { snapshot, binding, bridgeRetired } of chatLaunchRowSources) {
-      if (!binding || !snapshot.sessionId || sameBindingKey(binding.key, activeBindingKey)) continue;
+      if (!binding || snapshot.kind === "lane" || sameBindingKey(binding.key, activeBindingKey)) continue;
       if (bridgeRetired && !isChatLaunchPending(snapshot)) continue;
-      pins.set(snapshot.sessionId, binding);
+      pins.set(chatLaunchRowId(snapshot), binding);
     }
     return pins.size > 0 ? pins : null;
   }, [activeBindingKey, chatLaunchRowSources]);
@@ -1229,8 +1231,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     }
     return keys;
   }, [retainedCrossMachineSlices]);
-  // A CLI waiting for sign-in has no session ID. Its setup rows share the
-  // roster's project scope, but never join the terminal/session inventory.
+  // The project's own CLI launches: the driver reads each one's terminal row
+  // as soon as it starts (`useChatLaunchCliDriver`).
   const projectCliLaunchIds = useMemo(() => new Set(
     selectProjectChatLaunches(chatLaunchRowSources, activeChatLaunchBindingKey, crossMachineBindingKeys)
       .filter(({ snapshot }) => snapshot.kind === "cli")
@@ -1700,7 +1702,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const sessionsById = useMemo(() => {
     const map = new Map(localSessionsById);
     for (const [sessionId, session] of crossMachineSessionsById) {
-      if (!map.has(sessionId)) map.set(sessionId, session);
+      const local = map.get(sessionId);
+      // A launching CLI's stand-in yields to its real row, live or already ended, also before that machine lists the lane.
+      const launch = getChatLaunchEntry(sessionId)?.snapshot;
+      if (!local || (isCliLaunchStandIn(local, launch) && !isCliLaunchStandIn(session, launch))) map.set(sessionId, session);
     }
     return map;
   }, [crossMachineSessionsById, localSessionsById]);
@@ -3174,7 +3179,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const sessionId = rawSessionId.trim();
     if (!sessionId) return Promise.resolve(null);
     const existing = sessionsByIdRef.current.get(sessionId);
-    if (existing) return Promise.resolve(existing);
+    // A CLI's stand-in row only holds its place until the terminal starts: then the real row is read.
+    const launch = existing ? getChatLaunchEntry(sessionId)?.snapshot : null;
+    if (existing && !(launch?.sessionCreated && isCliLaunchStandIn(existing, launch))) return Promise.resolve(existing);
     const inFlight = inFlightHydrationRef.current.get(sessionId);
     if (inFlight) return inFlight;
     const redirect = purpose === "restore" ? () => undefined : hiddenChatRedirect(sessionId);
@@ -4258,12 +4265,11 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // pane's foreign rows, which the pane filters by the same machine id.
     const launchMachineIdBySessionId = new Map<string, string>();
     for (const source of chatLaunchRowSources) {
-      const sessionId = source.snapshot.sessionId;
-      if (!sessionId || !source.binding) continue;
+      if (source.snapshot.kind === "lane" || !source.binding) continue;
       // A launch that copied the project first is listed in this tab, but its chat runs on the other computer.
       const hostKey = source.snapshot.cloud ? source.bindingKey : chatLaunchBindingKey(source.binding);
       if (hostKey === activeChatLaunchBindingKey) continue;
-      launchMachineIdBySessionId.set(sessionId, filterMachineIdOf(source.binding));
+      launchMachineIdBySessionId.set(chatLaunchRowId(source.snapshot), filterMachineIdOf(source.binding));
     }
     const ctx = {
       nowMs: Date.now(),
@@ -5050,6 +5056,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     [ensureSessionLoaded, focusSession, machineRouter, openSessionTab, setSelectedSessionId],
   );
 
+  /** A launched CLI's terminal started: read its row, so its open tab shows the terminal. It opens and focuses nothing. */
+  const loadStartedCli = useCallback((sessionId: string, binding: OpenProjectBinding | null, launchId: string) => {
+    if (binding) machineRouter.rememberSessionPin({ sessionId }, binding);
+    // Only an older computer gives the terminal an id of its own.
+    if (sessionId !== launchId) setProjectViewState((prev) => remapTerminalTabs(prev, new Map([[launchId, sessionId]])));
+    void ensureSessionLoaded(sessionId, binding);
+  }, [ensureSessionLoaded, machineRouter, setProjectViewState]);
+
   const loadMoreSettled = useCallback(async () => {
     const tasks: Array<Promise<void>> = [];
     const hostPin = tabCopyPinRef.current;
@@ -5252,6 +5266,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     launchPtySession,
     adoptImportedSession,
     openExistingImportedSession,
+    loadStartedCli,
 
     navigate,
     selectLane,

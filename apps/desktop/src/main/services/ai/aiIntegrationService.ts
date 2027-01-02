@@ -1,3 +1,6 @@
+import { PLAN_PROVIDERS } from "../../../shared/providerPlans";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { providerPlanOn } from "../adeCloud/providerPlanSwitch";
 import { unknownModelHint } from "../../../shared/launchModelRule";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -2323,6 +2326,7 @@ export function createAiIntegrationService(args: {
             ]),
             providerConnections,
             runtimeConnections,
+            ...(isAdeCloudComputer() ? { cloudPlansInChat: PLAN_PROVIDERS.filter(providerPlanOn) } : {}),
             availableModelIds: mergedAvailableIds,
             opencodeBinaryInstalled,
             opencodeBinarySource,

@@ -240,15 +240,13 @@ daex scouts ask <id|name> --text "<question>" # the answer comes back into your 
   refused).
 - **Change one only when the person asks** (`daex scouts model`, or a scout's
   `updateBot` tool: name, model, project, mute). Never move a scout's home on
-  your own. To move one to DAEX Cloud on a Claude or ChatGPT/Codex subscription
-  model, change its model first (`daex scouts model <id|name> --model <id>`, to
-  a non-subscription model), then `daex scouts home <id|name> cloud`; the move is
-  refused while it still runs a subscription there (**daex-cloud**).
+  your own. `daex scouts home <id|name> cloud` moves one to DAEX Cloud. A scout on
+  a Claude or ChatGPT subscription needs it connected for every Cloud computer
+  (**daex-cloud**).
 - **Which sign-in a scout uses.** On the person's own computer it uses that
   computer's ordinary Chat sign-in, even when they reach it remotely. On DAEX
-  Cloud it is Chat only, never a CLI session, so it needs an eligible API key or
-  another provider. A subscription runs on DAEX Cloud only as a CLI session,
-  which a scout is not (**daex-cloud**).
+  Cloud it uses the Claude or ChatGPT subscription the person connected for every
+  Cloud computer, or an API key they picked for it (**daex-cloud**).
 - **Never delete a scout.** Only the person can, in the DAEX app. The CLI and
   every agent tool refuse.
 - `daex chat read <chat id from show>` reads a scout's chat like any other.
@@ -303,10 +301,8 @@ What differs for a CLI session:
   gets only those with no secret in them; other CLIs get none.
 - **Moving machines:** Claude Code and Codex take their conversation along;
   other CLIs start fresh there with a brief. The other machine must run a DAEX
-  that accepts CLI moves. On DAEX Cloud a Claude or ChatGPT/Codex subscription
-  runs only as a CLI session (DAEX's rule, see **daex-cloud**): move a
-  subscription chat there only as a CLI session, or use an API key route or
-  another model.
+  that accepts CLI moves. DAEX Cloud takes a Claude or ChatGPT subscription the
+  person connected for every Cloud computer (**daex-cloud**).
 
 **Which lane a child goes in.** Yours: a child works where a native subagent
 would. Leaving `--lane` out picks your lane when `DAEX_LANE_ID` is set (it is
@@ -339,9 +335,10 @@ daex lanes create --machine cloud --size <size> --name fix-login --from <branch>
 daex new <mode> --machine "<computer>" --lane <lane id> --provider <p> --model <id> --prompt "<task>"
 ```
 
-On DAEX Cloud, Claude and ChatGPT subscriptions require CLI sessions. Check
+On DAEX Cloud, check
 `daex providers status --machine "<computer>" --json` on the target. Follow
-`cloudWorker` to choose `<mode>`. For `cli_only` use `cli` and the existing
+`cloudWorker` to choose `<mode>`. `chat_or_cli`: a Claude or ChatGPT
+subscription runs in both, so use `chat`. For `cli_only` use `cli` and the existing
 lane's ID in `cloudCliCommand`. Only `newCloudComputerCliCommand` provisions
 a new computer. For `google_chat` use `chat`. For `check_sign_in`, verify the sign-in.
 A saved key and the person's interactive `cloudChat` default never authorize

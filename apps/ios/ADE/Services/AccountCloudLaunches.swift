@@ -219,6 +219,9 @@ final class AccountCloudLaunchStore: ObservableObject {
   var currentAccountSignIns: CloudAccountSignIns? {
     hasCurrentAccountSignIns ? accountSignIns : nil
   }
+  /// The last answer that knew the saved subscriptions. A read still out, or
+  /// one the vault didn't answer, signs nobody out. Key versions never come from here.
+  @Published private(set) var planSignIns: CloudAccountSignIns?
   func launchKeyVersion(_ provider: String) -> CloudKeyVersion? {
     currentAccountSignIns?.launchKeyVersion(provider)
   }
@@ -452,12 +455,13 @@ final class AccountCloudLaunchStore: ObservableObject {
   private func keepSignIns(_ answer: CloudAccountSignIns) {
     carriedSignIns = answer.carried
     accountSignIns = answer
+    if !answer.unknown { planSignIns = answer }
     signInsError = nil
     signInsReadGeneration = answer.unknown ? nil : accountGeneration
   }
 
   /// The model the picker starts on: the last one used, when the list still
-  /// has it, else the first provider that signs in on the computer.
+  /// has it, else a connected subscription's, else the first provider that signs in on the computer.
   func defaultModel(cli: Bool = false, allowTerminal: Bool = true) -> (provider: String, modelId: String)? {
     guard let catalog else { return nil }
     func allowed(_ model: CloudCatalogModel, provider: String) -> Bool {
@@ -475,7 +479,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       return (provider, modelId)
     }
     let providers = catalog.providers.filter { row in row.models.contains { allowed($0, provider: row.provider) } }
-    let first = providers.first {
+    let first = providers.first { CloudPlanProvider(rawValue: $0.provider).map(CloudPlan.runs) == true } ?? providers.first {
       $0.remoteSignIn == "device" || $0.remoteSignIn == "url_paste" || ((cli || allowTerminal) && $0.remoteSignIn == "terminal")
     } ?? providers.first
     guard let first else { return nil }
@@ -589,7 +593,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     return launch.issue(
       machineKey: IntegrationWhereScope.cloudKey, keptSeparate: false,
       connections: store.connections, preferences: store.preferences, loaded: store.loaded,
-      cloudSignIns: currentAccountSignIns, signedIn: true, nativeKeys: store.nativeKeys
+      cloudSignIns: currentAccountSignIns, cloudPlanOn: CloudPlan.isOn(launch.provider), signedIn: true, nativeKeys: store.nativeKeys
     )
   }
 
@@ -1314,7 +1318,8 @@ final class AccountCloudLaunchStore: ObservableObject {
         NSLocalizedDescriptionKey: "Start a new session to choose this API key."
       ])
     }
-    if expectedCloudKeyVersion == nil, !cli, provider == "claude" || provider == "codex" {
+    if expectedCloudKeyVersion == nil, !cli,
+       CloudPlanProvider(rawValue: provider) != nil, accountSignIns?.planOn(provider) != true {
       throw NSError(domain: "ADE", code: 46, userInfo: [
         NSLocalizedDescriptionKey: "Choose an API key to use this model on \(Brand.cloudName)."
       ])
@@ -1808,6 +1813,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     pollGeneration += 1
     carriedSignIns = [:]
     accountSignIns = nil
+    planSignIns = nil
     signInsError = nil
     signInsReadGeneration = nil
     accountGeneration += 1

@@ -134,6 +134,7 @@ export function useAdeCloudSignInNeed({
     const answer = adeCloudProviderSignIn(provider, {
       account,
       saved: state.saved,
+      plans: state.plans,
       // No computer to ask yet: Send makes a new one, which starts with the
       // account's sign-ins. "Unknown" keeps a provider that signs in on the
       // cloud computer itself from reading as not signed in.
@@ -156,7 +157,7 @@ export function useAdeCloudSignInNeed({
     navigate(`/settings${adeCloudSettingsSearch({ provider: needProvider })}`);
   }, [navigate, needProvider]);
   const accountNothingSignedIn = useMemo(
-    () => (state?.account.state === "ok" ? cloudNothingSignedIn(cloudSignInFactsOfAccount(state.account.status, state.saved)) : null),
+    () => (state?.account.state === "ok" ? cloudNothingSignedIn(cloudSignInFactsOfAccount(state.account.status, state.saved, state.plans)) : null),
     [state],
   );
   const codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown" = !enabled

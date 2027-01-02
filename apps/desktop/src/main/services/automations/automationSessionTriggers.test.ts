@@ -489,15 +489,18 @@ describe("automation model routes", () => {
     }
   });
 
-  it("saves plan-backed automations, and needs an eligible key only for a DAEX Cloud chat", async () => {
+  it("saves plan-backed automations, and needs an eligible key for a DAEX Cloud chat only while that plan is switched off there", async () => {
     const cloudKey = {
       id: "codex" as const, method: "key" as const, saved: true, eligibleForExplicitUse: true,
       useForCloudChats: false, rejectedAt: null as string | null,
     };
+    const plans = (["claude-setup", "codex-plan"] as const).map((id) => ({
+      id, method: "key" as const, saved: false, eligibleForExplicitUse: false, rejectedAt: null, enabled: false,
+    }));
     const planner = createAutomationPlannerService({
       logger: createLogger(),
       projectRoot: os.tmpdir(),
-      readCloudKeys: async () => ({ unknown: false, signIns: [cloudKey] }),
+      readCloudKeys: async () => ({ unknown: false, signIns: [cloudKey, ...plans] }),
       projectConfigService: { get: () => ({ effective: {
         testSuites: [], automations: [{ id: "registered", home: { deviceId: "ade-cloud" } }],
       } }) } as never,
@@ -522,11 +525,15 @@ describe("automation model routes", () => {
       expect(await ok(plan)).toBe(true);
       expect(await ok({ ...plan, execution: { kind: "built-in" }, actions: [{ type: "agent-session" }] })).toBe(true);
       expect(await ok({ ...plan, home: "ade-cloud" })).toBe(false);
+      for (const row of plans) row.enabled = true;
+      expect(await ok({ ...plan, home: "ade-cloud" })).toBe(true);
+      for (const row of plans) row.enabled = false;
     }
     expect(await step("chat", "launchCli", { provider: "claude" })).toBe(true);
     const create = { modelId: "openai/gpt-6.3-astra", provider: "codex" };
     const picked = { ...create, credentialId: "default" };
     expect(await step("cloud", "lane_launch", { launch: { chat: { create } } })).toBe(false);
+    expect(await step("cloud", "lane_launch", { launch: { kind: "cli", cli: create } })).toBe(true);
     expect(await step("cloud", "lane_launch", { launch: { chat: { create: picked } } })).toBe(true);
     const cloudLane: AutomationRuleDraft = {
       ...draft, execution: { kind: "agent-session", laneMode: "create", cloud: {} }, modelConfig: picked,

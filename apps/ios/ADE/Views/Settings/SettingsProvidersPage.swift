@@ -601,22 +601,32 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
       var provider = one(id: entry.id, label: entry.label, computers: computers, model: model, cloudStatus: cloudStatus)
       if let item = catalog.first(where: { $0.provider == entry.id }) {
         provider.catalog = item
+        let plan = CloudPlanProvider(rawValue: entry.id)
         let saved = signIns?.signIns.contains { $0.saved && $0.providers.contains(entry.id) } == true
         let connected = provider.isOpenCode && (hasConnection ?? item.models.contains { $0.id.hasPrefix("opencode/daex-") })
         let count = item.models.count
         let models = count > 0 ? "\(count) model\(count == 1 ? "" : "s")" : nil
         let fact: String?
         if connected { fact = "API connected" }
+        else if let plan, signIns?.planRuns(plan) == true { fact = "All Cloud computers" }
         else if saved { fact = entry.id == "copilot" ? "Token saved" : "Key saved" }
+        else if let plan, signIns?.planOn(plan.rawValue) == true {
+          fact = CloudPlan.ended(plan) ? "Sign in ended" : "Sign in once"
+        }
         else if entry.id == "copilot" { fact = "GitHub sign-in" }
         else if item.remoteSignIn == "terminal" || item.remoteSignIn == "url_paste" || provider.isPerComputer { fact = "Per computer" }
         else if item.remoteSignIn == "desktop" { fact = "Desktop sign-in" }
         else if item.remoteSignIn == "api_key" { fact = "API key" }
         else { fact = nil }
         provider.cloudDetail = [models, fact].compactMap { $0 }.joined(separator: " · ")
-        // Only a key or connection the account has now puts OpenCode on the cloud.
+        // Only a key or connection the account has now puts OpenCode on the cloud;
+        // a connected Claude/ChatGPT plan reaches Cloud even with no own computer linked (`cloudStatus == nil`).
         if provider.isOpenCode, connected || saved, let cloud = computers.first(where: { $0.kind == .cloud }) {
           provider.places.append(Place(computer: cloud, state: .connected, fact: fact, account: nil, lastKnown: false))
+        } else if let plan, signIns?.planRuns(plan) == true,
+                  let cloud = computers.first(where: { $0.kind == .cloud }),
+                  !provider.places.contains(where: { $0.computer.kind == .cloud }) {
+          provider.places.append(Place(computer: cloud, state: .connected, fact: "On all your cloud computers", account: nil, lastKnown: false))
         }
       }
       return provider
@@ -2069,7 +2079,7 @@ struct SettingsProviderDetailPage: View {
   private func placeLine(_ place: SettingsEverywhereProvider.Place) -> (text: String, tone: ADEKitTone) {
     switch place.computer.kind {
     case .cloud:
-      if provider.id == "claude" { return ("Not shared. Sign in on each cloud computer", .neutral) }
+      if provider.id == "claude", !CloudPlan.isOn(provider.id) { return ("Not shared. Sign in on each cloud computer", .neutral) }
       return (streamerMode && place.account != nil ? place.state.label : place.fact ?? place.state.label, place.state == .connected ? .ok : .warn)
     case .offline:
       // Offline is never worded as "not signed in": nobody asked it.
@@ -2209,6 +2219,9 @@ struct SettingsProviderDetailPage: View {
           placeName: Brand.cloudName, machines: scopeMachines, onToast: { toast = $0 }
         )
       } else {
+        if let plan = CloudPlanProvider(rawValue: provider.id), CloudPlan.showsInSettings(plan) {
+          CloudPlanConnection(plan: plan, syncService: syncService).adeKitCard()
+        }
         // The key's section sits ABOVE the cloud computers list for every upgraded provider,
         // independent of catalog load. Copilot's is inside its accounts section.
         cloudKeySection(scopeMachines)

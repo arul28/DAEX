@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CloudPlanConnections, CloudPlanSharingNote } from "../chat/CloudPlanConnection";
 import { useNavigate } from "react-router-dom";
 import { GithubLogo, Plugs, ShareNetwork } from "@phosphor-icons/react";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
@@ -143,6 +144,7 @@ export function WebSignInSharingCard() {
         Sign-ins on {BRAND.CLOUD_NAME}
       </header>
       <div className="kit-card-body adecd-signins">
+        <CloudPlanConnections />
         <ul className="kit-panel adecd-signin-list">
           <li>
             <button type="button" className="adecd-signin" onClick={() => navigate(settingsRouteFor("integrations.github"))}>
@@ -167,6 +169,7 @@ export function WebSignInSharingCard() {
               {on === false
                 ? "Off: you sign in to AI providers on each cloud computer yourself. GitHub is managed in Settings › Integrations › GitHub."
                 : "Cloud computers use the AI provider sign-ins and keys saved in your account. GitHub is managed in Settings › Integrations › GitHub."}
+              {on === false ? <CloudPlanSharingNote /> : null}
             </small>
           </div>
           <SettingsToggle

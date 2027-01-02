@@ -1,3 +1,4 @@
+import { useProviderPlans } from "../../../lib/providerPlanSwitch";
 import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
 import { useCallback, useEffect, useState } from "react";
 import { BRAND } from "../../../../shared/brand";
@@ -51,8 +52,9 @@ export function useCloudKeyChoice(scope: string) {
   return { chosen, setChosen };
 }
 
-function noticeText({ provider, isDefault, status, canUse, chosen }: CloudChatKeyState): string {
+function noticeText({ provider, isDefault, status, canUse, chosen }: CloudChatKeyState, planInChat: boolean): string {
   const { agent, plan, key } = COPY[provider];
+  if (planInChat && !chosen && !isDefault) return `Use your ${plan} subscription on ${BRAND.CLOUD_NAME}. API usage is billed separately.`;
   if (status === "rejected") return `Check or replace the ${key} before using it in Chat. Your ${plan} plan works in the CLI.`;
   if (status === "loading") return `Checking for a saved ${key}…`;
   if (status === "unknown") return `Couldn’t check the ${key}. Your ${plan} plan works in the CLI.`;
@@ -70,6 +72,7 @@ export function CloudChatKeyNotice({ states, onChoose }: {
   states: readonly CloudChatKeyState[];
   onChoose: (provider: NativeKeyProvider, on: boolean) => void;
 }) {
+  const plans = useProviderPlans();
   if (states.length === 0) return null;
   return (
     <div data-cloud-key-notice="true" className="mx-2.5 mb-2 grid shrink-0 gap-1">
@@ -83,7 +86,7 @@ export function CloudChatKeyNotice({ states, onChoose }: {
               id: `cloud-chat-key-${provider}`,
               tone: chosen || state.isDefault ? "accent" : "neutral",
               icon: <ProviderLogo family={provider === "claude" ? "anthropic" : "openai"} size={14} />,
-              title: noticeText(state),
+              title: noticeText(state, plans[provider].enabled),
               actions: state.canUse && !state.isDefault ? [{
                 label: chosen ? "Cancel" : "Use key",
                 ariaLabel: chosen ? `Don’t use ${COPY[provider].key}` : `Use ${COPY[provider].key}`,

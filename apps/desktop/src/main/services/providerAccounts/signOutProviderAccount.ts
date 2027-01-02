@@ -66,6 +66,16 @@ export async function runLogoutCommand(command: ProviderInstanceLoginCommand): P
   });
 }
 
+/**
+ * A sign-in the DAEX account saved for every Cloud computer. Signing out here
+ * would end it on the others too, and this computer would get it right back.
+ */
+function refuseCloudSignIn(instance: ProviderInstance | null): void {
+  if (instance?.cloudToken) {
+    throw new Error(`That sign-in is saved for all your ${BRAND.CLOUD_NAME} computers. Disconnect it in Settings › Providers › ${BRAND.CLOUD_NAME}.`);
+  }
+}
+
 function forgetCachedLogin(instance: ProviderInstance | null): void {
   if (instance?.provider !== "claude") return;
   clearKeptKeychainAnswers();
@@ -85,6 +95,7 @@ export async function signOutProviderAccount(idOrEmail: string, usage: UsageRefr
   const instance = store.get(idOrEmail);
   // Someone else's login, removed from DAEX here: signing it out would end their session.
   if (instance?.ownLoginRemoved) throw new Error(`That login was removed from ${BRAND.NAME} here. Use again in Settings › Providers first.`);
+  refuseCloudSignIn(instance);
   // An account may be named by its email; everything below keys on its id.
   const id = instance?.id ?? idOrEmail;
   await runLogout(id);
@@ -106,6 +117,7 @@ export async function signOutProviderAccount(idOrEmail: string, usage: UsageRefr
 export async function removeProviderAccount(idOrEmail: string): Promise<ProviderInstanceRemoveResult> {
   const store = getMachineProviderInstanceStore();
   const instance = store.get(idOrEmail);
+  refuseCloudSignIn(instance);
   const id = instance?.id ?? idOrEmail;
   let signOutError: string | undefined;
   // The store refuses the default and the machine's own login; neither is

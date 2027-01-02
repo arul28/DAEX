@@ -1180,8 +1180,9 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
 - **Sign-in** happens in-app on the owning machine: Claude and Codex through the
   account sheet (on remote computers, DAEX Cloud, and hosted web, through the
   private sign-in terminal running `claude auth login` or
-  `codex login --device-auth`; on DAEX Cloud, subscription SDK chats are refused
-  for both while Codex can also use a saved `OPENAI_API_KEY`), [Antigravity](../chat/antigravity-provider.md#sign-in)
+  `codex login --device-auth`; on DAEX Cloud, one sign-in can also serve
+  [every Cloud computer](../ade-cloud/README.md#claude-and-chatgpt-subscriptions-on-daex-cloud),
+  and Codex can use a saved `OPENAI_API_KEY`), [Antigravity](../chat/antigravity-provider.md#sign-in)
   through a local browser callback or a pasted code as above, Grok Build,
   Devin, Muse, Copilot, Droid and Kimi through `agentCliLoginRunner.ts`, Pi in
   `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt).
@@ -1263,9 +1264,9 @@ Claude Code and Codex manage sign-in separately on each computer. For a remote
 computer or DAEX Cloud, choose it in Settings and finish `claude auth login` or
 `codex login --device-auth` in its private sign-in terminal (never ask for the
 code in chat). Codex can also use a saved `OPENAI_API_KEY` for API-billed
-routes. On DAEX Cloud a Claude or ChatGPT/Codex subscription requires a CLI
-session. **Run locally + Cloud** keeps the chat on your computer and lets it
-offload work.
+routes. For DAEX Cloud, the person can connect a Claude or ChatGPT subscription
+once for [every Cloud computer](../ade-cloud/README.md#claude-and-chatgpt-subscriptions-on-daex-cloud).
+**Run locally + Cloud** keeps the chat on your computer and lets it offload work.
 
 - **Registry**: the brain owns `provider-instances.json` in the machine DAEX
   home. It is not a SQLite table, because every table with a primary key
@@ -1313,9 +1314,11 @@ offload work.
   login there changed. A different login in that home is listed as usual.
   **Use again** (one line under that computer's Accounts list,
   `restoreOwnLogin`) undoes it and drops the empty account if it is still
-  empty. DAEX never copies Codex logins to the account vault
+  empty. DAEX never copies a computer's Codex login to the account vault
   (`retireCodexCopies` removes legacy vault copies only); local Codex accounts
-  stay on their own computer.
+  stay on their own computer. On a Cloud computer, an account DAEX signed in shows
+  no **Sign out** or **Remove**: the person disconnects it in Settings ›
+  DAEX Cloud.
 - **Add account** creates the account and signs it in: on remote computers,
   DAEX Cloud, hosted web, and iPhone, Claude and Codex run the private terminal
   sign-in (`pty.authTerminal`; file-store Codex homes stage

@@ -68,10 +68,9 @@ between steps rather than in a loop. Common requests:
   `daex chat create --lane <lane> --provider claude --instance <account> --model <id> --prompt "…"`.
 - **Use another machine's accounts.** Read them with `--machine <name>`, then
   start the chat there: `daex chat create --machine <name> --lane <lane there> --provider claude --instance <account> --model <id> …`.
-  For a Claude or ChatGPT/Codex subscription, choose one of the person's own
-  computers signed in to that provider. On DAEX Cloud a Claude or ChatGPT/Codex
-  subscription runs only in a CLI session (DAEX's rule, not the provider's);
-  a Codex SDK chat there needs a saved OpenAI API key or custom route. An
+  For a Claude or ChatGPT subscription, choose a computer signed in to that
+  provider. On DAEX Cloud, `cloudPlan.accounts` in `daex providers status --json`
+  lists the accounts connected for every Cloud computer. An
   offline machine can't take chats.
 
 The same login on two machines is one quota; `--all-machines` says so under the
@@ -93,9 +92,8 @@ daex chat continue-on-account <session>                 # Claude only: an accoun
 daex chat switch-account <session> --account <email>    # a specific Claude or Codex account
 ```
 
-On DAEX Cloud the same CLI-only rule applies: a cloud chat moves onto a
-subscription account only as a CLI session. For an SDK chat there, use an API
-key route or another model.
+On DAEX Cloud a chat can move to another account connected for every Cloud
+computer, or to one signed in on that computer.
 
 ## Fallback chain: other models at a limit
 
@@ -113,9 +111,9 @@ daex chat fallback set --step openai/gpt-6.2-sol --on overloaded,model_unavailab
 daex chat fallback clear --text
 ```
 
-- On DAEX Cloud, a Chat fallback step cannot switch to a Claude or ChatGPT
-  subscription. Use an eligible model on the existing billing route or an
-  explicitly configured API key. A subscription CLI session is separate.
+- On DAEX Cloud, a fallback step to a Claude or ChatGPT subscription needs it
+  connected for every Cloud computer and `cloudWorker` `chat_or_cli`. A step never
+  starts billing an API key the person didn't configure.
 - `--on <trigger,...>` (comma list or repeated; `all` for every one) picks
   which failures move the chat besides a usage limit (always on):
   `overloaded`, `model_unavailable`, `budget`, `access` (signed out, or the

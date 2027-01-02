@@ -1,3 +1,5 @@
+import { refreshProviderPlan } from "../../../../desktop/src/main/services/adeCloud/providerPlanSwitch";
+import { cloudClaudeSetupToken, type CloudClaudeVault } from "../../../../desktop/src/main/services/adeCloud/cloudClaudeSetup";
 /**
  * A server launch's wait for its chat's provider sign-in (C8), on the cloud
  * computer: whether the provider can run here, and the wait that shows the
@@ -5,6 +7,8 @@
  * chat starts.
  */
 
+import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isPlanAccountId } from "../../../../desktop/src/shared/providerPlans";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { stripUnboundCloudKeys } from "../../../../desktop/src/main/services/adeCloud/cloudSignInBoot";
 import { readEnvCaseInsensitive } from "../../../../desktop/src/main/services/shared/providerConfigHomes";
@@ -80,11 +84,17 @@ type InvalidRoute = { kind: "failed"; error: string; reasonCode?: string };
 export type ProviderReadiness = "ready" | "missing" | "unknown" | InvalidRoute;
 
 /**
- * A signed-in subscription on an SDK route is a refusal, not a sign-in to
- * wait for: signing in again can't unblock it, so the launch fails at boot.
+ * With the provider's plan switch off, a signed-in subscription on an SDK
+ * route is a refusal, not a sign-in to wait for: signing in again can't
+ * unblock it, so the launch fails at boot.
  */
 function cliOnlySubscriptionRefusal(provider: string): InvalidRoute {
   return { kind: "failed", reasonCode: "subscription-cli-only", error: cliOnlySubscriptionSentence(provider) };
+}
+
+/** An added account that is not on this Cloud computer. Never start on another one instead. */
+function planAccountGone(label: string): InvalidRoute {
+  return { kind: "failed", error: `That ${label} account isn't available on ${BRAND.CLOUD_NAME}. Check it in Settings › Providers, or choose another account.` };
 }
 
 /**
@@ -293,6 +303,7 @@ export function createProviderReady(
   env: NodeJS.ProcessEnv = process.env,
   readCliSignIns?: ReadCliSignIns,
   logger?: WarnLogger,
+  getVault?: () => Promise<CloudClaudeVault | null | undefined>,
 ): ProviderReady {
   return async (provider, options) => {
     if (options?.subscriptionOnly) {
@@ -501,13 +512,20 @@ export function createProviderReady(
     if (provider === "codex") {
       const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
       const store = getMachineProviderInstanceStore(env);
+      // The read puts the DAEX account's ChatGPT sign-ins in place, also one saved while a launch waits.
+      if (!useKey && !options?.presetId) await refreshProviderPlan("codex", undefined, 5_000);
+      const added = isPlanAccountId(instanceId);
+      if (added && instanceId && !store.get(instanceId)) await refreshProviderPlan("codex", undefined, 0);
       const resolved = instanceId ? store.get(instanceId) : store.getDefault("codex");
-      if (instanceId && (resolved?.provider !== "codex" || resolved.id !== instanceId)) return "missing";
+      if (instanceId && (resolved?.provider !== "codex" || resolved.id !== instanceId)) {
+        return added ? planAccountGone("Codex") : "missing";
+      }
       const target = resolved ?? store.getDefault("codex");
       codexTarget = {
         configHome: target.configHome,
         isBase: target.id === defaultProviderInstanceId("codex"),
       };
+      if (!instanceId && !useKey && !options?.presetId && !codexTarget.isBase) options?.onResolvedInstance?.(target.id);
     }
     const isBaseTarget = provider === "codex"
       ? codexTarget!.isBase
@@ -544,15 +562,37 @@ export function createProviderReady(
       );
       const loginEnv = { ...env };
       if (provider === "claude") {
+        const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
+        // A launch that names no account starts on the default one, which may be a named account.
+        if (!instanceId && !options?.presetId && await refreshProviderPlan("claude")) {
+          instanceId = getMachineProviderInstanceStore(env).getDefault("claude").id;
+          // The sign-in step then asks for that account, not the computer's own.
+          if (instanceId !== "claude") options?.onResolvedInstance?.(instanceId);
+        }
         if (instanceId && instanceId !== "claude") {
-          const { getMachineProviderInstanceStore } = await import("../providerInstances/providerInstanceStore");
-          const instance = getMachineProviderInstanceStore(env).get(instanceId);
-          if (instance?.provider !== "claude" || instance.id !== instanceId) return "missing";
+          // An added account exists here only once its saved token was read.
+          const added = isPlanAccountId(instanceId);
+          let planOn = added && await refreshProviderPlan("claude");
+          let instance = getMachineProviderInstanceStore(env).get(instanceId);
+          if (added && !instance) {
+            // It may have been saved after the last read.
+            planOn = await refreshProviderPlan("claude", undefined, 0);
+            instance = getMachineProviderInstanceStore(env).get(instanceId);
+          }
+          if (instance?.provider !== "claude" || instance.id !== instanceId) {
+            return added ? planAccountGone("Claude") : "missing";
+          }
+          if (planOn && !options?.presetId) {
+            const accountEnv: NodeJS.ProcessEnv = { ...env, CLAUDE_CONFIG_DIR: instance.configHome };
+            if (isAdeCloudComputer(env)) stripUnboundCloudKeys(provider, accountEnv);
+            if (await cloudClaudeSetupToken(accountEnv, options?.projectRoot, getVault, { instanceId, maxAgeMs: 5_000 })) return "ready";
+          }
           const { readClaudeFileLogin, probeClaudeKeychainLogin } = await import("../../../../desktop/src/main/services/ai/providerCredentialSources");
           const loggedIn = await readClaudeFileLogin(instance.configHome)
             || (process.platform === "darwin" && await probeClaudeKeychainLogin(instance.configHome) === "present");
           if (!loggedIn) return "missing";
-          if (options?.cli !== false) return "ready";
+          // Chat creation still refuses an account preset, so it is not ready here either.
+          if (options?.cli !== false || (!options.presetId && await refreshProviderPlan("claude"))) return "ready";
           // A named subscription cannot take the base account's API route.
           return cliOnlySubscriptionRefusal(provider);
         }
@@ -563,6 +603,9 @@ export function createProviderReady(
       }
       if (isAdeCloudComputer(env)) stripUnboundCloudKeys(provider, loginEnv);
       const signedIn = await savedSignInPresent(provider, loginEnv);
+      if (provider === "claude" && !options?.presetId && !signedIn
+        && await cloudClaudeSetupToken(loginEnv, options?.projectRoot, getVault, { maxAgeMs: 5_000 })) return "ready";
+      if (options?.cli === false && !options.presetId && signedIn && await refreshProviderPlan(provider)) return "ready";
       if (options?.cli === false) {
         // A subscription that cannot run in SDK Chat is still a login. Never
         // substitute a paid key for it. Existing non-subscription routes work.
@@ -621,7 +664,7 @@ export function createProviderReady(
 }
 
 /** Brain's standard `ProviderReady` wired to `detectAllAuth`, `detectCliAuthStatuses`, and Muse's read. */
-export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, logger?: WarnLogger): ProviderReady {
+export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, logger?: WarnLogger, getVault?: () => Promise<CloudClaudeVault | null | undefined>): ProviderReady {
   const ready = createProviderReady(
     async (options) => (await import("../../../../desktop/src/main/services/ai/authDetector")).detectAllAuth(undefined, options),
     env,
@@ -636,7 +679,7 @@ export function createBrainProviderReady(env: NodeJS.ProcessEnv = process.env, l
         { cli: "muse", authenticated: muse.source != null, verified: false },
       ];
     },
-    logger,
+    logger, getVault,
   );
   return async (provider, options) => {
     const state = await ready(provider, options);
@@ -814,10 +857,16 @@ export async function waitForSignIn(
       return fresh ? "unknown" : "missing";
     }
   };
+  // The saved sign-in is read over the network. A launch cancelled during a slow read never starts.
+  const cancelledSince = async (began: number): Promise<boolean> => terminalProvider
+    && (hooks.signal?.aborted === true || (Date.now() - began > 2_000 && await hooks.isCancelled?.() === true));
+  let began = Date.now();
   let state = await readiness(true);
   const retryKey = typeof state !== "string" && state.reasonCode === "key-ineligible" && deps.waitForProviderLoginSync;
   if (typeof state !== "string" && !retryKey) return state;
-  if (typeof state === "string" && ready(state)) return { kind: "ready", waited: false };
+  if (typeof state === "string" && ready(state)) {
+    return await cancelledSince(began) ? { kind: "cancelled" } : { kind: "ready", waited: false };
+  }
   // On a fresh boot or wake, wait (bounded) for the account's synced provider
   // logins to finish applying before deciding a sign-in is
   // needed and showing a sign-in card to the person.
@@ -913,6 +962,22 @@ export async function waitForSignIn(
     if (!signIn.jobId || !remoteSignIn?.cancel) return;
     await remoteSignIn.cancel(signIn.jobId, waiterId).catch((error: unknown) => logger.warn("cloud_boot_launch.sign_in_cancel_failed", { ...meta, provider, error: errorText(error) }));
   };
+  /** The person took another model on the step: this provider's wait ends. */
+  const takeSwitch = async () => {
+    const switched = hooks.switchedTo?.() ?? null;
+    if (!switched) return null;
+    logger.info("cloud_boot_launch.sign_in_switched_model", {
+      ...meta,
+      provider,
+      toProvider: switched.provider,
+      toModel: switched.model,
+    });
+    await stopSignIn();
+    // Do NOT call `hooks.ready` here: the new provider may still require
+    // sign-in (calling `ready` would prematurely bill the wait and exit
+    // `waiting_for_sign_in`). `cloudBootLaunch` re-verifies readiness next.
+    return { kind: "switched" as const, ...switched };
+  };
   let restarts = 0;
   // Claude and Codex check their local login every two seconds. Only the
   // slower refresh reads cancellation and model changes from the account server.
@@ -967,23 +1032,12 @@ export async function waitForSignIn(
         await stopSignIn();
         return { kind: "cancelled" };
       }
-      const switched = hooks.switchedTo?.() ?? null;
-      if (switched) {
-        logger.info("cloud_boot_launch.sign_in_switched_model", {
-          ...meta,
-          provider,
-          toProvider: switched.provider,
-          toModel: switched.model,
-        });
-        await stopSignIn();
-        // Do NOT call `hooks.ready` here: the new provider may still require
-        // sign-in (calling `ready` would prematurely bill the wait and exit
-        // `waiting_for_sign_in`). `cloudBootLaunch` re-verifies readiness next.
-        return { kind: "switched", ...switched };
-      }
+      const switched = await takeSwitch();
+      if (switched) return switched;
     }
     if (checkingGoogle) continue;
     // The agy session probe succeeded even if the keyring cannot be read.
+    began = Date.now();
     state = verifiedGoogle ? "ready" : await readiness(false);
     if (typeof state !== "string") {
       await stopSignIn();
@@ -992,6 +1046,13 @@ export async function waitForSignIn(
     // Once a Google sign-in is underway, an unreadable keyring cannot
     // release the wait or cancel the job before verification finishes.
     if (provider === "antigravity" ? state === "ready" : ready(state)) {
+      if (await cancelledSince(began)) {
+        await stopSignIn();
+        return { kind: "cancelled" };
+      }
+      // That read may have brought a model change: the old provider must not start.
+      const switched = await takeSwitch();
+      if (switched) return switched;
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

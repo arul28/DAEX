@@ -5,7 +5,9 @@ import type { AuthTerminalRequest, ChatLaunchSnapshot } from "../shared/types";
 // Capture before Work rewrites its route. All terminal data lives in this tab.
 const address = new URLSearchParams(typeof location === "undefined" ? "" : location.search);
 const mode = address.get("mockClaudeAuth");
-export const mockClaudeLaunch = address.get("mockCloudLaunch") === "claude-sign-in";
+/** `?mockCloudLaunch=claude-sign-in` or `codex-sign-in`: a launch that waits for that sign-in. */
+const launchCodex = address.get("mockCloudLaunch") === "codex-sign-in";
+export const mockClaudeLaunch = launchCodex || address.get("mockCloudLaunch") === "claude-sign-in";
 export const mockClaudeCard = address.get("mockCard") ?? (mode && !mockClaudeLaunch ? "claude-expired" : null);
 export const mockClaudePreview = mockClaudeLaunch || mockClaudeCard === "claude-cloud-sign-in" || mockClaudeCard === "claude-expired";
 // Work retains pending input per session across reloads. Give each scenario
@@ -33,7 +35,7 @@ export function mockClaudeLaunchSnapshot(): ChatLaunchSnapshot {
   const snapshot = createChatLaunchSnapshot({
     launch: {
       launchId: "mock-claude-launch", mode: "foreground", kind: "cli",
-      provider: "claude", modelId: "claude-sonnet-5-5", prompt: "Review the checkout flow on mobile.",
+      provider: launchCodex ? "codex" : "claude", modelId: launchCodex ? "gpt-5.5" : "claude-sonnet-5-5", prompt: "Review the checkout flow on mobile.",
     },
     laneId: "cloud-lane-checkout", laneName: "checkout-redesign",
     includeCloud: true, includeFetch: false, includeEnvironment: true, nowIso: now,
@@ -42,7 +44,7 @@ export function mockClaudeLaunchSnapshot(): ChatLaunchSnapshot {
     ...newCloudLaunchState({ sizeId: "medium" }, "github.com/acme-labs/browser-preview"),
     instanceId: mockClaudeInstance, machineKey: "mock-" + mockClaudeInstance,
     signIn: {
-      provider: "claude", label: "Claude", kind: "terminal", jobId: null,
+      provider: launchCodex ? "codex" : "claude", label: launchCodex ? "Codex" : "Claude", kind: "terminal", jobId: null,
       needsPastedCode: false, userCode: null, reason: null, url: null, expiresAt: Date.now() + 15 * 60_000,
       charge: { free: true, sentence: "Nothing is charged if you cancel here." },
     },

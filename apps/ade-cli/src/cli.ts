@@ -2238,9 +2238,9 @@ const NEW_CLOUD_HELP = `    --machine cloud        Start it in a new lane on its
                            once. --why "<reason>" is shown when you are asked if agents
                            can use ${BRAND.CLOUD_NAME}. From an agent's chat it reports back when
                            it is done.
-                           --mode cli runs a tracked CLI session there. On ${BRAND.CLOUD_NAME}
-                           a Claude or ChatGPT/Codex subscription runs only as a CLI
-                           session; a chat needs an API key or another model.
+                           --mode cli runs a tracked CLI session there. A Claude or
+                           ChatGPT/Codex subscription runs in both, unless daex
+                           providers status says cli_only for that computer.
                            Everything else: daex help chat.
 `;
 
@@ -2272,8 +2272,9 @@ const CHAT_CLOUD_HELP =`    $ daex chat create --machine cloud --size medium --p
                                                     same --launch-id <id> again follows it or goes on from a
                                                     failed step. daex chat launch-status|launch-cancel <id>
                                                     --machine cloud checks it or stops it.
-                                                    Claude and ChatGPT subscriptions require a CLI session here.
-                                                    To start one on a new computer, use daex new cli --machine cloud.
+                                                    Claude and ChatGPT subscriptions run here too, unless daex
+                                                    providers status says cli_only. Then start a CLI session:
+                                                    daex new cli --machine cloud, on a new computer.
                                                     For an existing computer, use daex new cli --machine "<computer>" --lane <lane-id>.
 `;
 
@@ -5961,10 +5962,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     or saved and not tested here) and its DAEX Cloud route.
                                                     "initializing 42%": its agent downloads now.
                                                     Read-only; starts no provider. --provider <p>, --machine <name>
-                                                    --json includes authMethod, apiKey, cloudChat and cloudWorker.
+                                                    --json includes authMethod, apiKey, cloudChat, cloudWorker and cloudPlan.
     $ daex new cli --machine "<computer>" --lane <lane-id> --provider codex --model <id> --prompt "…"
                                                     Start a CLI session in an existing lane on that computer.
-                                                    Claude and ChatGPT subscriptions require CLI sessions on DAEX Cloud.
+                                                    Needed on DAEX Cloud only when cloudWorker is cli_only.
     $ daex new cli --machine cloud --provider codex --model <id> --prompt "…"
                                                     Create a new Cloud computer and lane for the CLI session.
     $ daex providers accounts list --text           All accounts, both providers
@@ -6023,10 +6024,12 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   See the accounts, OpenCode sign-ins and keys available to each harness.
   A Claude account works only in Claude Code, on the computer signed in.
-  On DAEX Cloud, a Claude or ChatGPT subscription runs only as a CLI session.
-  Use daex new cli --machine "<computer>" --lane <lane-id> --provider claude --model <id> --prompt "…".
-  Use --machine cloud only to create a new computer. Chats, automations and
-  Cloud scouts there use an API key or another provider.
+  On DAEX Cloud, a Claude or ChatGPT subscription runs in chats, CLI sessions,
+  automations and Cloud scouts. The person signs in once for every Cloud
+  computer in Settings › Providers › DAEX Cloud. Where daex providers status
+  says cli_only, it runs only as a CLI session:
+  daex new cli --machine "<computer>" --lane <lane-id> --provider claude --model <id> --prompt "…".
+  Use --machine cloud only to create a new computer.
     $ daex harness routes --provider claude --text
 
   Launch any of them with nothing saved (chat or CLI):
@@ -6551,8 +6554,9 @@ ${ASC_HELP}`,
 
   An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
   plan included. Check a plan's limits with daex usage limits --text. On DAEX Cloud
-  an automation runs in a chat, and plans work only in CLI sessions there, so
-  give a rule run with --cloud an API key or another provider's model.
+  nobody is there to sign in, so the person connects the plan for every Cloud
+  computer first. Where daex providers status says cli_only, give the rule an
+  API key or another provider's model.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -28076,10 +28080,13 @@ function buildProvidersPlan(args: string[], machineName: string | null = null): 
         actionStep("result", "ai", "getStatus", {}),
         // The saved API keys. Optional: when the key list does not answer, each key reads "unknown", and the sign-ins still show.
         { ...actionStep("apiKeys", "ai", "listAccountProviderApiKeys", {}), optional: true, timeoutMs: 10_000 },
+        // Whether plans run in Cloud Chat, and which are saved for it. Optional too: without it the row reads "CLI only".
+        { ...actionStep("cloudSignIns", "cloud", "cloud_sign_in_status", {}), optional: true, timeoutMs: 10_000 },
       ],
       shapeResult: (values) => {
         const apiKeys = values.apiKeys === undefined ? undefined : unwrapActionEnvelope(values.apiKeys);
-        const rows = providerSignInRows(unwrapActionEnvelope(values.result), apiKeys);
+        const signIns = values.cloudSignIns === undefined ? undefined : unwrapActionEnvelope(values.cloudSignIns);
+        const rows = providerSignInRows(unwrapActionEnvelope(values.result), apiKeys, signIns);
         return {
           machine: machineName,
           ...cloudCliCommands(machineName),
@@ -38342,6 +38349,51 @@ async function runServe(
         : null),
     });
   };
+  if (isAdeCloudComputer()) {
+    const { refreshProviderPlan, setProviderPlanReader } = await import("../../desktop/src/main/services/adeCloud/providerPlanSwitch");
+    const { noteProviderLoginChanged } = await import("../../desktop/src/main/services/ai/providerLoginChanged");
+    const { CODEX_PLAN_ID } = await import("../../desktop/src/shared/providerPlans");
+    // An agent that runs on an account whose sign-in changed starts again when it is idle, as after a login made here.
+    const restartOn = (provider: "claude" | "codex", instanceIds: string[]) => {
+      if (instanceIds.length) noteProviderLoginChanged(provider, { restart: { instanceIds } });
+    };
+    const { createCloudCodexPlans, setCloudCodexPlans } = await import("../../desktop/src/main/services/adeCloud/cloudCodexPlan");
+    const { getMachineProviderInstanceStore } = await import("./services/providerInstances/providerInstanceStore");
+    const codexPlans = createCloudCodexPlans({
+      fetchToken: async (accountId, rejectedSha256) => (cloudInstanceId
+        ? await (await accountCloudApi())?.codexPlanToken(accountId, cloudInstanceId, rejectedSha256) ?? null
+        : null),
+      onError: (error) => headlessProjectLogger.warn("cloud_codex_plan.token_unread", { error: error instanceof Error ? error.message : String(error) }),
+      onSignedOut: (accountId) => {
+        void getMachineProviderInstanceStore().refreshAccounts("codex")
+          .then(() => restartOn("codex", [accountId === CODEX_PLAN_ID ? "codex" : accountId]))
+          .catch((error: unknown) => headlessProjectLogger.warn("cloud_codex_plan.sign_out_refresh_failed", { error: error instanceof Error ? error.message : String(error) }));
+      },
+    });
+    setCloudCodexPlans(codexPlans);
+    setProviderPlanReader(async () => {
+      if (!brainAccountAuthService.getStatus().signedIn) return { signIns: [] };
+      return await (await accountCloudApi())?.accountSignIns();
+    }, async (provider, saved) => {
+      const store = getMachineProviderInstanceStore();
+      restartOn(provider, provider === "codex" ? await store.syncCodexPlans(saved, codexPlans) : store.syncSavedPlans(provider, saved));
+    });
+    // A long turn outlives the check before it, so the file is renewed under a running Codex. A computer that
+    // nobody uses asks too while it holds a saved sign-in, so one disconnected elsewhere leaves it.
+    const keepPlans = async () => {
+      try {
+        if (getMachineProviderInstanceStore().holdsSavedPlans()) {
+          await refreshProviderPlan("codex", (error) => headlessProjectLogger.warn("provider_plan.read_failed", { error: error instanceof Error ? error.message : String(error) }));
+          return;
+        }
+        await codexPlans.renewDue();
+      } catch (error) {
+        headlessProjectLogger.warn("cloud_codex_plan.keep_failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+    };
+    void keepPlans();
+    setInterval(() => void keepPlans(), 5 * 60_000).unref();
+  }
   if (readCloudBusy && cloudInstanceId) {
     const { createCloudActivityReporter, createSystemResourceReader, readDriveSpace } = await import("./services/account/cloudActivityReporter");
     // A DAEX Cloud Mac's fixed drive is its own volume at `~/drive`; a Linux computer's disk has its own measure.
@@ -40924,7 +40976,7 @@ async function runServe(
   cloudBootLaunchId = (bootLaunchEnv?.signInOf ? bootLaunchEnv.ownLaunch : bootLaunchEnv)?.launchId ?? null;
   // A chat whose provider isn't signed in here waits for the person's sign-in
   // (a launch, and a message queued for an existing chat).
-  const cloudProviderReady = createBrainProviderReady(process.env, headlessProjectLogger);
+  const cloudProviderReady = createBrainProviderReady(process.env, headlessProjectLogger, async () => (await getMachineAccountRuntime()).accountVaultStore);
   const cloudRemoteSignIn = remoteProviderSignIn ?? undefined;
   // Pulls the vault and settings, then runs one sign-in pass on it, so a pass
   // or key saved on another screen is applied here now.
