@@ -2990,22 +2990,61 @@ struct WorkSessionDestinationContent: View {
     return { objective in Task { await runChatGoalAction("chat.setGoal", objective: objective) } }
   }
 
-  /// Which login this chat runs on, and the switch to another one, both on the
-  /// chat's own machine. Nil before the chat has a summary.
+  /// Which login, API key, or source this chat runs on, and the switch to
+  /// another compatible one on the chat's own machine.
   private var chatAccountFooter: AnyView? {
     guard let summary = composerChatSummary else { return nil }
     let provider = summary.provider.lowercased()
     let status: String = normalizedWorkChatSessionStatus(session: session ?? initialSession, summary: chatSummary ?? initialChatSummary)
+    let machineKey = AccountService.shared.accountMachineKey(forFleetKey: chatMachineKey) ?? chatMachineKey
+    let isCloud = providerSignInIsAdeCloud
+    let keptSeparate: Bool = {
+      if isCloud { return false }
+      let known = AccountService.shared.machines.first {
+        $0.machineKey == machineKey || $0.machineKey == chatMachineKey
+      }?.keptSeparate
+      return known ?? true
+    }()
+    let isSideChat = nonEmptyTrimmed(summary.sideChatParentSessionId) != nil
+    let canSwitchConnections = !isReadOnlyQuickLook
+      && !isTerminalSession
+      && !isSideChat
+      && providerSignInHost != nil
+      && syncService.canInvokeChatRemoteAction("chat.updateSession", sessionId: sessionId)
+    let switchConnection: (@MainActor (WorkChatAccountConnectionTarget) async -> String?)?
+    if canSwitchConnections {
+      let targetModel = summary.modelId ?? summary.model
+      switchConnection = { target in
+        await switchChatAccountConnection(to: target, modelId: targetModel)
+      }
+    } else {
+      switchConnection = nil
+    }
+    let cachedProviderEmail = providerSignInHost.flatMap { host in
+      workProviderConnectionAccountEmail(
+        from: syncService.cachedBundledAiStatus(for: host, sessionId: sessionId),
+        provider: provider
+      )
+    }
     let note = WorkChatAccountNote(
       provider: provider,
+      modelId: summary.modelId ?? summary.model,
       instanceId: summary.instanceId,
       presetId: summary.presetId,
       credentialId: summary.credentialId,
+      openCodeSelection: summary.openCodeSelection,
+      antigravityGoogle: summary.antigravityGoogle,
+      providerAccountEmail: cachedProviderEmail,
+      pendingAccountSwitch: summary.pendingAccountSwitch,
+      machineKey: isCloud ? IntegrationWhereScope.cloudKey : machineKey,
+      isCloud: isCloud,
+      keptSeparate: keptSeparate,
       cacheKey: "\(chatMachineKey)|\(provider)",
       loadAccounts: chatAccountRegistryLoader(provider: provider),
       // The live turn flag wins; the session row lags it after a turn ends.
       busy: liveTurnActiveHint ?? (status == "active"),
-      onSwitch: chatAccountSwitchAction
+      onSwitch: (isTerminalSession || isSideChat) ? nil : chatAccountSwitchAction,
+      onSwitchConnection: switchConnection
     )
     return AnyView(note)
   }

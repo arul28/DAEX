@@ -12,7 +12,7 @@ Under `apps/desktop/src/main/services/usage/` unless noted.
 - `usageTrackingService.ts`: the live quota snapshot (poll, cadence, backoff,
   carry-forward, cache) and `getAdeUsageStats`. `usageProviderStrategies.ts`:
   per-provider quota polls. `providerQuotaParsers.ts`: payload normalization.
-  `extraProviderQuota.ts`, `museLiveQuota.ts`, `antigravityLiveQuota.ts`:
+  `extraProviderQuota.ts`, `museLiveQuota.ts`, `antigravityLiveQuota.ts`, `grokLiveQuota.ts`:
   Copilot, Grok Build, OpenCode, Kimi, Muse and Antigravity.
 - `claudeSdkUsageProbe.ts` asks Claude Code for plan limits.
   `claudeStatusLineUsage.ts` is a legacy parser used only by tests.
@@ -92,15 +92,15 @@ in `preload.ts`). A window with no local project borrows a booted brain scope
 
 ## Live limits beyond Claude and Codex
 
-Copilot, Grok Build and Kimi join the header when a credential
-is available. Without one, the header omits the row. Each quota HTTP call
+Copilot and Kimi join the header when a credential is available, Grok Build
+when it has a reading. Without one, the header omits the row. Each quota HTTP call
 has a 4 s limit. A failed refresh keeps unexpired windows as stale. The
 Copilot meter shows one account at a time, even when several are connected.
 
 | Provider | Credential | Request |
 |---|---|---|
 | Copilot | The active GitHub OAuth account selected for this computer or DAEX Cloud, or an eligible stored fine-grained PAT. Local credentials can also supply the meter. | OAuth and PAT use `api.github.com/copilot_internal/user`. For local sign-ins the meter checks the SDK account quota, then tries GitHub credentials from the environment, Copilot `hosts.json` or `gh auth token`. |
-| Grok Build | bearer in `~/.grok/auth.json` (`GROK_HOME`) or `GROK_OAUTH_TOKEN` | `cli-chat-proxy.grok.com/v1/billing?format=credits` |
+| Grok Build | none sent by DAEX; Grok uses its own sign-in (`grokLiveQuota.ts`) | `grok usage --json`, headless from the pinned copy, one 12 s budget with a tree kill; `grok whoami --format json` first, once per login, for its email |
 | Kimi | Kimi Code's own token file, found as Kimi does (`shared/kimiCodeLogin.ts`); keyring logins not read | `{base}/usages` and `{base}/me` |
 | Muse | none; readings arrive over MSP from a running Muse chat (`usage/read`, `usage/changed`) | none (in-process only) |
 | Antigravity | none read by DAEX; agy uses its own sign-in (`antigravityLiveQuota.ts`) | `agy -p /usage` then `agy -p /credits` (`--output-format json`), headless from the pinned copy, 20 s each with a tree kill |
@@ -134,6 +134,18 @@ the whole provider red at `0%` / `Limit hit`; the provider tile and account
 headers (Desktop, Web, and iOS) also show an amber `<Pool> at limit` status
 pill; spend-cap checks match an Antigravity chat or automation's model to its
 own family bucket.
+
+Grok Build's numbers are its own `grok usage --json` answer: the plan, a weekly
+or monthly percent, the reset, and any pay-as-you-go spend as a line on the
+tile. A read starts Grok (2 s warm, 6 s cold), so like Antigravity it runs only
+while a surface is on screen, on a Refresh, when a peer asks, or within 15 min
+of a Grok chat turn, at most every 5 min (1 min for a Refresh). The card shows only
+with a reading or a failed read, never for the sign-in alone: a team, API-key or
+custom-endpoint login has no plan limit. Only a `cursor::` entry in Grok's
+`auth.json` is a sign-in (`shared/grokAuthFile.ts`); a Grok 1.x login
+(`auth.x.ai`) left in the file is refused by 2.x and counts as signed out. Sign-in
+sync copies, writes and removes only the `cursor::` entries, so a terminal Grok 1.x keeps
+its login in the same file (checked with 1.0.92).
 
 Grok is read in the background only when this computer uses it: a chat, a
 terminal, a one-shot task or a sign-in made in DAEX, or another agent launched

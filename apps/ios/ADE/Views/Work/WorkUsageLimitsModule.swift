@@ -83,6 +83,7 @@ struct WorkUsageQuotaCompact: View {
             status: snapshot.providerStatus?[provider],
             spendControlReached: provider == "codex" && snapshot.spendControlReached == true,
             resetCredits: resetCreditAccounts(in: snapshot, provider: provider),
+            messages: snapshot.providerMessages ?? [],
             density: .compact
           )
         }
@@ -115,7 +116,12 @@ func adeUsageQuotaProviders(_ snapshot: MobileUsageQuotaSnapshot, now: Date = Da
     ordered.append(window.provider)
   }
   for (provider, status) in (snapshot.providerStatus ?? [:]).sorted(by: { $0.key < $1.key })
-  where !ordered.contains(provider) && status.state == "unauthed" && adeUsageSignedOutGraceProviders.contains(provider) {
+  where !ordered.contains(provider) && adeUsageSignedOutGraceProviders.contains(provider) {
+    // A failed first read still shows, with its message (desktop `extraQuotaVisible`).
+    guard status.state == "unauthed" else {
+      ordered.append(provider)
+      continue
+    }
     let lastShown = [status.lastSuccessAt, status.lastReadingAt].compactMap(adeUsageParseISODate).max()
     guard let lastShown, now.timeIntervalSince(lastShown) <= adeUsageSignedOutGrace else { continue }
     ordered.append(provider)
@@ -277,6 +283,8 @@ struct ADEUsageLimitsProviderSection: View {
   let status: MobileUsageProviderStatus?
   let spendControlReached: Bool
   var resetCredits: [MobileUsageAccount] = []
+  /// The provider's own lines; the first one shows, as on desktop.
+  var messages: [MobileUsageProviderMessage] = []
   var density: Density = .compact
 
   @Environment(\.openURL) private var openURL
@@ -305,6 +313,9 @@ struct ADEUsageLimitsProviderSection: View {
       }
       if let message = statusMessage {
         notice(message, color: ADEColor.warning)
+      }
+      if let message = messages.first(where: { $0.provider == provider }) {
+        notice(message.message, color: ADEColor.textMuted)
       }
 
       if rows.isEmpty && accountsWithoutWindows.isEmpty {

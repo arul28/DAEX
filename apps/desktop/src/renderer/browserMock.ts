@@ -6538,7 +6538,18 @@ function createBrowserMockDemoChat(args: any): any {
     transcriptPath: `.ade/transcripts/${id}.chat.jsonl`,
     lastOutputPreview: null,
     summary: null,
-    resumeMetadata: { provider, model, modelId, reasoningEffort: args.reasoningEffort ?? "medium", permissionMode: args.permissionMode ?? "full-auto" },
+    resumeMetadata: {
+      provider,
+      model,
+      modelId,
+      reasoningEffort: args.reasoningEffort ?? "medium",
+      permissionMode: args.permissionMode ?? "full-auto",
+      ...(args.instanceId ? { instanceId: args.instanceId } : {}),
+      ...(args.presetId ? { presetId: args.presetId } : {}),
+      ...(args.credentialId ? { credentialId: args.credentialId } : {}),
+      ...(args.connectionKeyVersion ? { connectionKeyVersion: args.connectionKeyVersion } : {}),
+      ...(args.openCodeSelection ? { openCodeSelection: args.openCodeSelection } : {}),
+    },
   });
   return {
     id,
@@ -6546,6 +6557,11 @@ function createBrowserMockDemoChat(args: any): any {
     provider,
     model,
     modelId,
+    ...(args.instanceId ? { instanceId: args.instanceId } : {}),
+    ...(args.presetId ? { presetId: args.presetId } : {}),
+    ...(args.credentialId ? { credentialId: args.credentialId } : {}),
+    ...(args.connectionKeyVersion ? { connectionKeyVersion: args.connectionKeyVersion } : {}),
+    ...(args.openCodeSelection ? { openCodeSelection: args.openCodeSelection } : {}),
     reasoningEffort: args.reasoningEffort ?? "medium",
     permissionMode: args.permissionMode ?? "full-auto",
     status: "idle",
@@ -6837,7 +6853,10 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
     instanceId: session.resumeMetadata?.instanceId ?? undefined,
     presetId: session.resumeMetadata?.presetId ?? undefined,
     credentialId: session.resumeMetadata?.credentialId ?? undefined,
+    antigravityGoogle: session.resumeMetadata?.antigravityGoogle ?? undefined,
     connectionKeyVersion: session.resumeMetadata?.connectionKeyVersion ?? undefined,
+    openCodeSelection: session.resumeMetadata?.openCodeSelection ?? undefined,
+    pendingAccountSwitch: session.resumeMetadata?.pendingAccountSwitch ?? undefined,
     openCodeRecovery: session.resumeMetadata?.openCodeRecovery ?? undefined,
     identityKey: session.resumeMetadata?.identityKey ?? undefined,
     surface: session.resumeMetadata?.surface ?? "work",
@@ -8474,7 +8493,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   };
 
   const BROWSER_MOCK_PROVIDER_CONNECTION = (
-    provider: "claude" | "codex" | "droid" | "muse",
+    provider: "claude" | "codex" | "droid" | "muse" | "antigravity",
   ) => ({
     provider,
     // Detected-but-not-authed, which is what makes the demo quota fixture below
@@ -8525,6 +8544,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       codex: BROWSER_MOCK_PROVIDER_CONNECTION("codex"),
       droid: BROWSER_MOCK_PROVIDER_CONNECTION("droid"),
       muse: BROWSER_MOCK_PROVIDER_CONNECTION("muse"),
+      antigravity: {
+        ...BROWSER_MOCK_PROVIDER_CONNECTION("antigravity"),
+        accountEmail: "arulsharma90@gmail.com",
+      },
     },
   };
 
@@ -8837,6 +8860,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       { provider: "copilot", windowType: "monthly", accountId: "copilot:acme-labs", percentUsed: 97, resetsAt: browserMockResetAt(9 * 86_400_000), resetsInMs: 9 * 86_400_000 },
       { provider: "opencode", windowType: "weekly", accountId: "opencode:dev@example.com", percentUsed: 12, resetsAt: browserMockResetAt(4 * 86_400_000), resetsInMs: 4 * 86_400_000 },
+      // One plan percent, as `grok usage --json` answers it.
+      { provider: "grok", windowType: "weekly", accountId: "grok:ada.lovelace@example.com", percentUsed: 17.640581279898907, resetsAt: browserMockResetAt(4 * 86_400_000 + 17 * 3_600_000), resetsInMs: 4 * 86_400_000 + 17 * 3_600_000, windowDurationMs: 7 * 86_400_000, pacing: browserMockPacing(17.6, 32.5, 255) },
       // Antigravity meters Gemini and Claude/GPT separately: four windows per
       // account, matching the real reader's `antigravity:<email>` attribution.
       // `?mockAntigravityPartialLimit`: single account with Gemini headroom left
@@ -8860,6 +8885,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         ]),
     ],
     pacing: browserMockPacing(48, 42, 151),
+    providerMessages: [{ provider: "grok", id: "grok-pay-as-you-go", kind: "headline", message: "$4.20 pay-as-you-go used" }],
     providerStatus: {
       claude: {
         state: "ok",
@@ -8878,6 +8904,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         accountEmail: "dev@example.com",
         accountPlan: "ChatGPT Pro 20x Subscription",
         accountUrl: usageProviderAccountUrl("codex"),
+      },
+      grok: {
+        state: "ok",
+        lastSuccessAt: now,
+        source: "cli",
+        updatedAt: now,
+        accountEmail: "ada.lovelace@example.com",
+        accountPlan: "Ultra",
+        accountUrl: usageProviderAccountUrl("grok"),
       },
       antigravity: {
         state: "ok",
@@ -13356,33 +13391,132 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       // Keep the change on the chat and return it, like the real service: the
       // pane reads its controls back from this answer and the next summary.
       updateSession: async ({ sessionId, ...patch }: Record<string, unknown>) => {
-        const row = MOCK_SESSIONS.find((entry) => entry.id === sessionId);
-        const conn = patch.connection as { id?: string; keyVersion?: string } | undefined;
+        const sid = String(sessionId ?? "mock");
+        const row = MOCK_SESSIONS.find((entry) => entry.id === sid);
+        const connection = patch.connection as { id?: string; keyVersion?: string } | undefined;
+        const queueIfBusy = patch.queueIfBusy === true;
+        const busy = row?.status === "active";
+        if (row && queueIfBusy && busy && (connection || patch.presetId || patch.openCodeSelection || patch.cloudApiKey)) {
+          const targetId = connection?.id
+            ?? (patch.openCodeSelection as { id?: string } | undefined)?.id
+            ?? (typeof patch.presetId === "string" ? `api:${patch.presetId}` : "connection");
+          const summary = {
+            targetId,
+            label: targetId === "account:google" ? "Google sign-in" : targetId,
+          };
+          row.resumeMetadata = { ...(row.resumeMetadata ?? {}), pendingAccountSwitch: summary };
+          emitBrowserMockChatEvent(sid, { type: "session_meta_updated", pendingAccountSwitch: summary });
+          return { id: sid, ...row.resumeMetadata, queued: true, pendingAccountSwitch: summary };
+        }
         const nextMeta: Record<string, unknown> = { ...(row?.resumeMetadata ?? {}), ...patch };
         delete nextMeta.connection;
-        if (conn?.id === "key:xai:default") {
-          nextMeta.credentialId = "default";
-          nextMeta.connectionKeyVersion = conn.keyVersion;
+        delete nextMeta.queueIfBusy;
+        if (connection?.id) {
+          delete nextMeta.presetId;
+          delete nextMeta.openCodeSelection;
+          if (connection.id === "account:google") {
+            delete nextMeta.credentialId;
+            delete nextMeta.instanceId;
+            delete nextMeta.connectionKeyVersion;
+            nextMeta.antigravityGoogle = true;
+          } else if (connection.id === "account:github" || connection.id === "account:grok") {
+            delete nextMeta.credentialId;
+            delete nextMeta.instanceId;
+            delete nextMeta.connectionKeyVersion;
+            delete nextMeta.antigravityGoogle;
+          } else if (connection.id === "key:xai:default") {
+            delete nextMeta.instanceId;
+            delete nextMeta.antigravityGoogle;
+            nextMeta.credentialId = "default";
+            nextMeta.connectionKeyVersion = connection.keyVersion;
+          } else if (connection.id.startsWith("account:")) {
+            delete nextMeta.credentialId;
+            delete nextMeta.connectionKeyVersion;
+            delete nextMeta.antigravityGoogle;
+            nextMeta.instanceId = connection.id.slice("account:".length);
+          } else if (connection.id.startsWith("key:")) {
+            delete nextMeta.instanceId;
+            delete nextMeta.antigravityGoogle;
+            nextMeta.credentialId = connection.id.split(":").slice(2).join(":") || "default";
+            if (connection.keyVersion) nextMeta.connectionKeyVersion = connection.keyVersion;
+          }
+          nextMeta.pendingAccountSwitch = null;
+        } else if (patch.presetId !== undefined) {
           delete nextMeta.instanceId;
-        } else if (conn?.id === "account:grok") {
           delete nextMeta.credentialId;
+          delete nextMeta.antigravityGoogle;
           delete nextMeta.connectionKeyVersion;
+          delete nextMeta.openCodeSelection;
+          nextMeta.presetId = patch.presetId ?? undefined;
+          nextMeta.pendingAccountSwitch = null;
+        } else if (patch.openCodeSelection !== undefined) {
           delete nextMeta.instanceId;
+          delete nextMeta.credentialId;
+          delete nextMeta.presetId;
+          nextMeta.openCodeSelection = patch.openCodeSelection;
+          nextMeta.pendingAccountSwitch = null;
+        } else if (patch.cloudApiKey) {
+          delete nextMeta.instanceId;
+          delete nextMeta.presetId;
+          nextMeta.credentialId = "default";
+          if (patch.cloudKeyVersion) nextMeta.connectionKeyVersion = patch.cloudKeyVersion;
+          nextMeta.pendingAccountSwitch = null;
         }
-        if (row) row.resumeMetadata = nextMeta;
-        const provider = row ? inferMockChatProvider(row) : "grok" as const;
+        if (row) {
+          row.resumeMetadata = nextMeta;
+          if (connection || patch.presetId !== undefined || patch.openCodeSelection !== undefined || patch.cloudApiKey) {
+            emitBrowserMockChatEvent(sid, {
+              type: "session_meta_updated",
+              instanceId: (nextMeta.instanceId as string | undefined) ?? null,
+              credentialId: (nextMeta.credentialId as string | undefined) ?? null,
+              presetId: (nextMeta.presetId as string | undefined) ?? null,
+              antigravityGoogle: nextMeta.antigravityGoogle ? true : null,
+              connectionKeyVersion: (nextMeta.connectionKeyVersion as string | undefined) ?? null,
+              openCodeSelection: (nextMeta.openCodeSelection as any) ?? null,
+              pendingAccountSwitch: null,
+            });
+          }
+        }
+        const provider = row ? inferMockChatProvider(row) : ("grok" as const);
         return {
-          id: sessionId ?? "mock",
+          id: sid,
           provider,
           modelId: nextMeta.modelId ?? fallbackMockModelIdForProvider(provider),
-          presetId: nextMeta.presetId ?? undefined,
-          credentialId: nextMeta.credentialId ?? undefined,
-          connectionKeyVersion: nextMeta.connectionKeyVersion ?? undefined,
-          instanceId: nextMeta.instanceId ?? undefined,
-          reasoningEffort: nextMeta.reasoningEffort ?? undefined,
-          acpPermissionMode: nextMeta.acpPermissionMode ?? undefined,
-          ...patch,
+          ...nextMeta,
         };
+      },
+      switchAccount: async ({ sessionId, instanceId, queueIfBusy }: { sessionId: string; instanceId: string; queueIfBusy?: boolean }) => {
+        const sid = String(sessionId ?? "").trim();
+        const targetId = String(instanceId ?? "").trim();
+        const row = MOCK_SESSIONS.find((entry) => entry.id === sid);
+        if (!row) return { ok: false as const, reason: "failed" as const, message: "Chat not found." };
+        const target = mockProviderInstances.find((inst) => inst.id === targetId || inst.account?.email === targetId);
+        if (target && !target.signedIn) {
+          return { ok: false as const, reason: "signed_out" as const, message: "That account is signed out." };
+        }
+        const resolvedId = target?.id ?? targetId;
+        const label = target?.account?.email ?? target?.label ?? resolvedId;
+        if (row.status === "active") {
+          if (!queueIfBusy) {
+            return { ok: false as const, reason: "busy" as const, message: "Wait for this turn to finish." };
+          }
+          const isCurrent = row.resumeMetadata?.instanceId === resolvedId;
+          const pending = isCurrent ? null : { targetId: `account:${resolvedId}`, label };
+          row.resumeMetadata = { ...(row.resumeMetadata ?? {}), pendingAccountSwitch: pending };
+          emitBrowserMockChatEvent(sid, { type: "session_meta_updated", pendingAccountSwitch: pending });
+          return { ok: true as const, instanceId: resolvedId, queued: !isCurrent, pendingAccountSwitch: pending };
+        }
+        row.resumeMetadata = {
+          ...(row.resumeMetadata ?? {}),
+          instanceId: resolvedId,
+          pendingAccountSwitch: null,
+        };
+        emitBrowserMockChatEvent(sid, {
+          type: "session_meta_updated",
+          instanceId: resolvedId,
+          pendingAccountSwitch: null,
+        });
+        return { ok: true as const, instanceId: resolvedId, queued: false, pendingAccountSwitch: null };
       },
       createEventWait: async () => { throw new Error("Connect a runtime to wait for events."); },
       cancelEventWait: async () => { throw new Error("Connect a runtime to manage waits."); },

@@ -510,6 +510,7 @@ struct SettingsUsagePage: View {
               status: snapshot.providerStatus?[provider],
               spendControlReached: provider == "codex" && snapshot.spendControlReached == true,
               resetCredits: resetCreditAccounts(in: snapshot, provider: provider),
+              messages: snapshot.providerMessages ?? [],
               density: .regular
             )
           }

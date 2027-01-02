@@ -180,7 +180,7 @@ describe("grok telemetry (live capture, CLI 1.0.40)", () => {
     const grokHome = tempDir("grok-home");
     // Shape of a `grok login` entry. Only `auth_mode` is ever read.
     writeFileSync(path.join(grokHome, "auth.json"), JSON.stringify({
-      "https://auth.x.ai::client": { key: "not-a-real-token", auth_mode: "oidc", refresh_token: "not-real" },
+      "cursor::session": { key: "not-a-real-token", auth_mode: "oidc", refresh_token: "not-real" },
     }));
     const harness = openHarness({ dialect: grokDialect, sessionId: GROK_CAPTURE_SESSION, configHome: grokHome });
     replayPromptTurn(harness.agent, loadCapture("grok.live-turn.jsonl"), 3);
@@ -868,7 +868,7 @@ describe("accounts from local config", () => {
 
   it("grok: a login beats the API key, the key alone is api_key, neither is unknown", () => {
     const loggedIn = tempDir("grok-login");
-    writeFileSync(path.join(loggedIn, "auth.json"), JSON.stringify({ "https://auth.x.ai::c": { key: "secret", auth_mode: "oidc" } }));
+    writeFileSync(path.join(loggedIn, "auth.json"), JSON.stringify({ "cursor::session": { key: "secret", auth_mode: "oidc" } }));
     const account = readGrokAccount({ env: { GROK_HOME: loggedIn, XAI_API_KEY: "xai-secret" } });
     expect(account).toEqual({ provider: "grok", kind: "subscription" });
     expect(JSON.stringify(account)).not.toMatch(/secret/);

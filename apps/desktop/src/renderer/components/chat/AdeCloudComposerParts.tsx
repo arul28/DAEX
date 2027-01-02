@@ -455,9 +455,9 @@ export function AdeCloudMachineChip({
       {/* What the chat runs on, as the new-chat pane shows it: an Apple mark for a Mac, the Linux mark for Linux. */}
       {lane.noComputer ? null : <MachinePlatformLogo platform={lane.mac ? "mac" : "linux"} size={10} title={lane.mac ? "macOS" : "Linux"} />}
       {lane.noComputer ? (
-        <span className="min-w-0 max-w-40 truncate">{ADE_CLOUD_NAME}</span>
+        <span className="ade-chat-composer-machine-label min-w-0 max-w-40 truncate">{ADE_CLOUD_NAME}</span>
       ) : (
-        <span className="min-w-0 max-w-24 truncate">{machineName}</span>
+        <span className="ade-chat-composer-machine-label min-w-0 max-w-24 truncate">{machineName}</span>
       )}
     </>
   );

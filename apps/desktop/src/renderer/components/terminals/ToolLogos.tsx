@@ -100,10 +100,11 @@ export const KimiLogo: React.FC<LogoProps> = ({ size = 16, className }) => (
   <Kimi.Color size={size} className={lobeMarkClass(cn(className, "ade-mark-kimi"))} />
 );
 
-// Grok Build retains the Cursor cube. Individual Grok models keep their own mark.
+// Grok Build retains the Cursor cube, in plain text colour as on grok.com/build.
+// Individual Grok models keep their own mark.
 export const GrokLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <Cursor size={size} className={lobeMarkClass(className)} style={{ color: toneText("#62B6FF") }} />
+    ? <Cursor size={size} className={lobeMarkClass(className)} style={{ color: "var(--color-fg)" }} />
     : <Cursor.Avatar size={size} className={lobeMarkClass(className)} />
 );
 

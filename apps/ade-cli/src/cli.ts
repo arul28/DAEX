@@ -6005,7 +6005,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   proxy: `${ADE_BANNER}
   ${BRAND.NAME} subscription proxy
 
-  The local proxy runs your Grok, Kimi, Devin and Muse sign-ins
+  The local proxy runs your Grok Build, Kimi, Devin and Muse sign-ins
   in other harnesses. It needs no sign-in of its own: ${BRAND.NAME} lends it each login
   you already have (access token only) and renews it through that provider's
   own CLI. The status view never prints proxy credentials.

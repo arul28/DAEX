@@ -149,6 +149,7 @@ import { createAntigravityBackgroundWork } from "./antigravityChildWork";
 import { antigravityStoredSubagentTranscript } from "./antigravitySubagentTranscript";
 import { ensurePrivateDirectory } from "../../../shared/trustedWindowsTools";
 import { antigravityCredentialEnv, antigravityMachineLaunchMethod, readAntigravitySettings } from "../../../ai/antigravityAuth";
+import { antigravityAccountLabel } from "../../../ai/antigravityStatusEmail";
 import type { AntigravityAuthMethod } from "../../../../../shared/types/config";
 import { gitCommonDirOf } from "../../../projects/worktreeParent";
 import { pathsEqual } from "../../../shared/pathCompare";
@@ -413,7 +414,14 @@ const readAntigravityAccount: AcpAccountReader = ({ env, sessionMeta }) => {
   const plan = antigravityTierName(sessionMeta);
   if (env.GEMINI_API_KEY || method === "gemini-api-key" || method === "agent-platform") return { provider: "antigravity", kind: "api_key" };
   if (method === "oauth-personal" || method === "oauth-business" || plan) {
-    return { provider: "antigravity", kind: "subscription", ...(plan ? { plan } : {}) };
+    const homeDir = env.HOME?.trim() || env.USERPROFILE?.trim() || undefined;
+    const email = antigravityAccountLabel(true, method, false, homeDir).accountEmail;
+    return {
+      provider: "antigravity",
+      kind: "subscription",
+      ...(email ? { email } : {}),
+      ...(plan ? { plan } : {}),
+    };
   }
   return { provider: "antigravity", kind: "unknown" };
 };

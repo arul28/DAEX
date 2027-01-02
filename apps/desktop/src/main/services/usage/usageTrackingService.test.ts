@@ -45,8 +45,7 @@ import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import type { AdeUsageRollup, UsageSnapshot } from "../../../shared/types/usage";
 import type { ProviderInstance } from "../../../shared/types/providerInstances";
 import type { ProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
-import type { AntigravityQuotaReader } from "./antigravityLiveQuota";
-import type { UsageProviderPollContext } from "./usageProviderStrategies";
+import type { OnDemandQuotaReader, UsageProviderPollContext } from "./usageProviderStrategies";
 import { _testing as _pricingTesting } from "./usagePricing";
 // A trimmed extract of https://models.dev/api.json (id + cost only).
 import MODELS_DEV_FIXTURE from "./__fixtures__/models-dev-pricing.json";
@@ -645,7 +644,7 @@ describe("createUsageTrackingService", () => {
     const contexts: UsageProviderPollContext[] = [];
     let readDue = true;
     let reading = false;
-    const antigravityQuota: AntigravityQuotaReader = {
+    const antigravityQuota: OnDemandQuotaReader = {
       wantsRead: () => readDue,
       noteActivity: vi.fn(),
       invalidate: vi.fn(),
@@ -698,7 +697,10 @@ describe("createUsageTrackingService", () => {
     const pollGrokUsage = vi.fn(async (_context?: UsageProviderPollContext) => ({
       disposition: "not_signed_in" as const, windows: [] as [], errors: [] as [],
     }));
-    const service = createUsageTrackingService({ logger: createLogger(), dependencies: { ...dependencies, pollGrokUsage } });
+    const grokQuota: OnDemandQuotaReader = {
+      poll: pollGrokUsage, wantsRead: () => true, noteActivity: vi.fn(), isReading: () => false, requestRead: vi.fn(() => true), invalidate: vi.fn(),
+    };
+    const service = createUsageTrackingService({ logger: createLogger(), dependencies: { ...dependencies, grokQuota } });
     try {
       service.attachProjectScope({ key: "a", disabledProviders: () => new Set(["codex", "claude"]) });
       const scope = service.attachProjectScope({ key: "b", disabledProviders: () => new Set(["codex"]) });
@@ -708,6 +710,9 @@ describe("createUsageTrackingService", () => {
       await scope.forceRefresh({ unattended: true });
       expect(pollGrokUsage.mock.calls.length).toBeGreaterThan(0);
       expect(pollGrokUsage.mock.calls.every(([context]) => context?.localOnly === true)).toBe(true);
+      // Nor does a peer's pull start one.
+      expect(service.getOwnLiveQuota({ triggerDemand: true }).pending).toBeUndefined();
+      expect(grokQuota.requestRead).not.toHaveBeenCalled();
 
       await scope.forceRefresh();
       expect(pollGrokUsage.mock.calls.at(-1)?.[0]?.localOnly).toBeUndefined();

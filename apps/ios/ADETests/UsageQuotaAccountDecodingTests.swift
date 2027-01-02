@@ -279,7 +279,8 @@ final class UsageQuotaAccountDecodingTests: XCTestCase {
       ],
       lastPolledAt: "2026-09-10T18:00:00.000Z",
       errors: [],
-      spendControlReached: nil
+      spendControlReached: nil,
+      providerMessages: [MobileUsageProviderMessage(provider: "grok", id: "grok-pay-as-you-go", message: "$4.20 pay-as-you-go used")]
     )
 
     let data = try JSONEncoder().encode(original)

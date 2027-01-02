@@ -2182,6 +2182,7 @@ function buildChatDomainService(
       return agentChatService.switchAccount({
         sessionId: requireNonEmptyString(record.sessionId, "sessionId"),
         instanceId: requireNonEmptyString(record.instanceId, "instanceId"),
+        ...(record.queueIfBusy === true ? { queueIfBusy: true } : {}),
       });
     };
   }
