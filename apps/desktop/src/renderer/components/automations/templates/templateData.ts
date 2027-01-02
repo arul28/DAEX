@@ -6,7 +6,7 @@
 
 import type { AiPermissionSettings, AutomationRuleDraft, ModelConfig } from "../../../../shared/types";
 import { defaultKickoffPrompt } from "../../../lib/linearBatchLaunch";
-import { defaultUnattendedModelId } from "../../../../shared/unattendedModel";
+import { defaultBackgroundModelId } from "../../../../shared/backgroundModel";
 import { BRAND } from "../../../../shared/brand";
 
 const GROUP_ORDER = ["Agent workflows", "Pull requests", "Chats", "Issue intake", "Hygiene"] as const;
@@ -36,7 +36,7 @@ const BASE: Pick<
   verification: { verifyBeforePublish: false, mode: "intervention" },
 };
 
-const DEFAULT_MODEL = { modelId: defaultUnattendedModelId(), thinkingLevel: "medium" as const };
+const DEFAULT_MODEL = { modelId: defaultBackgroundModelId(), thinkingLevel: "medium" as const };
 
 export const TEMPLATES: AutomationTemplate[] = [
   {

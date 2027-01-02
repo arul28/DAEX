@@ -7411,14 +7411,6 @@ async function callerRuntimeActor(
   return { kind: "agent", chatSessionId: asOptionalTrimmedString(session.identity.chatSessionId) ?? null };
 }
 
-// Only the authenticated actor determines this. A detached child has no
-// reporting link, but it still inherits the automation's billing rules.
-function unattendedCliCaller(runtime: AdeRuntime, actor: AgentChatRuntimeActor | null): boolean {
-  return actor?.kind === "cto" || Boolean(actor?.chatSessionId
-    && (externalChatContext(actor.chatSessionId)?.inheritedUnattended
-      || runtime.agentChatService?.isUnattendedCaller?.(actor.chatSessionId)));
-}
-
 /**
  * Who makes a lane through this call (`LaneCreator`), told by the runtime
  * from the caller's identity, never taken from the caller's args: a caller
@@ -9610,11 +9602,6 @@ async function runTool(args: {
       }
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
-      if (action === "startLaunch" && isRecord(scopedObjectArgs.cli) && unattendedCliCaller(runtime, actor)) {
-        scopedObjectArgs = { ...scopedObjectArgs, cli: { ...scopedObjectArgs.cli, inheritedUnattended: true } };
-      } else if (action === "launchCli" && unattendedCliCaller(runtime, actor)) {
-        scopedObjectArgs = { ...scopedObjectArgs, inheritedUnattended: true };
-      }
       if (nonDesktopLeadCreate) {
         const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
         const byAutomation = callerChatSessionId != null && await chatRunsInAutomation(runtime, callerChatSessionId);
@@ -9657,10 +9644,6 @@ async function runTool(args: {
           };
         }
       }
-    }
-    if (domain === "pty" && action === "create" && unattendedCliCaller(runtime, await callerRuntimeActor(runtime, session, isUserClient))) {
-      requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
-      scopedObjectArgs = { ...scopedObjectArgs, inheritedUnattended: true };
     }
     if ((domain === "ios_simulator" || domain === "android_emulator") && action === "deviceLease" && !argsList && !hasScalarArg) {
       // Set here, never taken from the caller: a killed `ade apple lease
@@ -10400,7 +10383,6 @@ async function runTool(args: {
         : null;
       connectionAdmission?.recheck();
       created = await ptyService.create({
-        ...(isCliProvider(provider) && unattendedCliCaller(runtime, callerActor) ? { inheritedUnattended: true } : {}),
         ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
         ...(preassignedSessionId ? { allowNewSessionId: true } : {}),
         laneId,
@@ -12552,7 +12534,6 @@ async function runTool(args: {
     Object.assign(workerEnv, providerSelfUpdateEnv(provider));
 
     const created = await runtime.ptyService.create({
-      ...(unattendedCliCaller(runtime, await callerRuntimeActor(runtime, session, isUserClientSession(session))) ? { inheritedUnattended: true } : {}),
       laneId,
       cols: DEFAULT_PTY_COLS,
       rows: DEFAULT_PTY_ROWS,
@@ -12932,10 +12913,8 @@ export function createAdeRpcRequestHandler(args: {
       rejectAuthOnlyTerminal(runtime, session, method, ptyArgs);
       if (method === "pty.create") {
         ensurePtyCreateAuthorized(runtime, session, method, ptyArgs);
-        const actor = await callerRuntimeActor(runtime, session, isUserClientSession(session));
         const result = await runtime.ptyService.create({
           ...ptyArgs,
-          ...(unattendedCliCaller(runtime, actor) ? { inheritedUnattended: true } : {}),
         } as Parameters<typeof runtime.ptyService.create>[0]);
         return {
           ...result,

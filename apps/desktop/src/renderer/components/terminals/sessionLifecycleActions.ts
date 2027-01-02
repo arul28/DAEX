@@ -952,7 +952,7 @@ function subscriptionCli(row: TerminalSessionSummary): boolean {
     : row.toolType === "codex" || row.toolType === "codex-orchestrated" ? "codex" : null;
   if (!provider || (row.resumeMetadata && row.resumeMetadata.provider !== provider)) return false;
   const route = cliSessionRoute(row);
-  return !route.inheritedUnattended && !route.credentialId && !route.presetId && !route.requiresLocalKey
+  return !route.credentialId && !route.presetId && !route.requiresLocalKey
     && !route.openCodeSelection && !route.connectionKeyVersion && row.resumeMetadata?.openCodeSelection === undefined;
 }
 

@@ -27438,7 +27438,7 @@ function AgentChatPaneContent({
     : connectionPin?.kind === "remote" ? connectionPin.targetId : null;
   const connectionsEnabled = Boolean(accountScopeValue && !isPersistentIdentitySurface && !subagentView
     && !selectedSession?.sideChatParentSessionId && !selectedSession?.identityKey
-    && !selectedSession?.automationId && !selectedSession?.automationRunId && !selectedSession?.inheritedUnattended
+    && !selectedSession?.automationId && !selectedSession?.automationRunId
     && !chatScope && (selectedSession?.surface ?? "work") === "work" && !devinCloudMode);
   const localConnection = useThisMachineKeyRead(connectionsEnabled && !cloudConnectionTarget && !connectionTargetId && !isWebClientMode());
   const remoteConnectionKey = useRemoteTargetMachineKey(connectionTargetId);
@@ -27985,7 +27985,7 @@ function AgentChatPaneContent({
       : chatScope?.kind === "bot" ? "Choose another model in this scout's settings to continue"
       : chatScope || selectedSession?.identityKey === "cto" || selectedSession?.surface === "personal"
         || selectedSession?.surface === "automation" || selectedSession?.automationId || selectedSession?.automationRunId
-        || selectedSession?.inheritedUnattended ? "Choose another model to continue this chat" : null;
+        ? "Choose another model to continue this chat" : null;
   const openCodeSendBlockReason = openCodeNeed === "reconnect" || openCodeNeed === "fork"
     ? openCodeKeyElsewhere ?? (openCodeNeed === "fork" ? "Fork this chat to continue" : "Choose an OpenCode key first")
     : null;
@@ -31497,7 +31497,7 @@ function AgentChatPaneContent({
     let openCodePick: NonNullable<typeof sessionRoutePick>["openCodePick"];
     if (selectedSessionId && connection?.harness === "opencode") {
       if (!selectedSession || selectedSession.sessionId !== selectedSessionId || selectedSession.sideChatParentSessionId
-        || selectedSession.automationId || selectedSession.automationRunId || selectedSession.inheritedUnattended
+        || selectedSession.automationId || selectedSession.automationRunId
         || reportsToParent || turnActive || selectedSession.currentTurnStartedAt
         || selectedSession.status === "active" || selectedSessionAwaitingInput || selectedSession.awaitingInput) {
         setError({ message: "Choose an OpenCode connection in an idle chat of your own.", kind: "hint" });

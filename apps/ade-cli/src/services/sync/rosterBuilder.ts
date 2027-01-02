@@ -105,7 +105,6 @@ export type RosterLiveSession = {
   sideChatAnswering?: boolean;
   awaitingInput?: boolean;
   openCodeRecovery?: SyncRosterChat["openCodeRecovery"];
-  inheritedUnattended?: true;
   provider?: string | null;
   model?: string | null;
   lastActivityAt?: string | null;
@@ -1777,7 +1776,6 @@ async function buildRosterProject(
       ...(reportingTakenOver === undefined ? {} : { reportingTakenOver }),
       title: row.title,
       ...(live?.openCodeRecovery ? { openCodeRecovery: live.openCodeRecovery } : {}),
-      ...(live?.inheritedUnattended ? { inheritedUnattended: true as const } : {}),
       provider: live?.provider ?? sidecar?.provider ?? null,
       model: live?.model ?? sidecar?.model ?? null,
       toolType: row.tool_type,

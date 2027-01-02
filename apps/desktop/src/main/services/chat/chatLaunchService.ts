@@ -325,7 +325,7 @@ function requiresCloudCliRecovery(record: LaunchRecord): boolean {
   // The server may have timed out while the computer slept. On reboot the
   // local failure then says "interrupted". Only the server can authorize it.
   return snapshot.phase === "failed" && snapshot.laneCreated && !snapshot.agentStarted
-    && !cli?.credentialId && !cli?.presetId && !cli?.inheritedUnattended
+    && !cli?.credentialId && !cli?.presetId
     && snapshot.stages.some(stage => stage.id === "agent" && stage.status === "pending")
     && snapshot.stages.every(stage => stage.id === "agent" || stage.status === "done"
       || stage.status === "warning" || stage.status === "skipped");

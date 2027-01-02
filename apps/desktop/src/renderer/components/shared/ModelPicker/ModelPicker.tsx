@@ -23,7 +23,7 @@ import { ModelPickerContent, type GrokBillingControl, type ModelPickerSelection 
 import { grokBillingTriggerLabel } from "../../chat/workDraftConnections";
 import type { UnsupportedProviderNotice } from "./ModelPickerEmptyState";
 import type { AuthStatus, ModelPickerOpenTarget } from "./ModelPickerRail";
-import type { UnattendedKeyPolicy } from "../UnattendedSignIn";
+import type { AutomationKeyPolicy } from "../HomeApiKey";
 export type { ModelPickerOpenTarget };
 import {
   createUnknownModelPlaceholder,
@@ -261,8 +261,8 @@ export type ModelPickerProps = {
   modelsFromAccount?: boolean;
   /** Where those models come from, for a resting computer (`useRestingChatModels`). */
   accountModels?: AccountModelsSource | null;
-  /** Automations only: holds back models that would run on a subscription, with one key control for each provider. */
-  unattendedKeys?: UnattendedKeyPolicy | null;
+  /** Automations on DAEX Cloud only: Claude and Codex models wait for an API key there, with one control for each provider. */
+  automationKeys?: AutomationKeyPolicy | null;
   /**
    * The accounts and API keys that Claude Code, Codex, Antigravity, Copilot and
    * OpenCode can use on this picker's computer (`buildPickerConnections`). Each
@@ -347,7 +347,7 @@ export const ModelPicker = memo(function ModelPicker({
   adeFreeModelsBlockedInChat = false,
   modelsFromAccount = false,
   accountModels = null,
-  unattendedKeys = null,
+  automationKeys = null,
   connections = null,
   className,
   triggerClassName,
@@ -937,7 +937,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(adeFreeLock ? { adeFreeLock } : {})}
                 {...(adeFreeState?.usage && (switchToChat || (adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked)) ? { adeFreeUsage: adeFreeState.usage } : {})}
                 {...(accountOnly ? { modelsFromAccount: true, accountModels } : {})}
-                {...(unattendedKeys ? { unattendedKeys } : {})}
+                {...(automationKeys ? { automationKeys } : {})}
                 {...(connections ? { connections } : {})}
               />
             ) : null}

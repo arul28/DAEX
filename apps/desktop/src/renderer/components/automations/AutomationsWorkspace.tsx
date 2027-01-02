@@ -4,7 +4,7 @@ import { useSearchParams } from "react-router-dom";
 import { ClockCounterClockwise, CloudArrowDown, PencilSimple, Play, Trash } from "@phosphor-icons/react";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
-import { defaultUnattendedModelId as defaultModelId } from "../../../shared/unattendedModel";
+import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
 import type {
   AiSettingsStatus,
   AutomationDraftConfirmationRequirement,
@@ -114,7 +114,7 @@ function createBlankDraft(): AutomationRuleDraft {
     trigger: { type: "manual" },
     execution: { kind: "agent-session", session: {} },
     executor: { mode: "automation-bot" },
-    modelConfig: { modelId: defaultModelId(), thinkingLevel: "medium" },
+    modelConfig: { modelId: defaultBackgroundModelId(), thinkingLevel: "medium" },
     prompt: "",
     reviewProfile: "quick",
     toolPalette: ["repo", "git"],

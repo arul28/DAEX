@@ -1094,10 +1094,6 @@ export function createCrossMachineHandoffDestination<TManaged extends { session:
         // Git and provider history restoration can outlive a key or account.
         const refusal = await deps.chat.returnRouteRefusal(managed, capsule);
         if (refusal) return refuse("provider_mismatch", refusal);
-        if (capsule.source.inheritedUnattended && !managed.session.inheritedUnattended) {
-          managed.session.inheritedUnattended = true;
-          deps.chat.persist(managed);
-        }
         const lockingMove = () => {
           const move = deps.chat.readMove(address.sessionId);
           return move?.record.handoffId === address.arrivalHandoffId

@@ -203,7 +203,6 @@ export type CrossMachineHandoffSource = {
   githubUserId?: number;
   credentialId?: string | null;
   instanceId?: string | null;
-  inheritedUnattended?: true;
   sessionId: string;
   isWorkChat: boolean;
   turnActive: boolean;
@@ -1095,7 +1094,6 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       args: {
         targetModelId: prepared.capsule.target.targetModelId,
         ...crossMachinePreflightRoute(prepared.capsule.route),
-        inheritedUnattended: prepared.capsule.source.inheritedUnattended,
         sourceBranchRef: prepared.capsule.source.branchRef,
         sourceHeadSha: prepared.capsule.source.headSha,
         mode: persisted.record.mode,
@@ -1613,7 +1611,6 @@ export function createCrossMachineHandoffOrchestrator(deps: CrossMachineHandoffO
       args: {
         targetModelId,
         ...(keepRoute ? crossMachinePreflightRoute(source) : {}),
-        inheritedUnattended: source.inheritedUnattended,
         sourceBranchRef: inspection.branchRef,
         sourceHeadSha: inspection.headSha,
         mode: args.mode === "fork" ? "fork" : "brief",

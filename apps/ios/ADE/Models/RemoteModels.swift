@@ -2097,8 +2097,6 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var surface: String?
   var automationId: String?
   var automationRunId: String?
-  /// Work that an automation or a scout started. Older hosts omit it.
-  var inheritedUnattended: Bool? = nil
   var capabilityMode: String?
   var computerUse: RemoteJSONValue?
   var completion: ChatCompletionReport?
@@ -2326,8 +2324,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.remoteWork == rhs.remoteWork,
       lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval,
       lhs.openCodeRecovery == rhs.openCodeRecovery,
-      lhs.antigravityGoogle == rhs.antigravityGoogle,
-      lhs.inheritedUnattended == rhs.inheritedUnattended
+      lhs.antigravityGoogle == rhs.antigravityGoogle
     else { return false }
     return true
   }

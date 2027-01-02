@@ -2004,7 +2004,6 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         machineKey: null,
         machineName: null,
         permissionLevel,
-        ...(located.runtime.agentChatService?.isUnattendedCaller?.(callerChatSessionId) ? { inheritedUnattended: true } : {}),
         childReportMode: leadReportModeOf(located.runtime.sessionService.get(callerChatSessionId)),
       });
     }

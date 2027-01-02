@@ -808,7 +808,7 @@ describe("createCloudRestSave PR wakes", () => {
       const sessions = [
         {
           id: "cli-sub-1",
-          resumeMetadata: { launch: { credentialId: "default" }, inheritedUnattended: true },
+          resumeMetadata: { launch: { credentialId: "default" } },
           laneId: "lane-1",
           laneName: "feature",
           tracked: true,
@@ -909,7 +909,7 @@ describe("createCloudRestSave PR wakes", () => {
       expect(uploads.some((u) => u.sessionId === "private-login")).toBe(false);
       expect(uploads.find((u) => u.sessionId === "cli-sub-1")?.row).toMatchObject({
         kind: "cli",
-        cliRoute: { credentialId: "default", inheritedUnattended: true },
+        cliRoute: { credentialId: "default" },
         parentChatId: "chat-parent-1",
         spawnKind: "subagent",
         chatSessionId: null,
@@ -929,7 +929,7 @@ describe("createCloudRestSave PR wakes", () => {
       // A change of route alone updates the screen copy, without exposing device-local ids.
       sessions[0]!.resumeMetadata!.launch.credentialId = "private-device-id";
       await run();
-      expect(uploads.map((upload) => upload.row.cliRoute)).toEqual([{ requiresLocalKey: true, inheritedUnattended: true }]);
+      expect(uploads.map((upload) => upload.row.cliRoute)).toEqual([{ requiresLocalKey: true }]);
       uploads.length = 0;
       // Changing spawnKind updates the mark and re-uploads that session.
       sessions[0]!.spawnKind = "peer";

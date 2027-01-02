@@ -488,15 +488,6 @@ describe("isCtoOnlyAdeAction", () => {
     expect(isAutomationAllowedAdeAction("chat", "ensureCtoSession")).toBe(false);
   });
 
-  it("limits automation steps to chat actions that preserve billing safeguards", () => {
-    for (const action of ["startSideChat", "armWait"]) {
-      expect(isAllowedAdeAction("chat", action)).toBe(true);
-      expect(isAutomationAllowedAdeAction("chat", action)).toBe(false);
-    }
-    expect(isAutomationAllowedAdeAction("chat", "handoffSession")).toBe(true);
-    expect(isAutomationAllowedAdeAction("chat", "waitFor")).toBe(true);
-  });
-
   it("keeps archive deletion user-only and archive restore CTO-only", () => {
     // Reading the archive is open to agents and automations...
     for (const action of ["list", "summary"]) {

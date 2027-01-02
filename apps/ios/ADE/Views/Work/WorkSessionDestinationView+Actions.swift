@@ -3280,11 +3280,11 @@ extension WorkSessionDestinationContent {
   }
 
   /// The key choice of a chat on paid OpenCode Zen or Go. The computer refuses a
-  /// new key for a quick chat, a side chat, a scout and unattended work.
+  /// new key for a quick chat, a side chat, a scout and an automation's chat.
   var openCodeKeyActions: WorkOpenCodeKeyActions? {
     guard let summary = composerChatSummary, let recovery = summary.openCodeRecovery,
           summary.sideChatParentSessionId?.isEmpty != false, summary.identityKey != "cto",
-          summary.surface != "personal", summary.surface != "automation", summary.inheritedUnattended != true,
+          summary.surface != "personal", summary.surface != "automation",
           summary.automationId?.isEmpty != false, summary.automationRunId?.isEmpty != false,
           !personalChat, !isReadOnlyQuickLook, syncService.botChatId(for: sessionId) == nil else { return nil }
     let modelId = recovery.modelId

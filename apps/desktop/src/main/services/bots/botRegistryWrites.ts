@@ -393,7 +393,7 @@ async function checkCloudKeys(providers: Set<NativeProvider>, read: ReadScoutClo
   }
 }
 
-/** The refusal for a Cloud scout on a native subscription (the CLI-only rule; `unattendedModel.ts` says the same). */
+/** The refusal for a Cloud scout on a native subscription (subscriptions run only in CLI sessions there). */
 function cloudSubscriptionRefusal(modelId: string | null, moving = false): string {
   const subscription = botBrainNativeProvider(modelId) === "codex" ? "ChatGPT or Codex subscription" : "Claude subscription";
   const reason = `A ${BRAND.BOT_NOUN} on ${BRAND.CLOUD_NAME} can't use a ${subscription}.`;
@@ -416,8 +416,8 @@ function cloudSubscriptionRefusal(modelId: string | null, moving = false): strin
  * (a) sets a model on, (b) creates, or (c) moves onto Cloud from another home.
  * A scout already on Cloud whose home a batch leaves alone is not checked, and
  * neither is a personal or remote personal home, a non-native model, or a home
- * with no model yet (the app's default is never a native subscription for new
- * unattended work). The creation order (`home`, then `brain`, then `bot`) is
+ * with no model yet (a Cloud computer's default there is never a native
+ * subscription, see `defaultBackgroundModelId`). The creation order (`home`, then `brain`, then `bot`) is
  * covered: the model step sees the home row the earlier step wrote.
  */
 export function planBotRegistryBatch(

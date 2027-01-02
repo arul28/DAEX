@@ -65,7 +65,6 @@ export type CrossMachineBatchChat = {
   githubUserId?: number;
   openCodeSelection?: CrossMachineHandoffSource["openCodeSelection"];
   instanceId?: string | null;
-  inheritedUnattended?: true;
   sessionId: string;
   laneId: string;
   parentSessionId: string | null;
@@ -530,7 +529,6 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
         mode: candidateMode,
         sourceProvider: chat.provider,
         ...crossMachinePreflightRoute(chat),
-        inheritedUnattended: chat.inheritedUnattended,
         requireBatchMoveSupport: true,
         batchLaneImportId: laneImportId(chat.laneId),
         ...(origin ? { returnToLaneId: origin.laneId } : {}),
@@ -586,7 +584,6 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
         args: {
           targetModelId: modelForLanePreflight,
           ...crossMachinePreflightRoute(orderedChats[0]),
-          inheritedUnattended: orderedChats[0]?.inheritedUnattended,
           ...(orderedChats[0]?.cliToolType ? { cliToolType: orderedChats[0].cliToolType } : {}),
           sourceBranchRef: movable.branchRef,
           sourceHeadSha: movable.headSha,
