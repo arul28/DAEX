@@ -285,6 +285,12 @@ function Credits({ milli }: { milli: number }) {
 function MilestoneFeed({ run, now, took, computer }: { run: VerifyRun; now: number; took: number | null; computer: string }) {
   const defaultExpanded = isVerifyRunLive(run.status) || run.status === "failed";
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const prevDefaultExpanded = useRef(defaultExpanded);
+  useEffect(() => {
+    // Collapse back to the 1-line summary bar when a watched live review completes or is cancelled.
+    if (prevDefaultExpanded.current && !defaultExpanded) setExpanded(false);
+    prevDefaultExpanded.current = defaultExpanded;
+  }, [defaultExpanded]);
   const posted = postedWords(run);
 
   if (!defaultExpanded && !expanded) {

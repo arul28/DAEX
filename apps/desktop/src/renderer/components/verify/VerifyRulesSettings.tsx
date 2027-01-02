@@ -7,7 +7,7 @@ import { ModernRow, ModernRows, SettingsSegmented, SettingsSelect, SettingsToggl
 import { Group, ListField, type VerifySettingsProps } from "./VerifyRepoConfig";
 import { onRadioKeys } from "./verifyParts";
 import { VERIFY_TRIGGER_OPTIONS } from "./verifyPickers";
-import { PROOF_MODE_OPTIONS, proofModeConfigChange, readVerifyProofMode, type VerifyProofMode } from "./verifyProofMode";
+import { PROOF_MODE_OPTIONS, hasBootableAppRecipe, proofModeConfigChange, readVerifyProofMode, type VerifyProofMode } from "./verifyProofMode";
 
 const SWITCHES = [
   { key: "cancelStaleOnPush", title: "Cancel the old run if new commits are pushed" },
@@ -35,8 +35,8 @@ export function VerifyRulesSettings({ summary, config, save }: VerifySettingsPro
   const needsChecks = summary.lastRun?.publish?.checksPermissionMissing === true;
   const proofMode = readVerifyProofMode(config, summary.repo);
   const baseProofHint = PROOF_MODE_OPTIONS.find((option) => option.id === proofMode)?.text;
-  const proofHint = proofMode === "always" && !config.environmentConfig.bootRecipe?.start
-    ? `${baseProofHint ?? ""} Requires a start command under Snapshot & secrets.`
+  const proofHint = proofMode === "always" && !hasBootableAppRecipe(config.environmentConfig.bootRecipe)
+    ? `${baseProofHint ?? ""} Requires a start command and port under Snapshot & secrets.`
     : baseProofHint;
   const used = [filters.targetBranches, filters.branches, filters.labels, filters.authors, filters.pathInclude, filters.pathExclude].filter((list) => list.length).length
     + Number(!filters.ignoreDrafts) + Number(!filters.ignoreBots) + Number(filters.forkPolicy !== "skip");

@@ -61,6 +61,11 @@ export function proofModeInChange(change: VerifyRepoConfigChange): VerifyProofMo
   return isVerifyProofMode(nested) ? nested : null;
 }
 
+/** True when a repository's boot recipe has both a start command and a port, matching `verifyPipeline.openApp`. */
+export function hasBootableAppRecipe(recipe: VerifyEnvironmentConfig["bootRecipe"] | null | undefined): boolean {
+  return Boolean(recipe?.start?.trim() && recipe.port);
+}
+
 /** Read a repository's visual proof mode safely, falling back to `"auto"`. */
 export function readVerifyProofMode(config: VerifyRepoConfig, repo?: string): VerifyProofMode {
   const direct = (config as VerifyRepoConfig & { proofMode?: unknown }).proofMode;
@@ -71,9 +76,9 @@ export function readVerifyProofMode(config: VerifyRepoConfig, repo?: string): Ve
     const remembered = sessionOverrides.get(repo.toLowerCase());
     if (remembered) return remembered;
   }
-  // Pre-PR-6 fallback: if a repo already has an app boot recipe configured and
+  // Pre-PR-6 fallback: if a repo already has a bootable app recipe configured and
   // explicitly switched `environmentConfig.mode` to `code_only`, preserve that choice across reloads.
-  if (config.environmentConfig.bootRecipe?.start && config.environmentConfig.mode === "code_only") {
+  if (hasBootableAppRecipe(config.environmentConfig.bootRecipe) && config.environmentConfig.mode === "code_only") {
     return "code_only";
   }
   return "auto";
@@ -99,7 +104,7 @@ export function proofModeConfigChange(
       environmentConfig: { mode: "code_only" },
     } as VerifyRepoConfigChange;
   }
-  const hasBootRecipe = Boolean(currentEnv?.bootRecipe?.start);
+  const hasBootRecipe = hasBootableAppRecipe(currentEnv?.bootRecipe);
   return {
     proofMode: mode,
     ...(hasBootRecipe ? { environmentConfig: { mode: "code_and_ui" } } : {}),

@@ -58,12 +58,14 @@ export const MILESTONE_WORDS: Record<VerifyStepId, { pending: string; running: s
 function cleanStepDetail(detail: string | null | undefined): string | null {
   const raw = detail?.trim();
   if (!raw) return null;
+  if (/^nothing to judge$/i.test(raw)) return "No findings to filter";
   return raw
-    .replace(/\bpossible bugs\b/gi, "candidates")
+    .replace(/\bpossible bug(s?)\b/gi, (_, suffix: string) => `candidate${suffix}`)
     .replace(/\bread only\b/gi, "confirmed")
     .replace(/\bdetectives?\b/gi, "reviewers")
+    .replace(/\bthe scientist\b/gi, "the repro runner")
     .replace(/\bscientist\b/gi, "repro runner")
-    .replace(/\bjudge\b/gi, "final verifier");
+    .replace(/\bthe judge\b/gi, "Final verification");
 }
 
 type VerifyDisplayStepStatus = VerifyStepStatus | "stopped";
@@ -239,34 +241,32 @@ export function configuredModelLabel(modelConfig: ModelConfig | null | undefined
   return fallback ? `Default (${fallback})` : "Default";
 }
 
-function cleanChatLabel(raw: string): string {
-  const trimmed = raw
-    .trim()
-    .replace(/\b(?:detectives?|scientist|judge)\b/gi, "")
-    .replace(/^[\s:·-]+|[\s:·-]+$/g, "")
-    .replace(/\s{2,}/g, " ");
-  if (!trimmed) return "";
-  return trimmed
-    .replace(/\band\b/gi, "&")
-    .replace(/\s+(\d+\/\d+)$/, " ($1)");
-}
-
 /**
  * Clean, human-friendly label for an agent chat — never exposing internal
- * codenames like "Detective", "Scientist", or "Judge".
+ * codenames like "Detective", "Scientist", or "Judge", while keeping real
+ * filenames (such as `judge.ts:88` or `search-and-replace.ts:20`) intact.
  */
 export function chatName(chat: VerifyRunChat, passIndex?: number): { role: string; about: string | null } {
-  const cleaned = cleanChatLabel(chat.label);
-  const lower = cleaned.toLowerCase();
+  const raw = chat.label.trim();
+  if (chat.role === "scientist") {
+    const cleaned = raw.replace(/^scientist(?:[\s:·-]+|$)/i, "").trim();
+    const redundant = !cleaned || cleaned.toLowerCase() === "repro check";
+    return { role: "Repro check", about: redundant ? null : cleaned };
+  }
   if (chat.role === "detective") {
+    const cleaned = raw
+      .replace(/^detectives?(?:[\s:·-]+|$)/i, "")
+      .replace(/\s{2,}/g, " ")
+      .replace(/(\s)and(\s)/gi, "$1&$2")
+      .replace(/\s+(\d+\/\d+)$/, " ($1)")
+      .trim();
     const role = passIndex !== undefined ? `Pass ${passIndex}` : "Review pass";
+    const lower = cleaned.toLowerCase();
     const redundant = !cleaned || lower === "review pass" || lower === String(passIndex);
     return { role, about: redundant ? null : cleaned };
   }
-  if (chat.role === "scientist") {
-    const redundant = !cleaned || lower === "repro check";
-    return { role: "Repro check", about: redundant ? null : cleaned };
-  }
+  const cleaned = raw.replace(/^judge(?:[\s:·-]+|$)/i, "").trim();
+  const lower = cleaned.toLowerCase();
   const redundant = !cleaned || lower === "final check" || lower === "review";
   return { role: "Final check", about: redundant ? null : cleaned };
 }

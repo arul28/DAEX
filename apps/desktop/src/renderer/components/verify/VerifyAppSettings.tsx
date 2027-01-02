@@ -14,7 +14,7 @@ import { Group, ListField, useDraft, type VerifySettingsProps } from "./VerifyRe
 import { CodeWords } from "./VerifyFindingCard";
 import { VerifyPill, useMounted, useNow } from "./verifyParts";
 import { ProofModeChoices } from "./verifyPickers";
-import { proofModeConfigChange, readVerifyProofMode } from "./verifyProofMode";
+import { hasBootableAppRecipe, proofModeConfigChange, readVerifyProofMode } from "./verifyProofMode";
 import { NOT_REACHED, snapshotWords } from "./verifyWords";
 
 const POLICIES: Array<{ value: VerifySnapshotRefreshPolicy; label: string }> = [
@@ -50,8 +50,8 @@ export function VerifyAppSettings(props: VerifySettingsProps) {
         hint="Control whether reviews boot your app to capture live screenshots and video proof."
       >
         <ProofModeChoices value={proofMode} onChange={(next) => void save(proofModeConfigChange(next, app))} />
-        {proofMode === "always" && !app.bootRecipe?.start ? (
-          <p className="vf-note">Add and verify a start command below so reviews can boot your app for visual proof.</p>
+        {proofMode === "always" && !hasBootableAppRecipe(app.bootRecipe) ? (
+          <p className="vf-note">Add and verify a start command and port below so reviews can boot your app for visual proof.</p>
         ) : null}
       </Group>
 
@@ -81,7 +81,7 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
     const proofMode = readVerifyProofMode(current, summary.repo);
     return set({
       bootRecipe: cleaned,
-      mode: proofMode !== "code_only" && Boolean(cleaned?.start) ? "code_and_ui" : "code_only",
+      mode: proofMode !== "code_only" && hasBootableAppRecipe(cleaned) ? "code_and_ui" : "code_only",
     });
   };
   const [busy, setBusy] = useState<"detect" | "test" | null>(null);
@@ -102,16 +102,16 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
   };
   const detect = () => run("detect", async (at) => {
     const { evidence, mode: _mode, ...proposal } = await window.ade.verify.detectEnvironment(at);
-    if (!mounted.current) return;
-    setFound(evidence);
+    if (mounted.current) setFound(evidence);
     if (!proposal.bootRecipe) return;
+    // Save even if the user switched tabs while Auto-detect ran; useVerifySettings owns the unmount-safe save queue.
     const current = verifyConfigNow(summary.repo) ?? config;
     const notesNow = current.environmentConfig.verifyMd;
     const proofMode = readVerifyProofMode(current, summary.repo);
     await set({
       bootRecipe: proposal.bootRecipe,
       readyCheckUrl: proposal.readyCheckUrl,
-      mode: proofMode !== "code_only" && Boolean(proposal.bootRecipe.start) ? "code_and_ui" : "code_only",
+      mode: proofMode !== "code_only" && hasBootableAppRecipe(proposal.bootRecipe) ? "code_and_ui" : "code_only",
       ...(notesNow?.trim() ? {} : { verifyMd: proposal.verifyMd }),
     });
   });
