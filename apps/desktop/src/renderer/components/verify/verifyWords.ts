@@ -68,13 +68,14 @@ function cleanStepDetail(detail: string | null | undefined): string | null {
     .replace(/\bthe judge\b/gi, "Final verification");
 }
 
-type VerifyDisplayStepStatus = VerifyStepStatus | "stopped";
+type VerifyDisplayStepStatus = Exclude<VerifyStepStatus, "cancelled"> | "stopped";
 
 /**
  * Normalize a step's display status for terminal runs: a cancelled, replaced,
  * or failed run must never show an active green spinning step.
  */
 export function effectiveStepStatus(step: Pick<VerifyRunStep, "status">, runStatus: VerifyRunStatus): VerifyDisplayStepStatus {
+  if (step.status === "cancelled") return "stopped";
   if (isVerifyRunLive(runStatus) || step.status !== "running") return step.status;
   if (runStatus === "completed") return "done";
   if (runStatus === "failed") return "failed";
@@ -89,7 +90,10 @@ const STOPPED_MILESTONE_WORDS: Record<VerifyStepId, string> = {
   publish: "GitHub post skipped",
 };
 
-export function milestoneLabel(step: VerifyRunStep, displayStatus: VerifyDisplayStepStatus = step.status): string {
+export function milestoneLabel(
+  step: VerifyRunStep,
+  displayStatus: VerifyDisplayStepStatus = step.status === "cancelled" ? "stopped" : step.status,
+): string {
   if (displayStatus === "stopped") return STOPPED_MILESTONE_WORDS[step.id];
   return MILESTONE_WORDS[step.id][displayStatus];
 }
