@@ -96,8 +96,9 @@
   // (`wrangler secret put` or a dashboard var) only while it is needed.
   //
   // CLOUD_CLAUDE_SUBSCRIPTION (Claude subscriptions on ADE Cloud, deliberately absent below)
-  // Unset is on: a Claude subscription runs in Cloud Chat, and one setup token
-  // can sign in every Cloud computer. "0" turns both off without a release:
+  // Unset is on, from the first Cloud computer whose image knows the plans
+  // (src/cloud/planSwitch.ts): a Claude subscription runs in Cloud Chat, and one
+  // setup token can sign in every Cloud computer. "0" turns both off without a release:
   // subscriptions run in the CLI only, each computer signs in by itself, and
   // saved tokens stay locked (people can still disconnect them).
   //

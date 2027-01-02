@@ -3,7 +3,7 @@ import {
   CLAUDE_SETUP_VAULT_KEY, cloudClaudeAccountName, cloudClaudeAccountOfKey, cloudClaudeVaultKey, isClaudeSetupToken, isClaudeSetupVaultKey,
 } from "../../../desktop/src/shared/cloudClaude";
 import {
-  CLAUDE_SETUP_ID, CODEX_PLAN_ID, MAX_PLAN_ACCOUNTS, planAccountProvider, providerPlanSwitchOn, type PlanAccount,
+  CLAUDE_SETUP_ID, CODEX_PLAN_ID, MAX_PLAN_ACCOUNTS, planAccountProvider, type PlanAccount,
 } from "../../../desktop/src/shared/providerPlans";
 import {
   nativeKeyProvider, cloudProviderKeyEligible, providerKeyMetadataKey, readProviderKeySettings,
@@ -32,6 +32,7 @@ import {
 import { isProviderLoginProvider } from "../../../desktop/src/shared/types/providerLogins";
 import { PROVIDER_LOGINS_CLOUD_SETTING, readCloudSetting, type ProviderLoginsCloudSetting } from "../../../desktop/src/shared/providerLoginsCloudSetting";
 import { isCodexPlanId } from "../../../desktop/src/shared/providerPlans";
+import { planProvidersOn } from "./planSwitch";
 import { codexPlansOn, listCodexPlans, readCodexSignIn, removeCodexPlan, serveCodexToken, startCodexSignIn } from "../codexPlan/plan";
 import { requestMachineKey } from "../machineGrants";
 import { reportOperationalFailure } from "../operationalFailures";
@@ -206,9 +207,10 @@ async function readSignInItems(env: RelayEnv, authorization: string): Promise<{ 
 }
 
 async function statusOf(env: RelayEnv, authorization: string, userId: string, now: number): Promise<CloudAccountSignInsWithCarried> {
-  const [{ items, carried: carriedKeys }, setting, codex] = await Promise.all([
+  const [{ items, carried: carriedKeys }, setting, plansOn, codex] = await Promise.all([
     readSignInItems(env, authorization),
     readCloudSignInSetting(env, authorization),
+    planProvidersOn(env, userId, now),
     listCodexPlans(env, userId, now).catch((error: unknown) => {
       logCloud("codex_plan.list_failed", { userId, error: error instanceof Error ? error.name : "unknown" });
       return null;
@@ -283,13 +285,13 @@ async function statusOf(env: RelayEnv, authorization: string, userId: string, no
   // A setup token is never an API key or a carried computer login. The row
   // stays while the switch is off, so a saved token can still be disconnected.
   signIns.push({
-    enabled: providerPlanSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION),
+    enabled: plansOn.claude,
     id: CLAUDE_SETUP_ID, label: "Claude subscription", providers: [], method: "key", keyName: "Setup token",
     keyUrl: null, saved: found.has(CLAUDE_SETUP_VAULT_KEY), savedAt: found.get(CLAUDE_SETUP_VAULT_KEY) ?? null,
     accounts: claudeAccounts.sort((a, b) => (a.savedAt ?? 0) - (b.savedAt ?? 0) || a.id.localeCompare(b.id)),
   });
   signIns.push({
-    enabled: codexPlansOn(env),
+    enabled: plansOn.codex,
     id: CODEX_PLAN_ID, label: "ChatGPT subscription", providers: [], method: "device", keyName: "ChatGPT sign-in",
     keyUrl: null, saved: Boolean(codex?.main), savedAt: codex?.main?.savedAt ?? null, accounts: codex?.accounts ?? [],
     ...(codex?.main ? { name: codex.main.name, ...(codex.main.needsSignIn ? { needsSignIn: true } : {}) } : {}),
@@ -298,7 +300,7 @@ async function statusOf(env: RelayEnv, authorization: string, userId: string, no
     id: "claude", label: "Claude Code", providers: ["claude"], method: "key", keyName: "Anthropic API key",
     keyUrl: null, saved: true, savedAt: null, ...eligibility("claude", true),
   });
-  return { signIns, unknown: items === null || (codex === null && codexPlansOn(env)) || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
+  return { signIns, unknown: items === null || (codex === null && plansOn.codex) || unreadable, ...(carried ? { carried } : {}), ...(carriedOn ? { carriedOn } : {}) };
 }
 
 /** One write of one item through the relay. True when it landed. */
@@ -442,7 +444,8 @@ function signInIdOf(raw: string | undefined): CloudAccountSignInId | null {
 async function routeCodexPlan(request: Request, [id, action, signInId]: string[], env: RelayEnv, userId: string, now: number): Promise<Response> {
   const notFound = () => fail("not_found", "DAEX Cloud has no such sign-in.", 404);
   if (request.method !== "POST" || !id) return notFound();
-  if (!codexPlansOn(env)) return fail("switched_off", "ChatGPT sign-ins for all Cloud computers are off right now. Sign in to Codex on each Cloud computer.", 410);
+  // A computer that asks for a token knows the plans, so only the switch counts.
+  if (!(action === "token" ? codexPlansOn(env) : (await planProvidersOn(env, userId, now)).codex)) return fail("switched_off", "ChatGPT sign-ins for all Cloud computers are off right now. Sign in to Codex on each Cloud computer.", 410);
   if (action === "sign-in" && signInId) {
     const status = /^[0-9a-f]{32}$/.test(signInId) ? await readCodexSignIn(env, userId, signInId, now) : null;
     return status ? json(status) : notFound();
@@ -495,7 +498,7 @@ export async function routeAccountSignIns(request: Request, path: string, env: R
       return json(await statusOf(env, authorization, userId, now));
     }
     if (request.method === "PUT") {
-      if (!providerPlanSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION)) {
+      if (!(await planProvidersOn(env, userId, now)).claude) {
         return fail("bad_request", "Claude setup tokens are off right now. Sign in to Claude on each Cloud computer.", 410);
       }
       const body = await readJson(request);

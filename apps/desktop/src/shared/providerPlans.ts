@@ -2,7 +2,8 @@
  * Claude and ChatGPT subscriptions on DAEX Cloud: in Chat and CLI sessions,
  * and signed in once for every Cloud computer. The account server decides, one
  * var per provider (`CLOUD_CLAUDE_SUBSCRIPTION`, `CLOUD_CODEX_SUBSCRIPTION`).
- * Unset is on. `0` is off: that subscription runs in the CLI only, each
+ * Unset is on, once the Cloud image knows the plans (account-directory
+ * `cloud/planSwitch.ts`). `0` is off: that subscription runs in the CLI only, each
  * computer signs in by itself, and what is saved stays locked until it is on
  * again.
  *

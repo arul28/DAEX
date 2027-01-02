@@ -164,6 +164,8 @@ export function buildCloudHarness(options: {
   getClock: () => number;
 }): Harness {
   const data = sqliteD1();
+  // Stable's live image knows the plans (`planSwitch.ts`), as after the release that brought them.
+  data.insert("cloud_settings", { key: "provider_plans_ready_stable", value: "ade@1", updated_at: 0 });
   const net = fakeNetwork();
   vi.stubGlobal("fetch", net.fetchStub);
   const env = {

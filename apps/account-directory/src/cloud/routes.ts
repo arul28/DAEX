@@ -33,6 +33,7 @@ import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { matchTrustedWebClientOrigin, trustedHttpsOrigin } from "../trustedOrigin";
 import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, startServerLaunch, SWITCH_FREE_MODEL, type LaunchRouteDeps } from "./launches";
+import { notePlansReady } from "./planSwitch";
 import { noteCommandUse, noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { botMoveRefusal, handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
@@ -3413,6 +3414,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
     const features = featuresOf(body.features);
     await env.DB.prepare("update cloud_computers set ade_version = coalesce(?, ade_version), ade_version_at = ?, ade_features = ? where instance_id = ?")
       .bind(adeVersion, now, features, computer.instance_id).run();
+    await notePlansReady(env, computer.template_version, features, now).catch((error: unknown) => {
+      reportCloudFailure("cloud.plans_ready_failed", { message: error instanceof Error ? error.message : "unknown" });
+    });
     if (adeVersion) computer.ade_version = adeVersion;
     // A DAEX Cloud Mac asks for no update: its next session starts on the channel written here.
     // Run after updating `computer.ade_version` so safe return-to-Stable sees the freshly reported version.

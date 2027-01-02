@@ -8,7 +8,7 @@ import { CLOUD_CLI_CLAIM_HEADER, CLOUD_LAUNCH_SIGN_IN_INTERRUPTED, CLOUD_LAUNCH_
 import { SIGN_IN_ENDED_FREE_NOTE } from "../src/cloud/signInWait";
 import { failUnjoinedLaunches } from "../src/cloud/launches";
 import { createCloudProvider } from "../src/cloud/provider";
-import { buildCloudHarness, MINUTE, NOW, OWNER, seedAccount, type Harness } from "./cloudAccountHarness";
+import { buildCloudHarness, INSTANCE, MINUTE, NOW, OWNER, seedAccount, seedComputer, type Harness } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
 describe("Claude CLI launch sign-in", () => {
@@ -167,6 +167,38 @@ describe("Claude CLI launch sign-in", () => {
     harness.net.instances.set(made.id, made);
     harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(made, 201) });
     expect((await start(automation)).status).toBe(201);
+  });
+
+  it("offers a plan only after the live image of the account's channel reported it", async () => {
+    // The server goes live at the merge; new computers run the last release until the next one.
+    harness.exec("delete from cloud_settings where key = 'provider_plans_ready_stable'");
+    harness.exec("delete from cloud_settings where key = 'template_version'");
+    for (const [key, value] of [["template_version_stable", "ade@60"], ["template_version_beta", "ade@70"]]) harness.insert("cloud_settings", { key, value, updated_at: NOW });
+    cloudKeyFixture("anthropic", false);
+    const boot = async (image: string, features: string[]) => {
+      harness.exec("delete from cloud_computers where instance_id = ?", INSTANCE);
+      seedComputer(harness, { template_version: image });
+      expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/booted`, { adeVersion: "1.2.200", features })).status).toBe(200);
+    };
+    const offered = async () => ((await (await harness.send(OWNER, "GET", "/cloud/sign-ins")).json()) as { signIns: { id: string; enabled?: boolean }[] })
+      .signIns.filter((row) => row.id === "claude-setup" || row.id === "codex-plan").map((row) => row.enabled);
+    const start = () => harness.send(OWNER, "POST", "/cloud/launches", {
+      launchId: "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21", kind: "chat", sizeId: "medium", project: request.project,
+      lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "New chat" },
+      chat: { provider: "claude", modelId: "claude-opus-5", permissions: "default", prompt: "Hi" },
+    });
+    await boot("ade@60", ["chat_queue"]);
+    await boot("ade@59", ["chat_queue", "provider_plans"]);
+    await boot("ade@70", ["chat_queue", "provider_plans"]);
+    expect(await offered(), "Beta's image says nothing about a Stable account").toEqual([false, false]);
+    expect(await (await start()).json()).toMatchObject({ error: { code: "cli_only" } });
+    harness.exec("insert or replace into account_update_tracks values (?, 'beta', ?)", OWNER, NOW);
+    expect(await offered()).toEqual([true, true]);
+    harness.exec("update account_update_tracks set track = 'stable' where user_id = ?", OWNER);
+    await boot("ade@60", ["chat_queue", "provider_plans"]);
+    expect(await offered()).toEqual([true, true]);
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+    expect(await offered(), "the switch still wins").toEqual([false, true]);
   });
 
   it.each(["claude", "codex", "antigravity"])("with the plans off, checks %s key consent before allocating a computer", async provider => {
