@@ -68,7 +68,7 @@ import { runReapedCommand } from "../shared/runReapedCommand";
 import { isRecord } from "../shared/utils";
 import { usageAccountId } from "./usageAccountId";
 import type { AntigravityAuthMethod } from "../../../shared/types/config";
-import type { UsageProviderPollContext, UsageProviderPollResult } from "./usageProviderStrategies";
+import type { OnDemandQuotaReader, UsageProviderPollContext, UsageProviderPollResult } from "./usageProviderStrategies";
 
 const WEEK_MS = 7 * 24 * 60 * 60_000;
 const FIVE_HOURS_MS = 5 * 60 * 60_000;
@@ -316,43 +316,7 @@ async function runSlashCommand(
   return result.exitCode === 0 ? result.stdout : null;
 }
 
-export type AntigravityQuotaReader = {
-  /** The usage tracker's `antigravity` strategy. */
-  poll(context: UsageProviderPollContext): Promise<UsageProviderPollResult>;
-  /**
-   * Whether a surface that just came on screen should start a poll for this
-   * reader: no read running, the last one is older than the cache, and the
-   * last check did not find agy signed out. No I/O.
-   */
-  wantsRead(nowMs?: number): boolean;
-  /**
-   * Records that an Antigravity turn just ran, so background polls refresh
-   * `agy /usage` on the cache cadence while Antigravity is actively burning
-   * quota (and go back to zero I/O once idle).
-   */
-  noteActivity(nowMs?: number): void;
-  /**
-   * True while an `agy` read is already running, so a second peer (or an 8 s
-   * follow-up pull during a slow read) still sees `pending: ["antigravity"]`
-   * until the fresh reading is published.
-   */
-  isReading(): boolean;
-  /**
-   * A peer's quota pull (`usage.getLiveQuota`) asks for a read. True when one
-   * will start on the next poll (agy signed in or unknown, no read running,
-   * the last one older than the cache); the caller polls and answers
-   * `pending` so the peer pulls again. False when the cached reading stands.
-   */
-  requestRead(nowMs?: number): boolean;
-  /**
-   * Drops the cached reading after a sign-in / account switch / sign-out so
-   * the next poll reads the new account immediately instead of waiting out the
-   * 5-minute cache.
-   */
-  invalidate(): void;
-};
-
-export function createAntigravityQuotaReader(): AntigravityQuotaReader {
+export function createAntigravityQuotaReader(): OnDemandQuotaReader {
   let latest: Reading | null = null;
   /** The last read that failed (or found no agy), so a surface on screen waits out the cache before trying again. */
   let failedAtMs = 0;

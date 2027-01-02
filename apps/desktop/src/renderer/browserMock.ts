@@ -8837,6 +8837,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       },
       { provider: "copilot", windowType: "monthly", accountId: "copilot:acme-labs", percentUsed: 97, resetsAt: browserMockResetAt(9 * 86_400_000), resetsInMs: 9 * 86_400_000 },
       { provider: "opencode", windowType: "weekly", accountId: "opencode:dev@example.com", percentUsed: 12, resetsAt: browserMockResetAt(4 * 86_400_000), resetsInMs: 4 * 86_400_000 },
+      // One plan percent, as `grok usage --json` answers it.
+      { provider: "grok", windowType: "weekly", accountId: "grok:ada.lovelace@example.com", percentUsed: 17.640581279898907, resetsAt: browserMockResetAt(4 * 86_400_000 + 17 * 3_600_000), resetsInMs: 4 * 86_400_000 + 17 * 3_600_000, windowDurationMs: 7 * 86_400_000, pacing: browserMockPacing(17.6, 32.5, 255) },
       // Antigravity meters Gemini and Claude/GPT separately: four windows per
       // account, matching the real reader's `antigravity:<email>` attribution.
       // `?mockAntigravityPartialLimit`: single account with Gemini headroom left
@@ -8878,6 +8880,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         accountEmail: "dev@example.com",
         accountPlan: "ChatGPT Pro 20x Subscription",
         accountUrl: usageProviderAccountUrl("codex"),
+      },
+      grok: {
+        state: "ok",
+        lastSuccessAt: now,
+        source: "cli",
+        updatedAt: now,
+        accountEmail: "ada.lovelace@example.com",
+        accountPlan: "Ultra",
+        accountUrl: usageProviderAccountUrl("grok"),
       },
       antigravity: {
         state: "ok",

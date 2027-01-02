@@ -34,6 +34,7 @@ import {
 } from "../shared/providerConfigHomes";
 import { kimiCodeLoginInKeyring, parseProviderConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { parseQwenUserSettings } from "../ai/qwenUserSettings";
+import { grokBuildLogins, grokBuildSession } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import { OPENCODE_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
 import { BRAND } from "../../../shared/brand";
@@ -299,15 +300,16 @@ const ROWS: CarryRow[] = [
   {
     provider: "grok",
     carry: "carried",
-    message: `${BRAND.NAME} copies this computer's Grok login.`,
+    message: `${BRAND.NAME} copies this computer's Grok Build login.`,
     locate: (ctx) => [{ id: "grok/base", files: [file("grokHome", grokConfigHome({ env: ctx.env, homeDir: ctx.homeDir }), "auth.json")] }],
     parse: (bundle, contents) => {
       const data = json(contents, "auth.json");
       if (!data) return { unreadable: true };
-      for (const value of Object.values(data)) {
-        const entry = isRecord(value) ? value : null;
+      // The account first: a file can also hold a saved key.
+      const session = grokBuildSession(data);
+      for (const entry of [...(session ? [session] : []), ...grokBuildLogins(data).map((login) => login.entry)]) {
         const key = str(entry, "key");
-        if (!entry || !key) continue;
+        if (!key) continue;
         const refresh = Object.entries(entry).find(([name, field]) => /refresh/i.test(name) && typeof field === "string" && field.trim());
         const expires = Date.parse(str(entry, "expires_at") ?? "");
         const email = str(entry, "email");
@@ -323,7 +325,8 @@ const ROWS: CarryRow[] = [
           skipped: [],
         };
       }
-      return { unreadable: true };
+      // Only a Grok 1.x login, which Grok Build refuses: not signed in.
+      return { logins: [], skipped: [] };
     },
   },
   {

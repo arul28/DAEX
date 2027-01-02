@@ -12,6 +12,7 @@ import path from "node:path";
 import type { AgentChatUsageAccount } from "../../../../../shared/types";
 import { loopbackOrigin } from "../../../../../shared/remoteLoopbackUrl";
 import { parseQwenUserSettings } from "../../../ai/qwenUserSettings";
+import { grokBuildLogins } from "../../../shared/grokAuthFile";
 import { resolveKimiCodeLogin } from "../../../shared/kimiCodeLogin";
 import { devinCredentialFiles, grokConfigHome, qwenConfigHome, readEnvCaseInsensitive } from "../../../shared/providerConfigHomes";
 import { asRecord, toOptionalString } from "../../../shared/utils";
@@ -44,14 +45,9 @@ function hasEnv(env: NodeJS.ProcessEnv, key: string): boolean {
  */
 export function readGrokAccount({ env, platform }: { env: NodeJS.ProcessEnv; platform?: NodeJS.Platform }): AgentChatUsageAccount {
   const auth = readJsonObject(path.join(grokConfigHome({ env, platform }), "auth.json"));
-  const modes = auth
-    ? Object.values(auth).flatMap((entry) => {
-      const mode = toOptionalString(asRecord(entry)?.auth_mode);
-      return mode ? [mode.toLowerCase()] : [];
-    })
-    : [];
-  if (modes.length) {
-    return { provider: "grok", kind: modes.every((mode) => mode.includes("key")) ? "api_key" : "subscription" };
+  const logins = grokBuildLogins(auth);
+  if (logins.length) {
+    return { provider: "grok", kind: logins.some(({ scope }) => scope === "cursor::session") ? "subscription" : "api_key" };
   }
   if (
     readEnvCaseInsensitive(env, "XAI_API_KEY", platform)?.trim().length
