@@ -2023,8 +2023,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   const keyReplaced = (key: PickerConnection) => Boolean(activeConnection
     && activeConnection.harness === key.harness && activeConnection.id === key.id
     && activeConnection.keyVersion && key.keyVersion && activeConnection.keyVersion !== key.keyVersion);
-  // The picker closes first. A key opens its own sheet on the API keys page,
-  // for every computer; anything else opens the provider's Settings card.
+  // The picker closes first. A key opens its own sheet on the API keys page;
+  // anything else opens the provider's Settings card. That sheet reads the key
+  // on this computer, so an agent's key on another computer opens the card there.
   const openFix = (harness: ConnectionHarness, source: string, kind: PickerBlockKind, id?: ConnectionId) => {
     onRequestClose();
     if (connections?.onFix) {
@@ -2032,10 +2033,11 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       return;
     }
     const connect = apiKeyFixTarget(harness, source, kind, id);
-    if (connect) {
+    const forCloud = connections?.machineKey === DAEX_CLOUD_WHERE_KEY;
+    if (connect && (connect === "opencode" || forCloud || runtimePin?.kind !== "remote")) {
       navigateToAppTarget({
         kind: "settings", entryId: "agents.api-connections", connect,
-        ...(connections?.machineKey === DAEX_CLOUD_WHERE_KEY ? { connectFor: "cloud" as const } : {}),
+        ...(forCloud ? { connectFor: "cloud" as const } : {}),
       });
     } else openSettingsLink(connectionSettingsEntry(harness), { pin: runtimePin });
   };
