@@ -1047,6 +1047,9 @@ agents’ own keys. Desktop and hosted web use `ApiConnectionEditor.tsx` from
 both this list and provider pages. On iPhone, `SettingsApiConnections.swift`
 and `ApiConnectionsStore.swift` manage account connections without a running
 computer. Managing an agent’s native key on iPhone needs a connected host.
+The model picker hides an agent’s own API key tab when no key is saved, unless
+a chat, a saved choice or the default still names that key. **Add API key**
+opens this page with that provider’s sheet already filled in.
 
 **Add API key** starts with provider search, then the key source, **Agents**
 and **Models**. iPhone groups agents and models on one screen. The selected
