@@ -118,6 +118,9 @@ func prChecksInListOrder(_ checks: [PrCheck]) -> [String] {
 /// The Checks tab's sections, emitted as List sections.
 struct PrChecksSections: View {
   let checks: [PrCheck]
+  /// Newest first. Joined with Verify's check by the review both name.
+  var verifySummaries: [PrVerifyPayload] = []
+  var headSha: String? = nil
   let overallChecksStatus: String?
   let checksReason: String?
   let missingRequired: [String]
@@ -138,11 +141,13 @@ struct PrChecksSections: View {
 
   var body: some View {
     let stats = prChecksSummaryStats(checks: checks, overallChecksStatus: overallChecksStatus)
+    let verify = prVerifyCheckSection(checks: checks, summaries: verifySummaries, headSha: headSha)
     let groups: (failing: [PrCheck], running: [PrCheck], finished: [PrCheck]) = {
       var failing: [PrCheck] = []
       var running: [PrCheck] = []
       var finished: [PrCheck] = []
-      for check in checks {
+      // Verify's own check has its section above these.
+      for check in checks where verify == nil || prVerifyRunId(of: check) != verify?.runId {
         switch prCheckConclusionKind(check) {
         case .failure: failing.append(check)
         case .pending: running.append(check)
@@ -154,8 +159,10 @@ struct PrChecksSections: View {
     let failing = groups.failing
     let running = groups.running
     let finished = groups.finished
-    let finishedTitle = stats.skipped > 0 ? "Passed · skipped" : "Passed"
-    let finishedDetail = stats.skipped > 0 ? "\(stats.pass) · \(stats.skipped)" : "\(stats.pass)"
+    let passed = finished.filter { prCheckConclusionKind($0) == .success }.count
+    let skipped = finished.count - passed
+    let finishedTitle = skipped > 0 ? "Passed · skipped" : "Passed"
+    let finishedDetail = skipped > 0 ? "\(passed) · \(skipped)" : "\(passed)"
 
     Group {
       Section {
@@ -188,6 +195,18 @@ struct PrChecksSections: View {
               .adeFlatRow(separator: .hidden)
           }
         }
+      }
+
+      if let verify {
+        Section {
+          switch verify {
+          case .summary(let summary):
+            PrVerifyCardView(payload: summary, at: summary.at, folds: $place.verify)
+              .adeFlatRow(insets: EdgeInsets(top: 2, leading: 16, bottom: 10, trailing: 16), separator: .hidden)
+          case .check(let check):
+            row(check)
+          }
+        } header: { ADEFlatSectionHeader("Verify") }
       }
 
       if !failing.isEmpty {
@@ -626,11 +645,23 @@ struct PrCheckDetailSections: View {
       }
       if let logURL {
         Section {
-          Link(destination: logURL) {
-            Label("Open log on GitHub", systemImage: "arrow.up.right.square")
-              .font(.subheadline.weight(.medium))
-              .foregroundStyle(ADEColor.accent)
+          Group {
+            if prVerifyRunId(of: check) != nil {
+              // Our own link: Safari would open it, not this app.
+              Button { DeepLinkRouter.shared.handle(logURL) } label: {
+                Label("Open Verify run", systemImage: "arrow.up.right.square")
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+            } else {
+              Link(destination: logURL) {
+                Label("Open log on GitHub", systemImage: "arrow.up.right.square")
+              }
+            }
           }
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(ADEColor.accent)
           .adeFlatRow(separator: .hidden)
         }
       }

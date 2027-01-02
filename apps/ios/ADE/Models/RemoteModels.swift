@@ -10238,6 +10238,8 @@ struct PrCheck: Codable, Identifiable, Equatable {
   var detailsUrl: String?
   var startedAt: String?
   var completedAt: String?
+  /// The GitHub App that made the check. Nil against older hosts.
+  var appSlug: String? = nil
 }
 
 struct PrReview: Codable, Identifiable, Equatable {
